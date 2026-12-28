@@ -33,7 +33,7 @@ impl Planner {
                         .contains(&query)
             })
             .collect();
-        json!({"game":crate::game_profile::active().id(),"source":"base-planner.json","cell_size_metres":rules::CELL_SIZE,"catalog_error":self.error,"total":pieces.len(),"offset":offset,"pieces":pieces.into_iter().skip(offset).take(limit).collect::<Vec<_>>(),"rules":self.data.rules,"limitations":"Imported offline placement rules and estimates. Live terrain obstruction, foundation support, Unity physics and exact connection variants require visual/in-game inspection. Positions are local metres; depth is the plan datum below sea level."})
+        json!({"game":crate::game_profile::active().id(),"source":"builder-catalogue.json, placement-rules.json","cell_size_metres":rules::CELL_SIZE,"catalog_error":self.error,"total":pieces.len(),"offset":offset,"pieces":pieces.into_iter().skip(offset).take(limit).collect::<Vec<_>>(),"rules":self.data.rules,"limitations":"Imported offline placement rules and estimates. Live terrain obstruction, foundation support, Unity physics and exact connection variants require visual/in-game inspection. Positions are local metres; depth is the plan datum below sea level."})
     }
     pub(crate) fn mcp_options(&self, parent_id: u64) -> Result<Value, String> {
         let placement = self

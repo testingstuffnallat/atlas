@@ -11,7 +11,13 @@ use std::{
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(super) struct Options {
+    /// Legacy queued profile id; new exports use grids/mesh.
+    #[serde(default)]
     profile: String,
+    #[serde(default)]
+    grids: Option<String>,
+    #[serde(default)]
+    mesh: Option<String>,
     grid: bool,
     subgrid: bool,
     biome: bool,
@@ -246,6 +252,8 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             profile: String::new(),
+            grids: None,
+            mesh: None,
             grid: false,
             subgrid: false,
             biome: true,
@@ -279,6 +287,20 @@ impl Default for Options {
     }
 }
 impl Options {
+    /// Selected Terrain Grids + Terrain Mesh, deriving both from a
+    /// legacy queued profile id when needed.
+    fn pair(&self) -> (Option<String>, Option<String>) {
+        if self.grids.is_some() || self.mesh.is_some() {
+            return (self.grids.clone(), self.mesh.clone());
+        }
+        if self.profile.is_empty() || self.profile == "legacy" {
+            return (None, None);
+        }
+        (
+            crate::map_artifacts::grid_id_for(&self.profile),
+            crate::map_artifacts::option(&self.profile).map(|_| self.profile.clone()),
+        )
+    }
     /// Whether any object-render option is on. The export worker uses
     /// this to re-enable object renders for the frozen configuration,
     /// whose options were already gated when it was queued.
@@ -302,6 +324,36 @@ impl Options {
         capabilities: crate::Capabilities,
         mesh_depth_enabled: bool,
     ) -> Self {
+        let (grids, mesh) = self.pair();
+        self.grids = grids;
+        self.mesh = mesh;
+        if self.grids.is_none() {
+            self.biome = false;
+            self.depth = false;
+            self.borders = false;
+            self.trim_map_edge = false;
+            self.floating_island = false;
+            self.only_current_layer = false;
+            self.mesh_depth = false;
+        }
+        if self.mesh.is_none() {
+            self.texture = false;
+            self.mesh_depth = false;
+        }
+        // Mini2 texture mapping is not offered: a saved or
+        // queued texture option for a Mini2 mesh is stripped.
+        if self
+            .mesh
+            .as_deref()
+            .is_some_and(|mesh| !crate::map_artifacts::mapping_offered(mesh))
+        {
+            self.texture = false;
+        }
+        if self.texture && self.mesh_depth {
+            self.mesh_depth = false;
+            self.mesh_depth_key.clear();
+            self.mesh_depth_resolution = 0;
+        }
         if !mesh_depth_enabled {
             self.mesh_depth = false;
             self.mesh_depth_key.clear();
@@ -458,7 +510,7 @@ pub(super) struct Background {
 fn create_private_export_directory(directory: &Path) -> Result<(), String> {
     // Apply mode at creation, before any request or log is written. Windows
     // inherits the current user's TEMP directory access controls.
-    #[allow(unused_mut)]
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -771,22 +823,28 @@ pub fn run_export_worker(path: Option<PathBuf>) -> eframe::Result {
             assets::load_directory(&config.core).map_err(std::io::Error::other)?;
             maps::set_depth_params(config.options.depth_params);
             let mut atlas = Atlas::from_context(&cc.egui_ctx);
-            if config.root != config.core {
-                atlas
-                    .select_map_profile(&cc.egui_ctx, &config.root)
-                    .map_err(std::io::Error::other)?;
-            }
+            // Always apply the composed view, even when it is the
+            // core folder, so availability flags are correct.
+            atlas
+                .select_map_profile(&cc.egui_ctx, &config.root)
+                .map_err(std::io::Error::other)?;
+            let (grids, mesh) = config.options.pair();
+            atlas.selected_terrain_grids = grids;
+            atlas.selected_terrain_mesh = mesh;
             atlas.layer = MapLayer::from_index(config.layer)
                 .ok_or_else(|| std::io::Error::other("Unknown map layer in export request"))?;
+            if !atlas.grids_available {
+                atlas.layer = MapLayer::Surface;
+            }
             if atlas.layer.is_biome() {
                 atlas.biome_step = atlas.layer;
             }
             atlas.small_caves = !atlas.layer.is_major();
             atlas.cave_step = config.cave;
             atlas.cave_height = config.height;
-            atlas.biome_map = config.biome;
-            atlas.depth_view = config.depth;
-            atlas.terrain_colours = config.options.texture;
+            atlas.biome_map = config.biome && atlas.grids_available;
+            atlas.depth_view = config.depth && atlas.grids_available;
+            atlas.terrain_colours = config.options.texture && atlas.terrain_textures_available;
             atlas.biome_borders = config.options.borders;
             atlas.grids.grid = config.options.grid;
             atlas.aurora_visible = config.options.aurora;
@@ -811,14 +869,14 @@ pub fn run_export_worker(path: Option<PathBuf>) -> eframe::Result {
             atlas.update_floating_island_bounds();
             atlas.update_floating_island_depth(&cc.egui_ctx);
             atlas.aurora_exploded = config.options.exploded;
-            if atlas.layer == MapLayer::HeightSlice {
+            if atlas.grids_available && atlas.layer == MapLayer::HeightSlice {
                 atlas.maps[MapLayer::HeightSlice.index()] = atlas.cave_intervals.view(
                     &cc.egui_ctx,
                     &atlas.meta,
                     &atlas.batches,
                     atlas.cave_height,
                 );
-            } else if atlas.layer == MapLayer::SmallCaves {
+            } else if atlas.grids_available && atlas.layer == MapLayer::SmallCaves {
                 atlas.maps.push(atlas.cave_intervals.small_view(
                     &cc.egui_ctx,
                     &atlas.meta,
@@ -1115,7 +1173,8 @@ impl Queue {
         }
         if debug == crate::debug::ExportPreviewDebug::Off {
             if self.active.is_some() {
-                ui.weak("Completed parts of the export so far.");
+                ui.weak("Completed Parts")
+                    .hover_text_once("Completed parts of the export so far.");
             }
             return;
         }
@@ -1305,11 +1364,17 @@ impl Queue {
                                                 remove = Some(index);
                                             }
                                         });
-                                        let detail = crate::map_imports::options()
-                                            .into_iter()
-                                            .find(|o| o.id == job.options.profile)
-                                            .map(|o| o.label)
-                                            .unwrap_or_else(|| "Current Map".into());
+                                        let (grids, mesh) = job.options.pair();
+                                        let detail = format!(
+                                            "{} / {}",
+                                            grids
+                                                .as_deref()
+                                                .map(crate::app::terrain_grids_label)
+                                                .unwrap_or_else(|| "No Terrain Grids".into()),
+                                            mesh.as_deref()
+                                                .map(crate::app::terrain_mesh_label)
+                                                .unwrap_or_else(|| "No Terrain Mesh".into()),
+                                        );
                                         let layer = if job.layer_name.is_empty() {
                                             "Map"
                                         } else {
@@ -1479,6 +1544,10 @@ pub(super) struct Job {
     options: Options,
     projection: Option<crate::aurora::Projection>,
     mesh_sidecar: Option<std::sync::Arc<crate::mesh_depth::Sidecar>>,
+    /// Grids-only CPU raster export; no mesh, GPU or palette.
+    raster: bool,
+    raster_range: [f32; 2],
+    trim_inside: Option<Vec<bool>>,
     bases: Vec<(crate::structures::Record, Option<crate::aurora::Projection>)>,
 }
 impl Drop for Job {
@@ -1504,11 +1573,13 @@ impl Viewer {
             return;
         }
         self.export_options = Options {
+            grids: atlas.selected_terrain_grids.clone(),
+            mesh: atlas.selected_terrain_mesh.clone(),
             grid: atlas.grids.grid,
-            biome: atlas.biome_map,
-            depth: atlas.depth_view,
+            biome: atlas.biome_map_effective(),
+            depth: atlas.depth_view_effective(),
             depth_params: maps::depth_params(),
-            borders: atlas.biome_borders,
+            borders: atlas.grids_available && atlas.biome_borders,
             exploded: atlas.aurora_exploded,
             fast_png: true,
             aurora: atlas.meta.capabilities().aurora && atlas.aurora_visible,
@@ -1523,11 +1594,12 @@ impl Viewer {
             degasi: atlas.object_renders_enabled && atlas.degasi_bases,
             alien_texture: atlas.object_renders_enabled && atlas.alien_base_textures,
             degasi_texture: atlas.object_renders_enabled && atlas.degasi_base_textures,
-            only_current_layer: atlas.only_current_layer,
-            floating_island: atlas.meta.capabilities().floating_island
+            only_current_layer: atlas.grids_available && atlas.only_current_layer,
+            floating_island: atlas.grids_available
+                && atlas.meta.capabilities().floating_island
                 && atlas.render_floating_island,
-            trim_map_edge: atlas.trim_map_edge,
-            texture: atlas.terrain_colours && !atlas.mesh_depth_effective(),
+            trim_map_edge: atlas.grids_available && atlas.trim_map_edge,
+            texture: atlas.terrain_textures_effective() && !atlas.mesh_depth_effective(),
             mesh_depth: atlas.mesh_depth_effective(),
             mesh_depth_key: if atlas.map_data_root == self.root {
                 atlas
@@ -1548,12 +1620,7 @@ impl Viewer {
             full_preview: self.export_view_debug == crate::debug::ExportPreviewDebug::Full,
             ..Default::default()
         };
-        let core = assets::loaded_directory().unwrap_or(&self.root);
-        self.export_options.profile = crate::map_imports::available(core)
-            .into_iter()
-            .find(|s| crate::map_imports::root_for(core, &s.id) == self.root)
-            .map(|s| s.id)
-            .unwrap_or_else(|| "legacy".into());
+        self.export_pair_cache = None;
         let layer = export_layer_name(atlas);
         let name = format!("Atlas-{}.png", layer.replace(['/', '\\', ' '], "-"));
         let directory = std::env::var_os("HOME")
@@ -1591,88 +1658,190 @@ impl Viewer {
                     ui.label("Save PNG To");
                     crate::ui_polish::path_field(ui, path, 0.0, None);
                     let core = assets::loaded_directory().unwrap_or(&self.root);
-                    let statuses = crate::map_imports::statuses(core);
-                    let selected = statuses
-                        .iter()
-                        .find(|s| s.id == self.export_options.profile);
+                    if self
+                        .export_choices_cache
+                        .as_ref()
+                        .is_none_or(|(cached_core, _)| cached_core != core)
+                    {
+                        self.export_choices_cache =
+                            Some((core.to_path_buf(), crate::app::terrain_choices(core)));
+                    }
+                    let (grid_choices, mesh_choices) = self
+                        .export_choices_cache
+                        .as_ref()
+                        .map(|(_, choices)| choices.clone())
+                        .unwrap_or_default();
+                    let mut pair = (
+                        self.export_options.grids.clone(),
+                        self.export_options.mesh.clone(),
+                    );
+                    // Availability for the chosen pair, cached until
+                    // the pair changes: composing a view and
+                    // discovering a sidecar are not per-frame work.
+                    if self
+                        .export_pair_cache
+                        .as_ref()
+                        .is_none_or(|(grids, mesh, _, _)| grids != &pair.0 || mesh != &pair.1)
+                    {
+                        let composed = crate::map_artifacts::compose_view(
+                            core,
+                            pair.0.as_deref(),
+                            pair.1.as_deref(),
+                        );
+                        let (texture_available, mesh_depth_resolution) = match &composed {
+                            Ok(root) => {
+                                let texture = crate::terrain_colours::available(root);
+                                let meta = std::fs::read(root.join("metadata.json"))
+                                    .ok()
+                                    .filter(|bytes| bytes.len() <= 64 * 1024 * 1024)
+                                    .and_then(|bytes| {
+                                        serde_json::from_slice::<Metadata>(&bytes).ok()
+                                    })
+                                    .unwrap_or_else(|| atlas.meta.clone());
+                                let (sidecar, _) = crate::mesh_depth::discover(root, &meta);
+                                (texture, sidecar.map(|sidecar| sidecar.resolution()))
+                            }
+                            Err(_) => (false, None),
+                        };
+                        self.export_pair_cache = Some((
+                            pair.0.clone(),
+                            pair.1.clone(),
+                            texture_available,
+                            mesh_depth_resolution,
+                        ));
+                    }
+                    let (_, _, mut texture_available, mut mesh_depth_resolution) =
+                        self.export_pair_cache.clone().unwrap_or_default();
+                    let original_pair = pair.clone();
                     crate::ui_polish::labelled_combo_box(
                         ui,
-                        "Resolution",
-                        selected.map(|s| s.label.as_str()).unwrap_or("Selected Map"),
+                        "Terrain Grids",
+                        pair.0
+                            .as_deref()
+                            .map(crate::app::terrain_grids_label)
+                            .as_deref()
+                            .unwrap_or("None"),
                         |ui| {
-                            for status in &statuses {
-                                if status.id == "legacy" && !status.mesh_ready {
-                                    continue;
-                                }
-                                ui.add_enabled_ui(status.mesh_ready, |ui| {
-                                    if ui
-                                        .selectable_value(
-                                            &mut self.export_options.profile,
-                                            status.id.clone(),
-                                            format!(
-                                                "{}{}",
-                                                status.label,
-                                                if status.mesh_ready {
-                                                    ""
-                                                } else {
-                                                    " (not imported)"
-                                                }
-                                            ),
-                                        )
-                                        .changed()
-                                    {
-                                        self.export_options.large_acknowledged = false;
-                                    }
-                                });
+                            ui.selectable_value(&mut self.export_options.grids, None, "None");
+                            for id in &grid_choices {
+                                ui.selectable_value(
+                                    &mut self.export_options.grids,
+                                    Some(id.clone()),
+                                    crate::app::terrain_grids_label(id),
+                                );
                             }
                         },
                     );
+                    if self.export_options.grids != original_pair.0 {
+                        pair = crate::app::terrain_pair_after_grid_selection(
+                            &original_pair,
+                            self.export_options.grids.clone(),
+                            &mesh_choices,
+                        );
+                        self.export_options.grids = pair.0.clone();
+                        self.export_options.mesh = pair.1.clone();
+                        self.export_options.large_acknowledged = false;
+                    }
+                    let original_pair = pair.clone();
+                    crate::ui_polish::labelled_combo_box(
+                        ui,
+                        "Terrain Mesh",
+                        pair.1
+                            .as_deref()
+                            .map(crate::app::terrain_mesh_label)
+                            .as_deref()
+                            .unwrap_or("None"),
+                        |ui| {
+                            ui.selectable_value(&mut self.export_options.mesh, None, "None");
+                            for id in &mesh_choices {
+                                ui.selectable_value(
+                                    &mut self.export_options.mesh,
+                                    Some(id.clone()),
+                                    crate::app::terrain_mesh_label(id),
+                                );
+                            }
+                        },
+                    );
+                    if self.export_options.mesh != original_pair.1 {
+                        pair = crate::app::terrain_pair_after_mesh_selection(
+                            &original_pair,
+                            self.export_options.mesh.clone(),
+                            &grid_choices,
+                        );
+                        self.export_options.grids = pair.0.clone();
+                        self.export_options.mesh = pair.1.clone();
+                        self.export_options.large_acknowledged = false;
+                    }
+                    if pair
+                        != (
+                            self.export_pair_cache
+                                .as_ref()
+                                .and_then(|(grids, _, _, _)| grids.clone()),
+                            self.export_pair_cache
+                                .as_ref()
+                                .and_then(|(_, mesh, _, _)| mesh.clone()),
+                        )
+                    {
+                        // Availability belongs to the previous pair
+                        // until the next frame recomposes this one.
+                        texture_available = false;
+                        mesh_depth_resolution = None;
+                        if pair
+                            .1
+                            .as_deref()
+                            .is_some_and(|mesh| !crate::map_artifacts::mapping_offered(mesh))
+                        {
+                            self.export_options.texture = false;
+                        }
+                    }
+                    if pair.0.is_none() && pair.1.is_none() {
+                        ui.weak("No Terrain Selected");
+                    }
                     ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(&mut self.export_options.biome, "Biome Map");
-                        ui.checkbox(&mut self.export_options.depth, "Depth Map");
+                        ui.add_enabled(pair.0.is_some(), egui::Checkbox::new(&mut self.export_options.biome, "Biome Map"));
+                        ui.add_enabled(pair.0.is_some(), egui::Checkbox::new(&mut self.export_options.depth, "Depth Map"));
                         if atlas.mesh_depth_enabled
-                            && ui.checkbox(&mut self.export_options.mesh_depth, "Mesh Depth")
+                            && ui.add_enabled(pair.0.is_some() && pair.1.is_some() && mesh_depth_resolution.is_some(), egui::Checkbox::new(&mut self.export_options.mesh_depth, "Mesh Depth"))
                                 .hover_text_once("Shade surface depth from the Mesh Depth sidecar with the frozen depth settings. Surface only; Terrain Textures cannot combine with it.")
                                 .changed()
                             && self.export_options.mesh_depth
                         {
                             self.export_options.texture = false;
                         }
-                        if ui.checkbox(&mut self.export_options.texture, "Terrain Textures").changed()
+                        if ui.add_enabled(texture_available, egui::Checkbox::new(&mut self.export_options.texture, "Terrain Textures")).changed()
                             && self.export_options.texture
                         {
                             self.export_options.mesh_depth = false;
                         }
-                        ui.checkbox(&mut self.export_options.trim_map_edge, "Trim Map Edge")
+                        ui.add_enabled(pair.0.is_some(), egui::Checkbox::new(&mut self.export_options.trim_map_edge, "Trim Map Edge"))
                             .hover_text_once("Cut off terrain texture and mesh outside the world, crater or void edge.");
                         if atlas.meta.capabilities().floating_island {
-                            ui.checkbox(&mut self.export_options.floating_island, "Render Floating Island");
+                            ui.add_enabled(pair.0.is_some(), egui::Checkbox::new(&mut self.export_options.floating_island, "Render Floating Island"));
                         }
-                        ui.checkbox(
-                            &mut self.export_options.only_current_layer,
-                            "Only Display Objects in Current Layer",
+                        ui.add_enabled(
+                            pair.0.is_some(),
+                            egui::Checkbox::new(
+                                &mut self.export_options.only_current_layer,
+                                "Only Display Objects in Current Layer",
+                            ),
                         );
                     });
                     if atlas.mesh_depth_enabled && self.export_options.mesh_depth {
-                        let selected = statuses
-                            .iter()
-                            .find(|s| s.id == self.export_options.profile);
-                        ui.weak(match selected {
-                            Some(status) if status.mesh_depth_ready => format!(
-                                "Mesh Depth sidecar {} × {} for the selected map. Source and depth settings freeze when queued.",
-                                status.mesh_depth_resolution, status.mesh_depth_resolution
-                            ),
-                            _ => "No Mesh Depth sidecar for the selected map. Generate one in Import Data, Map Imports, Mesh Depth; export will not silently use the height grid.".into(),
+                        ui.weak(match mesh_depth_resolution {
+                            Some(resolution) => {
+                                format!("Mesh Depth Ready – {resolution} × {resolution}")
+                            }
+                            None => "No Mesh Depth Sidecar".into(),
                         });
                         if atlas.layer != MapLayer::Surface || !self.export_options.depth {
-                            ui.weak("Mesh Depth is surface Depth Map shading only.");
+                            ui.weak("Surface Only");
                         }
                     }
                     ui.horizontal_wrapped(|ui| {
                         ui.checkbox(&mut self.export_options.grid, "Gridlines (100 m)")
                             .hover_text_once("Fixed 100 m lines in the exported image, whatever spacing the map Grid is showing.");
                         ui.checkbox(&mut self.export_options.subgrid, "Sub-Gridlines (20 m)");
-                        ui.checkbox(&mut self.export_options.borders, "Biome Borders");
+                        ui.add_enabled(pair.0.is_some(), egui::Checkbox::new(&mut self.export_options.borders, "Biome Borders"));
                         if atlas.meta.capabilities().aurora {
                             ui.checkbox(&mut self.export_options.aurora, "Aurora");
                         }
@@ -1687,7 +1856,7 @@ impl Viewer {
                     }
                     if atlas.meta.capabilities().aurora && self.export_options.aurora {
                         crate::ui_polish::button_group(ui, |ui| {
-                            ui.label("Aurora:");
+                            crate::ui_polish::field_label(ui, "Aurora");
                             ui.selectable_value(
                                 &mut self.export_options.exploded,
                                 false,
@@ -1767,13 +1936,21 @@ impl Viewer {
                             }
                         },
                     );
-                    let option = crate::map_imports::options()
-                        .into_iter()
-                        .find(|o| o.id == self.export_options.profile);
-                    let detail = option
-                        .as_ref()
-                        .map(|o| o.cell_metres)
-                        .unwrap_or(atlas.meta.world_size as f64 / atlas.meta.width as f64);
+                    let detail = pair
+                        .1
+                        .as_deref()
+                        .and_then(crate::map_artifacts::option)
+                        .map(|option| option.cell_metres)
+                        .or_else(|| {
+                            pair.0
+                                .as_deref()
+                                .and_then(crate::map_artifacts::option)
+                                .map(|option| {
+                                    atlas.meta.world_size as f64
+                                        / option.raster_resolution.max(1) as f64
+                                })
+                        })
+                        .unwrap_or(atlas.meta.world_size as f64 / atlas.meta.width.max(1) as f64);
                     let source_side = (atlas.meta.world_size as f64 / detail).ceil();
                     let scale = self.export_options.sampling_scale as f64;
                     let side = source_side * scale;
@@ -1809,19 +1986,17 @@ impl Viewer {
                             "Export at This Size Anyway",
                         );
                     }
-                    let saved = statuses
-                        .iter()
-                        .find(|s| s.id == self.export_options.profile)
-                        .map(|s| s.mesh_bytes)
-                        .unwrap_or(0);
-                    let seconds = 20. + side * side / 180_000. + saved as f64 / 15_000_000.;
+                    let seconds = 20. + side * side / 180_000.;
                     ui.weak(crate::estimates::range(side * side * 2., seconds));
                     ui.weak("Estimates vary with terrain detail, PNG compression and hardware.");
                     crate::ui_polish::button_group(ui, |ui| {
                         if ui.button("Cancel").clicked() {
                             close = true;
                         }
-                        let blocked = side > MAX_EXPORT_SIDE as f64
+                        let blocked = (pair.0.is_none() && pair.1.is_none())
+                            || (self.export_options.texture && !texture_available)
+                            || (self.export_options.mesh_depth && mesh_depth_resolution.is_none())
+                            || side > MAX_EXPORT_SIDE as f64
                             || (side > LARGE_EXPORT_SIDE as f64
                                 && !self.export_options.large_acknowledged);
                         if ui
@@ -1897,7 +2072,14 @@ impl Viewer {
         if let Some(mut path) = start {
             self.export_options.depth_params = maps::depth_params();
             let core = assets::loaded_directory().unwrap_or(&self.root);
-            let export_root = crate::map_imports::root_for(core, &self.export_options.profile);
+            let (export_grids, export_mesh) = self.export_options.pair();
+            self.export_options.grids = export_grids.clone();
+            self.export_options.mesh = export_mesh.clone();
+            let export_root = crate::map_artifacts::compose_view(
+                core,
+                export_grids.as_deref(),
+                export_mesh.as_deref(),
+            );
             if path
                 .extension()
                 .is_none_or(|v| !v.eq_ignore_ascii_case("png"))
@@ -1914,29 +2096,28 @@ impl Viewer {
             // height-grid export.
             let mesh_depth_error = if self.export_options.mesh_depth {
                 if !atlas.mesh_depth_enabled {
-                    Some("Enable Mesh Depth in Settings, Unfinished first.".to_owned())
+                    Some("Mesh Depth Off".to_owned())
+                } else if export_grids.is_none() || export_mesh.is_none() {
+                    Some("No Mesh Depth Sidecar".into())
                 } else if atlas.layer != MapLayer::Surface || !self.export_options.depth {
-                    Some("Mesh Depth export needs the Surface layer with Depth Map on.".into())
+                    Some("Surface Only".into())
                 } else if atlas.meta.capabilities().floating_island
                     && !self.export_options.floating_island
                 {
-                    Some("Mesh Depth contains the floating island, so Render Floating Island must be on.".into())
+                    Some("Floating Island Off".into())
                 } else if self.export_options.texture {
-                    Some("Mesh Depth cannot combine with Terrain Textures.".into())
-                } else {
+                    Some("Terrain Textures On".into())
+                } else if let Ok(export_root) = &export_root {
                     match std::fs::read(export_root.join("metadata.json"))
                         .ok()
                         .filter(|bytes| bytes.len() <= 64 * 1024 * 1024)
-                        .and_then(|bytes| {
-                            serde_json::from_slice::<Metadata>(&bytes).ok()
-                        }) {
+                        .and_then(|bytes| serde_json::from_slice::<Metadata>(&bytes).ok())
+                    {
                         Some(meta) => {
-                            let (sidecar, status) =
-                                crate::mesh_depth::discover(&export_root, &meta);
+                            let (sidecar, status) = crate::mesh_depth::discover(export_root, &meta);
                             match sidecar {
                                 Some(sidecar) => {
-                                    self.export_options.mesh_depth_key =
-                                        sidecar.cache_key();
+                                    self.export_options.mesh_depth_key = sidecar.cache_key();
                                     self.export_options.mesh_depth_resolution =
                                         sidecar.resolution();
                                     None
@@ -1944,11 +2125,10 @@ impl Viewer {
                                 None => Some(status.note()),
                             }
                         }
-                        None => Some(
-                            "The selected map metadata is unreadable, so Mesh Depth cannot be validated."
-                                .into(),
-                        ),
+                        None => Some("No Mesh Depth Sidecar".into()),
                     }
+                } else {
+                    Some("No Mesh Depth Sidecar".into())
                 }
             } else {
                 self.export_options.mesh_depth_key.clear();
@@ -1957,19 +2137,32 @@ impl Viewer {
             };
             state = if let Some(error) = mesh_depth_error {
                 ExportState::Message(error)
+            } else if export_grids.is_none() && export_mesh.is_none() {
+                ExportState::Message("No Terrain Selected".into())
+            } else if let Err(error) = &export_root {
+                ExportState::Message(error.clone())
             } else if path.exists() {
                 ExportState::Message(
                     "That file already exists. Choose a different filename.".into(),
                 )
-            } else if !export_root.join("mesh3d/terrain.bin").is_file() {
-                ExportState::Message("Import the selected map mesh before exporting.".into())
-            } else if self.export_options.texture
-                && !export_root.join("terrain-colours/index.json").is_file()
+            } else if export_mesh.is_some()
+                && !export_root
+                    .as_ref()
+                    .is_ok_and(|root| root.join("mesh3d/terrain.bin").is_file())
             {
-                ExportState::Message(
-                    "Import Terrain colours and textures for the selected map before exporting."
-                        .into(),
-                )
+                ExportState::Message("No Terrain Mesh".into())
+            } else if export_grids.is_some()
+                && !export_root
+                    .as_ref()
+                    .is_ok_and(|root| crate::map_profile_view::grids_present(root))
+            {
+                ExportState::Message("No Terrain Grids".into())
+            } else if self.export_options.texture
+                && !export_root
+                    .as_ref()
+                    .is_ok_and(|root| crate::terrain_colours::available(root))
+            {
+                ExportState::Message("No Terrain Textures".into())
             } else if self.export_queue.contains(&path) {
                 ExportState::Message(
                     "That destination is already in the export queue. Choose a different filename."
@@ -1980,7 +2173,7 @@ impl Viewer {
             } else {
                 self.export_queue.pending.push_back(Configuration {
                     core: core.to_path_buf(),
-                    root: export_root,
+                    root: export_root.clone().unwrap_or_else(|_| core.to_path_buf()),
                     destination: path,
                     layer: atlas.layer.index(),
                     layer_name: export_layer_name(atlas),
@@ -2000,39 +2193,75 @@ impl Viewer {
         }
         match &mut state {
             ExportState::Loading(path) => {
-                let requested = atlas.terrain_colours;
-                atlas.terrain_colours = self.export_options.texture;
-                self.ensure_loaded(ctx, frame, Some(atlas));
-                atlas.terrain_colours = requested;
-                if self.terrain_colours_ready()
-                    || (!self.export_options.texture && self.gpu.is_some())
-                {
+                if self.export_options.pair().1.is_none() {
+                    // Grids-only raster export needs no GPU or palette.
                     match Job::new(path.clone(), &self.root, atlas, self.export_options.clone()) {
-                        Ok(job) => {
-                            if let (Some(gpu), Some(gl)) = (&self.gpu, frame.gl()) {
-                                let mut g = gpu.lock().unwrap();
-                                for tile in g.tiles.drain(..) {
-                                    tile.destroy(gl);
-                                }
-                                g.top_down = true;
-                                g.view_key = None;
-                                g.set_view(gl, atlas);
-                                g.full_detail = !job.index.is_empty();
-                                g.export_pass = true;
-                            }
-                            state = ExportState::Rendering(Box::new(job));
-                        }
+                        Ok(job) => state = ExportState::Rendering(Box::new(job)),
                         Err(e) => state = ExportState::Message(e),
                     }
-                } else if self.receiver.is_none()
-                    && self.terrain_receiver.is_none()
-                    && let Some(error) = &self.status
-                {
-                    state = ExportState::Message(error.clone());
+                } else {
+                    let requested = atlas.terrain_colours;
+                    atlas.terrain_colours = self.export_options.texture;
+                    self.ensure_loaded(ctx, frame, Some(atlas));
+                    atlas.terrain_colours = requested;
+                    if self.terrain_colours_ready()
+                        || (!self.export_options.texture && self.gpu.is_some())
+                    {
+                        match Job::new(path.clone(), &self.root, atlas, self.export_options.clone())
+                        {
+                            Ok(job) => {
+                                if let (Some(gpu), Some(gl)) = (&self.gpu, frame.gl()) {
+                                    let mut g = gpu.lock().unwrap();
+                                    for tile in g.tiles.drain(..) {
+                                        tile.destroy(gl);
+                                    }
+                                    g.top_down = true;
+                                    g.view_key = None;
+                                    g.set_view(gl, atlas);
+                                    g.full_detail = !job.index.is_empty();
+                                    g.export_pass = true;
+                                }
+                                state = ExportState::Rendering(Box::new(job));
+                            }
+                            Err(e) => state = ExportState::Message(e),
+                        }
+                    } else if self.receiver.is_none()
+                        && self.terrain_receiver.is_none()
+                        && let Some(error) = &self.status
+                    {
+                        state = ExportState::Message(error.clone());
+                    }
                 }
             }
             ExportState::Rendering(job) => {
-                let result = if let (Some(gpu), Some(gl)) = (&self.gpu, frame.gl()) {
+                let result = if job.raster {
+                    let budget = if self.export_worker {
+                        std::time::Duration::from_secs(2)
+                    } else {
+                        std::time::Duration::from_millis(40)
+                    };
+                    let started = std::time::Instant::now();
+                    let mut reported = started;
+                    loop {
+                        match job.tick_raster(atlas) {
+                            Ok(false) if started.elapsed() < budget => {
+                                if self.export_worker
+                                    && reported.elapsed() >= std::time::Duration::from_millis(200)
+                                    && let Some(path) = &self.export_status
+                                {
+                                    write_export_status(
+                                        path,
+                                        job,
+                                        &mut self.export_preview_written,
+                                    );
+                                    reported = std::time::Instant::now();
+                                }
+                                continue;
+                            }
+                            result => break result,
+                        }
+                    }
+                } else if let (Some(gpu), Some(gl)) = (&self.gpu, frame.gl()) {
                     let mut gpu = gpu.lock().unwrap();
                     // The worker window is hidden and cancel kills the
                     // process, so nothing needs frame-rate responsiveness.
@@ -2138,7 +2367,9 @@ impl Job {
     }
     fn progress(&self) -> f32 {
         let completed = self.y * self.size + self.x * self.height;
-        let fraction = if self.started {
+        let fraction = if self.raster {
+            0.
+        } else if self.started {
             self.next as f64 / (self.candidates.len() + 1) as f64
         } else {
             0.
@@ -2153,10 +2384,38 @@ impl Job {
         atlas: &Atlas,
         options: Options,
     ) -> Result<Self, String> {
-        let index: TileIndex = serde_json::from_slice(
-            &std::fs::read(root.join("mesh3d/index.json")).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
+        let (grids, mesh) = options.pair();
+        if grids.is_none() && mesh.is_none() {
+            return Err("No Terrain Selected".into());
+        }
+        let raster = mesh.is_none();
+        if raster {
+            if !atlas.grids_available {
+                return Err("No Terrain Grids".into());
+            }
+            if options.texture {
+                return Err("No Terrain Textures".into());
+            }
+            if options.mesh_depth {
+                return Err("No Mesh Depth Sidecar".into());
+            }
+        } else if !root.join("mesh3d/terrain.bin").is_file() {
+            return Err("No Terrain Mesh".into());
+        }
+        if options.texture && !crate::terrain_colours::available(root) {
+            return Err("No Terrain Textures".into());
+        }
+        let index: TileIndex = if raster {
+            TileIndex {
+                version: 1,
+                tiles: Vec::new(),
+            }
+        } else {
+            serde_json::from_slice(
+                &std::fs::read(root.join("mesh3d/index.json")).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?
+        };
         if index.version != 1 {
             return Err("Unsupported map mesh version.".into());
         }
@@ -2174,7 +2433,7 @@ impl Job {
             .iter()
             .map(|t| t.cell_metres)
             .reduce(f32::min)
-            .unwrap_or(atlas.meta.world_size / atlas.meta.width as f32);
+            .unwrap_or(atlas.meta.world_size / atlas.meta.width.max(1) as f32);
         let size = scaled_size(
             (atlas.meta.world_size / detail).ceil() as f64,
             options.sampling_scale,
@@ -2224,27 +2483,24 @@ impl Job {
             }
         }
         let mesh_sidecar = if options.mesh_depth {
-            if atlas.layer != MapLayer::Surface || !options.depth || options.texture {
-                return Err(
-                    "Mesh Depth export needs the Surface layer, Depth Map on and Terrain Textures off."
-                        .into(),
-                );
+            if !atlas.grids_available || mesh.is_none() {
+                return Err("No Mesh Depth Sidecar".into());
+            }
+            if atlas.layer != MapLayer::Surface || !options.depth {
+                return Err("Surface Only".into());
+            }
+            if options.texture {
+                return Err("Terrain Textures On".into());
             }
             if atlas.meta.capabilities().floating_island && !options.floating_island {
-                return Err(
-                    "Mesh Depth contains the floating island, so Render Floating Island must be on."
-                        .into(),
-                );
+                return Err("Floating Island Off".into());
             }
             let (sidecar, status) = crate::mesh_depth::discover(root, &atlas.meta);
             let sidecar = sidecar.ok_or_else(|| status.note())?;
             if sidecar.cache_key() != options.mesh_depth_key
                 || sidecar.resolution() != options.mesh_depth_resolution
             {
-                return Err(
-                    "Mesh Depth sidecar changed after this export was queued; queue it again."
-                        .into(),
-                );
+                return Err("Mesh Depth Stale".into());
             }
             Some(sidecar)
         } else {
@@ -2280,6 +2536,22 @@ impl Job {
                 return Err(e);
             }
         };
+        let view = &atlas.maps[atlas.layer.index().min(atlas.maps.len() - 1)];
+        let raster_range = if raster {
+            maps::terrain_range_with(
+                &view.heights,
+                &view.regions,
+                &view.names,
+                options.depth_params,
+            )
+        } else {
+            [0., 0.]
+        };
+        let trim_inside = if raster && options.trim_map_edge {
+            Some(maps::trim_inside(&atlas.meta, &atlas.map_biomes))
+        } else {
+            None
+        };
         Ok(Self {
             destination,
             temporary,
@@ -2308,6 +2580,9 @@ impl Job {
             options,
             projection,
             mesh_sidecar,
+            raster,
+            raster_range,
+            trim_inside,
             bases,
         })
     }
@@ -2331,12 +2606,16 @@ impl Job {
                 eye: [0., 10000., 0.],
                 target: [0.; 3],
                 opening: 0.,
-                biome: atlas.biome_map,
-                relief: atlas.depth_view,
+                biome: self.options.biome && atlas.grids_available,
+                relief: if atlas.grids_available {
+                    self.options.depth
+                } else {
+                    true
+                },
                 depth_params: self.options.depth_params,
                 terrain: true,
-                terrain_colours: self.options.texture,
-                trim_map_edge: self.options.trim_map_edge,
+                terrain_colours: self.options.texture && atlas.terrain_textures_available,
+                trim_map_edge: self.options.trim_map_edge && atlas.grids_available,
                 range: [-10000., 10000.],
                 scene: &Scene::default(),
                 pick: None,
@@ -2561,6 +2840,106 @@ impl Job {
             }
         }
     }
+    /// Grids-only raster block: nearest-cell sampling of the
+    /// current layer grid, shaded like the 2D Depth/Biome maps.
+    fn tick_raster(&mut self, atlas: &Atlas) -> Result<bool, String> {
+        if !atlas.grids_available {
+            return Err("No Terrain Grids".into());
+        }
+        if !self.started {
+            self.width = self.block[0].min(self.size - self.x);
+            self.height = self.block[1].min(self.size - self.y);
+            if self.x == 0 {
+                let len = self.size * self.height * 4;
+                self.strip = self
+                    .writer
+                    .as_ref()
+                    .and_then(|w| w.take_recycled())
+                    .filter(|b| b.len() == len)
+                    .unwrap_or_else(|| vec![0; len]);
+            }
+            self.started = true;
+        }
+        let meta = &atlas.meta;
+        let view = &atlas.maps[atlas.layer.index()];
+        let shader = maps::ReliefShader::new(
+            meta,
+            self.raster_range,
+            maps::biome_tinted_params(self.options.depth_params, self.options.biome),
+        );
+        let mut pixels = vec![0; self.width * self.height * 4];
+        for top in 0..self.height {
+            let gy =
+                (meta.height - 1) - ((self.y + top) * meta.height / self.size).min(meta.height - 1);
+            for x in 0..self.width {
+                let gx = ((self.x + x) * meta.width / self.size).min(meta.width - 1);
+                let i = gy * meta.width + gx;
+                if self
+                    .trim_inside
+                    .as_ref()
+                    .is_some_and(|inside| !inside.get(i).copied().unwrap_or(false))
+                {
+                    continue;
+                }
+                let region = view
+                    .regions
+                    .get(i)
+                    .copied()
+                    .unwrap_or(atlas_core::REGION_NONE);
+                let height = view.heights.get(i).copied().unwrap_or(f32::NAN);
+                let colour = if self.options.depth {
+                    if !height.is_finite() {
+                        egui::Color32::from_rgb(6, 21, 33)
+                    } else {
+                        let light = shader.value(&view.heights, meta, gx, gy);
+                        if !self.options.biome {
+                            egui::Color32::from_gray((255.0 * light).clamp(0.0, 255.0) as u8)
+                        } else {
+                            let mut rgb = [0.0; 3];
+                            let mut total = 0.0;
+                            for oy in -2isize..=2 {
+                                for ox in -2isize..=2 {
+                                    let xx = (gx as isize + ox).clamp(0, meta.width as isize - 1)
+                                        as usize;
+                                    let yy = (gy as isize + oy).clamp(0, meta.height as isize - 1)
+                                        as usize;
+                                    let r = view.regions[yy * meta.width + xx];
+                                    if r == atlas_core::REGION_NONE {
+                                        continue;
+                                    }
+                                    let weight = ((3 - ox.abs()) * (3 - oy.abs())) as f32;
+                                    let c = crate::map_screen::color(r as usize);
+                                    for (v, channel) in rgb.iter_mut().zip([c.r(), c.g(), c.b()]) {
+                                        *v += channel as f32 * weight;
+                                    }
+                                    total += weight;
+                                }
+                            }
+                            for v in &mut rgb {
+                                *v = shader.pigment_channel(*v / total.max(1.0), light);
+                            }
+                            egui::Color32::from_rgb(
+                                rgb[0].clamp(0.0, 255.0) as u8,
+                                rgb[1].clamp(0.0, 255.0) as u8,
+                                rgb[2].clamp(0.0, 255.0) as u8,
+                            )
+                        }
+                    }
+                } else if self.options.biome {
+                    if region == atlas_core::REGION_NONE {
+                        continue;
+                    }
+                    crate::map_screen::color(region as usize)
+                } else {
+                    continue;
+                };
+                let dst = ((self.height - 1 - top) * self.width + x) * 4;
+                pixels[dst..dst + 4].copy_from_slice(&[colour.r(), colour.g(), colour.b(), 255]);
+            }
+        }
+        self.decorate(&mut pixels, atlas);
+        self.finish_block(pixels)
+    }
     /// Advance one tile batch/block; the worker batches these steps under a time budget.
     /// A bounded GPU LRU reuses repaired geometry across neighbouring blocks.
     fn tick(
@@ -2777,6 +3156,11 @@ impl Job {
             apply_mesh_depth(&mut pixels, self.width, self.height, &shaded);
         }
         self.decorate(&mut pixels, atlas);
+        self.finish_block(pixels)
+    }
+    /// Preview, strip and advance after one decorated block.
+    /// Pixels are GL row order (bottom row first).
+    fn finish_block(&mut self, pixels: Vec<u8>) -> Result<bool, String> {
         paint_preview(
             &mut self.preview_pixels,
             self.preview_side,
@@ -2911,7 +3295,7 @@ mod tests {
     #[test]
     fn export_configuration_preserves_independent_options() {
         let options: Options = serde_json::from_value(serde_json::json!({
-            "profile":"full-quarter-m", "grid":true, "subgrid":true,
+            "profile":"full-quarter", "grid":true, "subgrid":true,
             "texture":false, "biome":false, "borders":true, "aurora":true,
             "exploded":false, "depth":false, "smooth_edges":true
         }))
@@ -2920,7 +3304,12 @@ mod tests {
             serde_json::from_slice(&serde_json::to_vec(&options).unwrap()).unwrap();
         assert!(restored.grid && restored.subgrid && restored.borders && restored.aurora);
         assert!(!restored.texture && !restored.biome && !restored.depth && !restored.exploded);
-        assert_eq!(restored.profile, "full-quarter-m");
+        assert_eq!(restored.profile, "full-quarter");
+        // Legacy profile derives the 1 m grids + quarter mesh pair.
+        assert_eq!(
+            restored.pair(),
+            (Some("full-1m".into()), Some("full-quarter".into()))
+        );
         let defaults: Options = serde_json::from_str("{}").unwrap();
         assert!(defaults.texture && defaults.depth);
         // Missing export options from older queued configurations
@@ -2955,6 +3344,61 @@ mod tests {
         // Feature off gates Mesh Depth out of a frozen configuration.
         let gated = frozen.gated(true, crate::Game::Subnautica.capabilities(), false);
         assert!(!gated.mesh_depth && gated.mesh_depth_key.is_empty());
+    }
+    #[test]
+    fn export_pair_gating_is_independent() {
+        let capabilities = crate::Game::Subnautica.capabilities();
+        // Grids-only: texture and Mesh Depth clear, grid options stay.
+        let grids_only = Options {
+            grids: Some("full-1m".into()),
+            biome: true,
+            depth: true,
+            borders: true,
+            texture: true,
+            mesh_depth: true,
+            mesh_depth_key: "key".into(),
+            mesh_depth_resolution: 8192,
+            ..Default::default()
+        }
+        .gated(true, capabilities, true);
+        assert_eq!(grids_only.pair(), (Some("full-1m".into()), None));
+        assert!(grids_only.biome && grids_only.depth && grids_only.borders);
+        assert!(!grids_only.texture && !grids_only.mesh_depth);
+        // Mesh-only: grid options clear, texture stays.
+        let mesh_only = Options {
+            mesh: Some("full-1m".into()),
+            biome: true,
+            depth: true,
+            borders: true,
+            trim_map_edge: true,
+            floating_island: true,
+            only_current_layer: true,
+            texture: true,
+            mesh_depth: true,
+            ..Default::default()
+        }
+        .gated(true, capabilities, true);
+        assert_eq!(mesh_only.pair(), (None, Some("full-1m".into())));
+        assert!(!mesh_only.biome && !mesh_only.depth && !mesh_only.borders);
+        assert!(!mesh_only.trim_map_edge && !mesh_only.floating_island);
+        assert!(!mesh_only.only_current_layer && !mesh_only.mesh_depth);
+        assert!(mesh_only.texture);
+        // Textures and Mesh Depth are mutually exclusive.
+        let both = Options {
+            grids: Some("full-1m".into()),
+            mesh: Some("full-1m".into()),
+            texture: true,
+            mesh_depth: true,
+            mesh_depth_key: "key".into(),
+            mesh_depth_resolution: 8192,
+            ..Default::default()
+        }
+        .gated(true, capabilities, true);
+        assert!(both.texture && !both.mesh_depth && both.mesh_depth_key.is_empty());
+        // Independent pair round-trips through the queue JSON.
+        let restored: Options =
+            serde_json::from_slice(&serde_json::to_vec(&grids_only).unwrap()).unwrap();
+        assert_eq!(restored.pair(), (Some("full-1m".into()), None));
     }
     #[test]
     fn mesh_depth_composite_preserves_alpha_and_background() {
@@ -3251,6 +3695,8 @@ mod tests {
             aurora: true,
             model: true,
             exploded: true,
+            grids: Some("full-1m".into()),
+            mesh: Some("full-1m".into()),
             ..Default::default()
         };
         let bz = options

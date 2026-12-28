@@ -414,13 +414,23 @@ def download(entry, cache, reporter):
 
 
 # Reject archive members that would escape the app-private extraction directory.
+WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL"} | {
+    f"{prefix}{number}" for prefix in ("COM", "LPT") for number in range(1, 10)
+}
+
+
 def safe_path(root, name):
     posix = PurePosixPath(name.replace("\\", "/"))
-    if (
-        posix.is_absolute()
-        or ".." in posix.parts
-        or any(":" in part for part in posix.parts)
-    ):
+    # Windows rules apply on every platform: an archive that is
+    # unsafe on Windows must not install differently elsewhere.
+    unsafe_part = any(
+        part.split(".")[0].upper() in WINDOWS_RESERVED
+        or part != part.rstrip(". ")
+        or any(char in part for char in '<>:"|?*')
+        or any(ord(char) < 32 for char in part)
+        for part in posix.parts
+    )
+    if posix.is_absolute() or ".." in posix.parts or unsafe_part:
         raise SetupError("Unsafe path in tool archive: " + name)
     path = root.joinpath(*posix.parts)
     if not path.resolve().is_relative_to(root.resolve()):
@@ -441,6 +451,15 @@ def unpack(archive, destination, reporter):
         raise SetupError("Archive destination must not be a link.")
     destination.mkdir(parents=True, exist_ok=True)
     total = count = 0
+    seen = set()
+
+    def claim(path):
+        # Windows filesystems alias case variants; reject
+        # archives whose members would collide there.
+        key = str(path.relative_to(destination)).casefold()
+        if key in seen:
+            raise SetupError("Archive members collide on Windows: " + key)
+        seen.add(key)
 
     def reserve(size):
         nonlocal total, count
@@ -459,6 +478,7 @@ def unpack(archive, destination, reporter):
                 reporter.check()
                 reserve(member.file_size)
                 path = safe_path(destination, member.filename)
+                claim(path)
                 mode = member.external_attr >> 16
                 if stat.S_ISLNK(mode):
                     raise SetupError("Unexpected link in ZIP archive.")
@@ -490,6 +510,7 @@ def unpack(archive, destination, reporter):
             for member in tar:
                 reporter.check()
                 path = safe_path(destination, member.name)
+                claim(path)
                 if not (
                     member.isfile()
                     or member.isdir()
@@ -520,6 +541,38 @@ def unpack(archive, destination, reporter):
                 tar.extract(member, path=destination, set_attrs=True, filter="data")
 
 
+def _replace_with_retry(source, target):
+    # Windows rename can transiently fail while antivirus or an
+    # open handle holds the target; retry briefly, then surface.
+    for attempt in range(10):
+        try:
+            source.replace(target)
+            return
+        except PermissionError:
+            if attempt == 9:
+                raise
+            time.sleep(0.2 * (attempt + 1))
+
+
+def swap_directory(staging, target):
+    """Move staging into place, keeping the old tree until the
+    new one lands so a failed swap restores it."""
+    backup = target.with_name(target.name + ".previous")
+    if backup.exists():
+        shutil.rmtree(backup)
+    had_target = target.exists()
+    if had_target:
+        _replace_with_retry(target, backup)
+    try:
+        _replace_with_retry(staging, target)
+    except BaseException:
+        if had_target and backup.exists() and not target.exists():
+            _replace_with_retry(backup, target)
+        raise
+    if backup.exists():
+        shutil.rmtree(backup, ignore_errors=True)
+
+
 def install_archive(entry, cache, target, reporter, marker):
     started = time.monotonic()
     archive = download(entry, cache / "downloads", reporter)
@@ -531,9 +584,7 @@ def install_archive(entry, cache, target, reporter, marker):
         unpack(archive, temporary, reporter)
         if not any(temporary.rglob(marker)):
             raise SetupError("Downloaded archive did not contain " + marker)
-        if target.exists():
-            shutil.rmtree(target)
-        temporary.replace(target)
+        swap_directory(temporary, target)
     finally:
         if temporary.exists():
             shutil.rmtree(temporary)
@@ -968,9 +1019,7 @@ def prepare_python(value, cache, permit_downloads, reporter):
     if not python_ready(staging_executable):
         shutil.rmtree(staging, ignore_errors=True)
         raise SetupError("The installed Python environment failed its import check.")
-    if venv.exists():
-        shutil.rmtree(venv)
-    staging.replace(venv)
+    swap_directory(staging, venv)
     reporter.emit(
         "python",
         "Finished preparing the Python environment in "

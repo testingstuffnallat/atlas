@@ -243,7 +243,7 @@ def export_textures(args, output: Path, work: Path, workers=4):
     replacement, because that would hide alpha-mask and glass errors.
     """
     from game_layout import bundle_dir
-    from model_bundle_cache import TextureCache
+    from model_bundle_cache import TextureCache, shared_model_cache
 
     model_root = output / "base-planner-models"
     texture_root = model_root / "textures"
@@ -278,12 +278,14 @@ def export_textures(args, output: Path, work: Path, workers=4):
             for m in doc.get("materials", [])
             if m.get("texture_id")
         )
+    shared = shared_model_cache(getattr(args, "model_cache", None))
     cache = TextureCache(
-        work / "texture-batches",
+        shared / "textures" if shared else work / "texture-batches",
         bundle_dir(args.game),
         args.assetstudio,
         args.dotnet,
         args.game / "Managed",
+        canonical=shared is not None,
     )
     cache.prepare(bundles, ids, workers=workers)
     # Recover descriptive culling metadata from existing cached material dumps

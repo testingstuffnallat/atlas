@@ -2,31 +2,137 @@
 use super::*;
 use atlas_core::display_name;
 use std::collections::{BTreeSet, BinaryHeap};
-pub const DATASETS: &[(&str, &str)] = &[
-    ("encyclopedia", "encyclopedia.json"),
-    ("recipes", "recipes.json"),
-    ("events", "events.json"),
-    ("planning", "planning.json"),
-    ("commands", "commands.json"),
-    ("field-guide", "field-guide.json"),
-    ("base-planner", "base-planner.json"),
-    ("world-features", "world-features.json"),
-    ("sites", "overlay-sites.json"),
-    ("tech-info", "tech-info.json"),
-];
-fn read(dataset: &str) -> Result<Value, String> {
-    let file = DATASETS
-        .iter()
-        .find(|(k, _)| *k == dataset)
-        .ok_or("Unknown dataset; call atlas_datasets")?
-        .1;
-    let path = storage::data_dir().join(file);
-    let meta = std::fs::metadata(&path).map_err(|_| format!("Import {dataset} data first"))?;
+/// Datasets are exactly the registry sections for the active
+/// game. No legacy aliases: a pre-v2 dataset is gated, never
+/// read as available data.
+fn section(dataset: &str) -> Option<&'static crate::import_registry::Part> {
+    crate::import_registry::section(dataset).filter(|part| part.supports(game_profile::active()))
+}
+
+fn source_for(dataset: &str) -> Option<String> {
+    section(dataset).map(|part| part.files.join(", "))
+}
+
+/// One bounded JSON file: absent is `None`, present but
+/// oversized or malformed is an error naming the file.
+fn read_file(root: &std::path::Path, name: &str) -> Result<Option<Value>, String> {
+    let path = root.join(name);
+    let meta = match std::fs::metadata(&path) {
+        Ok(meta) => meta,
+        Err(_) => return Ok(None),
+    };
+    if !meta.is_file() {
+        return Ok(None);
+    }
     if meta.len() > 64 * 1024 * 1024 {
-        return Err("Reference dataset exceeds 64 MiB".into());
+        return Err(format!("{name} exceeds 64 MiB"));
     }
     serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())
+        .map(Some)
+        .map_err(|e| format!("{name}: {e}"))
+}
+
+pub(super) fn read_dataset(
+    root: &std::path::Path,
+    game: crate::game_profile::Game,
+    dataset: &str,
+) -> Result<Value, String> {
+    use crate::import_registry::{DatasetGate, SectionStatus};
+    let Some(part) = crate::import_registry::section(dataset).filter(|p| p.supports(game)) else {
+        return Err("Unknown dataset; call atlas_datasets".into());
+    };
+    match crate::import_registry::dataset_gate(root, game) {
+        DatasetGate::Ready => {}
+        DatasetGate::Legacy => {
+            return Err("Imported data is legacy; reimport in Basic Setup".into());
+        }
+        DatasetGate::Future => {
+            return Err("Imported data uses a newer format; update Atlas".into());
+        }
+        DatasetGate::Missing => return Err(format!("Import {dataset} data first")),
+        DatasetGate::Repair => {
+            return Err("Imported data is incomplete; reimport in Basic Setup".into());
+        }
+    }
+    let statuses = crate::import_registry::section_statuses(root, game);
+    let status = statuses
+        .get(dataset)
+        .map(|state| state.status)
+        .unwrap_or(SectionStatus::NotImported);
+    if status != SectionStatus::Imported {
+        return Err(format!("Import {dataset} data first ({})", status.label()));
+    }
+    // Single JSON file reads as itself; several files read as an
+    // object keyed by filename, binary/directory outputs as
+    // bounded metadata, never raw bytes.
+    let mut out = serde_json::Map::new();
+    for name in &part.files {
+        let path = root.join(name);
+        if name.ends_with(".json") {
+            if let Some(value) = read_file(root, name)? {
+                out.insert(name.clone(), value);
+            }
+        } else if path.is_dir() {
+            let mut entries: Vec<String> = std::fs::read_dir(&path)
+                .map(|read| {
+                    read.flatten()
+                        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            entries.sort();
+            let total = entries.len();
+            entries.truncate(200);
+            out.insert(
+                name.clone(),
+                json!({"directory": name, "files": total, "entries": entries}),
+            );
+        } else if let Ok(meta) = std::fs::metadata(&path) {
+            out.insert(name.clone(), json!({"file": name, "bytes": meta.len()}));
+        }
+    }
+    if part.files.len() == 1
+        && let Some(value) = out.remove(&part.files[0])
+    {
+        return Ok(value);
+    }
+    if out.is_empty() {
+        return Err(format!("Import {dataset} data first"));
+    }
+    Ok(Value::Object(out))
+}
+
+fn read(dataset: &str) -> Result<Value, String> {
+    read_dataset(&storage::data_dir(), game_profile::active(), dataset)
+}
+
+pub fn datasets() -> Value {
+    let game = game_profile::active();
+    let root = storage::data_dir();
+    let gate = crate::import_registry::dataset_gate(&root, game);
+    let statuses = crate::import_registry::section_statuses(&root, game);
+    json!({
+        "game": game.id(),
+        "gate": format!("{gate:?}").to_lowercase(),
+        "datasets": crate::import_registry::sections_for(game)
+            .iter()
+            .map(|part| {
+                let status = statuses
+                    .get(&part.key)
+                    .map(|state| state.status)
+                    .unwrap_or(crate::import_registry::SectionStatus::NotImported);
+                json!({
+                    "id": part.key,
+                    "label": part.label,
+                    "group": part.group,
+                    "source": part.files.join(", "),
+                    "status": status.label(),
+                    "available": gate == crate::import_registry::DatasetGate::Ready
+                        && status == crate::import_registry::SectionStatus::Imported,
+                })
+            })
+            .collect::<Vec<_>>()
+    })
 }
 fn records(v: &Value) -> Vec<(String, &Value)> {
     match v {
@@ -53,9 +159,6 @@ fn records(v: &Value) -> Vec<(String, &Value)> {
         _ => vec![("root".into(), v)],
     }
 }
-pub fn datasets() -> Value {
-    json!({"game":game_profile::active().id(),"datasets":DATASETS.iter().map(|(key,file)|json!({"id":key,"source":file,"available":storage::data_dir().join(file).is_file()})).collect::<Vec<_>>()})
-}
 pub fn data(args: &Value) -> Result<Value, String> {
     let key = string(args, "dataset")?;
     let value = read(key)?;
@@ -78,22 +181,28 @@ pub fn data(args: &Value) -> Result<Value, String> {
         .map(|(record, value)| json!({"record":record,"value":value}))
         .collect();
     Ok(
-        json!({"game":game_profile::active().id(),"dataset":key,"source":DATASETS.iter().find(|(k,_)|*k==key).unwrap().1,"total":total,"offset":offset,"next_offset":if offset+rows.len()<total{Some(offset+rows.len())}else{None},"records":rows}),
+        json!({"game":game_profile::active().id(),"dataset":key,"source":source_for(key).unwrap_or_default(),"total":total,"offset":offset,"next_offset":if offset+rows.len()<total{Some(offset+rows.len())}else{None},"records":rows}),
     )
 }
 pub fn search(args: &Value) -> Result<Value, String> {
     let query = string(args, "query")?.to_lowercase();
     let scope = args["dataset"].as_str().unwrap_or("all");
-    if scope != "all" && !DATASETS.iter().any(|(k, _)| *k == scope) {
+    if scope != "all" && source_for(scope).is_none() {
         return Err("Unknown dataset".into());
     }
     let mut out = vec![];
     let mut total = 0;
     let mut unavailable = vec![];
-    for (key, file) in DATASETS
-        .iter()
-        .filter(|(k, _)| scope == "all" || *k == scope)
-    {
+    let scoped: Vec<(String, String)> = if scope == "all" {
+        crate::import_registry::sections_for(game_profile::active())
+            .iter()
+            .map(|part| (part.key.clone(), part.files.join(", ")))
+            .collect()
+    } else {
+        vec![(scope.to_owned(), source_for(scope).unwrap_or_default())]
+    };
+    for (key, file) in &scoped {
+        let (key, file) = (key.as_str(), file.as_str());
         let value = match read(key) {
             Ok(v) => v,
             Err(e) => {
@@ -260,7 +369,7 @@ pub fn locations(app: &DistributionApp, args: &Value) -> Result<Value, String> {
                     .object_layers
                     .get(i)
                     .unwrap_or(&atlas_core::MapLayer::Surface),
-                format!("object:{i:012}"),
+                atlas_core::assets::object_key(i),
                 None,
                 None,
                 None,
@@ -286,7 +395,7 @@ pub fn locations(app: &DistributionApp, args: &Value) -> Result<Value, String> {
                                 .slot_layers
                                 .get(i)
                                 .unwrap_or(&atlas_core::MapLayer::Surface),
-                            format!("slot:{i:012}:{j:06}"),
+                            format!("{}:{j}", atlas_core::assets::slot_key(i)),
                             Some(p),
                             Some(c.count),
                             Some(i),
@@ -383,7 +492,7 @@ pub fn crafting(args: &Value) -> Result<Value, String> {
 }
 
 pub fn temperature(args: &Value) -> Result<Value, String> {
-    let value = read("planning")?;
+    let value = read("temperature-rules")?;
     let data: crate::planning::Data = serde_json::from_value(value).map_err(|e| e.to_string())?;
     let biome = string(args, "biome")?;
     let base = data
@@ -392,7 +501,7 @@ pub fn temperature(args: &Value) -> Result<Value, String> {
     let depth = args["depth"].as_f64().ok_or("Missing depth")? as f32;
     let time = args["time"].as_f64().ok_or("Missing time")? as f32;
     Ok(
-        json!({"game":game_profile::active().id(),"source":"planning.json/temperature","biome":biome,"depth":depth,"day_cycle_fraction":time,"temperature_celsius":data.adjusted_temperature(base,depth,time),"limitations":"Authored biome/depth/day model, not a live probe of local thermal sources or weather."}),
+        json!({"game":game_profile::active().id(),"source":"temperature-rules.json/temperature","biome":biome,"depth":depth,"day_cycle_fraction":time,"temperature_celsius":data.adjusted_temperature(base,depth,time),"limitations":"Authored biome/depth/day model, not a live probe of local thermal sources or weather."}),
     )
 }
 
@@ -414,7 +523,7 @@ fn matches_text(text: &str, query: &str) -> bool {
 pub fn resource_sources(app: &DistributionApp, args: &Value) -> Result<Value, String> {
     let query = string(args, "query")?;
     let mut names = std::collections::BTreeMap::<String, String>::new();
-    if let Ok(value) = read("planning")
+    if let Ok(value) = read("blueprint-rules")
         && let Some(table) = value["names"].as_object()
     {
         for (k, v) in table {
@@ -473,6 +582,51 @@ mod tests {
         let r = records(&v);
         assert_eq!(r[0].0, "entries/0");
         assert_eq!(r[1].0, "names/Peeper");
+    }
+    #[test]
+    fn registry_datasets_are_v2_gated_without_aliases() {
+        let root = std::env::temp_dir().join(format!("atlas-mcp-split-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let game = crate::game_profile::Game::Subnautica;
+        // Legacy flat file alone: gated, never read.
+        std::fs::write(
+            root.join("temperature-rules.json"),
+            r#"{"schema_version":1,"temperature":{"biomes":{}}}"#,
+        )
+        .unwrap();
+        assert!(read_dataset(&root, game, "temperature-rules").is_err());
+        // Minimal v2 dataset with an imported section.
+        std::fs::write(
+            root.join("manifest.json"),
+            r#"{"format_version":2,"game_id":"subnautica","dataset_id":"test","source_fingerprint":"abc","created_unix":1}"#,
+        )
+        .unwrap();
+        let section_dir = root.join("sections/temperature-rules");
+        std::fs::create_dir_all(&section_dir).unwrap();
+        let body = r#"{"schema_version":1,"temperature":{"biomes":{"SafeShallows":{}}}}"#;
+        std::fs::write(section_dir.join("temperature-rules.json"), body).unwrap();
+        std::fs::write(root.join("temperature-rules.json"), body).unwrap();
+        std::fs::write(
+            section_dir.join("section.json"),
+            format!(
+                r#"{{"format_version":2,"section":"temperature-rules","game_id":"subnautica","generation":"g","script":"s","fingerprint":"f","source_fingerprint":"abc","files":[{{"path":"temperature-rules.json","bytes":{},"files":1,"sha256":"x"}}],"bytes":{},"completed_unix":2}}"#,
+                body.len(),
+                body.len()
+            ),
+        )
+        .unwrap();
+        let temperature = read_dataset(&root, game, "temperature-rules").unwrap();
+        assert!(
+            temperature["temperature"]["biomes"]
+                .get("SafeShallows")
+                .is_some()
+        );
+        // Legacy aliases and unknown datasets error.
+        assert!(read_dataset(&root, game, "planning").is_err());
+        assert!(read_dataset(&root, game, "food-rules").is_err());
+        assert!(read_dataset(&root, game, "nope").is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn equidistant_locations_have_stable_record_id_order() {

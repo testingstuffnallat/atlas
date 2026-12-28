@@ -88,32 +88,17 @@ def sprite_index(folder, dumps=None):
     return result
 
 
-# Attach only successfully exported images; recipes must remain usable when an icon is unavailable.
-def attach_icons(recipes, exported, output, dumps=None):
-    index = sprite_index(exported, dumps)
-    destination = output / "crafting-icons"
-    ensure_dir(destination, parents=True, exist_ok=True)
-    missing = []
-    for item in recipes:
-        item.pop("icon", None)
-        source = index.get(item["tech_type"].casefold())
-        if source is None:
-            missing.append(item["tech_type"])
-            continue  # Some deprecated TechTypes genuinely have no game icon.
-        if not source.is_file():
-            raise ValueError("Sprite PNG missing: " + str(source))
-        with Image.open(source) as image:
-            if image.format != "PNG" or max(image.size) > 2048 or min(image.size) < 1:
-                raise ValueError("Invalid exported icon")
-            image.load()
-            pixels = image.convert("RGBA")
-            if pixels.getbbox() is None:
-                raise ValueError("Empty icon: " + item["tech_type"])
-            name = hashlib.sha256(source.read_bytes()).hexdigest() + ".png"
-            pixels.save(destination / name)
-        item["icon"] = "crafting-icons/" + name
-    return missing
+def missing_recipe_icons(recipes, index):
+    """Recipe TechTypes absent from the owned icon index.
 
+    Recipes are an immutable input: icon links live only in
+    crafting-icons.json and are joined by consumers at load time.
+    """
+    return [
+        item["tech_type"]
+        for item in recipes
+        if item["tech_type"].casefold() not in index
+    ]
 
 def export_atlas_icons(exported, output, dumps=None):
     """Keep every exact Items sprite, including raw food, seeds and cuttings.
@@ -328,28 +313,29 @@ def main():
     )
     recipes = json.loads(a.recipes.read_text(encoding="utf-8-sig"))
     all_icons = export_atlas_icons(exported, a.output, dumps)
-    missing = attach_icons(recipes, exported, a.output, dumps)
+    missing = missing_recipe_icons(recipes, all_icons)
     # Keep canonical recipe keys for existing consumers; the full atlas also
     # exposes case-folded keys, as SpriteManager does for TechType names.
     all_icons.update(
-        {item["tech_type"]: item["icon"] for item in recipes if item.get("icon")}
+        {
+            item["tech_type"]: all_icons[item["tech_type"].casefold()]
+            for item in recipes
+            if item["tech_type"].casefold() in all_icons
+        }
     )
     ui_icons, ui_chosen = export_ui_icons(exported, a.output, dumps)
     all_icons.update(ui_icons)
     (a.output / "crafting-icons.json").write_text(
         json.dumps(all_icons, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
-    if not any(item.get("icon") for item in recipes):
+    if len(missing) == len(recipes):
         raise ValueError("No recipe icons matched the game Items atlas")
-    a.recipes.write_text(
-        json.dumps(recipes, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
     print(
         json.dumps(
             dict(
                 event="crafting-icons",
                 icons=len(all_icons),
-                recipe_icons=sum("icon" in i for i in recipes),
+                recipe_icons=len(recipes) - len(missing),
                 missing=missing,
                 ui_icons=ui_chosen,
             )

@@ -35,7 +35,18 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-/// The imported schema permits additional fields; UI consumers use these typed inputs.
+// The imported schema permits additional fields; UI consumers use these typed inputs.
+
+/// Explicit null means "not recorded" in split import files;
+/// collection and rule fields read it as their default.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct BlueprintRoute {
@@ -45,6 +56,7 @@ pub struct BlueprintRoute {
     pub seconds: Option<f64>,
     pub name: Option<String>,
     pub id: String,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub requires: Vec<String>,
     pub is_fragment: Option<bool>,
     pub source: Option<String>,
@@ -55,6 +67,7 @@ pub struct BlueprintRoute {
     pub destroy_after_scan: Option<bool>,
     pub encyclopedia: Option<String>,
     pub unlock_story_goal: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub story_goals: Vec<String>,
 }
 #[derive(Default, Deserialize)]
@@ -68,13 +81,20 @@ pub struct ScannerRules {
 #[serde(default)]
 pub struct Data {
     pub schema_version: u32,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub tech_ids: BTreeMap<String, u64>,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub names: BTreeMap<String, String>,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub default_blueprints: Vec<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub blueprints: BTreeMap<String, Vec<BlueprintRoute>>,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub scanner: ScannerRules,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub fuels: BTreeMap<String, BTreeMap<String, f64>>,
     /// Imported TechData item size per fuel tech, [width, height].
+    #[serde(default, deserialize_with = "null_as_default")]
     pub fuel_item_sizes: BTreeMap<String, [u32; 2]>,
     /// Alias TechType -> canonical TechType for the same item in a
     /// different discovery state (undiscovered creature eggs), from
@@ -82,6 +102,7 @@ pub struct Data {
     /// identity so one egg never appears twice.
     #[serde(skip)]
     pub fuel_aliases: BTreeMap<String, String>,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub reactor_rates: BTreeMap<String, Option<f64>>,
     pub day: Value,
     pub temperature: Value,
@@ -109,6 +130,17 @@ pub struct Data {
     pub generator_rules: Value,
     #[serde(skip)]
     pub icons_revision: u64,
+    /// Which split planning parts were imported (directly or via
+    /// the legacy combined file). An absent part degrades only
+    /// its own feature; the others keep working.
+    #[serde(skip)]
+    pub blueprint_available: bool,
+    #[serde(skip)]
+    pub scanner_available: bool,
+    #[serde(skip)]
+    pub temperature_available: bool,
+    #[serde(skip)]
+    pub fuel_power_available: bool,
 }
 static CACHE: OnceLock<Mutex<BTreeMap<std::path::PathBuf, crate::reference_cache::Cache<Data>>>> =
     OnceLock::new();
@@ -120,117 +152,155 @@ pub fn invalidate(root: &Path) {
     }
 }
 pub(crate) const SUPPORTED_SCHEMA_VERSION: u32 = 1;
+/// Reference files in load order: the four planning split
+/// files, the joins (recipes, icons, placement rules), then the
+/// field-guide parts that carry fuel alias records.
+const FILES: [&str; 9] = [
+    "blueprint-rules.json",
+    "scanner-rules.json",
+    "temperature-rules.json",
+    "fuel-power-rules.json",
+    "recipes.json",
+    "crafting-icons.json",
+    "placement-rules.json",
+    "renewable-rules.json",
+    "garden-rules.json",
+];
 fn validate(index: usize, value: &Value) -> Result<(), String> {
-    if value.is_null() || index > 0 {
-        Ok(())
-    } else {
-        let data: Data = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
-        crate::reference_cache::check_schema_version(
-            "planning.json",
-            data.schema_version,
-            SUPPORTED_SCHEMA_VERSION,
-        )
+    if value.is_null() {
+        return Ok(());
+    }
+    // Each planning part validates on its own: an invalid part
+    // is reported by the cache and treated as absent, never
+    // blocking the other parts.
+    match index {
+        0..=3 => {
+            let data: Data = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+            crate::reference_cache::check_schema_version(
+                FILES[index],
+                data.schema_version,
+                SUPPORTED_SCHEMA_VERSION,
+            )
+        }
+        7..=8 => {
+            let guide: crate::companion_data::Guide =
+                serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+            crate::reference_cache::check_schema_version(
+                FILES[index],
+                guide.schema_version,
+                SUPPORTED_SCHEMA_VERSION,
+            )
+        }
+        _ => Ok(()),
     }
 }
 fn build(values: &[Arc<Value>], revisions: &[u64]) -> Result<Data, String> {
-    if values[0].is_null() {
-        Ok(Data::default())
+    let part = |index: usize| {
+        values
+            .get(index)
+            .map(|value| value.as_ref())
+            .filter(|value| !value.is_null())
+            // A future-schema part degrades alone (validate
+            // already reported it); it never blocks the rest.
+            .filter(|value| {
+                value["schema_version"].as_u64().unwrap_or(0) <= u64::from(SUPPORTED_SCHEMA_VERSION)
+            })
+    };
+    let (merged, parts) = crate::split_data::merge_planning(part(0), part(1), part(2), part(3));
+    let mut data: Data = if merged.is_null() {
+        Data::default()
     } else {
-        let mut data: Data =
-            serde_json::from_value((*values[0]).clone()).map_err(|e| e.to_string())?;
-        crate::reference_cache::check_schema_version(
-            "planning.json",
-            data.schema_version,
-            SUPPORTED_SCHEMA_VERSION,
-        )?;
-        // Old imports carried localized display names as blueprint
-        // targets. Those routes are often the only copy of an event
-        // locked-blueprint reveal (Lifepod 17's), so remap them to
-        // the canonical tech instead of dropping them; only labels
-        // that are ambiguous or unknown are dropped.
-        data.remap_legacy_blueprints();
-        // Construction grouping joins recipes at runtime; sections are
-        // imported independently, so a missing recipes file just means
-        // every blueprint falls into the Other group.
-        if let Some(recipes) = values.get(1).and_then(|v| v.as_array()) {
-            for recipe in recipes {
-                let (Some(tech), Some(category)) =
-                    (recipe["tech_type"].as_str(), recipe["category"].as_str())
-                else {
-                    continue;
-                };
-                let legacy = recipe["legacy"].as_bool().unwrap_or(false);
-                let label = construction_source(category, legacy);
-                // Prefer a current recipe over a legacy one for the group.
-                if !legacy || !data.categories.contains_key(tech) {
-                    data.categories.insert(tech.into(), label.into());
-                }
-            }
-        }
-        if let Some(icons) = values.get(2).and_then(|v| v.as_object()) {
-            for (tech, path) in icons {
-                if !tech.starts_with("__ui__/")
-                    && let Some(path) = path
-                        .as_str()
-                        .filter(|path| crate::crafting_model::valid_icon_path(path))
-                {
-                    data.item_icons.insert(tech.clone(), path.into());
-                }
-            }
-        }
-        if let Some(base_planner) = values.get(3) {
-            data.generator_rules = base_planner["rules"].clone();
-        }
-        if let Some(resources) = values
-            .get(4)
-            .and_then(|guide| guide["resources"].as_array())
-        {
-            for resource in resources {
-                let (Some(canonical), Some(alias)) = (
-                    resource["tech"].as_str().filter(|tech| !tech.is_empty()),
-                    resource["statistics"]["undiscovered_egg_tech"]
-                        .as_str()
-                        .filter(|tech| !tech.is_empty()),
-                ) else {
-                    continue;
-                };
-                if alias != canonical {
-                    data.fuel_aliases
-                        .entry(alias.to_owned())
-                        .or_insert_with(|| canonical.to_owned());
-                }
-            }
-        }
-        data.icons_revision = revisions.get(2).copied().unwrap_or(0);
-        data.build_indexes();
-        Ok(data)
+        serde_json::from_value(merged).map_err(|e| e.to_string())?
+    };
+    crate::reference_cache::check_schema_version(
+        "blueprint-rules.json",
+        data.schema_version,
+        SUPPORTED_SCHEMA_VERSION,
+    )?;
+    data.blueprint_available = parts.blueprint;
+    data.scanner_available = parts.scanner;
+    data.temperature_available = parts.temperature;
+    data.fuel_power_available = parts.fuel_power;
+    if !parts.any() {
+        data.schema_version = 0;
     }
+    // Old imports carried localized display names as blueprint
+    // targets. Those routes are often the only copy of an event
+    // locked-blueprint reveal (Lifepod 17's), so remap them to
+    // the canonical tech instead of dropping them; only labels
+    // that are ambiguous or unknown are dropped.
+    data.remap_legacy_blueprints();
+    // Construction grouping joins recipes at runtime; sections are
+    // imported independently, so a missing recipes file just means
+    // every blueprint falls into the Other group.
+    if let Some(recipes) = values.get(4).and_then(|v| v.as_array()) {
+        for recipe in recipes {
+            let (Some(tech), Some(category)) =
+                (recipe["tech_type"].as_str(), recipe["category"].as_str())
+            else {
+                continue;
+            };
+            let legacy = recipe["legacy"].as_bool().unwrap_or(false);
+            let menu_paths: Vec<Vec<String>> =
+                serde_json::from_value(recipe["menu_paths"].clone()).unwrap_or_default();
+            let label = construction_source(
+                category,
+                recipe["id"].as_str().unwrap_or_default(),
+                legacy,
+                &menu_paths,
+            );
+            // Prefer a current recipe over a legacy one for the group.
+            if !legacy || !data.categories.contains_key(tech) {
+                data.categories.insert(tech.into(), label);
+            }
+        }
+    }
+    if let Some(icons) = values.get(5).and_then(|v| v.as_object()) {
+        for (tech, path) in icons {
+            if !tech.starts_with("__ui__/")
+                && let Some(path) = path
+                    .as_str()
+                    .filter(|path| crate::crafting_model::valid_icon_path(path))
+            {
+                data.item_icons.insert(tech.clone(), path.into());
+            }
+        }
+    }
+    if let Some(placement_rules) = values.get(6) {
+        data.generator_rules = placement_rules["rules"].clone();
+    }
+    // Fuel aliases come from hatching records: the renewable
+    // part carries them, the garden subset does not.
+    let (guide, _) = crate::split_data::merge_field_guide(None, part(8), part(7));
+    if let Some(resources) = guide["resources"].as_array() {
+        for resource in resources {
+            let (Some(canonical), Some(alias)) = (
+                resource["tech"].as_str().filter(|tech| !tech.is_empty()),
+                resource["statistics"]["undiscovered_egg_tech"]
+                    .as_str()
+                    .filter(|tech| !tech.is_empty()),
+            ) else {
+                continue;
+            };
+            if alias != canonical {
+                data.fuel_aliases
+                    .entry(alias.to_owned())
+                    .or_insert_with(|| canonical.to_owned());
+            }
+        }
+    }
+    data.icons_revision = revisions.get(5).copied().unwrap_or(0);
+    data.build_indexes();
+    Ok(data)
 }
-/// Construction source label, matching the Crafting menu hierarchy.
-fn construction_source(category: &str, legacy: bool) -> &'static str {
-    if legacy {
-        return "Legacy Recipes";
-    }
-    match category {
-        "Raw materials" => "Raw Materials",
-        "Cooked Food" | "Cured Food" | "Water" => "Fabricator: Food and Water",
-        "Basic Materials" | "Advanced Materials" | "Electronics" | "Crafted items" => {
-            "Fabricator: Resources"
-        }
-        "Equipment" | "Tools" => "Fabricator: Personal",
-        "Machines" => "Fabricator: Deployables",
-        "Interior Module" => "Builder Tool: Interior Modules",
-        "Interior Piece" | "Interior Room" => "Builder Tool: Interior Pieces",
-        "Exterior Module" | "Exterior Other" | "Exterior Light" => "Builder Tool: Exterior Modules",
-        "Base Piece" | "Base Room" | "Base Wall" => "Builder Tool: Base Pieces",
-        "Misc" | "Misc Hullplates" => "Builder Tool: Miscellaneous",
-        "Workbench" => "Modification Station",
-        "Vehicle Upgrades" => "Vehicle Upgrade Console",
-        "Map Room Upgrades" => "Scanner Room",
-        "Cyclops Upgrades" => "Cyclops Fabricator",
-        "Constructor" | "Cyclops" => "Mobile Vehicle Bay",
-        _ => "Other",
-    }
+/// Construction source label, from the shared Crafting mapping.
+fn construction_source(
+    category: &str,
+    id: &str,
+    legacy: bool,
+    menu_paths: &[Vec<String>],
+) -> String {
+    crate::crafting_model::construction_label_with_paths(category, id, legacy, menu_paths)
 }
 /// How a blueprint can be unlocked. One blueprint can have several.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -571,19 +641,7 @@ pub(crate) fn load_state(root: &Path, ctx: &egui::Context) -> crate::reference_c
         .unwrap()
         .entry(root.to_path_buf())
         .or_default()
-        .get(
-            root,
-            &[
-                "planning.json",
-                "recipes.json",
-                "crafting-icons.json",
-                "base-planner.json",
-                "field-guide.json",
-            ],
-            ctx,
-            build,
-            validate,
-        )
+        .get(root, &FILES, ctx, build, validate)
 }
 pub fn load(root: &Path, ctx: &egui::Context) -> Arc<Data> {
     load_state(root, ctx).data
@@ -939,14 +997,17 @@ struct FuelEntry {
 /// Deduped, filtered, ranked fuel entries for a reactor kind.
 /// Aliases of one item (undiscovered eggs) collapse to the
 /// canonical TechType, preferring the canonical row's energy.
-/// Unused fuels hide unless `show_unused`; the selected fuel
-/// always stays visible. Search matches name, TechType and alias.
+/// Unused fuels hide unless `show_unused`, and the selected fuel
+/// then stays visible; `show_only_unused` lists exactly the
+/// unused fuels, with no selected-used exception. Search matches
+/// name, TechType and alias.
 #[allow(clippy::too_many_arguments)]
 fn fuel_entries(
     data: &Data,
     kind: &str,
     evidence: &crate::reachability::Evidence,
     show_unused: bool,
+    show_only_unused: bool,
     selected: &str,
     query: &str,
     per_slot: bool,
@@ -983,7 +1044,13 @@ fn fuel_entries(
     let query = query.trim().to_lowercase();
     let mut items: Vec<FuelEntry> = by_canonical
         .into_values()
-        .filter(|entry| show_unused || !entry.unused || entry.tech == selected)
+        .filter(|entry| {
+            if show_only_unused {
+                entry.unused
+            } else {
+                show_unused || !entry.unused || entry.tech == selected
+            }
+        })
         .filter(|entry| {
             query.is_empty()
                 || data.name(&entry.tech).to_lowercase().contains(&query)
@@ -1045,6 +1112,7 @@ fn planner_label(data: &Data, tech: &str, fallback: &str) -> String {
 #[derive(Default)]
 pub struct Tools {
     search: String,
+    show_unused: bool,
     show_only_unused: bool,
     available_first: bool,
     group: String,
@@ -1066,6 +1134,7 @@ pub struct Tools {
     fuel_search: String,
     fuel_per_slot: bool,
     fuel_show_unused: bool,
+    fuel_show_only_unused: bool,
     load: f64,
     hours: f64,
     reactors: u32,
@@ -1099,7 +1168,8 @@ pub struct Tools {
     planner_renewable: bool,
 }
 pub enum Action {
-    Import,
+    /// Import the named section (the absent part's own section).
+    Import(&'static str),
     Map(String),
     Event(String),
     /// Open this blueprint's recipe in Crafting.
@@ -1468,13 +1538,21 @@ fn fragment_variants(index: &Value) -> BTreeMap<String, Vec<FragmentVariant>> {
     grouped
 }
 
-/// Whether a blueprint row is in the list at all: unused rows
-/// are hidden unless the debug Show Only Unused filter is on, in
-/// which case only unused rows show. The current selection is
-/// always in, so a cross-link never lands on a hidden row.
-fn blueprint_in_universe(data: &Data, show_only_unused: bool, selected: &str, tech: &str) -> bool {
+/// Whether a blueprint row is in the list at all. Show Only
+/// Unused lists unused rows only; Show Unused adds them to the
+/// used rows; with neither, unused rows hide except the current
+/// selection, so a cross-link never lands on a hidden row.
+fn blueprint_in_universe(
+    data: &Data,
+    show_unused: bool,
+    show_only_unused: bool,
+    selected: &str,
+    tech: &str,
+) -> bool {
     if show_only_unused {
         data.blueprint_is_unused(tech)
+    } else if show_unused {
+        true
     } else {
         !data.blueprint_is_unused(tech) || tech == selected
     }
@@ -1491,6 +1569,7 @@ fn reveal_group<'a>(groups: &'a [(String, Vec<String>)], selected: &str) -> Opti
 impl Tools {
     pub(crate) fn clear_show_only_unused(&mut self) {
         self.show_only_unused = false;
+        self.fuel_show_only_unused = false;
     }
     /// Open a blueprint by tech (progression cross-link). The tech
     /// is validated against the imported blueprints when the list
@@ -1524,21 +1603,29 @@ impl Tools {
                 },
             );
             if let Some(error) = &reference.error {
-                crate::ui_polish::collapsing_header(ui, "Tools data could not be refreshed").show(
-                    ui,
-                    |ui| {
-                        ui.label(error);
-                    },
-                );
+                crate::ui_polish::collapsing_header(ui, "Data Refresh Failed").show(ui, |ui| {
+                    ui.label(error);
+                });
             }
             if !reference.ready {
                 crate::ui_polish::loading_row(ui, "Loading tools data…");
                 return;
             }
-            if data.schema_version == 0 {
-                ui.weak("Tools data not imported.");
-                if ui.button("Import tools data…").clicked() {
-                    action = Some(Action::Import)
+            // Each page needs only its own part; an absent part
+            // offers its own import instead of closing both pages.
+            let missing = match page {
+                ToolPage::Blueprints if !data.blueprint_available => {
+                    Some(("Blueprint Rules not imported.", "blueprint-rules"))
+                }
+                ToolPage::Fuel if !data.fuel_power_available => {
+                    Some(("Fuel and Power Rules not imported.", "fuel-power-rules"))
+                }
+                _ => None,
+            };
+            if let Some((label, section)) = missing {
+                ui.weak(label);
+                if ui.button("Import Data").clicked() {
+                    action = Some(Action::Import(section));
                 }
                 return;
             }
@@ -1546,7 +1633,7 @@ impl Tools {
                 ToolPage::Blueprints => {
                     self.blueprints(ui, &data, save, root, options, &mut action)
                 }
-                ToolPage::Fuel => self.fuel(ui, &data, root, base_load),
+                ToolPage::Fuel => self.fuel(ui, &data, root, base_load, options),
             }
         });
         action
@@ -1620,13 +1707,23 @@ impl Tools {
             self.reveal_selected = false;
         }
         // Unused blueprints (legacy-only or no recovered unlock
-        // route) are hidden by default. The debug Show Only Unused
-        // filter shows only them instead. A cross-link selection
-        // stays visible either way, so Open Blueprint from
-        // Progression never lands on a hidden row.
+        // route) are hidden by default. Show Unused adds them,
+        // the debug Show Only Unused filter shows only them, and
+        // a cross-link selection stays visible with neither on,
+        // so Open Blueprint from Progression never lands on a
+        // hidden row. The counts below follow this universe, so
+        // Available includes known unused rows while they show.
         let universe: Vec<&String> = all
             .iter()
-            .filter(|tech| blueprint_in_universe(data, self.show_only_unused, &self.selected, tech))
+            .filter(|tech| {
+                blueprint_in_universe(
+                    data,
+                    self.show_unused,
+                    self.show_only_unused,
+                    &self.selected,
+                    tech,
+                )
+            })
             .collect();
         let unlocked = universe.iter().filter(|t| known(t)).count();
         ui.horizontal_wrapped(|ui| {
@@ -1643,6 +1740,8 @@ impl Tools {
             + crate::ui_polish::longest_text_width(ui, labels.iter().map(String::as_str))
             + crate::ui_polish::text_width(ui, "Available")
             + ui.spacing().item_spacing.x
+            + crate::ui_polish::value_box_width(ui, "Unused")
+            + ui.spacing().item_spacing.x
             + ui.spacing().button_padding.x * 2.0
             + crate::ui_polish::SPACE_LG
             + crate::ui_polish::SCROLLBAR_INSET;
@@ -1652,7 +1751,7 @@ impl Tools {
                     crate::ui_polish::search_field(ui, &mut self.search, "Search blueprints…");
                     ui.add_space(crate::ui_polish::SPACE_XS);
                     crate::ui_polish::button_group(ui, |ui| {
-                        ui.label("Group");
+                        crate::ui_polish::field_label(ui, "Group");
                         for (key, label) in [
                             ("unlock", "Unlock Type"),
                             ("construction", "Construction"),
@@ -1663,11 +1762,21 @@ impl Tools {
                         }
                     });
                     ui.checkbox(&mut self.available_first, "Available First");
-                    if options.show_only_unused_enabled {
-                        ui.checkbox(&mut self.show_only_unused, "Show Only Unused")
+                    if ui.checkbox(&mut self.show_unused, "Show Unused").changed()
+                        && !self.show_unused
+                    {
+                        self.show_only_unused = false;
+                    }
+                    if options.show_only_unused_enabled
+                        && ui
+                            .checkbox(&mut self.show_only_unused, "Show Only Unused")
                             .hover_text_once(
                                 "Show legacy blueprints and blueprints with no recovered unlock route only.",
-                            );
+                            )
+                            .changed()
+                        && self.show_only_unused
+                    {
+                        self.show_unused = true;
                     }
                     let query = crate::ui_polish::normalised_query(&self.search);
                     let filtered: Vec<String> = all
@@ -1676,6 +1785,7 @@ impl Tools {
                             data.blueprint_matches(tech, &query)
                                 && blueprint_in_universe(
                                     data,
+                                    self.show_unused,
                                     self.show_only_unused,
                                     &self.selected,
                                     tech,
@@ -1686,13 +1796,21 @@ impl Tools {
                     let universe_len = all
                         .iter()
                         .filter(|tech| {
-                            blueprint_in_universe(data, self.show_only_unused, &self.selected, tech)
+                            blueprint_in_universe(
+                                data,
+                                self.show_unused,
+                                self.show_only_unused,
+                                &self.selected,
+                                tech,
+                            )
                         })
                         .count();
                     ui.weak(format!("{} of {} blueprints", filtered.len(), universe_len));
                     if filtered.is_empty() {
                         ui.weak(if self.show_only_unused {
                             "No unused blueprints match."
+                        } else if self.show_unused {
+                            "No matching blueprints."
                         } else {
                             "No matching blueprints. Unused blueprints are hidden."
                         });
@@ -1747,7 +1865,7 @@ impl Tools {
                                             ui.available_width(),
                                             &[],
                                             0.,
-                                            None,
+                                            known.then_some(("Available", ACCENT())),
                                             Some("Unused"),
                                         )
                                         .clicked()
@@ -2066,7 +2184,14 @@ impl Tools {
             None => "Drag to rotate".into(),
         });
     }
-    fn fuel(&mut self, ui: &mut egui::Ui, data: &Data, root: &Path, base_load: f32) {
+    fn fuel(
+        &mut self,
+        ui: &mut egui::Ui,
+        data: &Data,
+        root: &Path,
+        base_load: f32,
+        options: ToolOptions,
+    ) {
         if self.fuel_kind.is_empty() {
             self.fuel_kind = "bioreactor".into();
             self.hours = 1.;
@@ -2105,7 +2230,7 @@ impl Tools {
                 return;
             }
             "planner" => {
-                self.load_planner(ui, data, root, base_load);
+                self.load_planner(ui, data, root, base_load, options);
                 return;
             }
             _ => {}
@@ -2141,6 +2266,7 @@ impl Tools {
             &self.fuel_kind,
             &evidence,
             self.fuel_show_unused,
+            self.fuel_show_only_unused,
             &self.fuel,
             &self.fuel_search,
             per_slot,
@@ -2179,7 +2305,22 @@ impl Tools {
                             ui.selectable_value(&mut self.fuel_per_slot, true, "Per Slot");
                             ui.selectable_value(&mut self.fuel_per_slot, false, "Per Item");
                         });
-                        ui.checkbox(&mut self.fuel_show_unused, "Show Unused");
+                        if ui
+                            .checkbox(&mut self.fuel_show_unused, "Show Unused")
+                            .changed()
+                            && !self.fuel_show_unused
+                        {
+                            self.fuel_show_only_unused = false;
+                        }
+                        if options.show_only_unused_enabled
+                            && ui
+                                .checkbox(&mut self.fuel_show_only_unused, "Show Only Unused")
+                                .hover_text_once("Show unused fuels only.")
+                                .changed()
+                            && self.fuel_show_only_unused
+                        {
+                            self.fuel_show_unused = true;
+                        }
                     });
                     if self.fuel_per_slot && !per_slot_possible {
                         ui.weak("Per Item – Sizes Unknown");
@@ -2460,11 +2601,20 @@ impl Tools {
                 ),
                 (
                     "Fill from Empty",
-                    match (reference.estimate.capacity, total > 0.) {
-                        (Some(capacity), true) => crate::format::duration_seconds(
-                            capacity * estimates.len() as f32 / total,
-                        ),
-                        (Some(_), false) => "No generation".into(),
+                    match reference.estimate.capacity {
+                        Some(capacity)
+                            if estimates
+                                .iter()
+                                .all(|estimate| estimate.estimate.rate_per_second > 0.) =>
+                        {
+                            crate::format::duration_seconds(
+                                estimates
+                                    .iter()
+                                    .map(|estimate| capacity / estimate.estimate.rate_per_second)
+                                    .fold(0., f32::max),
+                            )
+                        }
+                        Some(_) => "Never".into(),
                         _ => "Unknown".into(),
                     },
                 ),
@@ -2592,7 +2742,6 @@ impl Tools {
                 ui.end_row();
             }
         });
-        ui.weak("Heuristic");
     }
     /// Prefilled Load Planner inputs, not read from a save or
     /// base plan. Clear zeroes them.
@@ -2653,7 +2802,14 @@ impl Tools {
     /// unknown and is listed as such. The only modelled shapes are
     /// the smooth daylight profile already used by the Solar Panel
     /// tab and the day/night simulation, and constant loads.
-    fn load_planner(&mut self, ui: &mut egui::Ui, data: &Data, root: &Path, base_load: f32) {
+    fn load_planner(
+        &mut self,
+        ui: &mut egui::Ui,
+        data: &Data,
+        root: &Path,
+        base_load: f32,
+        options: ToolOptions,
+    ) {
         if !self.planner_init {
             self.planner_init = true;
             self.planner_example();
@@ -2720,7 +2876,6 @@ impl Tools {
             (None, _) => None,
         };
         let solar_average_total = scaled(solar_average_per, self.planner_solar);
-        let solar_peak_total = scaled(solar_peak_per, self.planner_solar);
         let thermal_total = scaled(thermal_per, self.planner_thermal);
         let bioreactor_total = scaled(bioreactor_rate, self.planner_bioreactors);
         let nuclear_total = scaled(nuclear_rate, self.planner_nuclear);
@@ -2857,30 +3012,66 @@ impl Tools {
             _ => None,
         };
 
-        // Night survival: one full game day starting at sunset, with
-        // storage clamped at the imported capacity, constant load,
-        // fuelled reactors at their imported rate and the smooth
-        // daylight profile for solar.
-        let constant_production = match (thermal_total, reactor_total) {
-            (Some(a), Some(b)) => Some(a + b),
-            _ => None,
-        };
-        let simulation = match (
-            constant_production,
-            solar_peak_total,
-            storage_total,
-            day_seconds,
-            sunrise,
-            sunset,
-        ) {
-            (Some(base), Some(solar), Some(capacity), Some(seconds), Some(rise), Some(set))
+        // Night survival: one full game day starting at sunset. Each
+        // generator fills only its own imported capacity; demand
+        // drains in the listed Solar, Thermal, Bioreactor, Nuclear
+        // order because counted generators have no placement order.
+        let simulation_generators = (|| {
+            let mut generators: Vec<(&'static str, GeneratorForecast)> = Vec::new();
+            let mut add = |kind: &'static str,
+                           count: u32,
+                           capacity: Option<f64>,
+                           constant: Option<f64>,
+                           solar: Option<f64>| {
+                if count == 0 {
+                    return Some(());
+                }
+                let generator = GeneratorForecast {
+                    capacity: capacity? as f32,
+                    constant: constant? as f32,
+                    solar: solar? as f32,
+                };
+                generators.extend(std::iter::repeat_n((kind, generator), count as usize));
+                Some(())
+            };
+            add(
+                "solar",
+                self.planner_solar,
+                solar_capacity,
+                Some(0.),
+                solar_peak_per,
+            )?;
+            add(
+                "thermal",
+                self.planner_thermal,
+                thermal_capacity,
+                thermal_per,
+                Some(0.),
+            )?;
+            add(
+                "bioreactor",
+                self.planner_bioreactors,
+                bioreactor_capacity,
+                bioreactor_rate,
+                Some(0.),
+            )?;
+            add(
+                "nuclear",
+                self.planner_nuclear,
+                nuclear_capacity,
+                nuclear_rate,
+                Some(0.),
+            )?;
+            Some(generators)
+        })();
+        let simulation = match (&simulation_generators, day_seconds, sunrise, sunset) {
+            (Some(generators), Some(seconds), Some(rise), Some(set))
                 if solar_average_daylight(rise, set).is_some() =>
             {
-                Some(forecast(
-                    base as f32,
-                    solar as f32,
+                let forecasts: Vec<_> = generators.iter().map(|(_, g)| *g).collect();
+                Some(forecast_generators(
+                    &forecasts,
                     target as f32,
-                    capacity as f32,
                     self.planner_initial_percent / 100.,
                     set as f32,
                     1,
@@ -2931,6 +3122,7 @@ impl Tools {
             fuel_kind,
             &evidence,
             self.fuel_show_unused,
+            self.fuel_show_only_unused,
             &self.planner_fuel,
             &self.fuel_search,
             ranking_per_slot,
@@ -2982,6 +3174,57 @@ impl Tools {
         let fuel_rate_total = scaled(fuel_rate_per, fuel_reactors);
         let fuel_storage_total = scaled(fuel_capacity_per, fuel_reactors);
 
+        // Per-generator fuel burn: a reactor burns only energy it
+        // actually accepts into its own storage, in drain order.
+        // The first simulated day starts at sunset with the chosen
+        // initial charge; later days carry charges forward until
+        // the daily burn settles, giving the steady items-per-day.
+        let fuel_burn: Option<(f64, f64)> = (|| {
+            if fuel_reactors == 0 {
+                return None;
+            }
+            let generators = simulation_generators.as_ref()?;
+            let seconds = day_seconds?;
+            let rise = sunrise?;
+            let set = sunset?;
+            solar_average_daylight(rise, set)?;
+            let forecasts: Vec<_> = generators.iter().map(|(_, g)| *g).collect();
+            let mut charges: Vec<f32> = forecasts
+                .iter()
+                .map(|g| g.capacity.max(0.) * (self.planner_initial_percent / 100.).clamp(0., 1.))
+                .collect();
+            let mut first = None;
+            let mut steady = 0.;
+            for _day in 0..14 {
+                let result = forecast_generators_from_charges(
+                    &forecasts,
+                    target as f32,
+                    &charges,
+                    set as f32,
+                    1,
+                    seconds as f32,
+                    rise as f32,
+                    set as f32,
+                );
+                let burn: f64 = generators
+                    .iter()
+                    .zip(&result.accepted)
+                    .filter(|((kind, _), _)| *kind == fuel_kind)
+                    .map(|(_, accepted)| *accepted as f64)
+                    .sum();
+                if first.is_none() {
+                    first = Some(burn);
+                }
+                let settled = (burn - steady).abs() <= 0.001 * burn.max(1.);
+                steady = burn;
+                charges = result.final_charges;
+                if settled && _day > 0 {
+                    break;
+                }
+            }
+            Some((first?, steady))
+        })();
+
         let mut unknowns: Vec<String> = Vec::new();
         if day_seconds.is_none() {
             unknowns.push("Day length – Import Tools".into());
@@ -3030,12 +3273,9 @@ impl Tools {
         };
 
         crate::ui_polish::bounded_list_scroll(ui, "power-load-planner", None, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.weak("Heuristic");
-                if ui.button("Clear").clicked() {
-                    self.planner_clear();
-                }
-            });
+            if ui.button("Clear").clicked() {
+                self.planner_clear();
+            }
             crate::ui_polish::card(ui, |ui| {
                 crate::ui_polish::heading(ui, "Load Target");
                 ui.horizontal_wrapped(|ui| {
@@ -3374,32 +3614,62 @@ impl Tools {
                         "No reactor of this kind is counted above, so loaded fuel cannot generate yet.",
                     );
                 }
-                let combined_energy = match (initial_stored, fuel_energy_loaded) {
-                    (Some(stored), Some(fuel)) => Some(stored + fuel),
-                    _ => None,
-                };
-                let runtime_text = |energy: Option<f64>| match (energy, net_drain) {
-                    (Some(energy), Some(drain)) => match runtime_seconds(energy, drain) {
-                        Some(seconds) => crate::format::duration_seconds(seconds),
-                        None => "No Net Drain".into(),
+                // Simulated burn is preferred. Initial charge offsets
+                // (or adds to) first-day burn relative to steady burn,
+                // so its fuel equivalent is that difference.
+                let combined_energy = match (fuel_burn, fuel_energy_loaded) {
+                    (Some((first, steady)), Some(fuel)) => Some((fuel + steady - first).max(0.)),
+                    _ => match (initial_stored, fuel_energy_loaded) {
+                        (Some(stored), Some(fuel)) => Some(stored + fuel),
+                        _ => None,
                     },
-                    _ => "Unknown".into(),
                 };
-                let items_per_day = match (net_drain, day_seconds, fuel_energy_per_item) {
-                    (Some(drain), Some(seconds), Some(per_item)) => {
-                        fuel_items_per_day(drain, seconds, per_item)
+                let runtime_text = |energy: Option<f64>| {
+                    if fuel_reactors == 0 {
+                        return "Unknown".into();
                     }
-                    _ => None,
+                    match (energy, fuel_burn, day_seconds) {
+                        (Some(energy), Some((_, steady)), Some(seconds)) => {
+                            if steady > 0. {
+                                crate::format::duration_seconds(energy / steady * seconds)
+                            } else {
+                                "No Fuel Burn".into()
+                            }
+                        }
+                        (Some(energy), _, _) => match net_drain {
+                            Some(drain) => match runtime_seconds(energy, drain) {
+                                Some(seconds) => crate::format::duration_seconds(seconds),
+                                None => "No Net Drain".into(),
+                            },
+                            None => "Unknown".into(),
+                        },
+                        _ => "Unknown".into(),
+                    }
                 };
-                let first_day_items =
-                    match (net_drain, day_seconds, initial_stored, fuel_energy_per_item) {
+                let items_per_day = match (fuel_burn, fuel_energy_per_item) {
+                    (Some((_, steady)), Some(per_item)) if per_item > 0. => {
+                        Some((steady / per_item).ceil())
+                    }
+                    _ => match (net_drain, day_seconds, fuel_energy_per_item) {
+                        (Some(drain), Some(seconds), Some(per_item)) if fuel_reactors > 0 => {
+                            fuel_items_per_day(drain, seconds, per_item)
+                        }
+                        _ => None,
+                    },
+                };
+                let first_day_items = match (fuel_burn, fuel_energy_per_item) {
+                    (Some((first, _)), Some(per_item)) if per_item > 0. => {
+                        Some((first / per_item).ceil())
+                    }
+                    _ => match (net_drain, day_seconds, initial_stored, fuel_energy_per_item) {
                         (Some(drain), Some(seconds), Some(stored), Some(per_item))
-                            if per_item > 0. =>
+                            if per_item > 0. && fuel_reactors > 0 =>
                         {
                             Some(((drain.max(0.) * seconds - stored).max(0.) / per_item).ceil())
                         }
                         _ => None,
-                    };
+                    },
+                };
                 let rows: Vec<(String, String)> = vec![
                     (
                         "Selected Fuel".into(),
@@ -3526,7 +3796,22 @@ impl Tools {
                             ui.selectable_value(&mut self.fuel_per_slot, true, "Per Slot");
                             ui.selectable_value(&mut self.fuel_per_slot, false, "Per Item");
                         });
-                        ui.checkbox(&mut self.fuel_show_unused, "Show Unused");
+                        if ui
+                            .checkbox(&mut self.fuel_show_unused, "Show Unused")
+                            .changed()
+                            && !self.fuel_show_unused
+                        {
+                            self.fuel_show_only_unused = false;
+                        }
+                        if options.show_only_unused_enabled
+                            && ui
+                                .checkbox(&mut self.fuel_show_only_unused, "Show Only Unused")
+                                .hover_text_once("Show unused fuels only.")
+                                .changed()
+                            && self.fuel_show_only_unused
+                        {
+                            self.fuel_show_unused = true;
+                        }
                     });
                     for (index, entry) in ranking.iter().enumerate() {
                         let tech = &entry.tech;
@@ -3536,12 +3821,18 @@ impl Tools {
                         let texture = data
                             .item_icon(tech)
                             .and_then(|path| self.icons.get(ui.ctx(), root, path, data.icons_revision));
-                        let per_item_runtime = match net_drain {
-                            Some(drain) => match runtime_seconds(*energy, drain) {
-                                Some(seconds) => crate::format::duration_seconds(seconds),
-                                None => "No Net Drain".into(),
+                        let per_item_runtime = match (fuel_burn, day_seconds) {
+                            (Some((_, steady)), Some(seconds)) if steady > 0. => {
+                                crate::format::duration_seconds(energy / steady * seconds)
+                            }
+                            (Some(_), _) => "No Fuel Burn".into(),
+                            _ => match net_drain {
+                                Some(drain) => match runtime_seconds(*energy, drain) {
+                                    Some(seconds) => crate::format::duration_seconds(seconds),
+                                    None => "No Net Drain".into(),
+                                },
+                                None => "Unknown".into(),
                             },
-                            None => "Unknown".into(),
                         };
                         let slots = slot_area(tech);
                         let hover = match slots {
@@ -4021,11 +4312,17 @@ impl MapTools {
     pub fn disable_temperature(&mut self) {
         self.temperature = false;
     }
+    /// Force scanner coverage off, used when the Scanner Rules
+    /// import last failed so stale rules never draw.
+    pub fn disable_scanner(&mut self) {
+        self.enabled = false;
+        self.placing = false;
+    }
     pub fn scanner_controls(&mut self, ui: &mut egui::Ui, meta: &atlas_core::Metadata) {
         let data = load(&crate::storage::data_dir(), ui.ctx());
         crate::ui_polish::collapsing_header(ui, "Scanner Room Coverage").show(ui, |ui| {
             if data.scan_rules(0, 0).is_none() {
-                ui.weak("Import the Tools section in Import data.");
+                ui.weak("Import Scanner Rules in Import Data.");
                 return;
             }
             ui.checkbox(&mut self.enabled, "Show Scanner Coverage");
@@ -4128,7 +4425,7 @@ impl MapTools {
             self.target_popup_open = target_popup.inner.is_some();
             let capacity = data.scanner.upgrade_slots.unwrap_or(0).min(100) as u32;
             if capacity == 0 {
-                ui.weak("Reimport the Tools section to read upgrade capacity.");
+                ui.weak("Reimport Scanner Rules to read upgrade capacity.");
             }
             let mut remove = None;
             for (i, scanner) in self.scanners.iter_mut().enumerate() {
@@ -4184,6 +4481,13 @@ impl MapTools {
     }
     pub fn temperature_controls(&mut self, ui: &mut egui::Ui, meta: &atlas_core::Metadata) {
         let data = load(&crate::storage::data_dir(), ui.ctx());
+        if !data.temperature_available {
+            self.temperature = false;
+            crate::ui_polish::collapsing_header(ui, "Temperature").show(ui, |ui| {
+                ui.weak("Import Temperature Rules in Import Data.");
+            });
+            return;
+        }
         crate::ui_polish::collapsing_header(ui, "Temperature").show(ui,|ui|{
    ui.checkbox(&mut self.temperature,"Temperature Overlay")
        .hover_text_once("Estimated water temperature at this layer's terrain height. Local heat sources and Perlin variation are excluded.");
@@ -4369,6 +4673,12 @@ pub struct Forecast {
     pub stored: Vec<f32>,
     pub unmet: f32,
     pub generated: f32,
+    /// Energy actually accepted by each generator, in slice order:
+    /// generation that filled its own storage or met demand drained
+    /// from it. Output wasted at a full generator is excluded, so
+    /// reactor entries are fuel energy burned.
+    pub accepted: Vec<f32>,
+    pub final_charges: Vec<f32>,
     pub used: f32,
     pub first_empty: Option<f32>,
 }
@@ -4383,15 +4693,50 @@ pub(crate) fn daylight_factor(phase: f32, rise: f32, set: f32) -> f32 {
         0.
     }
 }
-/// Integrate energy in game seconds, clamping storage at each step. Solar uses
-/// an explicit smooth daylight assumption, not an invented exact weather model.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GeneratorForecast {
+    pub capacity: f32,
+    pub constant: f32,
+    pub solar: f32,
+}
+/// Integrate energy in game seconds. Each generator fills only its
+/// own storage; demand then drains generators in slice order. Solar
+/// uses a smooth daylight profile, not an exact weather model.
 #[allow(clippy::too_many_arguments)] // simulation inputs are independent scalars
-pub fn forecast(
-    base: f32,
-    solar: f32,
+pub fn forecast_generators(
+    generators: &[GeneratorForecast],
     demand: f32,
-    capacity: f32,
     initial: f32,
+    start: f32,
+    days: u32,
+    day_seconds: f32,
+    rise: f32,
+    set: f32,
+) -> Forecast {
+    let charges: Vec<f32> = generators
+        .iter()
+        .map(|generator| {
+            (generator.capacity.max(0.) * initial.clamp(0., 1.))
+                .clamp(0., generator.capacity.max(0.))
+        })
+        .collect();
+    forecast_generators_from_charges(
+        generators,
+        demand,
+        &charges,
+        start,
+        days,
+        day_seconds,
+        rise,
+        set,
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // simulation inputs are independent scalars
+pub fn forecast_generators_from_charges(
+    generators: &[GeneratorForecast],
+    demand: f32,
+    initial_charges: &[f32],
     start: f32,
     days: u32,
     day_seconds: f32,
@@ -4400,30 +4745,54 @@ pub fn forecast(
 ) -> Forecast {
     let steps = 240 * days as usize;
     let dt = day_seconds / 240.;
-    let mut stored = (capacity * initial).clamp(0., capacity.max(0.));
+    let mut stored: Vec<f32> = generators
+        .iter()
+        .enumerate()
+        .map(|(index, generator)| {
+            initial_charges
+                .get(index)
+                .copied()
+                .unwrap_or(0.)
+                .clamp(0., generator.capacity.max(0.))
+        })
+        .collect();
     let mut out = Forecast {
-        stored: vec![stored],
+        stored: vec![stored.iter().sum()],
         unmet: 0.,
         generated: 0.,
+        accepted: vec![0.; generators.len()],
+        final_charges: Vec::new(),
         used: 0.,
         first_empty: None,
     };
     for step in 0..steps {
         let phase = (start + (step as f32 + 0.5) / 240.).rem_euclid(1.);
         let daylight = daylight_factor(phase, rise, set);
-        let production = (base + solar * daylight).max(0.);
-        let next = stored + (production - demand) * dt;
-        out.generated += production * dt;
-        out.used += demand * dt;
-        if next < 0. {
-            out.unmet -= next;
+        let mut remaining = demand.max(0.) * dt;
+        out.used += remaining;
+        for (index, (generator, charge)) in generators.iter().zip(&mut stored).enumerate() {
+            let production = (generator.constant + generator.solar * daylight).max(0.);
+            out.generated += production * dt;
+            let before = *charge;
+            // Generation and demand are simultaneous within a step:
+            // a full generator whose output covers the demand drained
+            // from it stays full, while unused output above its own
+            // capacity is still wasted rather than filling another.
+            let available = *charge + production * dt;
+            let drained = remaining.min(available);
+            remaining -= drained;
+            *charge = (available - drained).clamp(0., generator.capacity.max(0.));
+            out.accepted[index] += (*charge - before + drained).max(0.);
+        }
+        if remaining > 0. {
+            out.unmet += remaining;
             if out.first_empty.is_none() {
                 out.first_empty = Some(step as f32 * dt);
             }
         }
-        stored = next.clamp(0., capacity.max(0.));
-        out.stored.push(stored);
+        out.stored.push(stored.iter().sum());
     }
+    out.final_charges = stored;
     out
 }
 pub struct PowerSimulation {
@@ -4480,14 +4849,27 @@ impl PowerSimulation {
                 "Game days",
                 "10",
             );
-            ui.weak("Heuristic");
             for (name, dark, light) in networks {
                 ui.strong(name);
-                let result = forecast(
-                    dark.production,
-                    (light.production - dark.production).max(0.),
+                let generators: Vec<GeneratorForecast> = dark
+                    .generators
+                    .iter()
+                    .map(|generator| {
+                        let light_production = light
+                            .generators
+                            .iter()
+                            .find(|candidate| candidate.id == generator.id)
+                            .map_or(generator.production, |candidate| candidate.production);
+                        GeneratorForecast {
+                            capacity: generator.capacity.unwrap_or(0.),
+                            constant: generator.production,
+                            solar: (light_production - generator.production).max(0.),
+                        }
+                    })
+                    .collect();
+                let result = forecast_generators(
+                    &generators,
                     dark.consumption,
-                    light.capacity,
                     self.initial,
                     self.start / 24.,
                     self.days,
@@ -4555,15 +4937,14 @@ mod tests {
     #[test]
     fn item_icons_ignore_reserved_ui_keys() {
         let icon = format!("crafting-icons/{}.png", "a".repeat(64));
-        let data = build(
-            &[
-                Arc::new(json!({"schema_version": 1})),
-                Arc::new(Value::Null),
-                Arc::new(json!({"__ui__/default": icon.clone(), "__ui__/hand": "../bad.png", "ReactorRod": icon, "reactorrod": format!("crafting-icons/{}.png", "b".repeat(64)), "Other": "../bad.png"})),
-            ],
-            &[0, 0, 7],
-        )
-        .unwrap();
+        let mut values: Vec<Arc<Value>> = (0..9).map(|_| Arc::new(Value::Null)).collect();
+        values[0] = Arc::new(json!({"schema_version": 1}));
+        values[5] = Arc::new(
+            json!({"__ui__/default": icon.clone(), "__ui__/hand": "../bad.png", "ReactorRod": icon, "reactorrod": format!("crafting-icons/{}.png", "b".repeat(64)), "Other": "../bad.png"}),
+        );
+        let mut revisions = [0; 9];
+        revisions[5] = 7;
+        let data = build(&values, &revisions).unwrap();
         assert_eq!(data.item_icon("__ui__/default"), None);
         assert_eq!(data.item_icon("ReactorRod"), Some(icon.as_str()));
         assert_eq!(data.item_icon("REACTORROD"), None);
@@ -4653,12 +5034,21 @@ mod tests {
         assert!(validate(0, &json!({})).is_ok());
         assert!(validate(0, &Value::Null).is_ok());
         let error = validate(0, &json!({"schema_version": 2})).unwrap_err();
-        assert!(error.contains("planning.json"), "{error}");
-        assert!(build(&[Arc::new(json!({"schema_version": 2}))], &[0]).is_err());
-        assert_eq!(
-            build(&[Arc::new(json!({}))], &[0]).unwrap().schema_version,
-            0
-        );
+        assert!(error.contains("blueprint-rules.json"), "{error}");
+        // A future-schema part degrades alone instead of
+        // blocking the whole load.
+        let data = build(&[Arc::new(json!({"schema_version": 2}))], &[0]).unwrap();
+        assert!(!data.blueprint_available);
+        let absent: Vec<Arc<Value>> = (0..11).map(|_| Arc::new(Value::Null)).collect();
+        let data = build(&absent, &[0; 11]).unwrap();
+        assert_eq!(data.schema_version, 0);
+        assert!(!data.blueprint_available && !data.fuel_power_available);
+        // One split part alone loads; the rest degrade in place.
+        let mut values = absent.clone();
+        values[3] = Arc::new(json!({"schema_version":1,"fuels":{"bioreactor":{"Fuel":100}}}));
+        let data = build(&values, &[0; 11]).unwrap();
+        assert!(data.fuel_power_available && !data.blueprint_available);
+        assert_eq!(data.fuels["bioreactor"]["Fuel"], 100.);
     }
     #[test]
     fn blueprint_grouping_duplicates_only_by_unlock_type() {
@@ -4887,7 +5277,7 @@ mod tests {
     }
     #[test]
     fn legacy_localized_blueprint_routes_remap_to_canonical_tech() {
-        // Old planning.json keyed event routes by localized name;
+        // Localized display names keyed some event routes;
         // dropping them hid Lifepod 17's PDA blueprint listing.
         let mut data: Data = serde_json::from_value(json!({
             "tech_ids": {"Constructor": 1, "BaseBioReactor": 2, "Bioreactor": 3,
@@ -4953,6 +5343,47 @@ mod tests {
         assert!(!data.blueprint_is_unused("GrantedThing"));
         assert!(data.blueprint_is_unused("ListedThing"));
         assert!(data.blueprint_is_unused("LegacyThing"));
+        // Universe: neither toggle shows used rows plus a
+        // cross-linked unused selection; Show Unused adds every
+        // unused row; Show Only Unused lists unused rows only,
+        // with no selected used row leaking in.
+        assert!(blueprint_in_universe(
+            &data,
+            false,
+            false,
+            "",
+            "ScannedThing"
+        ));
+        assert!(!blueprint_in_universe(
+            &data,
+            false,
+            false,
+            "",
+            "LegacyThing"
+        ));
+        assert!(blueprint_in_universe(
+            &data,
+            false,
+            false,
+            "LegacyThing",
+            "LegacyThing"
+        ));
+        assert!(blueprint_in_universe(
+            &data,
+            true,
+            false,
+            "",
+            "ScannedThing"
+        ));
+        assert!(blueprint_in_universe(&data, true, false, "", "LegacyThing"));
+        assert!(!blueprint_in_universe(
+            &data,
+            true,
+            true,
+            "ScannedThing",
+            "ScannedThing"
+        ));
+        assert!(blueprint_in_universe(&data, true, true, "", "LegacyThing"));
     }
     #[test]
     fn blueprint_search_covers_source_location_and_event() {
@@ -5103,15 +5534,96 @@ mod tests {
     }
     #[test]
     fn simulation_clamps_storage_and_reports_night_shortages() {
-        let charged = forecast(4., 0., 1., 20., 0., 0., 1, 100., 0.25, 0.75);
+        let one = |constant, solar, capacity| {
+            [GeneratorForecast {
+                capacity,
+                constant,
+                solar,
+            }]
+        };
+        let charged = forecast_generators(&one(4., 0., 20.), 1., 0., 0., 1, 100., 0.25, 0.75);
         assert_eq!(*charged.stored.last().unwrap(), 20.);
         assert_eq!(charged.unmet, 0.);
-        let dark = forecast(0., 4., 1., 20., 0., 0., 1, 100., 0.25, 0.75);
+        let dark = forecast_generators(&one(0., 4., 20.), 1., 0., 0., 1, 100., 0.25, 0.75);
         assert_eq!(dark.first_empty, Some(0.));
         assert!(dark.unmet > 0.);
         assert!(dark.stored.iter().all(|v| *v >= 0. && *v <= 20.));
-        let independent = forecast(0., 0., 1., 20., 1., 0., 1, 100., 0.25, 0.75);
+        let independent = forecast_generators(&one(0., 0., 20.), 1., 1., 0., 1, 100., 0.25, 0.75);
         assert!(independent.unmet > 79.);
+        // A generator cannot fill another generator's storage.
+        let separate = forecast_generators(
+            &[
+                GeneratorForecast {
+                    capacity: 10.,
+                    constant: 10.,
+                    solar: 0.,
+                },
+                GeneratorForecast {
+                    capacity: 100.,
+                    constant: 0.,
+                    solar: 0.,
+                },
+            ],
+            0.,
+            0.,
+            0.,
+            1,
+            100.,
+            0.25,
+            0.75,
+        );
+        assert_eq!(*separate.stored.last().unwrap(), 10.);
+        // Demand drains in slice order: draining the generating
+        // unit first avoids wasting its output at full storage.
+        let generating_first = forecast_generators(
+            &[
+                GeneratorForecast {
+                    capacity: 10.,
+                    constant: 1.,
+                    solar: 0.,
+                },
+                GeneratorForecast {
+                    capacity: 10.,
+                    constant: 0.,
+                    solar: 0.,
+                },
+            ],
+            0.5,
+            1.,
+            0.,
+            1,
+            100.,
+            0.25,
+            0.75,
+        );
+        let generating_last = forecast_generators(
+            &[
+                GeneratorForecast {
+                    capacity: 10.,
+                    constant: 0.,
+                    solar: 0.,
+                },
+                GeneratorForecast {
+                    capacity: 10.,
+                    constant: 1.,
+                    solar: 0.,
+                },
+            ],
+            0.5,
+            1.,
+            0.,
+            1,
+            100.,
+            0.25,
+            0.75,
+        );
+        assert!(generating_first.stored.last().unwrap() > generating_last.stored.last().unwrap());
+        // Accepted generation excludes output wasted at full
+        // storage: drained first, the generating unit burns the
+        // full 50 demand; drained last, the other unit's stored
+        // 10 meets demand first and only 40 is burned.
+        assert!((generating_first.accepted[0] - 50.).abs() < 0.01);
+        assert!((generating_last.accepted[1] - 40.).abs() < 0.01);
     }
     #[test]
     fn thermal_plants_sum_individual_temperatures() {
@@ -5170,10 +5682,12 @@ mod tests {
     fn tool_pages_render_with_imported_rules() {
         let root = std::env::temp_dir().join(format!("atlas-planning-ui-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
-        let rules = serde_json::json!({"schema_version":1,"tech_ids":{"Part":7},"blueprints":{"Part":[{"kind":"scan","tech":"Fragment","count":2,"seconds":3}]},"fuels":{"bioreactor":{"Fuel":100}},"reactor_rates":{"bioreactor":2},"day":{"seconds":100,"sunrise":0.25,"sunset":0.75}});
-        std::fs::write(root.join("planning.json"), rules.to_string()).unwrap();
+        let blueprint = serde_json::json!({"schema_version":1,"tech_ids":{"Part":7},"blueprints":{"Part":[{"kind":"scan","tech":"Fragment","count":2,"seconds":3}]}});
+        std::fs::write(root.join("blueprint-rules.json"), blueprint.to_string()).unwrap();
+        let fuel = serde_json::json!({"schema_version":1,"fuels":{"bioreactor":{"Fuel":100}},"reactor_rates":{"bioreactor":2},"day":{"seconds":100,"sunrise":0.25,"sunset":0.75}});
+        std::fs::write(root.join("fuel-power-rules.json"), fuel.to_string()).unwrap();
         std::fs::write(
-            root.join("base-planner.json"),
+            root.join("placement-rules.json"),
             serde_json::json!({"rules":{"energy":{"solar":{"rate":2,"capacity":80,"max_depth":200,"curve":[{"time":0,"value":0,"inSlope":1,"outSlope":1,"weightedMode":0},{"time":1,"value":1,"inSlope":1,"outSlope":1,"weightedMode":0}]},"thermal":{"rate":2,"capacity":200,"min_temperature":20,"max_temperature":100}}}})
                 .to_string(),
         )
@@ -5324,7 +5838,17 @@ mod tests {
         data.fuel_aliases = BTreeMap::from([("EggUndiscovered".into(), "Egg".into())]);
         let evidence =
             crate::reachability::Evidence::complete_for_test(&[], &[], &["Egg", "Fish"], &[]);
-        let hidden = fuel_entries(&data, "bioreactor", &evidence, false, "", "", true, false);
+        let hidden = fuel_entries(
+            &data,
+            "bioreactor",
+            &evidence,
+            false,
+            false,
+            "",
+            "",
+            true,
+            false,
+        );
         assert_eq!(
             hidden.iter().map(|e| e.tech.as_str()).collect::<Vec<_>>(),
             ["Fish", "Egg"]
@@ -5334,6 +5858,7 @@ mod tests {
             "bioreactor",
             &evidence,
             true,
+            false,
             "",
             "egg",
             false,
@@ -5344,6 +5869,23 @@ mod tests {
             ["BiomeEgg", "Egg"]
         );
         assert!(shown[0].unused && !shown[1].unused);
+        // Show Only Unused is exact: the selected used fuel does
+        // not stay visible the way it does with both toggles off.
+        let only = fuel_entries(
+            &data,
+            "bioreactor",
+            &evidence,
+            true,
+            true,
+            "Fish",
+            "",
+            false,
+            false,
+        );
+        assert_eq!(
+            only.iter().map(|e| e.tech.as_str()).collect::<Vec<_>>(),
+            ["BiomeEgg"]
+        );
     }
     #[test]
     fn fuel_rounds_up_and_rejects_unknown_capacity() {

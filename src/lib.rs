@@ -1,5 +1,6 @@
 //! Shared game-data models, binary decoders, coordinate conversion, and map queries.
 pub mod assets;
+pub mod map_artifacts;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -36,7 +37,7 @@ pub struct Capabilities {
     pub aurora: bool,
     /// Lifepod 5 random-start area overlay.
     pub lifepod_start: bool,
-    /// Mini2 scanner-mesh terrain source (otherwise full terrain only).
+    /// Mini2 Scanner terrain source (otherwise Full Terrain only).
     pub scanner_terrain: bool,
     /// Water temperatures below freezing need a sub-zero scale.
     pub subzero_temperatures: bool,
@@ -50,9 +51,11 @@ pub struct Capabilities {
     pub void_biome: &'static str,
     /// Authored world folder under SNUnmanagedData.
     pub world_folder: &'static str,
-    /// Default map import profile id for a fresh setup selection.
+    /// Default Full Terrain map id for a fresh setup selection;
+    /// the default grid and mesh are both this catalogue id.
     pub default_map_profile: &'static str,
-    /// Fresh setup selections include terrain textures by default.
+    /// Fresh setup selections include the texture palette and
+    /// mapping by default.
     pub default_map_textures: bool,
     /// Unversioned saved selections with no textures predate this
     /// game's texture default, so migrate them to textures on once.
@@ -545,6 +548,37 @@ impl Metadata {
             Err(_) => Vec::new(),
         }
     }
+    /// Merge grid dimensions into core metadata after proving both
+    /// describe the same world. Entity types and the rest of the
+    /// catalogue are core-owned: full setup snapshots grid seed
+    /// metadata before catalog augmentation appends types to core,
+    /// so a grid type list that is a prefix of core is the same
+    /// catalogue at an earlier stage, not different game data.
+    pub fn merged_grid_metadata(core: &Metadata, grid: &Metadata) -> Result<Metadata, String> {
+        let pixels = grid
+            .width
+            .checked_mul(grid.height)
+            .filter(|pixels| *pixels > 0 && *pixels <= 4096 * 4096)
+            .ok_or("Unsupported map dimensions")?;
+        let _ = pixels;
+        if grid.game() != core.game()
+            || grid.origin != core.origin
+            || grid.world_size != core.world_size
+            || grid.biomes != core.biomes
+            || grid.types.len() > core.types.len()
+            || grid
+                .types
+                .iter()
+                .zip(&core.types)
+                .any(|(grid_type, core_type)| grid_type.id != core_type.id)
+        {
+            return Err("This map import belongs to different game data".into());
+        }
+        let mut merged = core.clone();
+        merged.width = grid.width;
+        merged.height = grid.height;
+        Ok(merged)
+    }
 }
 #[derive(Clone, Deserialize)]
 pub struct Entity {
@@ -666,6 +700,46 @@ pub fn eligible(candidate: &Candidate, slot: &Slot) -> bool {
 mod tests {
     use super::*;
     #[test]
+    fn grid_metadata_prefix_types_merge_core_catalogue() {
+        let core: Metadata = serde_json::from_value(serde_json::json!({
+            "game_id":"subnautica","width":0,"height":0,"world_size":4096.0,
+            "origin":[-2048.0,0.0,-2048.0],"biomes":["void","safeShallows"],
+            "types":[
+                {"id":"first","name":"First","prefab":"First","tech":""},
+                {"id":"appended","name":"Appended","prefab":"Appended","tech":""}
+            ],
+            "sources":["core"],"slot_biomes":{"1":"safeShallows"},
+            "candidates":{"1":[{"entity":1,"count":1,"weight":1.0,"slot":0}]}
+        }))
+        .unwrap();
+        let mut grid = core.clone();
+        grid.width = 1024;
+        grid.height = 1024;
+        grid.types.truncate(1);
+        grid.sources = vec!["stale".into()];
+        grid.slot_biomes.clear();
+        grid.candidates.clear();
+        let merged = Metadata::merged_grid_metadata(&core, &grid).unwrap();
+        assert_eq!((merged.width, merged.height), (1024, 1024));
+        assert_eq!(merged.types.len(), 2);
+        assert_eq!(merged.types[1].id, "appended");
+        assert_eq!(merged.sources, ["core"]);
+        assert_eq!(merged.candidates["1"][0].entity, 1);
+
+        let mut non_prefix = grid.clone();
+        non_prefix.types[0].id = "other".into();
+        assert!(Metadata::merged_grid_metadata(&core, &non_prefix).is_err());
+        let mut different_game = grid.clone();
+        different_game.game_id = "below-zero".into();
+        assert!(Metadata::merged_grid_metadata(&core, &different_game).is_err());
+        let mut different_origin = grid.clone();
+        different_origin.origin[0] += 1.0;
+        assert!(Metadata::merged_grid_metadata(&core, &different_origin).is_err());
+        let mut different_biomes = grid;
+        different_biomes.biomes.push("extra".into());
+        assert!(Metadata::merged_grid_metadata(&core, &different_biomes).is_err());
+    }
+    #[test]
     fn missing_layer_names_never_fall_back_to_subnautica() {
         // A BZ import without recorded layer names must still label
         // Crystal Caves correctly, not "Inactive Lava Zone".
@@ -709,7 +783,7 @@ mod tests {
         not(feature = "game-data-tests"),
         ignore = "requires ATLAS_TEST_DATA game data"
     )]
-    fn bundled_data_integrity() {
+    fn imported_data_integrity() {
         if !assets::test_ready() {
             return;
         }

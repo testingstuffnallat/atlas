@@ -839,10 +839,11 @@ fn execute(
         }
         "atlas_import_start" => {
             let section = string(args, "section")?;
-            if !crate::data_manager::parts()
+            if !crate::data_manager::setup_parts(crate::game_profile::active())
                 .iter()
                 .any(|p| p.key == section)
-                && !matches!(section, "map" | "crafting" | "encyclopedia" | "events")
+                && crate::import_registry::checkbox(section).is_none()
+                && !matches!(section, "map" | "all")
             {
                 return Err("Unsupported import section for this game".into());
             }

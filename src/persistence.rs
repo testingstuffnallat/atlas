@@ -6,9 +6,34 @@ use std::{
 };
 static ERRORS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static NOTICES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Bound retained notices/errors: a repeated failure (for example a
+/// corrupt state file read every frame) must not grow memory or spam
+/// stderr without limit. Exact duplicates are dropped; once the cap
+/// is reached further distinct messages are suppressed behind one
+/// marker. Returns whether the message was newly retained.
+fn push_capped(queue: &mut Vec<String>, message: String) -> bool {
+    const MAX_RETAINED: usize = 50;
+    const SUPPRESSED: &str = "Further notices were suppressed.";
+    if queue.iter().any(|existing| existing == &message) {
+        return false;
+    }
+    if queue.len() >= MAX_RETAINED {
+        if queue.last().is_some_and(|last| last != SUPPRESSED) {
+            // Reserve the final slot for the suppression marker.
+            queue.truncate(MAX_RETAINED - 1);
+            queue.push(SUPPRESSED.into());
+            eprintln!("{SUPPRESSED}");
+        }
+        return false;
+    }
+    queue.push(message);
+    true
+}
 pub fn notice(message: String) {
-    eprintln!("{message}");
-    NOTICES.lock().unwrap().push(message);
+    let mut notices = NOTICES.lock().unwrap();
+    if push_capped(&mut notices, message.clone()) {
+        eprintln!("{message}");
+    }
 }
 /// Drain user-visible notices recorded while loading state (for example a
 /// corrupt file backed up at startup), so the app can show them in-window
@@ -87,10 +112,10 @@ fn report_unreadable(path: &Path, error: &str) {
 }
 pub fn save(path: &Path, value: &impl serde::Serialize) {
     if let Err(error) = write_json(path, value) {
-        ERRORS
-            .lock()
-            .unwrap()
-            .push(format!("{}: {error}", path.display()));
+        push_capped(
+            &mut ERRORS.lock().unwrap(),
+            format!("{}: {error}", path.display()),
+        );
     }
 }
 /// Serialize before touching the destination; replace it only after a complete flush.
@@ -205,6 +230,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("atlas-{name}-{}-{stamp}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+    #[test]
+    fn notices_are_deduped_and_capped() {
+        let mut queue = Vec::new();
+        assert!(push_capped(&mut queue, "same".into()));
+        assert!(!push_capped(&mut queue, "same".into()));
+        for index in 0..200 {
+            push_capped(&mut queue, format!("notice {index}"));
+        }
+        assert_eq!(queue.len(), 50);
+        assert_eq!(queue.last().unwrap(), "Further notices were suppressed.");
     }
     #[test]
     fn corrupt_state_is_backed_up_not_overwritten() {

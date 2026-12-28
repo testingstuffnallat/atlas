@@ -58,11 +58,11 @@ fn saved_slot_locations_checkbox_sits_above_loaded_slots_in_save_data() {
     // game-data interface tests; this keeps the single control in
     // the right section without needing imported data.
     let source = include_str!("map_screen/interaction.rs");
-    assert_eq!(source.matches("Show Saved Slot Locations").count(), 1);
+    assert_eq!(source.matches("Saved Slots").count(), 1);
     assert!(!source.contains("Unfilled Possible Slots"));
     let matching = source.find("matching object types").unwrap();
     let save_data = source.find("\"Save Data\"").unwrap();
-    let checkbox = source.find("Show Saved Slot Locations").unwrap();
+    let checkbox = source.find("Saved Slots").unwrap();
     let loaded = source.find("\"Loaded Slots\"").unwrap();
     assert!(matching < save_data, "Save Data follows Objects");
     assert!(save_data < checkbox, "checkbox is inside Save Data");
@@ -76,13 +76,17 @@ fn saved_slot_locations_checkbox_sits_above_loaded_slots_in_save_data() {
 }
 #[test]
 fn map_toolbar_and_footer_layout_match_on_desktop_and_web() {
-    // Display/Information Panel toggles sit at the right of the
-    // desktop second toolbar and the web toolbar; Fit Map is in
-    // the one-row bottom bar on desktop 2D, desktop 3D and web,
-    // with the counter centred. Export stays desktop-only.
+    // No Display/Information Panel toolbar toggles on desktop or
+    // web: panels hide by dragging their edge outward and reopen
+    // from edge arrow tabs. Fit Map is in the one-row bottom bar
+    // on desktop 2D, desktop 3D and web, with the counter
+    // centred. Export stays desktop-only.
     let app = include_str!("app.rs");
-    assert!(app.contains("\"Display Panel\""));
-    assert!(app.contains("\"Information Panel\""));
+    assert!(!app.contains("toggle_value(&mut atlas.right_open"));
+    assert!(!app.contains("toggle_value(&mut atlas.left_open"));
+    let polish = include_str!("ui_polish.rs");
+    assert!(polish.contains("hideable_side_panel"));
+    assert!(polish.contains("Show Display Panel") || polish.contains("edge_arrow_tab"));
     assert!(!app.contains("Explore panel"));
     let toolbar = app.split("pub(crate) fn map_toolbar").nth(1).unwrap();
     let toolbar = toolbar
@@ -98,14 +102,21 @@ fn map_toolbar_and_footer_layout_match_on_desktop_and_web() {
     assert!(footer.contains("\"Fit Map\""));
     assert!(footer.contains("\"Export Map PNG\""));
     let web = include_str!("../web-map/index.html");
-    assert!(web.contains(">Display Panel</button>"));
-    assert!(web.contains(">Information Panel</button>"));
+    assert!(!web.contains(">Display Panel</button>"));
+    assert!(!web.contains(">Information Panel</button>"));
+    assert!(web.contains("edge-tab-display"));
+    assert!(web.contains("edge-tab-info"));
     assert!(web.contains("id=\"fit-map\""));
     assert!(web.contains("id=\"counts\""));
     assert!(!web.contains("Export Map PNG"));
     let css = include_str!("../web-map/style.css");
     assert!(css.contains("grid-template-columns: 1fr auto 1fr"));
-    assert!(css.contains("#panel-toggles"));
+    assert!(css.contains(".edge-tab"));
+    // Same 72pt hide threshold and quarter-height centred tab.
+    assert!(polish.contains("PANEL_HIDE_DRAG: f32 = 72.0"));
+    let js = include_str!("../web-map/app.js");
+    assert!(js.contains("raw < minWidth - 72"));
+    assert!(css.contains("height: 25%"));
 }
 #[test]
 fn grid_availability_notes_match_on_desktop_and_web() {
@@ -212,7 +223,7 @@ fn settings_menus_group_checkboxes_before_buttons_and_selectors() {
     for (section, checkboxes, later) in [
         (
             "\"settings-appearance\"",
-            &["\"Wrap List Entry Text\"", "\"Show Temperature in Map\""][..],
+            &["\"Wrap List Entry Text\"", "\"Hide Game Switcher\""][..],
             &[
                 "\"Map Marker Size\"",
                 "\"List Entry Size\"",
@@ -241,10 +252,7 @@ fn settings_menus_group_checkboxes_before_buttons_and_selectors() {
         ),
         (
             "\"settings-mcp\"",
-            &[
-                "\"Enable Local AI Control\"",
-                "\"Allow Changes to Plans, Markers, Settings and Imports\"",
-            ][..],
+            &["\"Enable Local AI Control\"", "\"Allow Changes\""][..],
             &["\"Copy MCP Configuration\""][..],
         ),
     ] {
@@ -267,6 +275,11 @@ fn settings_menus_group_checkboxes_before_buttons_and_selectors() {
             );
         }
     }
+    // Test Area framing controls hide while its map button is off.
+    let debug = settings.split("\"settings-debug\"").nth(1).unwrap();
+    let guard = debug.find("if self.debug.test_area.show_button {").unwrap();
+    let centre = debug.find("\"Centre X\"").unwrap();
+    assert!(guard < centre, "Test Area controls guarded by show_button");
     // Unfinished and Object Information are checkbox-only menus;
     // no button or selector may appear inside them.
     for section in ["\"settings-unfinished\"", "\"settings-object-info\""] {
@@ -379,6 +392,7 @@ fn settings_debug_shows_depth_map_settings_button() {
         wrap_list_entries: true,
         list_entry_scale: 1.0,
         show_temperature: false,
+        hide_game_switcher: false,
         preferences: Default::default(),
         display: Default::default(),
         unfinished: Default::default(),
@@ -395,15 +409,22 @@ fn settings_debug_shows_depth_map_settings_button() {
         changed_games: Default::default(),
         data_manager: Default::default(),
         map_restart: false,
-        selected_map_profile: "legacy".into(),
+        selected_terrain_grids: None,
+        selected_terrain_mesh: None,
+        terrain_selection_explicit: true,
+        terrain_selection_failed: false,
+        terrain_selection_attempted: (None, None),
         map_choices: None,
+        map_choices_job: None,
+        map_choices_generation: 0,
         map_error: None,
         profile_error: None,
         saves: Default::default(),
         storage: Default::default(),
         game_icons: Default::default(),
         map_load_job: None,
-        pending_map_profile: None,
+        pending_terrain_pair: None,
+        pending_terrain_explicit: false,
         map_load_generation: 0,
     };
     let mut render = |events| {
@@ -672,6 +693,7 @@ fn unfinished_features_default_off_and_preferences_roundtrip() {
     assert!(
         !flags.object_renders
             && !flags.alien_arches
+            && !flags.brine_pools
             && !flags.blueprint_fragments
             && !flags.mesh_depth
             && !flags.biome_mesh
@@ -684,6 +706,7 @@ fn unfinished_features_default_off_and_preferences_roundtrip() {
         map_3d: true,
         object_renders: true,
         alien_arches: true,
+        brine_pools: true,
         blueprint_fragments: true,
         mesh_depth: true,
         biome_mesh: true,
@@ -695,11 +718,108 @@ fn unfinished_features_default_off_and_preferences_roundtrip() {
     assert!(
         loaded.object_renders
             && loaded.alien_arches
+            && loaded.brine_pools
             && loaded.blueprint_fragments
             && loaded.mesh_depth
             && loaded.biome_mesh
             && loaded.mcp
     );
+}
+
+#[test]
+fn temperature_map_controls_are_gated_by_unfinished_show_temperature() {
+    // The identical checkbox now lives in Settings → Unfinished,
+    // after Enable Biome Mesh and before AI Control (MCP), rather
+    // than Appearance. Its existing per-game `show_temperature`
+    // preference key and false default are unchanged, so an enabled
+    // game stays enabled across the move.
+    let app = include_str!("app.rs");
+    assert_eq!(app.matches("\"Show Temperature in Map\"").count(), 1);
+    let settings = app
+        .split("pub(crate) fn settings(&mut self")
+        .nth(1)
+        .unwrap()
+        .split("fn go_to_screen")
+        .next()
+        .unwrap();
+    let appearance = settings
+        .split("\"settings-appearance\"")
+        .nth(1)
+        .unwrap()
+        .split("\"settings-storage\"")
+        .next()
+        .unwrap();
+    assert!(!appearance.contains("Show Temperature in Map"));
+    let unfinished = settings
+        .split("\"settings-unfinished\"")
+        .nth(1)
+        .unwrap()
+        .split("\"settings-mcp\"")
+        .next()
+        .unwrap();
+    let biome_mesh = unfinished.find("\"Enable Biome Mesh\"").unwrap();
+    let temperature = unfinished.find("\"Show Temperature in Map\"").unwrap();
+    let mcp = unfinished.find("\"AI Control (MCP)\"").unwrap();
+    assert!(
+        biome_mesh < temperature && temperature < mcp,
+        "Show Temperature in Map sits between Biome Mesh and MCP"
+    );
+    assert!(app.contains(
+        "show_temperature: preferences[\"show_temperature\"].as_bool().unwrap_or(false)"
+    ));
+    assert!(app.contains("\"show_temperature\":self.show_temperature"));
+    // Turning the gate off still forces the overlay off, both from
+    // the checkbox and in the per-frame sync.
+    assert!(unfinished.contains("atlas.planning.disable_temperature();"));
+    assert!(app.contains("atlas.show_temperature = self.show_temperature;"));
+    // The overlay remains a second, separate opt-in inside the
+    // gated Temperature section.
+    let interaction = include_str!("map_screen/interaction.rs");
+    let gate = interaction.find("if self.show_temperature {").unwrap();
+    let controls = interaction[gate..]
+        .find("temperature_controls(ui,&self.meta)")
+        .unwrap()
+        + gate;
+    assert!(gate < controls, "Temperature controls sit inside the gate");
+    let planning = include_str!("planning.rs");
+    assert!(planning.contains("ui.checkbox(&mut self.temperature,\"Temperature Overlay\")"));
+    assert!(planning.contains("pub fn disable_temperature(&mut self)"));
+    // Temperature stays excluded from the web map.
+    let web = include_str!("../web-map/index.html");
+    assert!(!web.contains("Temperature Overlay"));
+    assert!(!web.contains("Show Temperature in Map"));
+    let script = include_str!("../web-map/app.js");
+    assert!(!script.contains("showTemperature"));
+    assert!(!script.contains("show_temperature"));
+    // Temperature Rules itself remains an ordinary, default Tools
+    // import; only the map section moved behind Unfinished.
+    let registry: serde_json::Value =
+        serde_json::from_str(include_str!("../importer/registry.json")).unwrap();
+    let section = registry["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|section| section["key"] == "temperature-rules")
+        .unwrap();
+    assert_eq!(section["group"], "Tools");
+    assert_eq!(section["unfinished"], false);
+    assert_eq!(section["default"], true);
+    let tools = registry["checkboxes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|checkbox| checkbox["id"] == "tools")
+        .unwrap();
+    assert!(
+        tools["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|key| key == "temperature-rules")
+    );
+    let readme = include_str!("../README.md");
+    let unfinished_features = readme.split("### Unfinished features").nth(1).unwrap();
+    assert!(unfinished_features.contains("**Show Temperature in Map**"));
 }
 
 #[test]
@@ -715,7 +835,7 @@ fn mesh_depth_controls_are_gated_by_enable_mesh_depth() {
     let toggle = interaction.find("\"Mesh Depth\"").unwrap();
     assert!(gate < toggle, "Mesh Depth toggle must sit inside the gate");
     let setup = include_str!("setup.rs");
-    assert!(setup.contains("\"Mesh Depth Map\""));
+    assert!(setup.contains("\"Mesh Depth\""));
     assert!(setup.contains("if !self.mesh_depth_feature || !self.mesh_depth_applies()"));
     let web = include_str!("../web-map/index.html");
     assert!(!web.contains("mesh-depth"));
@@ -762,6 +882,7 @@ fn top_tabs_switch_screens_and_preserve_map_state() {
         wrap_list_entries: false,
         list_entry_scale: 1.0,
         show_temperature: false,
+        hide_game_switcher: false,
         preferences: Default::default(),
         display: Default::default(),
         unfinished: Unfinished {
@@ -781,15 +902,22 @@ fn top_tabs_switch_screens_and_preserve_map_state() {
         changed_games: Default::default(),
         data_manager: Default::default(),
         map_restart: false,
-        selected_map_profile: "legacy".into(),
+        selected_terrain_grids: None,
+        selected_terrain_mesh: None,
+        terrain_selection_explicit: true,
+        terrain_selection_failed: false,
+        terrain_selection_attempted: (None, None),
         map_choices: None,
+        map_choices_job: None,
+        map_choices_generation: 0,
         map_error: None,
         profile_error: None,
         saves: Default::default(),
         storage: Default::default(),
         game_icons: Default::default(),
         map_load_job: None,
-        pending_map_profile: None,
+        pending_terrain_pair: None,
+        pending_terrain_explicit: false,
         map_load_generation: 0,
     };
     apply_atlas_theme(&ctx, 22.0);
@@ -980,14 +1108,12 @@ fn side_panels_can_be_hidden_and_reopened() {
     let ctx = egui::Context::default();
     let mut atlas = Atlas::from_context(&ctx);
     ctx.style_mut(|s| s.animation_time = 0.0);
+    let _output = frame(&mut atlas, &ctx, vec![]);
+    atlas.left_panel.open = false;
     let output = frame(&mut atlas, &ctx, vec![]);
-    let toggle = text_position(&output, "Display Panel");
-    click(&mut atlas, &ctx, toggle);
-    assert!(!atlas.left_open);
-    let output = frame(&mut atlas, &ctx, vec![]);
-    let toggle = text_position(&output, "Display Panel");
-    click(&mut atlas, &ctx, toggle);
-    assert!(atlas.left_open);
+    let tab = text_position(&output, "›");
+    click(&mut atlas, &ctx, tab);
+    assert!(atlas.left_panel.open);
     let output = frame(&mut atlas, &ctx, vec![]);
     text_position(&output, "Clear Selection");
 }
@@ -1219,6 +1345,7 @@ fn object_rows_do_not_fill_the_panel_height() {
 
 /// Opt-in real Below Zero cache coverage; game content is never compiled in.
 #[test]
+#[ignore = "requires an imported Below Zero dataset in ATLAS_TEST_BELOW_ZERO_DATA"]
 fn below_zero_import_renders_each_major_2d_layer() {
     let Some(root) = std::env::var_os("ATLAS_TEST_BELOW_ZERO_DATA") else {
         return;
@@ -1473,7 +1600,7 @@ fn run_panel_frame(
                                 "AntidisestablishmentarianismSupercalifragilistic",
                                 "AntidisestablishmentarianismSupercalifragilistic",
                             );
-                            ui.checkbox(&mut checked, "Player and Vehicles Across Layers");
+                            ui.checkbox(&mut checked, "Across Layers");
                         }
                     });
                 });
@@ -2070,8 +2197,10 @@ fn legacy_unused_rows_carry_classification_tags() {
     );
     let events = include_str!("events.rs");
     assert!(
-        events.contains("\"Unused\".to_owned()") && events.contains("classification_badge"),
-        "event unused rows and detail must carry an Unused tag"
+        !events.contains("\"Unused\"")
+            && !events.contains("Show Only Unused")
+            && !events.contains("show_only_unused"),
+        "events must show every record with no Unused tag or only-unused filter"
     );
     let planning = include_str!("planning.rs");
     assert!(
@@ -2380,7 +2509,7 @@ fn base_model_export_is_available_for_planned_and_saved_bases() {
     let saves = include_str!("base_planner_saves.rs");
     let companion = include_str!("companion.rs");
     let sharing = include_str!("companion/sharing.rs");
-    assert!(planner.matches("\"Export 3D\"").count() >= 2);
+    assert!(planner.contains("BaseIcon::Export3d"));
     assert!(saves.matches("\"Export 3D\"").count() >= 2);
     assert!(companion.contains("\"Export 3D\""));
     assert!(sharing.matches("\"Export 3D\"").count() >= 2);

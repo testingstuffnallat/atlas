@@ -8,7 +8,6 @@ use std::{
 };
 
 pub fn command(program: impl AsRef<OsStr>) -> Command {
-    #[allow(unused_mut)]
     let mut command = Command::new(program);
     // Helper scripts must not drop __pycache__ beside the installed
     // resources or anywhere outside the Atlas root.
@@ -45,14 +44,19 @@ pub fn terminate_tree(child: &mut Child, force: bool) {
     let pid = child.id();
     #[cfg(unix)]
     {
-        let signal = if force { "-KILL" } else { "-TERM" };
-        // Negative PID addresses the process group created by isolate().
-        let _ = Command::new("/bin/kill")
-            .args([signal, &format!("-{pid}")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        // Negative PID addresses the process group created by
+        // isolate(). A pid above i32::MAX would wrap when parsed
+        // as a signed pid and address the wrong group: skip the
+        // group signal then (force still kills the direct child).
+        if pid != 0 && pid <= i32::MAX as u32 {
+            let signal = if force { "-KILL" } else { "-TERM" };
+            let _ = Command::new("/bin/kill")
+                .args([signal, &format!("-{pid}")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
     #[cfg(target_os = "windows")]
     {
@@ -69,6 +73,36 @@ pub fn terminate_tree(child: &mut Child, force: bool) {
     }
     if force {
         let _ = child.kill();
+    }
+}
+
+/// Terminate a helper tree and reap the direct child, bounded:
+/// graceful request, `grace` to exit, then force and a bounded
+/// reap wait. Returns whether the child was reaped. Used on every
+/// error path (missing pipes, try_wait failure, timeout) so a
+/// helper is never leaked running or as a zombie.
+pub fn terminate_and_reap(child: &mut Child, grace: Duration) -> bool {
+    terminate_tree(child, false);
+    let deadline = Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => break,
+        }
+    }
+    terminate_tree(child, true);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => return false,
+        }
     }
 }
 
@@ -136,43 +170,36 @@ pub fn output_capped_with_input(
         .spawn()
         .map_err(|error| error.to_string())?;
     if let Some(input) = input {
-        let mut stdin = child.stdin.take().ok_or("Missing stdin pipe")?;
+        let Some(mut stdin) = child.stdin.take() else {
+            terminate_and_reap(&mut child, Duration::from_secs(2));
+            return Err("Missing stdin pipe".into());
+        };
         std::thread::spawn(move || {
             let _ = stdin.write_all(&input);
         });
     }
-    let stdout_rx = read_capped(
-        child.stdout.take().ok_or("Missing stdout pipe")?,
-        stdout_limit,
-    );
-    let stderr_rx = read_capped(
-        child.stderr.take().ok_or("Missing stderr pipe")?,
-        stderr_limit,
-    );
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        terminate_and_reap(&mut child, Duration::from_secs(2));
+        return Err("Missing helper output pipe".into());
+    };
+    let stdout_rx = read_capped(stdout, stdout_limit);
+    let stderr_rx = read_capped(stderr, stderr_limit);
     let started = Instant::now();
     let status = loop {
-        match child.try_wait().map_err(|error| error.to_string())? {
-            Some(status) => break status,
-            None if started.elapsed() > timeout => {
-                terminate_tree(&mut child, false);
-                let grace = Instant::now();
-                loop {
-                    match child.try_wait().map_err(|error| error.to_string())? {
-                        Some(_) => break,
-                        None if grace.elapsed() > Duration::from_secs(5) => {
-                            terminate_tree(&mut child, true);
-                            let _ = child.wait();
-                            break;
-                        }
-                        None => std::thread::sleep(Duration::from_millis(25)),
-                    }
-                }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() > timeout => {
+                terminate_and_reap(&mut child, Duration::from_secs(5));
                 return Err(format!(
                     "Helper timed out after {} seconds.",
                     timeout.as_secs()
                 ));
             }
-            None => std::thread::sleep(Duration::from_millis(25)),
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(error) => {
+                terminate_and_reap(&mut child, Duration::from_secs(2));
+                return Err(error.to_string());
+            }
         }
     };
     let stdout = stdout_rx

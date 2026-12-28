@@ -12,7 +12,7 @@ from PIL import Image
 from extract_encyclopedia_prefabs import index, source_links, prefab_dependencies
 from extract_aurora_shape import local_matrix
 from extract_model_textures import material_bindings
-from model_bundle_cache import BundleCache, TextureCache
+from model_bundle_cache import BundleCache, TextureCache, shared_model_cache
 from game_layout import bundle_dir
 from addressables_catalog import load_game
 from fs_utils import ensure_dir
@@ -325,13 +325,15 @@ def extract(a):
     )
     names = prefab_dependencies(catalog, scene)
     primary = [n for n in names if n.startswith("aurora.unity_")]
+    shared = shared_model_cache(getattr(a, "model_cache", None))
     cache = BundleCache(
-        a.work / "bundles",
+        shared / "bundles" if shared else a.work / "bundles",
         bundle_dir(a.game),
         a.assetstudio,
         a.dotnet,
         a.game / "Managed",
         a.schema_probe,
+        canonical=shared is not None,
     )
     cache.prepare(primary)
     view = a.work / "view"
@@ -358,11 +360,12 @@ def extract(a):
         ):
             raise ValueError("Unresolved Aurora material records")
         tex = TextureCache(
-            a.work / "textures",
+            shared / "textures" if shared else a.work / "textures",
             bundle_dir(a.game),
             a.assetstudio,
             a.dotnet,
             a.game / "Managed",
+            canonical=shared is not None,
         )
         ids = {m["texture_id"] for m in binding["materials"] if m.get("texture_id")}
         tex.prepare(primary, ids)
@@ -435,4 +438,5 @@ if __name__ == "__main__":
     for key in ["game", "output", "work", "assetstudio", "schema-probe"]:
         p.add_argument("--" + key, type=Path, required=True)
     p.add_argument("--dotnet", default="dotnet")
+    p.add_argument("--model-cache", type=Path)
     extract(p.parse_args())

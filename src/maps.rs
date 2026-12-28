@@ -2805,6 +2805,7 @@ mod tests {
     }
     // Optional visual fixture: render imported heights directly without building every map texture.
     #[test]
+    #[ignore = "requires ATLAS_RELIEF_DATA and ATLAS_RELIEF_PREVIEW with imported game data"]
     fn terrain_relief_game_preview() {
         let (Ok(data), Ok(output)) = (
             std::env::var("ATLAS_RELIEF_DATA"),

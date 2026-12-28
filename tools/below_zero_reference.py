@@ -281,12 +281,11 @@ def extract_events(dump, pda, language, tech_enum, output):
                 routes=[],
             )
             if key in placeholder_keys:
+                # Internal metadata only: no "(Placeholder)" is
+                # appended to the title and no tag/filter/bucket
+                # reads this flag.
                 records[key]["placeholder"] = True
-                records[key]["title"] += " (Placeholder)"
-                records[key]["message"] = (
-                    "Placeholder, empty PDA catalogue entry referenced "
-                    "by story data, with no message text."
-                )
+                records[key]["message"] = "No message text."
         return records[key]
 
     pda_node = parse(current_pda["text"])
@@ -299,7 +298,7 @@ def extract_events(dump, pda, language, tech_enum, output):
         ):
             # Held back for now. If a goal table, unlock table,
             # precondition or serialized dump reference creates it
-            # later, record() publishes it labelled as a placeholder.
+            # later, record() publishes it with placeholder metadata only.
             placeholder_keys.add(key)
             continue
         record(key, 0)

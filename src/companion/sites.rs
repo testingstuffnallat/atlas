@@ -148,6 +148,10 @@ struct Entity {
     /// attack capability, not proof of hostility.
     attack: bool,
     category: Option<SiteCategory>,
+    /// Proactive aggression evidence, independent of the display
+    /// category: a hostile food fish stays in Food Fauna but
+    /// still counts for Safety and Nearest Hostile.
+    hostile: bool,
     hostile_leviathan: bool,
     /// Retaliates only when provoked: listed with passive fauna
     /// under a Defensive badge, excluded from safety/nearest.
@@ -165,9 +169,8 @@ fn classify(
     fragment_blueprint: bool,
     fragment_evidence: bool,
 ) -> Option<SiteCategory> {
-    if deposit {
-        return Some(SiteCategory::Deposits);
-    }
+    // Kind first: a deposit flag on fauna/flora/a wreck must not
+    // pull it into Deposits. Only material-like kinds are deposits.
     match kind {
         Kind::Fauna => Some(if leviathan {
             SiteCategory::Leviathans
@@ -178,6 +181,7 @@ fn classify(
         } else {
             SiteCategory::PassiveFauna
         }),
+        Kind::Outcrop | Kind::Material if deposit => Some(SiteCategory::Deposits),
         Kind::Outcrop => Some(SiteCategory::Outcrops),
         Kind::Material if !tech.is_empty() => Some(SiteCategory::Materials),
         Kind::Fragment if fragment_blueprint || (!fragment_evidence && !tech.is_empty()) => {
@@ -189,6 +193,7 @@ fn classify(
         Kind::Wreck | Kind::LargeWreck => Some(SiteCategory::Wrecks),
         Kind::Lifepod => Some(SiteCategory::Lifepods),
         Kind::Flora => Some(SiteCategory::Flora),
+        Kind::Other if deposit => Some(SiteCategory::Deposits),
         Kind::Other | Kind::Terrain if tech.is_empty() => None,
         Kind::Fragment if tech.is_empty() => None,
         _ => Some(SiteCategory::Other),
@@ -196,11 +201,27 @@ fn classify(
 }
 
 /// Distance decay for the site score: 1 at the site, 0.5 at the
-/// search radius. An Atlas heuristic, not a game rule; see
+/// search radius. An Atlas estimate, not a game rule; see
 /// docs/TARGETED_RULES.md.
 fn decay(distance: f32, radius: f32) -> f64 {
     let scaled = (distance / radius.max(1.)) as f64;
     1. / (1. + scaled * scaled)
+}
+/// Layer-aware site biome from per-layer terrain heights at the
+/// site column: the site sits in the layer whose floor is the
+/// highest terrain at or below it (cave floor under a cave site,
+/// surface floor under open water, land under an island site).
+/// Closest-height alone can pick a ceiling or island layer above
+/// the site. Only when every floor is above the site does the
+/// closest floor win.
+fn site_biome<'a>(layers: &[(f32, &'a str)], y: f32) -> Option<&'a str> {
+    let finite = layers.iter().filter(|(h, _)| h.is_finite());
+    finite
+        .clone()
+        .filter(|(h, _)| *h <= y)
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .or_else(|| finite.min_by(|a, b| (a.0 - y).abs().total_cmp(&(b.0 - y).abs())))
+        .map(|(_, name)| *name)
 }
 fn is_resource(kind: Kind) -> bool {
     matches!(
@@ -247,10 +268,10 @@ fn compare(
             if matches!(e.kind, Kind::ThermalVent | Kind::Geyser) {
                 nearest_heat = Some(nearest_heat.unwrap_or(f32::INFINITY).min(distance));
             }
-            if matches!(e.kind, Kind::LargeWreck | Kind::Base) {
+            if e.kind == Kind::LargeWreck {
                 nearest_wreck = Some(nearest_wreck.unwrap_or(f32::INFINITY).min(distance));
             }
-            if e.category == Some(SiteCategory::HostileFauna) || e.hostile_leviathan {
+            if e.hostile || e.hostile_leviathan {
                 nearest_predator = Some(nearest_predator.unwrap_or(f32::INFINITY).min(distance));
                 if distance <= radius * radius {
                     predator_expected += 1.;
@@ -315,7 +336,7 @@ fn compare(
                     if !within {
                         continue;
                     }
-                    if e.category == Some(SiteCategory::HostileFauna) || e.hostile_leviathan {
+                    if e.hostile || e.hostile_leviathan {
                         predator_expected += count;
                         let row = predator_species.entry(e.tech.clone()).or_insert((
                             e.name.clone(),
@@ -502,9 +523,7 @@ fn compare(
         results,
         radius,
         scanner_radii,
-        attack_data_known: entities
-            .iter()
-            .any(|e| e.attack || e.category == Some(SiteCategory::HostileFauna)),
+        attack_data_known: entities.iter().any(|e| e.attack || e.hostile),
     }
 }
 
@@ -521,7 +540,7 @@ struct SiteScore {
     total: Option<f64>,
     parts: Vec<ScorePart>,
 }
-/// Transparent Atlas heuristic, not a game rule: resources 40,
+/// Transparent Atlas estimate, not a game rule: resources 40,
 /// solar 20, thermal 20, safety 20, each saturating rather than
 /// linear. Depth, radiation and entrances are shown but not
 /// scored, because no imported rule says what depth is best and
@@ -727,6 +746,7 @@ impl Dashboard {
                     ),
                     // A melee component alone does not make a
                     // leviathan hostile; aggression evidence does.
+                    hostile,
                     hostile_leviathan: leviathan && hostile,
                     defensive,
                     fauna_unknown: kind == Kind::Fauna
@@ -782,22 +802,31 @@ impl Dashboard {
             .iter()
             .map(|site| {
                 let index = atlas_core::map_index(&atlas.meta, site.position[0], site.position[2]);
-                let biome = index
-                    .and_then(|i| {
-                        atlas
-                            .maps
-                            .iter()
-                            .filter_map(|m| {
-                                let h = *m.heights.get(i)?;
-                                let region = *m.regions.get(i)?;
-                                if !h.is_finite() {
-                                    return None;
-                                }
-                                let name = m.names.get(region as usize)?;
-                                Some(((h - site.position[1]).abs(), name.clone()))
-                            })
-                            .min_by(|a, b| a.0.total_cmp(&b.0))
-                            .map(|(_, name)| name)
+                // Small-cave vertical intervals are exact evidence;
+                // otherwise pick the layer by floor height, not
+                // closest terrain height.
+                let biome = atlas
+                    .cave_intervals
+                    .small_group(&atlas.meta, site.position, None)
+                    .and_then(|group| {
+                        crate::maps::small_cave_names_for(&atlas.meta)
+                            .get(group)
+                            .map(|name| (*name).to_owned())
+                    })
+                    .or_else(|| {
+                        index.and_then(|i| {
+                            let layers: Vec<(f32, &str)> = atlas
+                                .maps
+                                .iter()
+                                .filter_map(|m| {
+                                    let h = *m.heights.get(i)?;
+                                    let region = *m.regions.get(i)?;
+                                    let name = m.names.get(region as usize)?;
+                                    Some((h, name.as_str()))
+                                })
+                                .collect();
+                            site_biome(&layers, site.position[1]).map(str::to_owned)
+                        })
                     })
                     .unwrap_or_else(|| "Unknown biome".into());
                 let depth = (-site.position[1]).max(0.);
@@ -1153,10 +1182,6 @@ impl Dashboard {
             }
             return;
         };
-        ui.weak(format!(
-            "Within {:.0} m in all directions, expected totals, noon temperature estimate",
-            comparison.radius
-        ));
         // One vertical stack of separate collapsible cards per
         // site. Every amount shown is an expected amount, rounded
         // up for display; the word itself appears once in card
@@ -1207,7 +1232,7 @@ impl Dashboard {
                         );
                         value_row(
                             ui,
-                            "Nearest Wreck, Base",
+                            "Nearest Wreck",
                             &amount(result.nearest_wreck.map(|v| v as f64), " m"),
                         );
                         if result.travel.is_some() {
@@ -1988,6 +2013,7 @@ mod tests {
                 kind: Kind::Outcrop,
                 attack: false,
                 category: Some(SiteCategory::Outcrops),
+                hostile: false,
                 hostile_leviathan: false,
                 defensive: false,
                 fauna_unknown: false,
@@ -1998,6 +2024,7 @@ mod tests {
                 kind: Kind::Outcrop,
                 attack: false,
                 category: Some(SiteCategory::Outcrops),
+                hostile: false,
                 hostile_leviathan: false,
                 defensive: false,
                 fauna_unknown: false,
@@ -2123,6 +2150,7 @@ mod tests {
         assert_eq!(e[1].1, 3.);
     }
     #[test]
+    #[ignore = "requires imported world data in ATLAS_RESOURCE_TEST_DATA"]
     fn installed_world_has_nonzero_outcrops_and_deposit_yields() {
         let Some(root) = std::env::var_os("ATLAS_RESOURCE_TEST_DATA").map(PathBuf::from) else {
             return;
@@ -2158,6 +2186,7 @@ mod tests {
                     false,
                     false,
                 ),
+                hostile: false,
                 hostile_leviathan: false,
                 defensive: false,
                 fauna_unknown: false,
@@ -2216,6 +2245,7 @@ mod tests {
                 kind: Kind::Material,
                 attack: false,
                 category: Some(SiteCategory::Materials),
+                hostile: false,
                 hostile_leviathan: false,
                 defensive: false,
                 fauna_unknown: false,
@@ -2226,6 +2256,7 @@ mod tests {
                 kind: Kind::Material,
                 attack: false,
                 category: Some(SiteCategory::Materials),
+                hostile: false,
                 hostile_leviathan: false,
                 defensive: false,
                 fauna_unknown: false,
@@ -2236,6 +2267,7 @@ mod tests {
                 kind: Kind::ThermalVent,
                 attack: false,
                 category: Some(SiteCategory::Other),
+                hostile: false,
                 hostile_leviathan: false,
                 defensive: false,
                 fauna_unknown: false,
@@ -2246,6 +2278,7 @@ mod tests {
                 kind: Kind::LargeWreck,
                 attack: false,
                 category: Some(SiteCategory::Wrecks),
+                hostile: false,
                 hostile_leviathan: false,
                 defensive: false,
                 fauna_unknown: false,
@@ -2335,6 +2368,7 @@ mod tests {
                 kind: Kind::Material,
                 attack: false,
                 category: Some(SiteCategory::Materials),
+                hostile: false,
                 hostile_leviathan: false,
                 defensive: false,
                 fauna_unknown: false,
@@ -2345,6 +2379,7 @@ mod tests {
                 kind: Kind::Fauna,
                 attack: true,
                 category: Some(SiteCategory::HostileFauna),
+                hostile: true,
                 hostile_leviathan: false,
                 defensive: false,
                 fauna_unknown: false,
@@ -2403,13 +2438,14 @@ mod tests {
         assert_eq!(filtered.parts[0].value, Some(0.));
     }
     #[test]
-    fn bases_count_with_wrecks_and_set_nearest_site() {
+    fn bases_do_not_count_as_nearest_wreck() {
         let entities = vec![Entity {
             tech: String::new(),
             name: "Alterra base".into(),
             kind: Kind::Base,
             attack: false,
             category: Some(SiteCategory::Other),
+            hostile: false,
             hostile_leviathan: false,
             defensive: false,
             fauna_unknown: false,
@@ -2436,7 +2472,8 @@ mod tests {
         );
         let row = &result.results[0];
         assert_eq!(row.categories[14].total, 1.);
-        assert_eq!(row.nearest_wreck, Some(50.));
+        // Alterra bases are not wrecks for Nearest Wreck.
+        assert_eq!(row.nearest_wreck, None);
     }
 
     fn test_entity(tech: &str, name: &str, kind: Kind, category: Option<SiteCategory>) -> Entity {
@@ -2446,6 +2483,7 @@ mod tests {
             kind,
             attack: false,
             category,
+            hostile: false,
             hostile_leviathan: false,
             defensive: false,
             fauna_unknown: false,
@@ -2754,6 +2792,97 @@ mod tests {
         assert_eq!(row.predator_expected, 0.);
         assert!(row.nearest_predator.is_none());
         assert!(row.predators.is_empty());
+    }
+    #[test]
+    fn hostile_food_counts_for_safety_and_deposit_needs_material_kind() {
+        // Food card kept, but safety/nearest count it as hostile.
+        assert_eq!(
+            classify(Kind::Fauna, "Biter", false, true, false, true, false, false),
+            Some(SiteCategory::FoodFauna)
+        );
+        let mut biter = test_entity("Biter", "Biter", Kind::Fauna, Some(SiteCategory::FoodFauna));
+        biter.hostile = true;
+        let result = compare(
+            vec![Site {
+                name: "A".into(),
+                position: [0.; 3],
+            }],
+            100.,
+            None,
+            vec![biter],
+            vec![Placement {
+                position: [30., 0., 40.],
+                entity: 0,
+                source: 0,
+            }],
+            vec![],
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            vec![("Biome".into(), None, None, None, None)],
+        );
+        let row = &result.results[0];
+        assert_eq!(row.categories[3].total, 1.);
+        assert_eq!(row.predator_expected, 1.);
+        assert_eq!(row.nearest_predator, Some(50.));
+        // Deposit flag does not override kind.
+        assert_eq!(
+            classify(Kind::Fauna, "Fish", true, false, false, false, false, false),
+            Some(SiteCategory::PassiveFauna)
+        );
+        assert_eq!(
+            classify(
+                Kind::Flora,
+                "Plant",
+                true,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            Some(SiteCategory::Flora)
+        );
+        assert_eq!(
+            classify(
+                Kind::Material,
+                "DrillableCopper",
+                true,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            Some(SiteCategory::Deposits)
+        );
+        assert_eq!(
+            classify(
+                Kind::Other,
+                "DrillableSalt",
+                true,
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
+            Some(SiteCategory::Deposits)
+        );
+    }
+    #[test]
+    fn site_biome_uses_floor_layer_not_closest_height() {
+        let layers = [(5., "Island"), (-50., "Surface"), (-200., "Cave")];
+        // Open water above surface floor, below island height:
+        // closest height is the island, floor layer is Surface.
+        assert_eq!(site_biome(&layers, -10.), Some("Surface"));
+        // In the cave, under the surface floor.
+        assert_eq!(site_biome(&layers, -120.), Some("Cave"));
+        // On land.
+        assert_eq!(site_biome(&layers, 10.), Some("Island"));
+        // Below every floor: closest floor wins.
+        assert_eq!(site_biome(&layers, -500.), Some("Cave"));
+        assert_eq!(site_biome(&[], 0.), None);
     }
     #[test]
     fn add_materials_catalogue_groups_dedupes_and_filters() {

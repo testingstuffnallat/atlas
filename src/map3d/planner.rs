@@ -2,8 +2,285 @@
 //! owns material resources and a depth buffer independent of terrain.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
-/// Viewport water backdrop behind the planner scene.
+/// Viewport water backdrop behind the planner scene. The GL pass varies
+/// this horizontal tone toward the up/down tones by each pixel's world
+/// view-direction Y; the solid colour remains the no-GL fallback.
 const VIEWPORT_FILL: egui::Color32 = egui::Color32::from_rgb(12, 70, 104);
+const BACKGROUND_UP: [u8; 3] = [20, 90, 125]; // #145A7D
+const BACKGROUND_HORIZONTAL: [u8; 3] = [12, 70, 104]; // #0C4668
+const BACKGROUND_DOWN: [u8; 3] = [7, 50, 75]; // #07324B
+
+fn background_rgb(color: [u8; 3]) -> [f32; 3] {
+    color.map(|channel| channel as f32 / 255.0)
+}
+
+/// CPU mirror of the background fragment shader, kept beside the colours
+/// so tests can prove the direction mapping without a GL context.
+#[cfg(test)]
+fn background_color(direction_y: f32) -> [f32; 3] {
+    let y = direction_y.clamp(-1.0, 1.0);
+    let amount = y.abs();
+    let amount = amount * amount * (3.0 - 2.0 * amount);
+    let target = if y >= 0.0 {
+        BACKGROUND_UP
+    } else {
+        BACKGROUND_DOWN
+    };
+    let horizontal = background_rgb(BACKGROUND_HORIZONTAL);
+    let target = background_rgb(target);
+    std::array::from_fn(|i| horizontal[i] + (target[i] - horizontal[i]) * amount)
+}
+
+#[cfg(test)]
+fn background_color_for_ndc(rays: [V3; 3], ndc: [f32; 2]) -> [f32; 3] {
+    let direction = add(rays[0], add(mul(rays[1], ndc[0]), mul(rays[2], ndc[1])));
+    background_color(unit(direction)[1])
+}
+
+/// Cardinal letters on the distant horizon. World axes match the map
+/// and camera basis: +X east, +Z north (see `Camera::basis`), so each
+/// letter sits in its true compass direction from the camera, at eye
+/// level, however the camera moves. Letters are drawn with the
+/// background, before the scene and without depth, so the base and
+/// any grid always paint over them.
+const CARDINALS: [(&str, V3); 4] = [
+    ("N", [0.0, 0.0, 1.0]),
+    ("E", [1.0, 0.0, 0.0]),
+    ("S", [0.0, 0.0, -1.0]),
+    ("W", [-1.0, 0.0, 0.0]),
+];
+/// Cache identity for rasterised cardinal glyphs. The font size
+/// comes from `diagram_font(ui, 1.5)`, so the default 18pt body
+/// text gives 27pt letters and the user's text-size setting scales
+/// them; pixels-per-point is part of the key because egui rasterises
+/// a different bitmap at each display scale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CardinalGlyphKey {
+    font_size_bits: u32,
+    pixels_per_point_bits: u32,
+}
+impl CardinalGlyphKey {
+    fn new(font_size: f32, pixels_per_point: f32) -> Self {
+        Self {
+            font_size_bits: font_size.to_bits(),
+            pixels_per_point_bits: pixels_per_point.to_bits(),
+        }
+    }
+}
+
+/// One cardinal letter cropped from egui's font atlas: its alpha
+/// coverage bitmap plus the on-screen size in points egui laid it
+/// out at, so the GL quad is exactly the glyph egui would paint.
+struct CardinalGlyph {
+    size_points: egui::Vec2,
+    width_px: usize,
+    height_px: usize,
+    alpha: Vec<u8>,
+}
+struct CardinalGlyphSet {
+    key: CardinalGlyphKey,
+    glyphs: [CardinalGlyph; 4],
+}
+
+/// Rasterise N/E/S/W through egui's own text layout and crop each
+/// glyph's alpha bitmap out of the font atlas. `diagram_font` is
+/// proportional, whose primary face in egui's default definitions
+/// (the only definitions Atlas installs) is Ubuntu-Light; anything
+/// else fails closed with no letters rather than a substitute face.
+fn extract_cardinal_glyphs(ctx: &egui::Context, font: egui::FontId) -> Option<CardinalGlyphSet> {
+    let key = CardinalGlyphKey::new(font.size, ctx.pixels_per_point());
+    ctx.fonts_mut(|fonts| {
+        let primary = fonts
+            .definitions()
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .and_then(|names| names.first())?;
+        if primary != "Ubuntu-Light" {
+            return None;
+        }
+        // Lay out every letter first so all four glyphs are allocated
+        // in the atlas before it is cloned for cropping.
+        let mut galleys = Vec::with_capacity(CARDINALS.len());
+        for (letter, _) in CARDINALS {
+            let chr = letter.chars().next()?;
+            if !fonts.has_glyph(&font, chr) {
+                return None;
+            }
+            galleys.push(fonts.layout_no_wrap(
+                letter.to_owned(),
+                font.clone(),
+                egui::Color32::WHITE,
+            ));
+        }
+        let image = fonts.image();
+        let mut glyphs = Vec::with_capacity(CARDINALS.len());
+        for ((letter, _), galley) in CARDINALS.iter().zip(&galleys) {
+            let glyph = galley.rows.first()?.glyphs.first()?;
+            if glyph.chr != letter.chars().next()? || glyph.uv_rect.is_nothing() {
+                return None;
+            }
+            let [min_x, min_y] = glyph.uv_rect.min.map(usize::from);
+            let [max_x, max_y] = glyph.uv_rect.max.map(usize::from);
+            if max_x <= min_x
+                || max_y <= min_y
+                || max_x > image.size[0]
+                || max_y > image.size[1]
+                || glyph.uv_rect.size.x <= 0.0
+                || glyph.uv_rect.size.y <= 0.0
+            {
+                return None;
+            }
+            let mut alpha = Vec::with_capacity((max_x - min_x) * (max_y - min_y));
+            for y in min_y..max_y {
+                for x in min_x..max_x {
+                    alpha.push(image.pixels[y * image.size[0] + x].a());
+                }
+            }
+            if alpha.iter().all(|coverage| *coverage == 0) {
+                return None;
+            }
+            glyphs.push(CardinalGlyph {
+                size_points: glyph.uv_rect.size,
+                width_px: max_x - min_x,
+                height_px: max_y - min_y,
+                alpha,
+            });
+        }
+        Some(CardinalGlyphSet {
+            key,
+            glyphs: glyphs.try_into().ok()?,
+        })
+    })
+}
+
+#[cfg(test)]
+fn test_cardinal_glyphs() -> Arc<CardinalGlyphSet> {
+    let ctx = egui::Context::default();
+    crate::apply_atlas_theme(&ctx, 18.0);
+    let mut extracted = None;
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                extracted =
+                    extract_cardinal_glyphs(ui.ctx(), crate::ui_polish::diagram_font(ui, 1.5));
+            });
+        },
+    );
+    Arc::new(extracted.expect("cardinal glyph extraction"))
+}
+
+/// Where a cardinal direction at the horizon lands on screen, with a
+/// fade factor. Derived from the same background rays the backdrop
+/// shader uses, so letters and horizon cannot drift apart: the
+/// centre ray is forward, and the side rays carry the camera basis
+/// scaled by aspect and the half-FOV tangent. `None` when the
+/// direction is behind the camera or the horizon is out of frame
+/// (looking steeply up or down), fading out near the frame edges
+/// instead of popping or clamping to a wrong direction.
+fn cardinal_ndc(rays: [V3; 3], direction: V3) -> Option<([f32; 2], f32)> {
+    let forward = unit(rays[0]);
+    let right = unit(rays[1]);
+    let up = unit(rays[2]);
+    let tangent = dot(rays[2], rays[2]).sqrt();
+    let aspect = dot(rays[1], rays[1]).sqrt() / tangent.max(1e-6);
+    let ahead = dot(direction, forward);
+    if ahead <= 0.02 {
+        return None;
+    }
+    let ndc = [
+        dot(direction, right) / (ahead * aspect * tangent),
+        dot(direction, up) / (ahead * tangent),
+    ];
+    let edge = ndc[0].abs().max(ndc[1].abs());
+    let fade = ((1.12 - edge) / 0.2).clamp(0.0, 1.0);
+    let fade = fade * fade * (3.0 - 2.0 * fade);
+    (fade > 0.0).then_some((ndc, fade))
+}
+
+/// Faint theme-tinted letter colour over the horizon tone. The
+/// backdrop is the same water blue in every theme, so dark themes
+/// mix toward their text colour while light themes mix toward a
+/// whitened accent (their near-black text would vanish into the
+/// blue); both land at a similar low contrast against the horizon.
+/// Edge fade is applied as quad alpha over the actual backdrop.
+fn cardinal_color(palette: crate::ui_polish::Palette) -> [f32; 3] {
+    let horizon = background_rgb(BACKGROUND_HORIZONTAL);
+    let rgb = |color: egui::Color32| {
+        [
+            color.r() as f32 / 255.0,
+            color.g() as f32 / 255.0,
+            color.b() as f32 / 255.0,
+        ]
+    };
+    let (tint, amount) = if palette.dark {
+        (rgb(palette.text), 0.34)
+    } else {
+        let accent = rgb(palette.accent);
+        (
+            std::array::from_fn(|i| accent[i] + (1.0 - accent[i]) * 0.72),
+            0.40,
+        )
+    };
+    std::array::from_fn(|i| horizon[i] + (tint[i] - horizon[i]) * amount)
+}
+
+/// One cardinal glyph ready to draw: which letter's texture, its
+/// interleaved NDC position + UV triangles, and the horizon edge
+/// fade applied as alpha.
+struct CardinalQuad {
+    letter: usize,
+    vertices: [f32; 24],
+    fade: f32,
+}
+
+/// Texture quads for every cardinal letter currently in frame. Each
+/// quad is the glyph's laid-out point size centred on its horizon
+/// point: billboarded upright at a fixed screen size (27pt at the
+/// default text size), never stretched by the viewport aspect, so
+/// pixels stay square at any window shape.
+fn cardinal_quads(
+    rays: [V3; 3],
+    glyphs: &CardinalGlyphSet,
+    viewport_points: egui::Vec2,
+) -> Vec<CardinalQuad> {
+    if viewport_points.x <= 0.0 || viewport_points.y <= 0.0 {
+        return Vec::new();
+    }
+    let mut quads = Vec::new();
+    for (letter, (_, direction)) in CARDINALS.iter().enumerate() {
+        let Some((centre, fade)) = cardinal_ndc(rays, *direction) else {
+            continue;
+        };
+        let size = glyphs.glyphs[letter].size_points;
+        // Point offsets from the horizon centre to NDC: x right,
+        // y up, two NDC units spanning the viewport.
+        let half = [size.x / viewport_points.x, size.y / viewport_points.y];
+        let corners = [
+            ([centre[0] - half[0], centre[1] + half[1]], [0.0, 0.0]),
+            ([centre[0] + half[0], centre[1] + half[1]], [1.0, 0.0]),
+            ([centre[0] + half[0], centre[1] - half[1]], [1.0, 1.0]),
+            ([centre[0] - half[0], centre[1] - half[1]], [0.0, 1.0]),
+        ];
+        let mut vertices = [0.0; 24];
+        for (slot, corner) in [0, 1, 2, 0, 2, 3].into_iter().enumerate() {
+            vertices[slot * 4..slot * 4 + 2].copy_from_slice(&corners[corner].0);
+            vertices[slot * 4 + 2..slot * 4 + 4].copy_from_slice(&corners[corner].1);
+        }
+        quads.push(CardinalQuad {
+            letter,
+            vertices,
+            fade,
+        });
+    }
+    quads
+}
 
 #[derive(Clone)]
 pub(crate) struct Instance {
@@ -18,6 +295,7 @@ pub(crate) struct Instance {
 pub(crate) struct Interaction {
     pub rect: egui::Rect,
     matrix: [f32; 16],
+    background_rays: [V3; 3],
     pub cursor: Option<V3>,
     pub hit: Option<u64>,
     pub surface: Option<V3>,
@@ -37,6 +315,22 @@ struct Geometry {
     glass_materials: BTreeSet<usize>,
 }
 struct Graphics {
+    background_program: glow::Program,
+    background_vao: glow::VertexArray,
+    background_centre: Option<glow::UniformLocation>,
+    background_right: Option<glow::UniformLocation>,
+    background_up: Option<glow::UniformLocation>,
+    background_up_color: Option<glow::UniformLocation>,
+    background_horizontal_color: Option<glow::UniformLocation>,
+    background_down_color: Option<glow::UniformLocation>,
+    cardinal_program: glow::Program,
+    cardinal_vao: glow::VertexArray,
+    cardinal_buffer: glow::Buffer,
+    cardinal_glyph_sampler: Option<glow::UniformLocation>,
+    cardinal_color_uniform: Option<glow::UniformLocation>,
+    /// Uploaded glyph textures, keyed like the CPU glyph cache so a
+    /// text-size or display-scale change re-uploads exactly once.
+    cardinal_textures: Option<(CardinalGlyphKey, [glow::Texture; 4])>,
     program: glow::Program,
     matrix: Option<glow::UniformLocation>,
     transform: Option<glow::UniformLocation>,
@@ -128,6 +422,10 @@ pub(crate) struct View {
     pending: BTreeMap<String, mpsc::Receiver<Result<(Mesh, Option<ModelSurface>), String>>>,
     failed: BTreeMap<String, String>,
     picking: BTreeMap<String, PickGeometry>,
+    /// Last extraction attempt, success or failure, so a failed
+    /// extraction is not retried (and the font atlas not re-cloned)
+    /// every frame at the same key.
+    cardinal_glyph_cache: Option<(CardinalGlyphKey, Option<Arc<CardinalGlyphSet>>)>,
     root: PathBuf,
     pub error: Option<String>,
     pub textures: bool,
@@ -148,6 +446,7 @@ impl View {
             pending: BTreeMap::new(),
             failed: BTreeMap::new(),
             picking: BTreeMap::new(),
+            cardinal_glyph_cache: None,
             root,
             error: None,
             textures: true,
@@ -299,19 +598,34 @@ impl View {
             });
         });
     }
-    pub fn interact(
+    pub fn interact_excluding(
         &mut self,
         ui: &mut egui::Ui,
         instances: &[Instance],
         height: f32,
+        excluded: Option<egui::Rect>,
     ) -> Interaction {
         let response = ui.allocate_rect(visible_viewport(ui), egui::Sense::click_and_drag());
         let rect = response.rect;
-        if response.clicked() || response.drag_started() {
+        // A floating control over the viewport owns its rectangle:
+        // dragging its slider must not orbit, zoom, place or remove.
+        let excluded_pointer = excluded.is_some_and(|excluded| {
+            ui.input(|i| {
+                i.pointer
+                    .hover_pos()
+                    .is_some_and(|pos| excluded.contains(pos))
+                    || i.pointer
+                        .press_origin()
+                        .is_some_and(|pos| excluded.contains(pos))
+            })
+        });
+        if !excluded_pointer && (response.clicked() || response.drag_started()) {
             response.request_focus();
         }
         let delta = ui.input(|i| i.pointer.delta());
-        if !self.camera.first_person
+        if excluded_pointer {
+            // Floating control owns this pointer.
+        } else if !self.camera.first_person
             && (response.dragged_by(egui::PointerButton::Secondary)
                 || response.dragged_by(egui::PointerButton::Middle)
                 || response.dragged() && ui.input(|i| i.modifiers.shift))
@@ -320,7 +634,7 @@ impl View {
         } else if response.dragged_by(egui::PointerButton::Primary) {
             self.camera.orbit(delta);
         }
-        if response.hovered() {
+        if response.hovered() && !excluded_pointer {
             let scroll = ui.input_mut(|i| {
                 let y = i.smooth_scroll_delta.y;
                 i.smooth_scroll_delta = egui::Vec2::ZERO;
@@ -353,11 +667,12 @@ impl View {
                 ui.ctx().request_repaint();
             }
         }
-        let matrix = self
-            .camera
-            .matrix(rect.width().max(1.) / rect.height().max(1.));
-        let ray = response
-            .hover_pos()
+        let aspect = rect.width().max(1.) / rect.height().max(1.);
+        let matrix = self.camera.matrix(aspect);
+        let background_rays = self.camera.background_rays(aspect);
+        let ray = (!excluded_pointer)
+            .then(|| response.hover_pos())
+            .flatten()
             .filter(|_| rect.is_positive())
             .and_then(|p| {
                 let ndc = [
@@ -416,13 +731,14 @@ impl View {
         Interaction {
             rect,
             matrix,
+            background_rays,
             cursor,
             hit,
             surface,
             ray: ray.map(|(start, end)| (start, unit(sub(end, start)))),
-            place: response.clicked_by(egui::PointerButton::Primary),
-            remove: response.clicked_by(egui::PointerButton::Secondary),
-            inspect: response.double_clicked(),
+            place: !excluded_pointer && response.clicked_by(egui::PointerButton::Primary),
+            remove: !excluded_pointer && response.clicked_by(egui::PointerButton::Secondary),
+            inspect: !excluded_pointer && response.double_clicked(),
             rotate: !editing_text && ui.input(|i| i.key_pressed(egui::Key::R)),
         }
     }
@@ -519,6 +835,23 @@ impl View {
                 .request_repaint_after(std::time::Duration::from_millis(50));
         }
     }
+    /// Cardinal glyphs at the current text size and display scale,
+    /// re-rasterised only when that cache key changes.
+    fn cardinal_glyphs(&mut self, ui: &egui::Ui) -> Option<Arc<CardinalGlyphSet>> {
+        let font = crate::ui_polish::diagram_font(ui, 1.5);
+        let key = CardinalGlyphKey::new(font.size, ui.ctx().pixels_per_point());
+        if self
+            .cardinal_glyph_cache
+            .as_ref()
+            .is_none_or(|(cached, _)| *cached != key)
+        {
+            self.cardinal_glyph_cache =
+                Some((key, extract_cardinal_glyphs(ui.ctx(), font).map(Arc::new)));
+        }
+        self.cardinal_glyph_cache
+            .as_ref()
+            .and_then(|(_, glyphs)| glyphs.clone())
+    }
     pub fn paint(
         &mut self,
         ui: &egui::Ui,
@@ -544,8 +877,11 @@ impl View {
             return;
         };
         let matrix = input.matrix;
+        let background_rays = input.background_rays;
         let textures = self.textures;
         let transparency = self.transparency;
+        let cardinal_color = cardinal_color(crate::ui_polish::current_palette());
+        let cardinal_glyphs = self.cardinal_glyphs(ui);
         ui.painter().add(egui::PaintCallback {
             rect: input.rect,
             callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
@@ -554,9 +890,12 @@ impl View {
                     painter.intermediate_fbo(),
                     info,
                     matrix,
+                    background_rays,
                     &instances,
                     textures,
                     transparency,
+                    cardinal_color,
+                    cardinal_glyphs.as_deref(),
                 );
             })),
         });
@@ -783,26 +1122,32 @@ impl Geometry {
     }
 }
 impl Graphics {
-    fn new(gl: &glow::Context) -> Result<Self, String> {
-        // SAFETY: called with a current GL context (egui_glow paint callback or test harness); handles are owned by this struct and slices are sized to the uploads/draws.
+    /// Compile and link one planner shader program.
+    ///
+    /// # Safety
+    /// `gl` must be the current GL context.
+    unsafe fn create_program(
+        gl: &glow::Context,
+        header: &str,
+        vertex: &str,
+        fragment: &str,
+        attributes: &[(u32, &str)],
+    ) -> Result<glow::Program, String> {
+        // SAFETY: the caller guarantees a current GL context; every shader
+        // handle created here is deleted before returning.
         unsafe {
-            let header = if gl.version().is_embedded {
-                "#version 300 es\nprecision highp float;\n"
-            } else {
-                "#version 330 core\n"
-            };
             let program = gl.create_program()?;
             for (kind, body) in [
-                (
-                    glow::VERTEX_SHADER,
-                    "in vec3 a_pos;in vec3 a_normal;in vec2 a_uv;uniform mat4 u_matrix;uniform mat4 u_transform;out vec3 normal;out vec2 uv;void main(){normal=mat3(u_transform)*a_normal;uv=a_uv;gl_Position=u_matrix*u_transform*vec4(a_pos,1.0);}",
-                ),
-                (
-                    glow::FRAGMENT_SHADER,
-                    "in vec3 normal;in vec2 uv;uniform vec3 u_tint;uniform vec4 u_color;uniform sampler2D u_texture;uniform float u_textured;uniform float u_alpha_mode;uniform float u_cutoff;uniform float u_premultiply;out vec4 out_color;void main(){vec4 c=u_color;if(u_textured>0.5){vec4 tex=texture(u_texture,uv);if(u_textured>1.5)c.a*=tex.a;else c*=tex;}if(u_alpha_mode<0.5)c.a=1.0;else if(u_alpha_mode<1.5){if(c.a<u_cutoff)discard;c.a=1.0;}else{if(c.a<0.001)discard;if(u_premultiply>0.5)c.rgb*=c.a;}float light=0.38+0.62*abs(dot(normalize(normal),normalize(vec3(-0.4,0.8,0.5))));out_color=vec4(c.rgb*u_tint*light,c.a);}",
-                ),
+                (glow::VERTEX_SHADER, vertex),
+                (glow::FRAGMENT_SHADER, fragment),
             ] {
-                let shader = gl.create_shader(kind)?;
+                let shader = match gl.create_shader(kind) {
+                    Ok(shader) => shader,
+                    Err(error) => {
+                        gl.delete_program(program);
+                        return Err(error);
+                    }
+                };
                 gl.shader_source(shader, &format!("{header}{body}"));
                 gl.compile_shader(shader);
                 if !gl.get_shader_compile_status(shader) {
@@ -814,14 +1159,114 @@ impl Graphics {
                 gl.attach_shader(program, shader);
                 gl.delete_shader(shader);
             }
-            gl.bind_attrib_location(program, 0, "a_pos");
-            gl.bind_attrib_location(program, 1, "a_normal");
-            gl.bind_attrib_location(program, 2, "a_uv");
+            for (index, name) in attributes {
+                gl.bind_attrib_location(program, *index, name);
+            }
             gl.link_program(program);
             if !gl.get_program_link_status(program) {
-                return Err(gl.get_program_info_log(program));
+                let error = gl.get_program_info_log(program);
+                gl.delete_program(program);
+                return Err(error);
             }
+            Ok(program)
+        }
+    }
+
+    fn new(gl: &glow::Context) -> Result<Self, String> {
+        // SAFETY: called with a current GL context (egui_glow paint callback or test harness); handles are owned by this struct and slices are sized to the uploads/draws.
+        unsafe {
+            let header = if gl.version().is_embedded {
+                "#version 300 es\nprecision highp float;\n"
+            } else {
+                "#version 330 core\n"
+            };
+            let background_program = Self::create_program(
+                gl,
+                header,
+                "out vec2 v_ndc;void main(){vec2 p=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2));v_ndc=p*2.0-1.0;gl_Position=vec4(v_ndc,1.0,1.0);}",
+                "in vec2 v_ndc;uniform vec3 u_centre;uniform vec3 u_right;uniform vec3 u_up;uniform vec3 u_up_color;uniform vec3 u_horizontal_color;uniform vec3 u_down_color;out vec4 out_color;void main(){vec3 direction=normalize(u_centre+u_right*v_ndc.x+u_up*v_ndc.y);float y=clamp(direction.y,-1.0,1.0);float amount=smoothstep(0.0,1.0,abs(y));vec3 target=y>=0.0?u_up_color:u_down_color;out_color=vec4(mix(u_horizontal_color,target,amount),1.0);}",
+                &[],
+            )?;
+            let cardinal_program = match Self::create_program(
+                gl,
+                header,
+                "in vec2 a_ndc;in vec2 a_uv;out vec2 v_uv;void main(){v_uv=a_uv;gl_Position=vec4(a_ndc,1.0,1.0);}",
+                "in vec2 v_uv;uniform sampler2D u_glyph;uniform vec4 u_color;out vec4 out_color;void main(){out_color=vec4(u_color.rgb,u_color.a*texture(u_glyph,v_uv).a);}",
+                &[(0, "a_ndc"), (1, "a_uv")],
+            ) {
+                Ok(program) => program,
+                Err(error) => {
+                    gl.delete_program(background_program);
+                    return Err(error);
+                }
+            };
+            let program = match Self::create_program(
+                gl,
+                header,
+                "in vec3 a_pos;in vec3 a_normal;in vec2 a_uv;uniform mat4 u_matrix;uniform mat4 u_transform;out vec3 normal;out vec2 uv;void main(){normal=mat3(u_transform)*a_normal;uv=a_uv;gl_Position=u_matrix*u_transform*vec4(a_pos,1.0);}",
+                "in vec3 normal;in vec2 uv;uniform vec3 u_tint;uniform vec4 u_color;uniform sampler2D u_texture;uniform float u_textured;uniform float u_alpha_mode;uniform float u_cutoff;uniform float u_premultiply;out vec4 out_color;void main(){vec4 c=u_color;if(u_textured>0.5){vec4 tex=texture(u_texture,uv);if(u_textured>1.5)c.a*=tex.a;else c*=tex;}if(u_alpha_mode<0.5)c.a=1.0;else if(u_alpha_mode<1.5){if(c.a<u_cutoff)discard;c.a=1.0;}else{if(c.a<0.001)discard;if(u_premultiply>0.5)c.rgb*=c.a;}float light=0.38+0.62*abs(dot(normalize(normal),normalize(vec3(-0.4,0.8,0.5))));out_color=vec4(c.rgb*u_tint*light,c.a);}",
+                &[(0, "a_pos"), (1, "a_normal"), (2, "a_uv")],
+            ) {
+                Ok(program) => program,
+                Err(error) => {
+                    gl.delete_program(background_program);
+                    gl.delete_program(cardinal_program);
+                    return Err(error);
+                }
+            };
+            let background_vao = match gl.create_vertex_array() {
+                Ok(vao) => vao,
+                Err(error) => {
+                    gl.delete_program(background_program);
+                    gl.delete_program(cardinal_program);
+                    gl.delete_program(program);
+                    return Err(error);
+                }
+            };
+            let cardinal_vao = match gl.create_vertex_array() {
+                Ok(vao) => vao,
+                Err(error) => {
+                    gl.delete_program(background_program);
+                    gl.delete_program(cardinal_program);
+                    gl.delete_program(program);
+                    gl.delete_vertex_array(background_vao);
+                    return Err(error);
+                }
+            };
+            let cardinal_buffer = match gl.create_buffer() {
+                Ok(buffer) => buffer,
+                Err(error) => {
+                    gl.delete_program(background_program);
+                    gl.delete_program(cardinal_program);
+                    gl.delete_program(program);
+                    gl.delete_vertex_array(background_vao);
+                    gl.delete_vertex_array(cardinal_vao);
+                    return Err(error);
+                }
+            };
+            gl.bind_vertex_array(Some(cardinal_vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(cardinal_buffer));
+            for (attribute, offset) in [(0, 0), (1, 8)] {
+                gl.enable_vertex_attrib_array(attribute);
+                gl.vertex_attrib_pointer_f32(attribute, 2, glow::FLOAT, false, 16, offset);
+            }
+            gl.bind_vertex_array(None);
             Ok(Self {
+                background_centre: gl.get_uniform_location(background_program, "u_centre"),
+                background_right: gl.get_uniform_location(background_program, "u_right"),
+                background_up: gl.get_uniform_location(background_program, "u_up"),
+                background_up_color: gl.get_uniform_location(background_program, "u_up_color"),
+                background_horizontal_color: gl
+                    .get_uniform_location(background_program, "u_horizontal_color"),
+                background_down_color: gl.get_uniform_location(background_program, "u_down_color"),
+                background_program,
+                background_vao,
+                cardinal_glyph_sampler: gl.get_uniform_location(cardinal_program, "u_glyph"),
+                cardinal_color_uniform: gl.get_uniform_location(cardinal_program, "u_color"),
+                cardinal_textures: None,
+                cardinal_program,
+                cardinal_vao,
+                cardinal_buffer,
                 matrix: gl.get_uniform_location(program, "u_matrix"),
                 transform: gl.get_uniform_location(program, "u_transform"),
                 tint: gl.get_uniform_location(program, "u_tint"),
@@ -875,13 +1320,38 @@ impl Graphics {
         destination: Option<glow::Framebuffer>,
         info: egui::PaintCallbackInfo,
         matrix: [f32; 16],
+        background_rays: [V3; 3],
         instances: &[Instance],
         textures: bool,
         transparency: bool,
+        cardinal_color: [f32; 3],
+        cardinal_glyphs: Option<&CardinalGlyphSet>,
     ) {
         // SAFETY: called with a current GL context (egui_glow paint callback or test harness); handles are owned by this struct and slices are sized to the uploads/draws.
         unsafe {
             let previous_front_face = gl.get_parameter_i32(glow::FRONT_FACE) as u32;
+            let previous_depth_test = gl.is_enabled(glow::DEPTH_TEST);
+            let previous_depth_mask = gl.get_parameter_bool(glow::DEPTH_WRITEMASK);
+            let previous_depth_func = gl.get_parameter_i32(glow::DEPTH_FUNC) as u32;
+            let previous_blend = gl.is_enabled(glow::BLEND);
+            let previous_blend_src_rgb = gl.get_parameter_i32(glow::BLEND_SRC_RGB) as u32;
+            let previous_blend_dst_rgb = gl.get_parameter_i32(glow::BLEND_DST_RGB) as u32;
+            let previous_blend_src_alpha = gl.get_parameter_i32(glow::BLEND_SRC_ALPHA) as u32;
+            let previous_blend_dst_alpha = gl.get_parameter_i32(glow::BLEND_DST_ALPHA) as u32;
+            let previous_cull_face = gl.is_enabled(glow::CULL_FACE);
+            let previous_cull_face_mode = gl.get_parameter_i32(glow::CULL_FACE_MODE) as u32;
+            #[cfg(any(not(target_arch = "wasm32"), target_os = "emscripten"))]
+            let previous_program =
+                std::num::NonZeroU32::new(gl.get_parameter_i32(glow::CURRENT_PROGRAM) as u32)
+                    .map(glow::NativeProgram);
+            #[cfg(all(target_arch = "wasm32", not(target_os = "emscripten")))]
+            let previous_program: Option<glow::Program> = None;
+            #[cfg(any(not(target_arch = "wasm32"), target_os = "emscripten"))]
+            let previous_vertex_array =
+                std::num::NonZeroU32::new(gl.get_parameter_i32(glow::VERTEX_ARRAY_BINDING) as u32)
+                    .map(glow::NativeVertexArray);
+            #[cfg(all(target_arch = "wasm32", not(target_os = "emscripten")))]
+            let previous_vertex_array: Option<glow::VertexArray> = None;
             let vp = info.viewport_in_pixels();
             let w = vp.width_px;
             let h = vp.height_px;
@@ -931,11 +1401,99 @@ impl Graphics {
                 self.size = [w, h];
             }
             gl.viewport(0, 0, w, h);
-            gl.clear_color(12. / 255., 70. / 255., 104. / 255., 1.);
+            let horizontal = background_rgb(BACKGROUND_HORIZONTAL);
+            gl.clear_color(horizontal[0], horizontal[1], horizontal[2], 1.);
             gl.clear_depth_f32(1.);
             gl.depth_mask(true);
             gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+            // World-direction water backdrop: each pixel's colour follows
+            // the Y component of its view direction, so pitching the
+            // camera moves the horizon while yaw alone leaves it unchanged.
+            gl.disable(glow::DEPTH_TEST);
+            gl.depth_mask(false);
+            gl.disable(glow::BLEND);
+            gl.disable(glow::CULL_FACE);
+            gl.use_program(Some(self.background_program));
+            gl.uniform_3_f32_slice(self.background_centre.as_ref(), &background_rays[0]);
+            gl.uniform_3_f32_slice(self.background_right.as_ref(), &background_rays[1]);
+            gl.uniform_3_f32_slice(self.background_up.as_ref(), &background_rays[2]);
+            gl.uniform_3_f32_slice(
+                self.background_up_color.as_ref(),
+                &background_rgb(BACKGROUND_UP),
+            );
+            gl.uniform_3_f32_slice(self.background_horizontal_color.as_ref(), &horizontal);
+            gl.uniform_3_f32_slice(
+                self.background_down_color.as_ref(),
+                &background_rgb(BACKGROUND_DOWN),
+            );
+            gl.bind_vertex_array(Some(self.background_vao));
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            // Cardinal letters on the horizon, still in the background
+            // pass (no depth test or write): glyph alpha blends over
+            // the backdrop gradient, and the scene drawn afterwards
+            // always covers them.
+            if let Some(glyphs) = cardinal_glyphs {
+                let quads = cardinal_quads(background_rays, glyphs, info.viewport.size());
+                if !quads.is_empty() && self.ensure_cardinal_textures(gl, glyphs) {
+                    let textures = self.cardinal_textures.as_ref().unwrap().1;
+                    gl.use_program(Some(self.cardinal_program));
+                    gl.bind_vertex_array(Some(self.cardinal_vao));
+                    gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.cardinal_buffer));
+                    gl.active_texture(glow::TEXTURE0);
+                    gl.uniform_1_i32(self.cardinal_glyph_sampler.as_ref(), 0);
+                    gl.enable(glow::BLEND);
+                    gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+                    for quad in &quads {
+                        gl.bind_texture(glow::TEXTURE_2D, Some(textures[quad.letter]));
+                        gl.uniform_4_f32_slice(
+                            self.cardinal_color_uniform.as_ref(),
+                            &[
+                                cardinal_color[0],
+                                cardinal_color[1],
+                                cardinal_color[2],
+                                quad.fade,
+                            ],
+                        );
+                        let bytes: Vec<u8> = quad
+                            .vertices
+                            .iter()
+                            .flat_map(|value| value.to_ne_bytes())
+                            .collect();
+                        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &bytes, glow::STREAM_DRAW);
+                        gl.draw_arrays(glow::TRIANGLES, 0, 6);
+                    }
+                }
+            }
+            gl.bind_vertex_array(previous_vertex_array);
+            // Restore the caller's state, then apply the scene state below.
+            if previous_depth_test {
+                gl.enable(glow::DEPTH_TEST);
+            } else {
+                gl.disable(glow::DEPTH_TEST);
+            }
+            gl.depth_mask(previous_depth_mask);
+            gl.depth_func(previous_depth_func);
+            if previous_blend {
+                gl.enable(glow::BLEND);
+            } else {
+                gl.disable(glow::BLEND);
+            }
+            gl.blend_func_separate(
+                previous_blend_src_rgb,
+                previous_blend_dst_rgb,
+                previous_blend_src_alpha,
+                previous_blend_dst_alpha,
+            );
+            if previous_cull_face {
+                gl.enable(glow::CULL_FACE);
+            } else {
+                gl.disable(glow::CULL_FACE);
+            }
+            gl.cull_face(previous_cull_face_mode);
+            gl.front_face(previous_front_face);
+            gl.use_program(previous_program);
             gl.enable(glow::DEPTH_TEST);
+            gl.depth_mask(true);
             gl.depth_func(glow::LEQUAL);
             gl.disable(glow::CULL_FACE);
             gl.disable(glow::BLEND);
@@ -1123,7 +1681,114 @@ impl Graphics {
             );
             gl.bind_framebuffer(glow::FRAMEBUFFER, destination);
             gl.front_face(previous_front_face);
-            gl.disable(glow::DEPTH_TEST);
+            if previous_depth_test {
+                gl.enable(glow::DEPTH_TEST);
+            } else {
+                gl.disable(glow::DEPTH_TEST);
+            }
+            gl.depth_mask(previous_depth_mask);
+            gl.depth_func(previous_depth_func);
+            if previous_blend {
+                gl.enable(glow::BLEND);
+            } else {
+                gl.disable(glow::BLEND);
+            }
+            gl.blend_func_separate(
+                previous_blend_src_rgb,
+                previous_blend_dst_rgb,
+                previous_blend_src_alpha,
+                previous_blend_dst_alpha,
+            );
+            if previous_cull_face {
+                gl.enable(glow::CULL_FACE);
+            } else {
+                gl.disable(glow::CULL_FACE);
+            }
+            gl.cull_face(previous_cull_face_mode);
+            gl.bind_vertex_array(previous_vertex_array);
+            gl.use_program(previous_program);
+        }
+    }
+    /// Upload the four glyph alpha bitmaps as textures, replacing
+    /// the previous set only when the font-size/display-scale key
+    /// changed. Failure leaves no partial set behind; the backdrop
+    /// and base still draw without letters.
+    ///
+    /// # Safety
+    /// `gl` must be the current GL context.
+    unsafe fn ensure_cardinal_textures(
+        &mut self,
+        gl: &glow::Context,
+        glyphs: &CardinalGlyphSet,
+    ) -> bool {
+        if self
+            .cardinal_textures
+            .as_ref()
+            .is_some_and(|(key, _)| *key == glyphs.key)
+        {
+            return true;
+        }
+        // SAFETY: caller guarantees a current GL context; every
+        // texture created here is either stored in
+        // `cardinal_textures` or deleted before returning.
+        unsafe {
+            let mut textures = Vec::with_capacity(glyphs.glyphs.len());
+            for glyph in &glyphs.glyphs {
+                let texture = match gl.create_texture() {
+                    Ok(texture) => texture,
+                    Err(_) => {
+                        for texture in textures {
+                            gl.delete_texture(texture);
+                        }
+                        return false;
+                    }
+                };
+                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                // White RGB with the glyph coverage in alpha, the
+                // same encoding as egui's font atlas.
+                let bytes: Vec<u8> = glyph
+                    .alpha
+                    .iter()
+                    .flat_map(|coverage| [255, 255, 255, *coverage])
+                    .collect();
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::RGBA as i32,
+                    glyph.width_px as i32,
+                    glyph.height_px as i32,
+                    0,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(&bytes)),
+                );
+                for (parameter, value) in [
+                    (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
+                    (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
+                    (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+                    (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+                    (glow::TEXTURE_BASE_LEVEL, 0),
+                    (glow::TEXTURE_MAX_LEVEL, 0),
+                ] {
+                    gl.tex_parameter_i32(glow::TEXTURE_2D, parameter, value as i32);
+                }
+                textures.push(texture);
+            }
+            let textures: [glow::Texture; 4] = match textures.try_into() {
+                Ok(textures) => textures,
+                Err(textures) => {
+                    for texture in textures {
+                        gl.delete_texture(texture);
+                    }
+                    return false;
+                }
+            };
+            if let Some((_, old)) = self.cardinal_textures.replace((glyphs.key, textures)) {
+                for texture in old {
+                    gl.delete_texture(texture);
+                }
+            }
+            true
         }
     }
     fn destroy(&mut self, gl: &glow::Context) {
@@ -1141,6 +1806,11 @@ impl Graphics {
                 gl.delete_texture(texture);
             }
             gl.delete_program(self.program);
+            gl.delete_program(self.background_program);
+            gl.delete_program(self.cardinal_program);
+            gl.delete_vertex_array(self.background_vao);
+            gl.delete_vertex_array(self.cardinal_vao);
+            gl.delete_buffer(self.cardinal_buffer);
             gl.delete_framebuffer(self.framebuffer);
             gl.delete_texture(self.color);
             gl.delete_renderbuffer(self.depth);
@@ -1228,6 +1898,24 @@ mod native_tests {
                     screen_size_px: [width as u32, height as u32],
                 };
                 let clip = info.clip_rect_in_pixels();
+                let viewport = info.viewport_in_pixels();
+                let background_rays = Camera {
+                    pitch: 0.,
+                    yaw: 0.,
+                    ..Default::default()
+                }
+                .background_rays(80. / 64.);
+                // Deliberately non-scene state: paint must restore it.
+                gl.enable(glow::DEPTH_TEST);
+                gl.depth_mask(false);
+                gl.depth_func(glow::GREATER);
+                gl.enable(glow::BLEND);
+                gl.blend_func_separate(glow::SRC_ALPHA, glow::ONE, glow::ONE, glow::ZERO);
+                gl.enable(glow::CULL_FACE);
+                gl.cull_face(glow::FRONT);
+                gl.front_face(glow::CCW);
+                gl.use_program(Some(graphics.background_program));
+                gl.bind_vertex_array(Some(graphics.background_vao));
                 graphics.paint(
                     &gl,
                     Some(target),
@@ -1235,11 +1923,46 @@ mod native_tests {
                     [
                         1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
                     ],
+                    background_rays,
                     &[],
                     false,
                     false,
+                    cardinal_color(crate::ui_polish::current_palette()),
+                    // Exact backdrop-pixel proof: no cardinal letters.
+                    None,
                 );
                 gl.finish();
+                assert!(gl.is_enabled(glow::DEPTH_TEST));
+                assert!(!gl.get_parameter_bool(glow::DEPTH_WRITEMASK));
+                assert_eq!(gl.get_parameter_i32(glow::DEPTH_FUNC) as u32, glow::GREATER);
+                assert!(gl.is_enabled(glow::BLEND));
+                assert_eq!(
+                    gl.get_parameter_i32(glow::BLEND_SRC_RGB) as u32,
+                    glow::SRC_ALPHA
+                );
+                assert_eq!(gl.get_parameter_i32(glow::BLEND_DST_RGB) as u32, glow::ONE);
+                assert_eq!(
+                    gl.get_parameter_i32(glow::BLEND_SRC_ALPHA) as u32,
+                    glow::ONE
+                );
+                assert_eq!(
+                    gl.get_parameter_i32(glow::BLEND_DST_ALPHA) as u32,
+                    glow::ZERO
+                );
+                assert!(gl.is_enabled(glow::CULL_FACE));
+                assert_eq!(
+                    gl.get_parameter_i32(glow::CULL_FACE_MODE) as u32,
+                    glow::FRONT
+                );
+                assert_eq!(gl.get_parameter_i32(glow::FRONT_FACE) as u32, glow::CCW);
+                assert_eq!(
+                    gl.get_parameter_i32(glow::CURRENT_PROGRAM) as u32,
+                    graphics.background_program.0.get()
+                );
+                assert_eq!(
+                    gl.get_parameter_i32(glow::VERTEX_ARRAY_BINDING) as u32,
+                    graphics.background_vao.0.get()
+                );
                 let mut pixels = vec![0u8; (width * height * 4) as usize];
                 gl.read_pixels(
                     0,
@@ -1258,7 +1981,22 @@ mod native_tests {
                             && y >= clip.from_bottom_px
                             && y < clip.from_bottom_px + clip.height_px;
                         let expected = if inside {
-                            [12, 70, 104, 255]
+                            let ndc = [
+                                ((x - viewport.left_px) as f32 + 0.5) / viewport.width_px as f32
+                                    * 2.
+                                    - 1.,
+                                ((y - viewport.from_bottom_px) as f32 + 0.5)
+                                    / viewport.height_px as f32
+                                    * 2.
+                                    - 1.,
+                            ];
+                            let color = background_color_for_ndc(background_rays, ndc);
+                            [
+                                (color[0] * 255.).round() as u8,
+                                (color[1] * 255.).round() as u8,
+                                (color[2] * 255.).round() as u8,
+                                255,
+                            ]
                         } else {
                             [255, 0, 255, 255]
                         };
@@ -1393,9 +2131,17 @@ mod native_tests {
                         screen_size_px: [128, 128],
                     },
                     matrix,
+                    Camera {
+                        pitch: 0.,
+                        yaw: 0.,
+                        ..Default::default()
+                    }
+                    .background_rays(1.),
                     &instances,
                     true,
                     true,
+                    cardinal_color(crate::ui_polish::current_palette()),
+                    Some(&test_cardinal_glyphs()),
                 );
                 gl.finish();
                 let mut pixel = [0u8; 4];
@@ -1474,9 +2220,17 @@ mod native_tests {
                         screen_size_px: [128, 128],
                     },
                     matrix,
+                    Camera {
+                        pitch: 0.,
+                        yaw: 0.,
+                        ..Default::default()
+                    }
+                    .background_rays(1.),
                     std::slice::from_ref(&base),
                     textures,
                     transparency,
+                    cardinal_color(crate::ui_polish::current_palette()),
+                    Some(&test_cardinal_glyphs()),
                 );
                 gl.finish();
                 let mut pixel = [0u8; 4];
@@ -1506,7 +2260,24 @@ mod native_tests {
                 glow::UNSIGNED_BYTE,
                 glow::PixelPackData::Slice(Some(&mut water)),
             );
-            assert_eq!(water, [12, 70, 104, 255]);
+            let expected_water = background_color_for_ndc(
+                Camera {
+                    pitch: 0.,
+                    yaw: 0.,
+                    ..Default::default()
+                }
+                .background_rays(1.),
+                [-127. / 128., -127. / 128.],
+            );
+            assert_eq!(
+                water,
+                [
+                    (expected_water[0] * 255.).round() as u8,
+                    (expected_water[1] * 255.).round() as u8,
+                    (expected_water[2] * 255.).round() as u8,
+                    255,
+                ]
+            );
             graphics.destroy(&gl);
             gl.delete_framebuffer(target);
             gl.delete_texture(texture);
@@ -1629,9 +2400,12 @@ mod native_tests {
                     screen_size_px: [width as u32, height as u32],
                 },
                 camera.matrix(width as f32 / height as f32),
+                camera.background_rays(width as f32 / height as f32),
                 &instances,
                 true,
                 true,
+                cardinal_color(crate::ui_polish::current_palette()),
+                Some(&test_cardinal_glyphs()),
             );
             gl.finish();
             let mut pixels = vec![0u8; width as usize * height as usize * 4];
@@ -1645,11 +2419,26 @@ mod native_tests {
                 glow::PixelPackData::Slice(Some(&mut pixels)),
             );
             assert_eq!(gl.get_error(), glow::NO_ERROR);
+            let background_rays = camera.background_rays(width as f32 / height as f32);
             let covered = pixels
                 .as_chunks::<4>()
                 .0
                 .iter()
-                .filter(|p| **p != [12, 70, 104, 255])
+                .enumerate()
+                .filter(|(index, pixel)| {
+                    let x = index % width as usize;
+                    let y = index / width as usize;
+                    let expected = background_color_for_ndc(
+                        background_rays,
+                        [
+                            (x as f32 + 0.5) / width as f32 * 2. - 1.,
+                            (y as f32 + 0.5) / height as f32 * 2. - 1.,
+                        ],
+                    );
+                    (0..3).any(|channel| {
+                        (pixel[channel] as f32 - expected[channel] * 255.).abs() > 8.
+                    })
+                })
                 .count();
             assert!(
                 covered > 5000,
@@ -1802,5 +2591,410 @@ mod ghost_preview_tests {
             &placed,
             &with_ghost(placed.clone(), Vec::new())
         ));
+    }
+}
+
+#[cfg(test)]
+mod background_tests {
+    use super::*;
+
+    fn camera(pitch: f32, yaw: f32) -> Camera {
+        Camera {
+            pitch,
+            yaw,
+            ..Default::default()
+        }
+    }
+
+    fn assert_color(actual: [f32; 3], expected: [u8; 3]) {
+        for (actual, expected) in actual.into_iter().zip(background_rgb(expected)) {
+            assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
+        }
+    }
+
+    #[test]
+    fn background_endpoints_and_horizon_use_approved_colours() {
+        assert_color(background_color(1.0), BACKGROUND_UP);
+        assert_color(background_color(0.0), BACKGROUND_HORIZONTAL);
+        assert_color(background_color(-1.0), BACKGROUND_DOWN);
+
+        let rays = camera(0.0, 0.4).background_rays(1.6);
+        assert_color(
+            background_color_for_ndc(rays, [0.0, 0.0]),
+            BACKGROUND_HORIZONTAL,
+        );
+        let top = background_color_for_ndc(rays, [0.0, 1.0]);
+        let bottom = background_color_for_ndc(rays, [0.0, -1.0]);
+        let horizontal = background_rgb(BACKGROUND_HORIZONTAL);
+        for channel in 0..3 {
+            assert!(top[channel] > horizontal[channel]);
+            assert!(bottom[channel] < horizontal[channel]);
+        }
+    }
+
+    #[test]
+    fn looking_down_darkens_and_looking_up_lightens_whole_background() {
+        let horizontal = background_rgb(BACKGROUND_HORIZONTAL);
+        for (pitch, lighter) in [(1.52, false), (-1.52, true)] {
+            let rays = camera(pitch, 0.7).background_rays(1.6);
+            for ndc in [
+                [-1.0, -1.0],
+                [1.0, -1.0],
+                [0.0, 0.0],
+                [-1.0, 1.0],
+                [1.0, 1.0],
+            ] {
+                let color = background_color_for_ndc(rays, ndc);
+                for channel in 0..3 {
+                    if lighter {
+                        assert!(color[channel] > horizontal[channel], "{pitch} {ndc:?}");
+                    } else {
+                        assert!(color[channel] < horizontal[channel], "{pitch} {ndc:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn yaw_alone_does_not_change_background_colour() {
+        for ndc in [[-1.0, -1.0], [0.25, -0.5], [0.0, 0.0], [1.0, 1.0]] {
+            let expected = background_color_for_ndc(camera(0.7, 0.0).background_rays(1.6), ndc);
+            for yaw in [0.8, 2.4, -1.7] {
+                let actual = background_color_for_ndc(camera(0.7, yaw).background_rays(1.6), ndc);
+                for channel in 0..3 {
+                    assert!(
+                        (actual[channel] - expected[channel]).abs() < 1e-6,
+                        "yaw {yaw}, ndc {ndc:?}, channel {channel}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod cardinal_tests {
+    use super::*;
+
+    fn camera(pitch: f32, yaw: f32) -> Camera {
+        Camera {
+            pitch,
+            yaw,
+            ..Default::default()
+        }
+    }
+
+    fn placement(pitch: f32, yaw: f32, letter: &str) -> Option<([f32; 2], f32)> {
+        let direction = CARDINALS
+            .iter()
+            .find(|(name, _)| *name == letter)
+            .unwrap()
+            .1;
+        cardinal_ndc(camera(pitch, yaw).background_rays(1.6), direction)
+    }
+
+    #[test]
+    fn cardinal_directions_match_map_axes() {
+        // +X east, +Z north, matching the 2D map compass and
+        // Camera::basis. Forward is [-cos(pitch)sin(yaw), -sin(pitch),
+        // -cos(pitch)cos(yaw)], so level views face north at yaw PI,
+        // east at -PI/2, south at 0 and west at PI/2.
+        assert_eq!(
+            CARDINALS,
+            [
+                ("N", [0.0, 0.0, 1.0]),
+                ("E", [1.0, 0.0, 0.0]),
+                ("S", [0.0, 0.0, -1.0]),
+                ("W", [-1.0, 0.0, 0.0]),
+            ]
+        );
+        for (letter, yaw) in [
+            ("N", std::f32::consts::PI),
+            ("E", -std::f32::consts::FRAC_PI_2),
+            ("S", 0.0),
+            ("W", std::f32::consts::FRAC_PI_2),
+        ] {
+            let (ndc, fade) = placement(0.0, yaw, letter).unwrap();
+            assert!(
+                ndc[0].abs() < 1e-5 && ndc[1].abs() < 1e-5,
+                "{letter} facing it must centre on the horizon, got {ndc:?}"
+            );
+            assert_eq!(fade, 1.0);
+            // The opposite cardinal is behind the camera.
+            let opposite = match letter {
+                "N" => "S",
+                "S" => "N",
+                "E" => "W",
+                _ => "E",
+            };
+            assert!(placement(0.0, yaw, opposite).is_none(), "{opposite}");
+        }
+    }
+
+    #[test]
+    fn cardinal_placement_matches_projection_matrix() {
+        // A point far away at eye level in the cardinal direction
+        // must project where the letter is centred, for orbit and
+        // first-person cameras alike: signs cannot be mirrored.
+        for (pitch, yaw) in [(0.0, 2.6), (0.25, -1.1), (-0.2, 0.4), (0.15, 1.9)] {
+            let cam = camera(pitch, yaw);
+            let matrix = cam.matrix(1.6);
+            let eye = cam.eye();
+            for (letter, direction) in CARDINALS {
+                let Some((ndc, _)) = cardinal_ndc(cam.background_rays(1.6), direction) else {
+                    continue;
+                };
+                let point = add(eye, mul(direction, 5000.0));
+                let v = [point[0], point[1], point[2], 1.0];
+                let clip: [f32; 4] =
+                    std::array::from_fn(|r| (0..4).map(|c| matrix[c * 4 + r] * v[c]).sum());
+                assert!(clip[3] > 0.0, "{letter} pitch {pitch} yaw {yaw}");
+                let projected = [clip[0] / clip[3], clip[1] / clip[3]];
+                assert!(
+                    (projected[0] - ndc[0]).abs() < 0.01 && (projected[1] - ndc[1]).abs() < 0.01,
+                    "{letter} pitch {pitch} yaw {yaw}: letter {ndc:?}, projected {projected:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn horizon_letters_follow_pitch_and_yaw() {
+        // Facing north and pitching down raises the horizon in
+        // frame; pitching up lowers it. Yawing toward north-west
+        // moves N right of centre and W in from the left.
+        let level = placement(0.0, std::f32::consts::PI, "N").unwrap().0;
+        let down = placement(0.25, std::f32::consts::PI, "N").unwrap().0;
+        let up = placement(-0.25, std::f32::consts::PI, "N").unwrap().0;
+        assert!(
+            down[1] > level[1] && level[1] > up[1],
+            "{down:?} {level:?} {up:?}"
+        );
+        assert!(down[0].abs() < 1e-5 && up[0].abs() < 1e-5);
+        // Steep views have no horizon in frame: no letters at all,
+        // rather than letters clamped to a wrong direction.
+        for pitch in [1.52, -1.52] {
+            for (letter, _) in CARDINALS {
+                assert!(
+                    placement(pitch, std::f32::consts::PI, letter).is_none(),
+                    "{letter} pitch {pitch}"
+                );
+            }
+        }
+        let rays = camera(0.0, std::f32::consts::PI - 0.7).background_rays(4.0);
+        let north = cardinal_ndc(rays, CARDINALS[0].1).unwrap().0;
+        let west = cardinal_ndc(rays, CARDINALS[3].1).unwrap().0;
+        assert!(north[0] > 0.0 && west[0] < north[0], "{north:?} {west:?}");
+        // Edge fade is partial, never a hard pop at full strength.
+        let (_, fade) = placement(0.0, std::f32::consts::PI - 0.62, "N").unwrap();
+        assert!(fade > 0.0 && fade < 1.0, "{fade}");
+    }
+
+    fn extracted(text_size: f32, pixels_per_point: f32) -> (f32, CardinalGlyphSet) {
+        let ctx = egui::Context::default();
+        crate::apply_atlas_theme(&ctx, text_size);
+        let mut result = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                viewports: [(
+                    egui::ViewportId::ROOT,
+                    egui::ViewportInfo {
+                        native_pixels_per_point: Some(pixels_per_point),
+                        ..Default::default()
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let font = crate::ui_polish::diagram_font(ui, 1.5);
+                    result = Some((
+                        font.size,
+                        extract_cardinal_glyphs(ui.ctx(), font)
+                            .expect("Ubuntu-Light cardinal glyphs"),
+                    ));
+                });
+            },
+        );
+        result.expect("extraction ran")
+    }
+
+    #[test]
+    fn cardinal_glyphs_extract_from_egui_ubuntu_light() {
+        // Default 18pt body text: diagram_font(ui, 1.5) is 27pt.
+        let (font_size, glyphs) = extracted(18.0, 1.0);
+        assert_eq!(font_size, 27.0);
+        assert_eq!(glyphs.key, CardinalGlyphKey::new(27.0, 1.0));
+        let mut bitmaps = Vec::new();
+        for glyph in &glyphs.glyphs {
+            assert_eq!(glyph.alpha.len(), glyph.width_px * glyph.height_px);
+            assert!(glyph.width_px > 4 && glyph.height_px > 8, "glyph bitmap");
+            assert!(
+                glyph.alpha.iter().copied().max().unwrap() > 200,
+                "glyph coverage reaches near-opaque"
+            );
+            // Cap height is a good fraction of the 27pt em, and the
+            // laid-out point size matches the bitmap at 1x.
+            assert!(glyph.size_points.y > 10.0 && glyph.size_points.y < 27.0);
+            assert!((glyph.size_points.x - glyph.width_px as f32).abs() < 1.5);
+            assert!((glyph.size_points.y - glyph.height_px as f32).abs() < 1.5);
+            bitmaps.push(&glyph.alpha);
+        }
+        // Every letter is its own glyph, none a placeholder copy.
+        for (index, bitmap) in bitmaps.iter().enumerate() {
+            assert!(
+                bitmaps[..index].iter().all(|earlier| earlier != bitmap),
+                "letter {index} duplicates an earlier glyph"
+            );
+        }
+        // The cache key follows text size and display scale, and the
+        // bitmaps follow with it: larger text lays out larger, while
+        // 2x rasterises about twice the pixels at the same points.
+        let (larger_font, larger) = extracted(26.0, 1.0);
+        assert_eq!(larger_font, 39.0);
+        assert_ne!(larger.key, glyphs.key);
+        assert!(larger.glyphs[0].size_points.y > glyphs.glyphs[0].size_points.y + 4.0);
+        let (_, retina) = extracted(18.0, 2.0);
+        assert_eq!(retina.key, CardinalGlyphKey::new(27.0, 2.0));
+        assert_ne!(retina.key, glyphs.key);
+        assert!(
+            (retina.glyphs[0].width_px as i32 - 2 * glyphs.glyphs[0].width_px as i32).abs() <= 2,
+            "2x width {} vs 1x {}",
+            retina.glyphs[0].width_px,
+            glyphs.glyphs[0].width_px
+        );
+        assert!(
+            (retina.glyphs[0].size_points.y - glyphs.glyphs[0].size_points.y).abs() < 1.5,
+            "point size is display-scale independent"
+        );
+    }
+
+    #[test]
+    fn letters_are_upright_billboard_texture_quads() {
+        // Facing each cardinal in turn, its glyph quad is upright,
+        // centred on the horizon point, and exactly the glyph's
+        // laid-out point size: the same points at any viewport size,
+        // so pixels stay square and the letter never stretches.
+        let glyphs = test_cardinal_glyphs();
+        for (index, (letter, yaw)) in [
+            ("N", std::f32::consts::PI),
+            ("E", -std::f32::consts::FRAC_PI_2),
+            ("S", 0.0),
+            ("W", std::f32::consts::FRAC_PI_2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for viewport in [egui::vec2(1600.0, 1000.0), egui::vec2(800.0, 500.0)] {
+                let quads =
+                    cardinal_quads(camera(0.0, yaw).background_rays(1.6), &glyphs, viewport);
+                let quad = quads
+                    .iter()
+                    .find(|quad| quad.letter == index)
+                    .unwrap_or_else(|| panic!("{letter} quad facing it"));
+                assert_eq!(quad.fade, 1.0);
+                let xs: Vec<f32> = quad.vertices.iter().step_by(4).copied().collect();
+                let ys: Vec<f32> = quad.vertices.iter().skip(1).step_by(4).copied().collect();
+                let (left, right) = (
+                    xs.iter().copied().fold(f32::MAX, f32::min),
+                    xs.iter().copied().fold(f32::MIN, f32::max),
+                );
+                let (bottom, top) = (
+                    ys.iter().copied().fold(f32::MAX, f32::min),
+                    ys.iter().copied().fold(f32::MIN, f32::max),
+                );
+                // Centred on the horizon point (screen centre here),
+                // upright: top edge above bottom edge in NDC.
+                assert!((left + right).abs() < 1e-6, "{letter} centre x");
+                assert!((top + bottom).abs() < 1e-6, "{letter} centre y");
+                assert!(top > bottom && right > left, "{letter} upright");
+                // NDC extent back-converts to the glyph's point size.
+                let size = glyphs.glyphs[index].size_points;
+                assert!(
+                    ((right - left) * viewport.x / 2.0 - size.x).abs() < 1e-4,
+                    "{letter} width points"
+                );
+                assert!(
+                    ((top - bottom) * viewport.y / 2.0 - size.y).abs() < 1e-4,
+                    "{letter} height points"
+                );
+                // UVs cover the whole glyph texture, top row first.
+                let uvs: Vec<[f32; 2]> = quad
+                    .vertices
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|vertex| [vertex[2], vertex[3]])
+                    .collect();
+                assert_eq!(
+                    uvs,
+                    [
+                        [0.0, 0.0],
+                        [1.0, 0.0],
+                        [1.0, 1.0],
+                        [0.0, 0.0],
+                        [1.0, 1.0],
+                        [0.0, 1.0]
+                    ]
+                );
+            }
+        }
+        // Steep views draw no quads at all.
+        assert!(
+            cardinal_quads(
+                camera(1.52, std::f32::consts::PI).background_rays(1.6),
+                &glyphs,
+                egui::vec2(1600.0, 1000.0),
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn cardinal_colour_is_faint_but_readable_in_every_theme() {
+        fn luminance(color: [f32; 3]) -> f32 {
+            let linear = |channel: f32| {
+                if channel <= 0.04045 {
+                    channel / 12.92
+                } else {
+                    ((channel + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(color[0]) + 0.7152 * linear(color[1]) + 0.0722 * linear(color[2])
+        }
+        let horizon = background_rgb(BACKGROUND_HORIZONTAL);
+        for theme in crate::ui_polish::ThemeName::ALL {
+            for dark in [true, false] {
+                let color = cardinal_color(crate::ui_polish::palette(theme, dark));
+                let (lighter, darker) = if luminance(color) > luminance(horizon) {
+                    (luminance(color), luminance(horizon))
+                } else {
+                    (luminance(horizon), luminance(color))
+                };
+                let contrast = (lighter + 0.05) / (darker + 0.05);
+                assert!(
+                    (1.9..3.0).contains(&contrast),
+                    "{theme:?} dark {dark}: contrast {contrast} colour {color:?}"
+                );
+            }
+        }
+        // Edge fade reaches the quad as partial alpha, so a fully
+        // faded letter blends to the backdrop exactly instead of
+        // popping or painting a horizon-coloured glyph over it.
+        let glyphs = test_cardinal_glyphs();
+        let quads = cardinal_quads(
+            camera(0.0, std::f32::consts::PI - 0.62).background_rays(1.6),
+            &glyphs,
+            egui::vec2(1600.0, 1000.0),
+        );
+        let north = quads.iter().find(|quad| quad.letter == 0).unwrap();
+        assert!(north.fade > 0.0 && north.fade < 1.0, "{}", north.fade);
     }
 }

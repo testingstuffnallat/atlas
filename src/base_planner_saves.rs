@@ -11,7 +11,52 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const BENCHMARK: &str = include_str!("../assets/base-plan-benchmark.json");
+struct ExamplePlan {
+    /// Stable marker identity; never rename, or a deleted example
+    /// would be seeded again under the new identity.
+    id: &'static str,
+    file_name: &'static str,
+    contents: &'static str,
+}
+const EXAMPLE_PLANS: &[ExamplePlan] = &[
+    ExamplePlan {
+        id: "performance-benchmark",
+        file_name: "Performance Benchmark - 972 components.json",
+        contents: include_str!("../assets/base-plan-benchmark.json"),
+    },
+    ExamplePlan {
+        id: "floor-plan-test",
+        file_name: "Floor Plan Test.json",
+        contents: include_str!("../assets/base-plan-floor-plan-test.json"),
+    },
+];
+
+/// Seed each example plan once. A user's own plan with the same
+/// filename is never overwritten, and deleting a seeded example
+/// does not bring it back: the per-example marker is written either
+/// way.
+fn seed_example_plans(folder: &Path, enabled: bool) -> std::io::Result<()> {
+    std::fs::create_dir_all(folder)?;
+    for example in EXAMPLE_PLANS {
+        let marker = folder.join(format!(".example-{}-initialized", example.id));
+        if marker.exists() {
+            continue;
+        }
+        if enabled {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(folder.join(example.file_name))
+            {
+                Ok(mut file) => file.write_all(example.contents.as_bytes())?,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        std::fs::write(&marker, b"1")?;
+    }
+    Ok(())
+}
 const MAX_SAVE_BYTES: u64 = 64 * 1024 * 1024;
 /// Component cap shared with companion plan sharing. Planner geometry,
 /// energy and grouping work grows faster than linearly in places, so a
@@ -63,32 +108,11 @@ impl Library {
             delete: None,
             status: Default::default(),
         };
-        // Seed only on first use. Never replace a user's copy of the example.
-        let seed = (|| -> std::io::Result<()> {
-            std::fs::create_dir_all(&library.folder)?;
-            let marker = library.folder.join(".examples-initialized");
-            if marker.exists() {
-                return Ok(());
-            }
-            if !crate::game_profile::capabilities().example_plan {
-                std::fs::write(marker, b"1")?;
-                return Ok(());
-            }
-            let path = library
-                .folder
-                .join("Performance Benchmark - 972 components.json");
-            let result = match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-            {
-                Ok(mut file) => file.write_all(BENCHMARK.as_bytes()),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-                Err(error) => Err(error),
-            };
-            result?;
-            std::fs::write(marker, b"1")
-        })();
+        // Seed each example only once. Never replace a user's copy.
+        let seed = seed_example_plans(
+            &library.folder,
+            crate::game_profile::capabilities().example_plan,
+        );
         if let Err(error) = seed {
             library
                 .status
@@ -184,7 +208,7 @@ impl Library {
         };
         let value: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|e| format!("Cannot read plan: {e}"))?;
-        crate::game_profile::validate_manifest(&value, crate::game_profile::active())?;
+        crate::game_profile::validate_game_id(&value, crate::game_profile::active())?;
         // Reject crafted component counts before deserialising clones.
         let plan_value = value.get("plan").unwrap_or(&value);
         let count = |key: &str| {
@@ -280,38 +304,6 @@ impl Library {
 }
 
 /// Draw icons with lines so they work without platform-dependent emoji fonts.
-fn plan_icon(ui: &mut egui::Ui, trash: bool) -> egui::Response {
-    // At least the 28px icon-button minimum, scaling with text size.
-    let size = crate::ui_polish::row_height(ui).max(28.);
-    let response = ui.add_sized([size, size], egui::Button::new(""));
-    let c = response.rect.center();
-    let stroke = egui::Stroke::new(1.4_f32, ui.visuals().text_color());
-    let line = |a: [f32; 2], b: [f32; 2]| {
-        let scale = size / 22.0;
-        ui.painter().line_segment(
-            [
-                c + egui::vec2(a[0] * scale, a[1] * scale),
-                c + egui::vec2(b[0] * scale, b[1] * scale),
-            ],
-            stroke,
-        );
-    };
-    if trash {
-        line([-6., -4.], [6., -4.]);
-        line([-2., -7.], [2., -7.]);
-        line([-5., -2.], [-4., 6.]);
-        line([-4., 6.], [4., 6.]);
-        line([4., 6.], [5., -2.]);
-        line([-1.5, -1.], [-1.5, 4.]);
-        line([1.5, -1.], [1.5, 4.]);
-    } else {
-        line([0., -6.], [0., 6.]);
-        line([-3., -6.], [3., -6.]);
-        line([-3., 6.], [3., 6.]);
-    }
-    response
-}
-
 /// Large-room partitions cannot be placed yet. Every load path suspends
 /// them into `disabled_partitions` (kept in the plan, excluded from
 /// materials/energy totals); that must never happen silently, so all
@@ -353,6 +345,12 @@ pub(super) fn suspend_partitions(plan: &mut Plan) -> usize {
     count
 }
 
+/// Every component that counts against the plan limit, disabled
+/// partitions included, so merge/load checks cannot disagree.
+pub(super) fn component_count(plan: &Plan) -> usize {
+    plan.placements.len() + plan.attachments.len() + plan.disabled_partitions.len()
+}
+
 pub(super) fn validate(plan: &Plan) -> Result<(), String> {
     if !plan.depth.is_finite()
         || plan.depth.abs() > 100000.
@@ -361,11 +359,7 @@ pub(super) fn validate(plan: &Plan) -> Result<(), String> {
     {
         return Err("Invalid base depth or sunlight value.".into());
     }
-    if plan.placements.len() > MAX_PLAN_COMPONENTS
-        || plan.attachments.len() + plan.disabled_partitions.len() > MAX_PLAN_COMPONENTS
-        || plan.placements.len() + plan.attachments.len() + plan.disabled_partitions.len()
-            > MAX_PLAN_COMPONENTS
-    {
+    if component_count(plan) > MAX_PLAN_COMPONENTS {
         return Err("This plan contains too many components.".into());
     }
     if plan.base_names.len() > MAX_PLAN_COMPONENTS
@@ -534,12 +528,21 @@ impl Planner {
                 for path in self.library.files.clone() {
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if plan_icon(ui, true).hover_text_once("Delete Plan").clicked() {
+                            if crate::ui_polish::base_icon_button(
+                                ui,
+                                crate::ui_polish::BaseIcon::Remove,
+                                "Delete Plan",
+                            )
+                            .clicked()
+                            {
                                 self.library.delete = Some(path.clone());
                             }
-                            if plan_icon(ui, false)
-                                .hover_text_once("Rename Plan")
-                                .clicked()
+                            if crate::ui_polish::base_icon_button(
+                                ui,
+                                crate::ui_polish::BaseIcon::Rename,
+                                "Rename Plan",
+                            )
+                            .clicked()
                             {
                                 self.library.rename = Some((
                                     path.clone(),
@@ -586,6 +589,14 @@ impl Planner {
         replace: bool,
     ) -> Result<(), String> {
         validate(&incoming)?;
+        // Merge limit first, before suspending partitions, remapping
+        // IDs or touching the current plan (base names included):
+        // a rejected merge must leave the plan exactly as it was.
+        if !replace
+            && component_count(&self.plan) + component_count(&incoming) > MAX_PLAN_COMPONENTS
+        {
+            return Err("Merging this plan would exceed the component limit.".into());
+        }
         let mut suspended = Vec::new();
         incoming.attachments.retain(|a| {
             if matches!(a.tech.as_str(), "BasePartition" | "BasePartitionDoor") {
@@ -600,7 +611,22 @@ impl Planner {
             self.plan = incoming;
         } else {
             let mut remap = BTreeMap::new();
-            let mut next = self.next_id;
+            let mut next = self.next_id.max(
+                self.plan
+                    .placements
+                    .iter()
+                    .map(|p| p.id.max(p.base_id))
+                    .chain(
+                        self.plan
+                            .attachments
+                            .iter()
+                            .chain(&self.plan.disabled_partitions)
+                            .map(|a| a.id),
+                    )
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1),
+            );
             for id in incoming
                 .placements
                 .iter()
@@ -670,38 +696,30 @@ impl Planner {
                     self.plan.base_names.insert(new, name);
                 }
             }
-            if self.plan.placements.len()
-                + self.plan.attachments.len()
-                + self.plan.disabled_partitions.len()
-                + incoming.placements.len()
-                + incoming.attachments.len()
-                + incoming.disabled_partitions.len()
-                > MAX_PLAN_COMPONENTS
-            {
-                return Err("Merging this plan would exceed the component limit.".into());
-            }
             self.plan.placements.extend(incoming.placements);
             self.plan.attachments.extend(incoming.attachments);
             self.plan
                 .disabled_partitions
                 .extend(incoming.disabled_partitions);
         }
-        self.next_id = self
-            .plan
-            .placements
-            .iter()
-            .map(|p| p.id)
-            .chain(
-                self.plan
-                    .attachments
-                    .iter()
-                    .chain(&self.plan.disabled_partitions)
-                    .map(|a| a.id),
-            )
-            .chain(self.plan.placements.iter().map(|p| p.base_id))
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
+        self.next_id = self.next_id.max(
+            self.plan
+                .placements
+                .iter()
+                .map(|p| p.id.max(p.base_id))
+                .chain(
+                    self.plan
+                        .attachments
+                        .iter()
+                        .chain(&self.plan.disabled_partitions)
+                        .map(|a| a.id),
+                )
+                .chain(self.plan.base_names.keys().copied())
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1),
+        );
+        self.floorplan_state = Default::default();
         self.selected = None;
         self.selected_ids.clear();
         self.selected_piece = None;
@@ -865,8 +883,6 @@ impl Planner {
                             ui.selectable_value(&mut draft.base, Some(*id), name);
                         }
                     });
-                    ui.weak("Adding places the loaded bases beside the current plan.");
-                    ui.weak("Replacing discards unsaved changes to the current plan.");
                     if draft.confirm_replace {
                         ui.colored_label(
                             crate::ui_polish::RED(),
@@ -886,7 +902,11 @@ impl Planner {
                     } else {
                         crate::ui_polish::button_group(ui, |ui| {
                             cancel = ui.button("Cancel").clicked();
-                            if ui.button("Add to current plan").clicked() {
+                            if ui
+                                .button("Add to Plan")
+                                .hover_text_once("Places the loaded bases beside the current plan.")
+                                .clicked()
+                            {
                                 action = Some(false);
                             }
                             if ui.button("Export 3D").clicked() {
@@ -894,6 +914,7 @@ impl Planner {
                             }
                             if ui
                                 .add(crate::ui_polish::danger_button("Replace Plan\u{2026}"))
+                                .hover_text_once("Discards unsaved changes to the current plan.")
                                 .clicked()
                             {
                                 draft.confirm_replace = true;
@@ -1065,6 +1086,43 @@ mod tests {
     }
 
     #[test]
+    fn rejected_merge_counts_disabled_partitions_and_mutates_nothing() {
+        let root = std::env::temp_dir().join(format!(
+            "atlas-merge-limit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut planner = Planner::new(root.join("data"), root.join("state"));
+        // Disabled partitions count toward the limit.
+        planner.plan.disabled_partitions = (0..MAX_PLAN_COMPONENTS - 1)
+            .map(|index| Attachment {
+                id: index as u64 + 100,
+                parent_id: 1,
+                tech: "BasePartition".into(),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>()
+            .into();
+        planner.plan.base_names = BTreeMap::from([(1, "Keep".to_owned())]).into();
+        let mut incoming = plan_with(vec![placement(1, 1), placement(2, 1)]);
+        incoming.base_names = BTreeMap::from([(1, "Incoming".to_owned())]).into();
+        assert!(planner.apply_saved_plan(incoming, false).is_err());
+        assert!(
+            planner.plan.placements.is_empty(),
+            "merge mutated placements"
+        );
+        assert_eq!(
+            planner.plan.base_names.get(&1).map(String::as_str),
+            Some("Keep"),
+            "rejected merge must not insert incoming base names"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn groups_use_base_id_and_legacy_zero_stays_separate() {
         let pieces: &[rules::Piece] = &[];
         // Legacy plan: every base_id is 0, so nothing is merged by
@@ -1164,5 +1222,370 @@ mod tests {
                 .unwrap()
                 .contains("1 large-room partition suspended")
         );
+    }
+
+    fn seed_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "atlas-seed-tests-{}-{name}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn example_plans_seed_once_without_overwriting_user_plans() {
+        // Fresh library: both examples seed, then deletions stick.
+        let dir = seed_dir("fresh");
+        seed_example_plans(&dir, true).unwrap();
+        for example in EXAMPLE_PLANS {
+            assert!(dir.join(example.file_name).is_file(), "{}", example.id);
+            assert!(
+                dir.join(format!(".example-{}-initialized", example.id))
+                    .is_file(),
+                "{}",
+                example.id
+            );
+        }
+        let (name, _) = Library::read_plan(&dir.join("Floor Plan Test.json")).unwrap();
+        assert_eq!(name, "Floor Plan Test");
+        std::fs::remove_file(dir.join("Floor Plan Test.json")).unwrap();
+        seed_example_plans(&dir, true).unwrap();
+        assert!(
+            !dir.join("Floor Plan Test.json").exists(),
+            "deleted example must not be seeded again"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // A user's own plan with the example filename is kept, and
+        // removing it afterwards does not resurrect the example.
+        let dir = seed_dir("user-plan");
+        std::fs::write(dir.join("Floor Plan Test.json"), b"user plan").unwrap();
+        seed_example_plans(&dir, true).unwrap();
+        assert_eq!(
+            std::fs::read(dir.join("Floor Plan Test.json")).unwrap(),
+            b"user plan"
+        );
+        assert!(
+            dir.join("Performance Benchmark - 972 components.json")
+                .is_file()
+        );
+        std::fs::remove_file(dir.join("Floor Plan Test.json")).unwrap();
+        seed_example_plans(&dir, true).unwrap();
+        assert!(!dir.join("Floor Plan Test.json").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // Examples disabled for this game: nothing seeds, and the
+        // markers record that first use exactly as before.
+        let dir = seed_dir("disabled");
+        seed_example_plans(&dir, false).unwrap();
+        for example in EXAMPLE_PLANS {
+            assert!(!dir.join(example.file_name).exists(), "{}", example.id);
+        }
+        seed_example_plans(&dir, true).unwrap();
+        for example in EXAMPLE_PLANS {
+            assert!(!dir.join(example.file_name).exists(), "{}", example.id);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn floor_plan_test_loads_and_every_piece_and_attachment_is_legal() {
+        let dir = seed_dir("floor-plan-test");
+        seed_example_plans(&dir, true).unwrap();
+        let (name, plan) = Library::read_plan(&dir.join("Floor Plan Test.json")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(name, "Floor Plan Test");
+        assert_eq!(plan.placements.len(), 70);
+        assert_eq!(plan.attachments.len(), 138);
+        assert!(plan.disabled_partitions.is_empty());
+        assert_eq!(
+            plan.base_names.get(&1).map(String::as_str),
+            Some(name.as_str())
+        );
+        assert!(plan.placements.iter().all(|piece| piece.base_id == 1));
+
+        let placement_techs: BTreeSet<&str> = plan
+            .placements
+            .iter()
+            .map(|piece| piece.tech.as_str())
+            .collect();
+        assert_eq!(
+            placement_techs,
+            BTreeSet::from([
+                "BaseConnector",
+                "BaseCorridorGlassI",
+                "BaseCorridorGlassL",
+                "BaseCorridorI",
+                "BaseCorridorL",
+                "BaseCorridorT",
+                "BaseCorridorX",
+                "BaseFoundation",
+                "BaseLargeRoom",
+                "BaseMapRoom",
+                "BaseMoonpool",
+                "BaseObservatory",
+                "BaseRoom",
+                "SolarPanel",
+                "ThermalPlant",
+            ])
+        );
+        let attachment_techs: BTreeSet<&str> = plan
+            .attachments
+            .iter()
+            .map(|item| item.tech.as_str())
+            .collect();
+        assert_eq!(
+            attachment_techs,
+            BTreeSet::from([
+                "BaseBioReactor",
+                "BaseBulkhead",
+                "BaseFiltrationMachine",
+                "BaseGlassDome",
+                "BaseHatch",
+                "BaseLadder",
+                "BaseLargeGlassDome",
+                "BaseNuclearReactor",
+                "BasePlanter",
+                "BaseReinforcement",
+                "BaseUpgradeConsole",
+                "BaseWaterPark",
+                "BaseWindow",
+            ])
+        );
+        // Foundation level through the top corridor level.
+        let levels: BTreeSet<i32> = plan
+            .placements
+            .iter()
+            .map(|piece| (piece.position[1] / rules::CELL_SIZE[1]).round() as i32)
+            .collect();
+        assert_eq!(levels, BTreeSet::from([-1, 0, 1, 2, 3, 4]));
+
+        // Every placement builds in plan order and every attachment
+        // is legal against the finished plan, under the extractor's
+        // authored geometry (synthetic catalogue, no game data).
+        let pieces = rules::floor_plan_test_catalogue();
+        let mut placed: Vec<Placement> = Vec::new();
+        for placement in &plan.placements {
+            let piece = rules::find_piece(&pieces, &placement.tech)
+                .unwrap_or_else(|| panic!("unknown placement tech {}", placement.tech));
+            assert!(
+                placement.yaw < rules::rotation_count(piece),
+                "{} yaw {}",
+                placement.tech,
+                placement.yaw
+            );
+            rules::validate(
+                piece,
+                &pieces,
+                &placed,
+                &rules::Candidate {
+                    position: placement.position,
+                    yaw: placement.yaw,
+                    ..Default::default()
+                },
+            )
+            .unwrap_or_else(|error| {
+                panic!(
+                    "placement {} {} at {:?}: {error}",
+                    placement.id, placement.tech, placement.position
+                )
+            });
+            placed.push(placement.clone());
+        }
+        let mut attached: Vec<Attachment> = Vec::new();
+        for item in &plan.attachments {
+            let piece = rules::find_piece(&pieces, &item.tech)
+                .unwrap_or_else(|| panic!("unknown attachment tech {}", item.tech));
+            rules::interior_allowed(
+                &pieces,
+                &plan.placements,
+                &attached,
+                item.parent_id,
+                piece,
+                item.wall_slot,
+            )
+            .unwrap_or_else(|error| {
+                panic!(
+                    "attachment {} {} on {} slot {:?}: {error}",
+                    item.id, item.tech, item.parent_id, item.wall_slot
+                )
+            });
+            attached.push(item.clone());
+        }
+
+        // Socket joins: 63 horizontal plus 9 vertical. Only the
+        // foundations and the three stacked rooms (joined by ladders,
+        // not sockets) have no socket join.
+        let mut joins = 0;
+        let mut vertical = 0;
+        let mut joined: BTreeSet<u64> = BTreeSet::new();
+        for (index, a) in plan.placements.iter().enumerate() {
+            let Some(piece_a) = rules::find_piece(&pieces, &a.tech) else {
+                continue;
+            };
+            for b in &plan.placements[index + 1..] {
+                let Some(piece_b) = rules::find_piece(&pieces, &b.tech) else {
+                    continue;
+                };
+                for socket_a in &piece_a.connectors {
+                    for socket_b in &piece_b.connectors {
+                        let normal_a =
+                            rules::rotate(socket_a.normal.map(|value| value as f32), a.yaw);
+                        let normal_b =
+                            rules::rotate(socket_b.normal.map(|value| value as f32), b.yaw);
+                        let position_a = rules::world(socket_a.position, a);
+                        let position_b = rules::world(socket_b.position, b);
+                        if (0..3).all(|axis| (normal_a[axis] + normal_b[axis]).abs() < 0.01)
+                            && (0..3).all(|axis| (position_a[axis] - position_b[axis]).abs() < 0.06)
+                        {
+                            joins += 1;
+                            vertical += usize::from(normal_a[1].abs() > 0.5);
+                            joined.insert(a.id);
+                            joined.insert(b.id);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!((joins, vertical), (72, 9));
+        let unjoined: Vec<(&str, [f32; 3])> = plan
+            .placements
+            .iter()
+            .filter(|piece| !joined.contains(&piece.id))
+            .map(|piece| (piece.tech.as_str(), piece.position))
+            .collect();
+        assert_eq!(
+            unjoined,
+            vec![
+                ("BaseFoundation", [0.0, -3.5, 0.0]),
+                ("BaseFoundation", [10.0, -3.5, 0.0]),
+                ("BaseRoom", [0.0, 3.5, 0.0]),
+                ("BaseLargeRoom", [45.0, 3.5, 5.0]),
+                ("BaseLargeRoom", [45.0, 3.5, 50.0]),
+                ("SolarPanel", [2.5, 3.5, -7.5]),
+                ("ThermalPlant", [12.5, 0.0, -7.5]),
+            ]
+        );
+
+        // Owner variants: every wall/console fitting appears on each
+        // owner the catalogue permits, short ends included, and the
+        // multipurpose room's diagonal walls carry accessories.
+        let parent = |id: u64| plan.placements.iter().find(|piece| piece.id == id).unwrap();
+        let mut variants: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+        for item in &plan.attachments {
+            let owner_placement = parent(item.parent_id);
+            let owner = rules::find_piece(&pieces, &owner_placement.tech).unwrap();
+            let piece = rules::find_piece(&pieces, &item.tech).unwrap();
+            let variant = if matches!(piece.occupancy.as_str(), "wall" | "console") {
+                let wall = &owner.walls[item.wall_slot.unwrap()];
+                if wall.normal[0] != 0
+                    && matches!(owner.cell_type.as_str(), "Moonpool" | "LargeRoom")
+                {
+                    format!("{}Short", owner.cell_type)
+                } else {
+                    owner.cell_type.clone()
+                }
+            } else {
+                owner.cell_type.clone()
+            };
+            variants
+                .entry(item.tech.as_str())
+                .or_default()
+                .insert(variant);
+        }
+        let expected: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::from([
+            ("BaseBioReactor", BTreeSet::from(["LargeRoom", "Room"])),
+            (
+                "BaseBulkhead",
+                BTreeSet::from(["Corridor", "LargeRoom", "Moonpool", "Room"]),
+            ),
+            (
+                "BaseFiltrationMachine",
+                BTreeSet::from(["LargeRoom", "LargeRoomShort", "Room"]),
+            ),
+            ("BaseGlassDome", BTreeSet::from(["Room"])),
+            (
+                "BaseHatch",
+                BTreeSet::from([
+                    "Corridor",
+                    "LargeRoom",
+                    "LargeRoomShort",
+                    "MapRoom",
+                    "Moonpool",
+                    "MoonpoolShort",
+                    "Observatory",
+                    "Room",
+                ]),
+            ),
+            (
+                "BaseLadder",
+                BTreeSet::from(["Corridor", "LargeRoom", "Room"]),
+            ),
+            ("BaseLargeGlassDome", BTreeSet::from(["LargeRoom"])),
+            ("BaseNuclearReactor", BTreeSet::from(["LargeRoom", "Room"])),
+            (
+                "BasePlanter",
+                BTreeSet::from([
+                    "Corridor",
+                    "LargeRoom",
+                    "LargeRoomShort",
+                    "Moonpool",
+                    "MoonpoolShort",
+                    "Room",
+                ]),
+            ),
+            (
+                "BaseReinforcement",
+                BTreeSet::from([
+                    "Corridor",
+                    "LargeRoom",
+                    "LargeRoomShort",
+                    "Moonpool",
+                    "MoonpoolShort",
+                    "Room",
+                ]),
+            ),
+            (
+                "BaseUpgradeConsole",
+                BTreeSet::from(["Moonpool", "MoonpoolShort"]),
+            ),
+            ("BaseWaterPark", BTreeSet::from(["LargeRoom", "Room"])),
+            (
+                "BaseWindow",
+                BTreeSet::from([
+                    "Corridor",
+                    "LargeRoom",
+                    "LargeRoomShort",
+                    "MapRoom",
+                    "Moonpool",
+                    "MoonpoolShort",
+                    "Room",
+                ]),
+            ),
+        ]);
+        for (tech, owners) in expected {
+            let actual: BTreeSet<&str> = variants[tech].iter().map(String::as_str).collect();
+            assert_eq!(actual, owners, "{tech} owner variants");
+        }
+        for tech in [
+            "BaseHatch",
+            "BaseWindow",
+            "BaseReinforcement",
+            "BasePlanter",
+        ] {
+            assert!(
+                plan.attachments.iter().any(|item| {
+                    item.tech == tech
+                        && parent(item.parent_id).tech == "BaseRoom"
+                        && item.wall_slot.is_some_and(|slot| slot % 2 == 1)
+                }),
+                "{tech} on a diagonal multipurpose-room wall"
+            );
+        }
     }
 }

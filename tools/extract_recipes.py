@@ -97,12 +97,116 @@ def extract(tech_data, enum_path, craft_data, language, craft_tree=None):
         tree_path.read_text(encoding="utf-8-sig") if tree_path.is_file() else ""
     )
     menus = {}
+    menu_paths = {}
 
     def add_menu(tech, menu):
         if tech and tech != menu:
             menus.setdefault(tech, [])
             if menu not in menus[tech]:
                 menus[tech].append(menu)
+
+
+    def split_args(text):
+        args, depth, start, quoted, escaped = [], 0, 0, False, False
+        for index, char in enumerate(text):
+            if quoted:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    quoted = False
+            elif char == '"':
+                quoted = True
+            elif char in "([{":
+                depth += 1
+            elif char in ")]}":
+                depth -= 1
+            elif char == "," and depth == 0:
+                args.append(text[start:index].strip())
+                start = index + 1
+        if text[start:].strip():
+            args.append(text[start:].strip())
+        return args
+
+    def balanced_end(text, opening):
+        depth, quoted, escaped = 0, False, False
+        for index in range(opening, len(text)):
+            char = text[index]
+            if quoted:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    quoted = False
+            elif char == '"':
+                quoted = True
+            elif char in "([{":
+                depth += 1
+            elif char in ")]}":
+                depth -= 1
+                if depth == 0:
+                    return index + 1
+        return len(text)
+
+    def parse_craft_node(text, position):
+        match = re.match(r"new\s+CraftNode\s*\(", text[position:])
+        if not match:
+            return None, position
+        opening = position + match.end() - 1
+        end = balanced_end(text, opening)
+        args = split_args(text[opening + 1 : end - 1])
+        label = None
+        action = None
+        tech = None
+        for arg in args:
+            string = re.fullmatch(r'"((?:\\.|[^"\\])*)"', arg)
+            if string and label is None:
+                label = bytes(string[1], "utf-8").decode("unicode_escape")
+            action_match = re.fullmatch(r"TreeAction\.(\w+)", arg)
+            if action_match:
+                action = action_match[1]
+            tech_match = re.fullmatch(r"TechType\.(\w+)", arg)
+            if tech_match:
+                tech = tech_match[1]
+        node = {"label": label, "action": action, "tech": tech, "children": []}
+        position = end
+        while True:
+            add = re.match(r"\s*\.\s*AddNode\s*\(", text[position:])
+            if not add:
+                break
+            opening = position + add.end() - 1
+            end = balanced_end(text, opening)
+            inner = text[opening + 1 : end - 1]
+            for child_arg in split_args(inner):
+                child, _ = parse_craft_node(child_arg, 0)
+                if child:
+                    node["children"].append(child)
+            position = end
+        return node, position
+
+    def display_label(label):
+        if not label:
+            return None
+        return lang.get(label, pretty_category(label))
+
+    def record_menu_path(menu, root):
+        menu_label = display_label(menu)
+        def walk(node, ancestors):
+            label = display_label(node["label"])
+            if node["action"] == "Craft" and node["tech"]:
+                path = [menu_label] + ancestors
+                paths = menu_paths.setdefault(node["tech"], [])
+                if path not in paths:
+                    paths.append(path)
+            child_ancestors = ancestors
+            if node["action"] == "Expand" and label and label != "Root":
+                child_ancestors = ancestors + [label]
+            for child in node["children"]:
+                walk(child, child_ancestors)
+        if root:
+            walk(root, [])
 
     # Blank comments so brackets inside them cannot unbalance a scan.
     # Strings stay: the instantiated tree's id is a string literal.
@@ -124,11 +228,13 @@ def extract(tech_data, enum_path, craft_data, language, craft_tree=None):
         r'new CraftTree\(\s*"([^"]+)"\s*,\s*(\w+)\s*\(\s*\)\s*\)',
         tree_code,
     ):
-        for tech in re.findall(
-            r"TreeAction\.Craft\s*,\s*TechType\.(\w+)",
-            schemes.get(scheme, ""),
-        ):
+        body = schemes.get(scheme, "")
+        for tech in re.findall(r"TreeAction\.Craft\s*,\s*TechType\.(\w+)", body):
             add_menu(tech, menu)
+        root_match = re.search(r"return\s+(new\s+CraftNode\s*\()", body)
+        if root_match:
+            root, _ = parse_craft_node(body, root_match.start(1))
+            record_menu_path(menu, root)
     if not menus:
         # Blank strings too: a section scan must not be unbalanced
         # by brackets inside a literal.
@@ -165,6 +271,11 @@ def extract(tech_data, enum_path, craft_data, language, craft_tree=None):
             for tech in re.findall(r"TechType\.(\w+)", section):
                 add_menu(tech, mention[1])
     menus = {tech: sorted(names) for tech, names in menus.items() if names}
+    if menus and not menu_paths:
+        menu_paths = {
+            tech: [[display_label(menu)] for menu in names]
+            for tech, names in menus.items()
+        }
     recipes = {}
     for entry in entries:
         ingredients = [
@@ -289,7 +400,14 @@ def extract(tech_data, enum_path, craft_data, language, craft_tree=None):
                 if recipe
                 else [],
                 legacy=bool(recipe and (name not in categories or name in blacklist)),
-                **({"menus": menus.get(name, [])} if menus else {}),
+                **(
+                    {
+                        "menus": menus.get(name, []),
+                        "menu_paths": menu_paths.get(name, []),
+                    }
+                    if menus
+                    else {}
+                ),
             )
         )
     counts = Counter(item["name"].casefold() for item in result)

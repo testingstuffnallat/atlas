@@ -16,8 +16,17 @@ code.
   by the start of the key or `_`/`-`, and followed by `_`, `-`, a
   digit or the end of the key) is held back. `Call_Test1` counts;
   `Contest_Log` and `Testament_Log` do not. Entries with message text
-  are never held back by this rule. It is published, labelled as a placeholder, only when story
-  data in the import references it. Unreferenced ones stay hidden.
+  are never held back by this rule. It is published only when story
+  data in the import references it, with `placeholder` kept as
+  internal metadata only: no "(Placeholder)" title suffix, no
+  Unused/placeholder tag, no Show Only Unused filter in Events
+  (every event shows by default), and no separate Completion
+  bucket (a placeholder radio entry counts in the normal Radio
+  bucket). Its generated message is exactly "No message text.".
+  Unreferenced ones stay hidden. Older imports are not rewritten
+  or stripped at runtime, so an already-imported "(Placeholder)"
+  title and old generated message display as imported until
+  Events is reimported.
 - Why: the catalogue alone cannot tell a reachable empty entry from a
   leftover placeholder, and showing every empty test entry as a real
   event is misleading.
@@ -196,7 +205,8 @@ code.
   route – is unused. Menu membership is read from the scheme
   methods the decompiled CraftTree type's Initialize actually
   instantiates (a scheme nothing instantiates is dead code) into
-  `menus` in `recipes.json`, but listing alone is not a route:
+  `menus` and nested `menu_paths` in `recipes.json`, but listing
+  alone is not a route:
   the game only offers a menu node once its blueprint is known,
   and a cut upgrade can stay listed in a station scheme after its
   databox route is removed. Databox unlocks count through their
@@ -225,8 +235,10 @@ code.
   through that flow. The extractor flag only covers recipes with
   no CraftData category or on the blacklist, so cut recipes that
   keep their category were missed; no item names are listed. Show
-  Legacy Recipes and Show Only Unused reveal them, and a selected
-  row stays visible. With incomplete evidence nothing is
+  Legacy Recipes adds that legacy group to the full list and Show
+  Only Unused lists exactly that group; a selected legacy row
+  stays visible with neither on, and a selected current row never
+  leaks into Show Only Unused. With incomplete evidence nothing is
   classified by absence, and only the extractor legacy flag hides
   a row.
 - STATIC bodies: a PDA body that is exactly `STATIC` is placeholder
@@ -715,10 +727,9 @@ code.
   same letter style as "T compartment". The remaining manually chosen mappings
   rename categories, property keys or sentence wording, never an
   object or piece:
-  - Crafting category to construction source, for example
-    "Machines" to "Fabricator, Deployables", "Workbench" to
-    "Modification Station" and "Map Room Upgrades" to
-    "Scanner Room", matching the Crafting menu hierarchy.
+  - Crafting category to construction source is only a fallback
+    for imports without nested CraftTree `menu_paths`; new imports
+    use the imported station and Expand-node hierarchy.
   - Technical Details property keys "FleeOnDamage" to "Escape"
     and "DropTool, Bleeder damage" to "Damage to attached
     bleeders", with the raw key kept on hover.
@@ -727,8 +738,8 @@ code.
   - Food/Garden group labels such as "Cooked Food" to "Cooked"
     and "Raw materials" to "Raw Fish".
 - Why: these strings are Atlas's own grouping and explanatory
-  labels. The imported data carries category and property keys,
-  not the menu station or a readable sentence, so the mapping is
+  labels. Older imported data carries category and property keys
+  without menu hierarchy or a readable sentence, so the mapping is
   the presentation layer's vocabulary rather than a renamed game
   object.
 - Evidence: display-name audit, 23 December 2026, covering Rust,
@@ -744,7 +755,7 @@ code.
 
 - Where: `src/planning.rs` (`load_planner`, `solar_average_daylight`,
   `night_seconds`, `runtime_seconds`, `fuel_items_per_day`), reusing
-  `forecast` and `daylight_factor`.
+  `forecast_generators` and `daylight_factor`.
 - Rule: the planner uses only imported fields – Tools `fuels`,
   `reactor_rates` and `day` (`seconds`, `sunrise`, `sunset`), and Base
   Planning `energy` rates, capacities, solar depth curve and charger
@@ -757,15 +768,24 @@ code.
     times `2 * (sunset - sunrise) / pi`. Biome sunlight, caves,
     clouds and local light are not modelled.
   - Night survival simulates one game day starting at sunset with
-    constant load, fuelled reactors at their imported rate, storage
-    pooled as one base and clamped at the summed imported capacity.
-    Separate bases, charging order and fuel running out mid-day are
-    not simulated; fuel runtime is reported separately.
-  - Fuel accounting is energy accounting at the user load target:
-    net drain is the target less Thermal and daily-average Solar
-    generation, and runtime divides loaded fuel energy (plus initial
-    stored power where shown) by that drain. Fuel use pausing at a
-    full storage cap is not timed.
+    constant load and fuelled reactors at their imported rate. Each
+    generator fills only its own imported capacity. Counted
+    generators have no placement order, so demand drains Solar
+    Panels, Thermal Plants, Bioreactors, then Nuclear Reactors.
+    Base Planning instead drains in plan placement order. Fuel
+    running out mid-day is not simulated; fuel runtime is reported
+    separately.
+  - Fuel accounting simulates per-generator burn at the user load
+    target: a reactor burns only energy accepted into its own
+    storage, in the drain order above, so a full reactor burns
+    nothing and surplus generation never fills another generator.
+    First-day burn starts at sunset with the chosen initial charge;
+    steady burn carries charges through repeated days until the
+    daily burn settles. Runtime divides loaded fuel energy by
+    steady burn, with initial charge credited or debited by the
+    first-day-versus-steady burn difference. Only when day-cycle or
+    generator data is missing does it fall back to daily-average
+    net drain, labelled Average Fuel in the UI.
   - Reactor fuel storage is imported from reactor code: a grid
     reactor's `ItemsContainer` dimensions (fuel fit is whole items
     tiled without rotation, matching `ItemsContainer` fixed item
@@ -793,14 +813,23 @@ code.
   slots), `TechData.GetItemSize` (1×1 default) and
   `DayNightCycle`/`DayNightLight` (local light is a serialized
   light curve, not the sine profile), checked 26 December 2026.
+  Drain order evidence, checked 28 December 2026 in a public
+  decompiled `Assembly-CSharp` copy (not version-stamped, so not
+  proof from a specific install): `PowerRelay` offers demand to
+  inbound sources sequentially in connection-list order, each
+  generator fills only its own `PowerSource` capacity, and
+  reactors burn fuel only for their own storage headroom. Exact
+  order after save reload or through Power Transmitters is
+  runtime-dependent; Base Planning placement order and the Load
+  Planner listed order are the labelled assumptions.
 - Remove by: importing fuel renewability and the serialized
   local-light/daylight curves from the game data, then simulating
   fuel depletion inside the day cycle.
 
-## Base site score heuristic
+## Base site score
 
 - Where: `src/companion/sites.rs` (`site_score`, `decay`).
-- Rule: the Base Locations site score is an Atlas heuristic, not a
+- Rule: the Base Locations site score is an Atlas estimate, not a
   game rule. Resources weigh 40, solar 20, thermal 20 and safety
   20, renormalised over the parts with imported evidence. Material
   units decay as `1 / (1 + (distance / search radius)^2)` and
@@ -816,7 +845,7 @@ code.
   so nearest entrance stays unknown.
 - Why: players asked for one comparable number per site, but the
   game files carry no site-quality formula. A transparent,
-  labelled heuristic with the evidence beside each part is more
+  labelled estimate with the evidence beside each part is more
   honest than an unexplained ranking, and unknown parts are
   excluded rather than scored as zero or perfect.
 - Evidence: Base Locations already imported scanner radii, solar
@@ -956,7 +985,7 @@ code.
 - Evidence: the exemption is the literal suffix check in the
   row status, checked 25 December 2026.
 - Remove by: recording per-file optionality in
-  `distribution/data-sections.json` and reading the exemption
+  `importer/registry.json` and reading the exemption
   from the catalog instead of file-name suffixes.
 
 ## Import estimate fallbacks
@@ -967,8 +996,8 @@ code.
   measurements of the user's machine. Measured centres are
   used where a profile or section was measured. The explicit
   fallbacks are: a map cell with no authored profile scales
-  the Full Mesh 1 m centre by a power law (Mini2 at 0.4 of
-  that); Below Zero profiles other than Full Mesh 1 m scale
+  the Full Terrain 1 m centre by a power law (Mini2 at 0.4 of
+  that); Below Zero artifacts other than Full Terrain 1 m scale
   the measured Below Zero centre by Subnautica profile ratios;
   unmeasured model sections keep Subnautica centres; an unknown
   section key falls back by name (`model`, `texture`,
@@ -976,8 +1005,8 @@ code.
   section time range is `1-2min`; Mesh Depth assumes the
   compressed sidecar is about a third of the raw heights and
   scales time from one measured prototype run; a full import
-  adds bootstrap, the duplicated core profile and shared-core
-  bytes once, and discounts parallel addon time instead of
+  adds bootstrap and shared-core bytes once (no duplicated
+  core profile), and discounts parallel addon time instead of
   summing it. Ranges widen centres by fixed factors (size
   0.85–1.15, time 0.65–1.5).
 - Why: every import option needs a size and time before it
@@ -988,7 +1017,7 @@ code.
   the `estimates.rs` comments and tests, checked
   25 December 2026. Below Zero non-1 m profiles, some model
   sections and the Mini2 centre are marked inferred there.
-- Remove by: measuring each profile and section per game from
+- Remove by: measuring each artifact and section per game from
   full-import logs and deleting the scaling and name-based
   fallbacks as centres become measured.
 

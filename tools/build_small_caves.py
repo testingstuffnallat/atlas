@@ -69,23 +69,19 @@ if __name__ == "__main__":
         ),
         encoding="utf-8",
     )
-    binary = (
-        Path(os.environ["ATLAS_SMALL_CAVES_BINARY"])
-        if os.environ.get("ATLAS_SMALL_CAVES_BINARY")
-        else BASE / "work/build_small_caves"
-    )
-    if not os.environ.get("ATLAS_SMALL_CAVES_BINARY"):
-        subprocess.run(
-            [
-                "clang++",
-                "-O3",
-                "-std=c++17",
-                str(BASE / "tools/build_small_caves.cpp"),
-                "-o",
-                str(binary),
-            ],
-            check=True,
+    # The native helper is supplied prebuilt by the importer.
+    # Never compile it here: packaged Atlas ships it, source
+    # builds publish it with
+    # `python3 distribution/republish_helpers.py`.
+    configured = os.environ.get("ATLAS_SMALL_CAVES_BINARY")
+    if not configured or not Path(configured).is_file():
+        raise SystemExit(
+            "Native helper build_small_caves is missing. Atlas does "
+            "not compile helpers during import: use a complete Atlas "
+            "package, or from a source build run "
+            "`python3 distribution/republish_helpers.py` and try again."
         )
+    binary = Path(configured)
     subprocess.run(
         [str(binary), str(BASE / "data"), str(temporary), str(tags)],
         check=True,

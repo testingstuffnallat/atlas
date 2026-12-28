@@ -1,4 +1,4 @@
-# Atlas icon
+# Atlas assets
 
 The Atlas logo was supplied by the project owner. `atlas-icon.png` is the original supplied PNG, unchanged.
 

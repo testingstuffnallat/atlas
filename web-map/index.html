@@ -10,13 +10,12 @@
 <header id="toolbar">
   <strong id="game-title">Atlas Map</strong>
   <span id="status" role="status"></span>
-  <div id="panel-toggles">
-    <button id="toggle-display" type="button" aria-pressed="true">Display Panel</button>
-    <button id="toggle-info" type="button" aria-pressed="true">Information Panel</button>
-  </div>
 </header>
 <main>
+  <button id="edge-tab-display" class="edge-tab edge-tab-left" type="button" title="Show Display Panel" aria-label="Show Display Panel" hidden>›</button>
+  <button id="edge-tab-info" class="edge-tab edge-tab-right" type="button" title="Show Information Panel" aria-label="Show Information Panel" hidden>‹</button>
   <aside id="panel" aria-label="Display Panel">
+    <div id="panel-drag" class="panel-drag panel-drag-right" title="Drag to resize, drag fully left to hide"></div>
     <div id="panel-scroll">
       <details id="markers-section">
         <summary>Markers</summary>
@@ -170,6 +169,7 @@
     </footer>
   </div>
   <aside id="info-panel" aria-label="Information Panel">
+    <div id="info-drag" class="panel-drag panel-drag-left" title="Drag to resize, drag fully right to hide"></div>
     <div id="info-scroll">
       <details open><summary>Object Data</summary><div id="object-data">Select a marker to inspect it.</div></details>
       <details open><summary>Biome</summary><div id="biome-data" class="note">Select a biome.</div></details>

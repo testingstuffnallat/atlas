@@ -1,0 +1,194 @@
+"""Execution context shared by single-purpose import scripts.
+
+One context wraps one ``Importer`` (game discovery, tool
+invocation, caches and the build tree) for the whole job.  Scripts
+run in-process on orchestrator threads so named intermediates are
+prepared once and shared through the build tree and on-disk caches,
+instead of each script process repeating expensive extraction.
+Each script still has exactly one purpose and writes only its own
+staging output; the orchestrator owns publishing.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+
+
+class ImportCancelled(RuntimeError):
+    """User cancellation: a distinct terminal outcome, never a
+    Failed Import and never a failure record."""
+
+
+class ImportContext:
+    def __init__(self, plan: dict):
+        self.plan = plan
+        self.game_id = plan["game_id"]
+        self.output = Path(plan["output"]).expanduser().resolve()
+        self.scratch = Path(plan["scratch"]).expanduser().resolve()
+        self.cancel_file = (
+            Path(plan["cancel_file"]) if plan.get("cancel_file") else None
+        )
+        self._importer = None
+        self._importer_lock = threading.Lock()
+        self.locks = {name: threading.RLock() for name in ("build-data", "terrain-colours", "planning-context", "details-context", "builder-census", "model-cache", "world-catalog", "publish")}
+        self.terrain_streams = {}
+        self._seeded = False
+        self.succeeded = False
+        self._progress_local = threading.local()
+        self.source_fingerprint = plan.get("source_fingerprint") or ""
+
+    @property
+    def importer(self):
+        with self._importer_lock:
+            if self._importer is None:
+                self._importer = self._make_importer()
+            return self._importer
+
+    def _make_importer(self):
+        # Imported lazily: the orchestrator must be able to plan,
+        # report status and delete without loading the extractor.
+        import sys
+
+        importer_dir = Path(__file__).resolve().parents[1]
+        if str(importer_dir) not in sys.path:
+            sys.path.insert(0, str(importer_dir))
+        import import_game
+
+        tools = self.plan.get("tools") or {}
+        args = SimpleNamespace(
+            game=Path(self.plan["game"]),
+            game_id=self.game_id,
+            output=self.output,
+            scratch=self.scratch,
+            tool_config=Path(tools["tool_config"]) if tools.get("tool_config") else None,
+            assetstudio=Path(tools["assetstudio"]) if tools.get("assetstudio") else None,
+            dotnet=tools.get("dotnet"),
+            schema_probe=Path(tools["schema_probe"]) if tools.get("schema_probe") else None,
+            rasterizers=Path(tools["rasterizers"]) if tools.get("rasterizers") else None,
+            terrain_probe=Path(tools["terrain_probe"]) if tools.get("terrain_probe") else None,
+            cancel_file=self.cancel_file,
+            terrain_source="full",
+            terrain_resolution=4096,
+            terrain_workers=self.plan.get("terrain_workers") or 4,
+        )
+        if args.tool_config and args.tool_config.is_file():
+            config = json.loads(args.tool_config.read_text(encoding="utf-8-sig"))
+            for key in ("assetstudio", "schema_probe", "rasterizers", "terrain_probe"):
+                if getattr(args, key) is None and config.get(key):
+                    setattr(args, key, Path(config[key]))
+            if not args.dotnet:
+                args.dotnet = config.get("dotnet")
+        importer = import_game.Importer(args)
+        node_id = getattr(self._progress_local, "node_id", None)
+        sink = getattr(self._progress_local, "sink", None)
+        if node_id is not None and sink is not None:
+            importer.set_progress_sink(node_id, sink)
+        importer.start_monitor()
+        if not self.source_fingerprint:
+            self.source_fingerprint = hashlib.sha256(
+                json.dumps(
+                    getattr(importer, "source_groups", {}),
+                    sort_keys=True,
+                    default=str,
+                ).encode()
+            ).hexdigest()
+        return importer
+
+    def set_progress_sink(self, node_id: str, sink) -> None:
+        self._progress_local.node_id = node_id
+        self._progress_local.sink = sink
+        if self._importer is not None:
+            self._importer.set_progress_sink(node_id, sink)
+
+    def clear_progress_sink(self) -> None:
+        self._progress_local.node_id = None
+        self._progress_local.sink = None
+        if self._importer is not None:
+            self._importer.clear_progress_sink()
+
+    def close(self) -> None:
+        # Cleanup must never mask the import result or a section
+        # failure. Each step is best-effort and reported as a warning.
+        importer, self._importer = self._importer, None
+        if importer is None:
+            return
+        try:
+            importer.stop_monitor()
+        except Exception as error:  # noqa: BLE001 - cleanup warning
+            print(f"Import cleanup warning: {error}", flush=True)
+        if self.succeeded:
+            try:
+                # Retain reusable caches (including the shared model
+                # cache); discard unrelated exports. Use the known
+                # shared build path directly: thread-local importer
+                # state is not reliable on the closing thread.
+                import fs_ops
+
+                fs_ops.cleanup_import_work(self.scratch, self.scratch / "build")
+            except Exception as error:  # noqa: BLE001 - cleanup warning
+                print(f"Import cleanup warning: {error}", flush=True)
+        try:
+            importer.close()
+        except Exception as error:  # noqa: BLE001 - cleanup warning
+            print(f"Import cleanup warning: {error}", flush=True)
+
+    def check_cancel(self) -> None:
+        if self.cancel_file and self.cancel_file.exists():
+            raise ImportCancelled("Import cancelled")
+
+    def staging(self, node_id: str) -> Path:
+        safe = node_id.replace(":", "-").replace("/", "-")
+        folder = self.scratch / "v2-staging" / safe
+        if folder.exists():
+            shutil.rmtree(folder)
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+
+    def seed_build_data(self) -> None:
+        """Seed build/data once from the published v2 flat view."""
+        with self.locks["build-data"]:
+            if self._seeded:
+                return
+            self._seeded = True
+            data = self.importer.build / "data"
+            data.mkdir(parents=True, exist_ok=True)
+            if not self.output.is_dir():
+                return
+            for source in self.output.iterdir():
+                if source.name in ("manifest.json", "sections", "map-artifacts") or source.name.startswith("."):
+                    continue
+                destination = data / source.name
+                if destination.exists():
+                    continue
+                if source.is_dir():
+                    shutil.copytree(source, destination, copy_function=lambda a,b: shutil.copy2(a,b))
+                elif source.is_file():
+                    shutil.copy2(source, destination)
+
+    def copy_to_build_data(self, staging: Path, names) -> None:
+        with self.locks["build-data"]:
+            data = self.importer.build / "data"
+            data.mkdir(parents=True, exist_ok=True)
+            for name in names:
+                source = Path(staging) / name
+                destination = data / name
+                if not source.exists():
+                    continue
+                if destination.is_dir():
+                    shutil.rmtree(destination)
+                elif destination.exists():
+                    destination.unlink()
+                if source.is_dir():
+                    shutil.copytree(source, destination)
+                else:
+                    shutil.copy2(source, destination)
+
+    def intermediate_dir(self, intermediate_id: str) -> Path:
+        folder = self.scratch / "intermediates" / intermediate_id
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder

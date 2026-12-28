@@ -178,21 +178,6 @@ impl BiomeMesh {
             .map(|face| face.region as usize)
             .min()
     }
-
-    pub(crate) fn estimated_bytes(&self) -> usize {
-        let faces: usize = self
-            .faces
-            .iter()
-            .map(|face| {
-                (face.outers.iter().map(Vec::capacity).sum::<usize>()
-                    + face.holes.iter().map(Vec::capacity).sum::<usize>()
-                    + face.points.capacity())
-                    * std::mem::size_of::<Point>()
-                    + face.triangles.capacity() * std::mem::size_of::<[u32; 3]>()
-            })
-            .sum();
-        faces + self.borders.capacity() * std::mem::size_of::<[Point; 2]>()
-    }
 }
 
 fn sub(a: Point, b: Point) -> [f64; 2] {

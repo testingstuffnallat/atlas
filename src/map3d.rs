@@ -50,12 +50,22 @@ use gpu::*;
 mod scene;
 pub(crate) use scene::*;
 
+/// Cached terrain choices: grid options first, mesh options second.
+type TerrainChoices = (Vec<String>, Vec<String>);
+
 pub struct Viewer {
     export: Option<export::ExportState>,
     export_worker: bool,
     export_status: Option<PathBuf>,
     export_preview_written: u64,
     export_options: export::Options,
+    /// Cached export-pair availability: (grids, mesh, textures,
+    /// Mesh Depth resolution).
+    #[allow(clippy::type_complexity)] // cached pair mirrors export options
+    export_pair_cache: Option<(Option<String>, Option<String>, bool, Option<usize>)>,
+    /// Cached export dialog terrain choices for one core root;
+    /// verifying artifacts is not per-frame dialog work.
+    export_choices_cache: Option<(PathBuf, TerrainChoices)>,
     export_queue: export::Queue,
     #[allow(clippy::type_complexity)] // channel payload mirrors producer result
     aurora_receiver: Option<mpsc::Receiver<(bool, Result<(Mesh, Option<ModelSurface>), String>)>>,
@@ -116,6 +126,8 @@ impl Viewer {
             export_status: None,
             export_preview_written: 0,
             export_options: Default::default(),
+            export_pair_cache: None,
+            export_choices_cache: None,
             export_queue: Default::default(),
             aurora_receiver: None,
             aurora_attempted: [false; 2],
@@ -317,20 +329,20 @@ impl Viewer {
                                     || serde_json::json!({"root": self.root.display().to_string(), "source": source, "cell_metres": cell, "tiles": self.tile_index.len()}),
                                 );
                                 self.tile_index.clear();
-                                self.detail_status = "Map tiles do not match the selected import. Reimport this map.".into();
+                                self.detail_status = "Detail Tiles Mismatch".into();
                                 return;
                             }
                             let resolution = profile
                                 .as_ref()
                                 .and_then(|p| p["label"].as_str())
-                                .map(str::to_owned)
+                                .map(crate::app::normalise_terrain_label)
                                 .unwrap_or_else(|| {
                                     format!(
                                         "{} – {} m",
                                         if source == "mini2" {
-                                            "Mini2"
+                                            "Mini2 Scanner"
                                         } else {
-                                            "Full Mesh"
+                                            "Full Terrain"
                                         },
                                         cell
                                     )
@@ -615,6 +627,8 @@ impl Viewer {
         }
     }
     pub fn reload(&mut self) {
+        self.export_choices_cache = None;
+        self.export_pair_cache = None;
         self.aurora_receiver = None;
         self.aurora_attempted = [false; 2];
         self.base_receiver = None;
@@ -798,16 +812,8 @@ impl Viewer {
         // the depth map: the toggle can be enabled from a different root
         // than the one rendering reads.
         if atlas.is_some_and(|a| a.terrain_colours) {
-            if !self.root.join("mesh3d/terrain.bin").is_file() {
-                self.status = Some(
-                    "Terrain textures: no terrain mesh in the selected map import. Reimport this map with textures."
-                        .into(),
-                );
-            } else if !self.root.join("terrain-colours/index.json").is_file() {
-                self.status = Some(
-                    "Terrain textures: not imported for the selected map. Reimport this map with textures."
-                        .into(),
-                );
+            if !terrain_colours::available(&self.root) {
+                self.status = Some("No Terrain Textures".into());
             }
         } else {
             // Allow a retry after toggling off and on again.
@@ -815,7 +821,7 @@ impl Viewer {
             if self
                 .status
                 .as_deref()
-                .is_some_and(|status| status.starts_with("Terrain textures:"))
+                .is_some_and(|status| status == "No Terrain Textures")
             {
                 self.status = None;
             }
@@ -833,8 +839,8 @@ impl Viewer {
         // across later toggles. The geometry and encyclopedia previews load independently.
         if !self.terrain_started
             && !self.terrain_failed
-            && atlas.is_some_and(|a| a.terrain_colours)
-            && self.root.join("terrain-colours/index.json").is_file()
+            && atlas.is_some_and(|a| a.terrain_textures_effective())
+            && terrain_colours::available(&self.root)
             && let Some(gpu) = &self.gpu
         {
             self.terrain_started = true;
@@ -896,7 +902,7 @@ impl Viewer {
                         if self
                             .status
                             .as_deref()
-                            .is_some_and(|s| s.starts_with("Terrain textures:"))
+                            .is_some_and(|s| s == "No Terrain Textures")
                         {
                             self.status = None;
                         }
@@ -1131,6 +1137,9 @@ impl Viewer {
         scale: f32,
         atlas: &Atlas,
     ) -> bool {
+        if !atlas.mesh_available || !atlas.terrain_textures_available {
+            return false;
+        }
         self.ensure_loaded(ctx, frame, Some(atlas));
         if let Some(gl) = frame.gl() {
             if let Some(gpu) = &self.gpu {
@@ -1146,7 +1155,10 @@ impl Viewer {
                 Some(atlas),
                 [
                     center[0],
-                    map_index(&atlas.meta, center[0], center[1])
+                    atlas
+                        .grids_available
+                        .then(|| map_index(&atlas.meta, center[0], center[1]))
+                        .flatten()
                         .and_then(|i| atlas.maps[atlas.layer.index()].heights.get(i).copied())
                         .filter(|h| h.is_finite())
                         .unwrap_or(0.),
@@ -1208,9 +1220,9 @@ impl Viewer {
         // height slice's marker range. Match the 2D height map rather than cutting
         // away that floor using the object/slot vertical filter.
         let range = [-10000.0, 10000.0];
-        let relief = atlas.depth_view;
-        let biome = atlas.biome_map;
-        let trim_map_edge = atlas.trim_map_edge;
+        let relief = atlas.depth_view_effective();
+        let biome = atlas.biome_map_effective();
+        let trim_map_edge = atlas.grids_available && atlas.trim_map_edge;
         painter.add(egui::PaintCallback {
             rect,
             callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
@@ -1276,8 +1288,12 @@ impl Viewer {
                         _ => None,
                     };
                     if let Some(p) = result.position {
-                        let region =
-                            region_at(&a.meta, &a.maps[a.layer.index()].regions, p[0], p[2]);
+                        let region = a
+                            .grids_available
+                            .then(|| {
+                                region_at(&a.meta, &a.maps[a.layer.index()].regions, p[0], p[2])
+                            })
+                            .flatten();
                         a.select_biome(ctx, region);
                         if result.focus {
                             self.camera.target = p;
@@ -1307,6 +1323,7 @@ impl Viewer {
             };
             if !self.camera.first_person
                 && let Some(a) = atlas.as_deref()
+                && a.grids_available
                 && let Some(index) = map_index(&a.meta, focus[0], focus[2])
             {
                 let floor = a.maps[a.layer.index()].heights[index];
@@ -1363,7 +1380,14 @@ impl Viewer {
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut self.cave_cutaway, "Cave Opening");
+                    let grids_available = atlas.as_deref().is_some_and(|a| a.grids_available);
+                    ui.add_enabled(
+                        grids_available,
+                        egui::Checkbox::new(&mut self.cave_cutaway, "Cave Opening"),
+                    );
+                    if !grids_available {
+                        self.cave_cutaway = false;
+                    }
                     if self.cave_cutaway {
                         crate::ui_polish::wrapped_toolbar_slider(
                             ui,
@@ -1390,7 +1414,12 @@ impl Viewer {
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Focus Selected Cave").clicked()
+                    if ui
+                        .add_enabled(
+                            atlas.as_deref().is_some_and(|a| a.grids_available),
+                            egui::Button::new("Focus Selected Cave"),
+                        )
+                        .clicked()
                         && let Some(a) = atlas.as_deref()
                     {
                         self.focus_cave(a);
@@ -1475,7 +1504,7 @@ impl Viewer {
                 if let Some(a) = atlas.as_deref() {
                     let layer = (a.layer, a.cave_step);
                     if self.last_layer != Some(layer) {
-                        if !a.layer.is_surface_or_land() {
+                        if a.grids_available && !a.layer.is_surface_or_land() {
                             self.focus_cave(a);
                         } else {
                             self.reset();
@@ -1493,14 +1522,14 @@ impl Viewer {
                     self.last_goto = Some((a.center, a.zoom));
                 }
                 let matrix = self.camera.matrix(rect.aspect_ratio());
-                let inside = atlas
-                    .as_deref()
-                    .is_some_and(|a| a.cave_intervals.encloses(&a.meta, self.camera.eye()));
+                let inside = atlas.as_deref().is_some_and(|a| {
+                    a.grids_available && a.cave_intervals.encloses(&a.meta, self.camera.eye())
+                });
                 let opening = if self.cave_cutaway
                     && !inside
                     && atlas
                         .as_deref()
-                        .is_some_and(|a| !a.layer.is_surface_or_land())
+                        .is_some_and(|a| a.grids_available && !a.layer.is_surface_or_land())
                 {
                     self.cut_radius
                 } else {
@@ -1532,15 +1561,26 @@ impl Viewer {
                 let output = self.pick_result.clone();
                 let eye = self.camera.eye();
                 let target = self.camera.target;
-                let biome = atlas.as_deref().is_none_or(|a| a.biome_map);
-                let relief = atlas.as_deref().is_none_or(|a| a.depth_view);
-                let terrain_colours = atlas.as_deref().is_some_and(|a| a.terrain_colours);
-                let trim_map_edge = atlas.as_deref().is_some_and(|a| a.trim_map_edge);
-                let terrain = atlas
+                // No grids: neutral, biome-independent shading.
+                let biome = atlas.as_deref().is_some_and(|a| a.biome_map_effective());
+                let relief = atlas
                     .as_deref()
-                    .is_none_or(|a| a.biome_map || a.depth_view || a.terrain_colours);
+                    .is_none_or(|a| !a.grids_available || a.depth_view);
+                let terrain_colours = atlas
+                    .as_deref()
+                    .is_some_and(|a| a.terrain_textures_effective());
+                let trim_map_edge = atlas
+                    .as_deref()
+                    .is_some_and(|a| a.grids_available && a.trim_map_edge);
+                let terrain = atlas.as_deref().is_none_or(|a| {
+                    !a.grids_available
+                        || a.biome_map
+                        || a.depth_view
+                        || a.terrain_textures_effective()
+                });
                 let range = atlas
                     .as_deref()
+                    .filter(|a| a.grids_available)
                     .map(|a| [a.min_y, a.max_y])
                     .unwrap_or([-10000.0, 10000.0]);
                 let repaint = ctx.clone();
@@ -1634,8 +1674,13 @@ impl Viewer {
                         )
                     },
                 );
-                let (fit_clicked, export_clicked) =
-                    crate::ui_polish::map_bottom_bar(ui, &counter, &counter, atlas.is_some());
+                let (fit_clicked, _, export_clicked) = crate::ui_polish::map_bottom_bar(
+                    ui,
+                    &counter,
+                    &counter,
+                    atlas.is_some(),
+                    false,
+                );
                 if fit_clicked {
                     fit_map = true;
                 }
@@ -1650,10 +1695,12 @@ impl Viewer {
                 } else {
                     if let Some(status) = &self.status {
                         ui.label(status);
+                    } else if !self.root.join("mesh3d/terrain.bin").is_file() {
+                        ui.label("No Terrain Mesh");
                     } else {
-                        ui.label("Import a 3D terrain mesh from your game to explore it here.");
+                        ui.label("Terrain Mesh Unavailable");
                     }
-                    if ui.button("Import 3D terrain…").clicked() {
+                    if ui.button("Import Terrain Mesh").clicked() {
                         import = true;
                     }
                     if self.started && ui.button("Retry Loading").clicked() {

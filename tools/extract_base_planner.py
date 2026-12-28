@@ -25,7 +25,7 @@ from extract_encyclopedia_prefabs import (
     read_components,
     scalar,
 )
-from model_bundle_cache import BundleCache, batches as _bundle_batches
+from model_bundle_cache import BundleCache, shared_model_cache
 from game_layout import bundle_dir
 from game_profile import profile_for_game_root, profile_from_metadata
 from addressables_catalog import load_game as load_catalog
@@ -370,7 +370,7 @@ def _prepare_bundles(cache, names, workers, factory=None):
     if workers <= 2:
         cache.prepare(names)
         return
-    groups = list(_bundle_batches([cache.bundles / n for n in sorted(set(names))]))
+    groups = cache.groups_for(names)
     calls = min((workers + 1) // 2, len(groups))
     if calls <= 1:
         cache.prepare(names)
@@ -389,6 +389,7 @@ def _prepare_bundles(cache, names, workers, factory=None):
             cache.managed,
             cache.schema_probe,
             extra_dump_types=cache.dump_types,
+            canonical=cache.canonical,
         )
         part.prepare(assigned_names, names)
         return part
@@ -820,6 +821,452 @@ def _combine(parts, path):
     return bounds
 
 
+# Bump whenever floorplan generation or its record shape changes.
+# Atlas compares this with its expected version and marks an older
+# Builder Catalogue Stale instead of drawing missing/noisy shapes.
+FLOORPLAN_VERSION = 3
+# Decorative strips beside a structural silhouette (for example the
+# eight 0.20-0.24 m2 Large Room strips beside its 361 m2 outline) are
+# not floorplan features. The largest polygon is always retained, so
+# genuinely small exterior components keep their only footprint.
+FLOORPLAN_MIN_SECONDARY_AREA = 0.35
+FLOORPLAN_MIN_SECONDARY_FRACTION = 0.02
+# Near-zero holes are mesh seams. Real openings are far larger; the
+# Vertical Connector opening in the current catalogue is 0.802 m2.
+FLOORPLAN_MIN_HOLE_AREA = 0.10
+
+
+def floorplan_class(group, kind, tech="", face_type=""):
+    """Explicit floorplan visibility class.
+
+    Base cells are structural even if a Below Zero catalogue groups
+    them differently. Exterior placements and the protruding hatch
+    are exterior and always shown. Everything else, including
+    windows, reinforcement, planters, glass domes, bulkheads and
+    ladders, is interior and shown only by Show Interior. This is
+    deliberately separate from planner Interior-panel membership.
+    """
+    if tech == "BaseHatch" or face_type == "Hatch":
+        return "exterior"
+    if kind == "base_cell":
+        return "structural"
+    if kind == "exterior":
+        return "exterior"
+    return "interior"
+
+
+def floorplan_piece(group, kind, tech="", face_type=""):
+    """Always-shown structural/exterior floorplan pieces."""
+    return floorplan_class(group, kind, tech, face_type) != "interior"
+
+
+def interior_floorplan_piece(group, kind, tech="", face_type=""):
+    return floorplan_class(group, kind, tech, face_type) == "interior"
+
+
+def _ring_area(points):
+    return abs(
+        sum(
+            a[0] * b[1] - b[0] * a[1]
+            for a, b in zip(points, points[1:] + points[:1])
+        )
+        / 2.0
+    )
+
+
+def _floorplan_ring(coords):
+    """Round and sanitise one ring without changing its silhouette.
+
+    Duplicate/closing points, near-zero segments, collinear points and
+    backtracking spikes are removed. Those points are harmless in a
+    polygon record but produced long stroke spikes when the outline
+    was drawn as one joined path.
+    """
+    points = []
+    for x, z in coords:
+        point = [round(float(x), 3), round(float(z), 3)]
+        if not all(math.isfinite(value) for value in point):
+            return []
+        if not points or math.dist(point, points[-1]) > 0.005:
+            points.append(point)
+    if len(points) > 1 and math.dist(points[0], points[-1]) <= 0.005:
+        points.pop()
+
+    changed = True
+    while changed and len(points) > 3:
+        changed = False
+        kept = []
+        for index, point in enumerate(points):
+            previous = points[index - 1]
+            following = points[(index + 1) % len(points)]
+            if math.dist(previous, following) <= 0.005:
+                changed = True
+                continue
+            edge = [following[0] - previous[0], following[1] - previous[1]]
+            length2 = edge[0] * edge[0] + edge[1] * edge[1]
+            if length2 <= 0.005**2:
+                changed = True
+                continue
+            fraction = (
+                (point[0] - previous[0]) * edge[0]
+                + (point[1] - previous[1]) * edge[1]
+            ) / length2
+            distance = abs(
+                edge[0] * (point[1] - previous[1])
+                - edge[1] * (point[0] - previous[0])
+            ) / math.sqrt(length2)
+            if 0.0 <= fraction <= 1.0 and distance <= 0.002:
+                changed = True
+                continue
+            kept.append(point)
+        points = kept
+    return points if len(points) >= 3 and _ring_area(points) > 1e-9 else []
+
+
+def _clean_floorplan_polygons(polygons):
+    records = []
+    for polygon in polygons:
+        if polygon.is_empty or not polygon.is_valid or polygon.area <= 0:
+            continue
+        exterior = _floorplan_ring(polygon.exterior.coords)
+        if not exterior:
+            continue
+        holes = []
+        for hole in polygon.interiors:
+            ring = _floorplan_ring(hole.coords)
+            if ring and _ring_area(ring) >= FLOORPLAN_MIN_HOLE_AREA:
+                holes.append(ring)
+        records.append({"exterior": exterior, "holes": holes})
+    if not records:
+        return []
+    largest = max(_ring_area(record["exterior"]) for record in records)
+    records = [
+        record
+        for record in records
+        if _ring_area(record["exterior"]) == largest
+        or _ring_area(record["exterior"]) >= FLOORPLAN_MIN_SECONDARY_AREA
+        or _ring_area(record["exterior"])
+        >= largest * FLOORPLAN_MIN_SECONDARY_FRACTION
+    ]
+    records.sort(
+        key=lambda record: (
+            -_ring_area(record["exterior"]),
+            min(point[0] for point in record["exterior"]),
+            min(point[1] for point in record["exterior"]),
+        )
+    )
+    return records
+
+
+def floorplan_from_geometry(parts, ports=()):
+    """Project assembled model triangles down and union their silhouette.
+
+    This is the actual top-down outline, not a bounding box: round
+    rooms stay round, corridor arms stay narrow and a moonpool ring
+    keeps its opening in the silhouette. Support legs are excluded by
+    the caller, matching the planner bounds. Tiny decorative polygons
+    and mesh-seam holes are removed by the documented thresholds
+    above; the largest polygon is always retained.
+    """
+    from shapely import Polygon, union_all
+    from shapely.geometry import MultiPolygon
+
+    triangles = []
+    y_min = math.inf
+    y_max = -math.inf
+    for file, position, yaw in parts:
+        if not file or not file.is_file():
+            continue
+        points, faces = _mesh_arrays(file)
+        if len(points) == 0 or len(faces) < 3:
+            continue
+        angle = math.radians(yaw)
+        c, s = math.cos(angle), math.sin(angle)
+        rotation = np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]], dtype=np.float64)
+        moved = points[:, :3].astype(np.float64) @ rotation.T + np.array(position)
+        finite = np.isfinite(moved).all(axis=1)
+        if not finite.any():
+            continue
+        y_min = min(y_min, float(moved[finite, 1].min()))
+        y_max = max(y_max, float(moved[finite, 1].max()))
+        tris = moved[faces.reshape(-1, 3)]
+        # Degenerate/vertical triangles have no top-down area. Keeping
+        # them would make Shapely repair thousands of slivers for no
+        # change to the silhouette.
+        xz = tris[:, :, [0, 2]]
+        area2 = np.abs(
+            (xz[:, 1, 0] - xz[:, 0, 0]) * (xz[:, 2, 1] - xz[:, 0, 1])
+            - (xz[:, 1, 1] - xz[:, 0, 1]) * (xz[:, 2, 0] - xz[:, 0, 0])
+        )
+        usable = np.isfinite(xz).all(axis=(1, 2)) & (area2 > 1e-7)
+        triangles.extend(Polygon(triangle) for triangle in xz[usable])
+    if not triangles:
+        return {"polygons": [], "ports": [], "y_bounds": [0.0, 0.0]}
+    shape = union_all(triangles)
+    if not shape.is_valid:
+        shape = shape.buffer(0)
+    # A small tolerance removes mesh tessellation steps while keeping
+    # authored curves and narrow exterior components recognisable.
+    shape = shape.simplify(0.025, preserve_topology=True)
+    if not shape.is_valid:
+        shape = shape.buffer(0)
+    polygons = (
+        list(shape.geoms)
+        if isinstance(shape, MultiPolygon)
+        else [shape]
+        if shape.geom_type == "Polygon"
+        else [geom for geom in getattr(shape, "geoms", []) if geom.geom_type == "Polygon"]
+    )
+    return {
+        "polygons": _clean_floorplan_polygons(polygons),
+        "ports": [dict(port) for port in ports],
+        "y_bounds": [
+            round(y_min, 3) if math.isfinite(y_min) else 0.0,
+            round(y_max, 3) if math.isfinite(y_max) else 0.0,
+        ],
+    }
+
+
+def _validate_floorplan_record(record, name, tech, label, bounds=None, cells=None):
+    """Validate one record with the same caps Rust Floorplan::is_valid uses."""
+    if not isinstance(record, dict):
+        raise ValueError(
+            f"Builder Catalogue floorplan generation failed for {name} ({tech}): "
+            f"missing {label} record"
+        )
+    polygons = record.get("polygons") or []
+    ports = record.get("ports") or []
+    y_bounds = record.get("y_bounds") or []
+    if len(polygons) > 64 or len(ports) > 64:
+        raise ValueError(
+            f"Builder Catalogue floorplan generation failed for {name} ({tech}): "
+            f"{label} exceeds polygon/port limits"
+        )
+    if (
+        len(y_bounds) != 2
+        or not all(math.isfinite(float(value)) for value in y_bounds)
+        or y_bounds[0] > y_bounds[1]
+    ):
+        raise ValueError(
+            f"Builder Catalogue floorplan generation failed for {name} ({tech}): "
+            f"invalid {label} vertical bounds"
+        )
+    points = []
+    polygon_count = 0
+    hole_count = 0
+    for polygon in polygons:
+        exterior = polygon.get("exterior") or []
+        holes = polygon.get("holes") or []
+        if (
+            len(exterior) < 3
+            or len(exterior) > 2048
+            or len(holes) > 64
+            or _ring_area(exterior) <= 0
+        ):
+            raise ValueError(
+                f"Builder Catalogue floorplan generation failed for {name} ({tech}): "
+                f"invalid {label} footprint polygon"
+            )
+        for hole in holes:
+            if (
+                len(hole) < 3
+                or len(hole) > 2048
+                or _ring_area(hole) < FLOORPLAN_MIN_HOLE_AREA
+            ):
+                raise ValueError(
+                    f"Builder Catalogue floorplan generation failed for {name} ({tech}): "
+                    f"invalid {label} footprint hole"
+                )
+            points.extend(hole)
+            hole_count += 1
+        points.extend(exterior)
+        polygon_count += 1
+    if points and not all(
+        len(point) == 2 and all(math.isfinite(float(value)) for value in point)
+        for point in points
+    ):
+        raise ValueError(
+            f"Builder Catalogue floorplan generation failed for {name} ({tech}): "
+            f"non-finite {label} footprint"
+        )
+    for port in ports:
+        position = port.get("position") or []
+        normal = port.get("normal") or []
+        if (
+            len(position) != 3
+            or len(normal) != 3
+            or not all(math.isfinite(float(value)) for value in [*position, *normal])
+            or not any(float(value) != 0 for value in normal)
+        ):
+            raise ValueError(
+                f"Builder Catalogue floorplan generation failed for {name} ({tech}): "
+                f"invalid {label} connection port"
+            )
+    if points and bounds and len(bounds) == 6 and any(
+        abs(float(v)) > 1e-9 for v in bounds
+    ):
+        allowance = 0.05
+        if (
+            min(point[0] for point in points) < bounds[0] - allowance
+            or min(point[1] for point in points) < bounds[2] - allowance
+            or max(point[0] for point in points) > bounds[3] + allowance
+            or max(point[1] for point in points) > bounds[5] + allowance
+        ):
+            raise ValueError(
+                f"Builder Catalogue floorplan generation failed for {name} ({tech}): "
+                f"{label} footprint lies outside assembled model bounds"
+            )
+    if points and cells:
+        cell_x = [cell[0] * 5.0 - 2.5 for cell in cells] + [
+            cell[0] * 5.0 + 2.5 for cell in cells
+        ]
+        cell_z = [cell[2] * 5.0 - 2.5 for cell in cells] + [
+            cell[2] * 5.0 + 2.5 for cell in cells
+        ]
+        if (
+            max(point[0] for point in points) < min(cell_x) - 2.5
+            or min(point[0] for point in points) > max(cell_x) + 2.5
+            or max(point[1] for point in points) < min(cell_z) - 2.5
+            or min(point[1] for point in points) > max(cell_z) + 2.5
+        ):
+            raise ValueError(
+                f"Builder Catalogue floorplan generation failed for {name} ({tech}): "
+                f"{label} footprint does not overlap occupied cells"
+            )
+    return polygon_count, hole_count, len(ports)
+
+
+def validate_floorplans(pieces):
+    """Fail Builder Catalogue import rather than publish bad shapes.
+
+    Default, owner-variant, merged-partition and connection-collar
+    records are all validated. Every imported mesh variant must have
+    a floorplan variant with the same key; there is no silent room
+    fallback. Zero-geometry pieces (Sign in the current catalogue)
+    are counted and left without an invented footprint.
+    """
+    counts = {
+        "structural_pieces": 0,
+        "exterior_pieces": 0,
+        "interior_pieces": 0,
+        "footprints": 0,
+        "interior_footprints": 0,
+        "variant_footprints": 0,
+        "partition_footprints": 0,
+        "connection_footprints": 0,
+        "zero_geometry_pieces": 0,
+        "polygons": 0,
+        "holes": 0,
+        "ports": 0,
+    }
+    seen_techs = set()
+    for piece in pieces:
+        name = piece.get("name") or piece.get("tech") or "unknown piece"
+        tech = piece.get("tech") or name
+        if tech in seen_techs:
+            raise ValueError(
+                f"Builder Catalogue floorplan generation failed for {name} ({tech}): "
+                "duplicate tech"
+            )
+        seen_techs.add(tech)
+        piece_class = floorplan_class(
+            piece.get("builder_group"),
+            piece.get("kind"),
+            tech,
+            piece.get("face_type") or "",
+        )
+        counts[f"{piece_class}_pieces"] += 1
+        bounds = piece.get("bounds") or []
+        has_geometry = len(bounds) == 6 and any(abs(float(v)) > 1e-9 for v in bounds)
+        floorplan = piece.get("floorplan") or {}
+        polygons = floorplan.get("polygons") or []
+        if has_geometry and not polygons:
+            raise ValueError(
+                f"Builder Catalogue floorplan generation failed for {name} ({tech}): "
+                "assembled geometry produced no footprint"
+            )
+        polygon_count, hole_count, port_count = _validate_floorplan_record(
+            floorplan,
+            name,
+            tech,
+            "default",
+            bounds=bounds,
+            cells=piece.get("grid_cells") or [],
+        )
+        counts["polygons"] += polygon_count
+        counts["holes"] += hole_count
+        counts["ports"] += port_count
+        if polygons:
+            counts["footprints"] += 1
+            if piece_class == "interior":
+                counts["interior_footprints"] += 1
+        elif not has_geometry:
+            counts["zero_geometry_pieces"] += 1
+
+        mesh_variants = piece.get("mesh_variants") or {}
+        floorplan_variants = piece.get("floorplan_variants") or {}
+        if set(mesh_variants) != set(floorplan_variants):
+            raise ValueError(
+                f"Builder Catalogue floorplan generation failed for {name} ({tech}): "
+                "mesh/floorplan variant keys differ "
+                f"({sorted(mesh_variants)} != {sorted(floorplan_variants)})"
+            )
+        for owner in sorted(floorplan_variants):
+            record = floorplan_variants[owner]
+            if not (record.get("polygons") or []):
+                raise ValueError(
+                    f"Builder Catalogue floorplan generation failed for {name} ({tech}): "
+                    f"{owner} variant produced no footprint"
+                )
+            polygon_count, hole_count, port_count = _validate_floorplan_record(
+                record, name, tech, f"{owner} variant"
+            )
+            counts["variant_footprints"] += 1
+            counts["polygons"] += polygon_count
+            counts["holes"] += hole_count
+            counts["ports"] += port_count
+
+        partition_meshes = piece.get("partition_meshes") or {}
+        partition_floorplans = piece.get("partition_floorplans") or {}
+        if set(partition_meshes) != set(partition_floorplans):
+            raise ValueError(
+                f"Builder Catalogue floorplan generation failed for {name} ({tech}): "
+                "partition mesh/floorplan keys differ"
+            )
+        for key in sorted(partition_floorplans):
+            record = partition_floorplans[key]
+            if not (record.get("polygons") or []):
+                raise ValueError(
+                    f"Builder Catalogue floorplan generation failed for {name} ({tech}): "
+                    f"{key} partition produced no footprint"
+                )
+            polygon_count, hole_count, _ = _validate_floorplan_record(
+                record, name, tech, f"{key} partition"
+            )
+            counts["partition_footprints"] += 1
+            counts["polygons"] += polygon_count
+            counts["holes"] += hole_count
+
+        connection_records = []
+        if piece.get("opening_connection_floorplan"):
+            connection_records.append(piece["opening_connection_floorplan"])
+        for part in piece.get("mesh_parts") or []:
+            if part.get("connection_floorplan"):
+                connection_records.append(part["connection_floorplan"])
+        for record in connection_records:
+            if not (record.get("polygons") or []):
+                raise ValueError(
+                    f"Builder Catalogue floorplan generation failed for {name} ({tech}): "
+                    "connection collar produced no footprint"
+                )
+            polygon_count, hole_count, _ = _validate_floorplan_record(
+                record, name, tech, "connection collar"
+            )
+            counts["connection_footprints"] += 1
+            counts["polygons"] += polygon_count
+            counts["holes"] += hole_count
+    return counts
+
 def planner_surface(doc):
     """Flood/fog volumes have shaders, not visible building surfaces."""
     name = doc.get("m_Name", "").casefold()
@@ -960,10 +1407,86 @@ def classify(tech, group, doc):
     return kind, occupancy
 
 
+BASE_PLANNER_PARTS = ("builder-catalogue", "placement-rules", "builder-models")
+# Catalogue-owned piece fields. Everything else on a piece
+# (integrity/power, collision bounds, physics queries,
+# partition offsets) is placement-rules owned, joined by tech.
+# Mesh/icon references stay in the catalogue; the files they
+# name are builder-models owned.
+_CATALOGUE_PIECE_FIELDS = (
+    "opening_cover_mesh", "opening_connection_mesh",
+    "opening_connection_floorplan", "wall_replacement",
+    "id", "tech", "name", "builder_group", "category", "order",
+    "recipe_id", "icon", "mesh", "body_mesh", "mesh_parts",
+    "mesh_variants", "floorplan_variants", "partition_meshes",
+    "partition_floorplans", "bounds", "grid_cells",
+    "connectors", "walls", "wall_slots", "center_slots", "cell_type",
+    "kind", "occupancy", "glass", "face_type", "allowed_on",
+    "constructable", "model_status", "floorplan",
+)
+
+
+def split_document(result, only):
+    """Partition the combined base-planner document by owner.
+
+    Catalogue + placement pieces merge back to the combined
+    pieces by tech; builder-models writes no document at all
+    (only the base-planner-models directory), so it returns the
+    combined result for counts only.
+    """
+    if only == "builder-catalogue":
+        return {
+            "schema_version": result.get("schema_version", 1),
+            "floorplan_version": result.get("floorplan_version", FLOORPLAN_VERSION),
+            "game_id": result.get("game_id"),
+            "cell_size": result.get("cell_size"),
+            "pieces": [
+                {k: piece[k] for k in _CATALOGUE_PIECE_FIELDS if k in piece}
+                for piece in result.get("pieces", [])
+            ],
+            "recipes": result.get("recipes", []),
+            "source_assembly_sha256": result.get("source_assembly_sha256"),
+            "geometry_note": result.get("geometry_note"),
+        }
+    if only == "placement-rules":
+        return {
+            "schema_version": result.get("schema_version", 1),
+            "game_id": result.get("game_id"),
+            "cell_size": result.get("cell_size"),
+            "pieces": [
+                {
+                    "tech": piece.get("tech"),
+                    **{
+                        k: v
+                        for k, v in piece.items()
+                        if k not in _CATALOGUE_PIECE_FIELDS
+                    },
+                }
+                for piece in result.get("pieces", [])
+            ],
+            "rules": result.get("rules", {}),
+            "source_assembly_sha256": result.get("source_assembly_sha256"),
+        }
+    return result
+
+
 def _extract(args):
     game = args.game
     work = args.work
     output = args.output
+    only = getattr(args, "only", None)
+    if only not in (None, *BASE_PLANNER_PARTS):
+        raise ValueError("Unknown base-planner split: " + str(only))
+    # Split modes always assemble geometry: catalogue bounds/mesh
+    # references and placement physics are derived from it, so
+    # --catalog-only (degraded bounds/meshes) is combined-only.
+    catalog_only = bool(getattr(args, "catalog_only", False)) and only is None
+    # Catalogue/rules assembly writes model files only into work,
+    # never into the published output; combined/models publish
+    # base-planner-models under output as before.
+    model_output = (
+        output if only in (None, "builder-models") else work / "split-model-output"
+    )
     ensure_dir(work, parents=True, exist_ok=True)
     ensure_dir(output, parents=True, exist_ok=True)
     evidence = work / "evidence"
@@ -1245,7 +1768,9 @@ def _extract(args):
             "MoonpoolShort": "MoonpoolPlanterSideShort",
             "LargeRoom": "LargeRoomPlanterSide",
             "LargeRoomShort": "LargeRoomPlanterSideShort",
+            "Corridor": "CorridorPlanterSide",
             "MapRoom": "MapRoomPlanterSide",
+            "MoonpoolExpansionE": "MoonpoolExpansionPlanterSide",
         },
         "BaseUpgradeConsole": {
             "Moonpool": "MoonpoolUpgradeConsole",
@@ -1261,6 +1786,7 @@ def _extract(args):
             "LargeRoomShort": "LargeRoomHatchShort",
             "Observatory": "ObservatoryHatch",
             "MapRoom": "MapRoomHatch",
+            "MoonpoolExpansionE": "MoonpoolExpansionHatch",
         },
         "BaseWindow": {
             "ControlRoom": "ControlRoomWindowSide",
@@ -1271,6 +1797,7 @@ def _extract(args):
             "LargeRoom": "LargeRoomWindowSide",
             "LargeRoomShort": "LargeRoomWindowSideShort",
             "MapRoom": "MapRoomWindowSide",
+            "MoonpoolExpansionE": "MoonpoolExpansionWindowSide",
         },
         "BaseReinforcement": {
             "ControlRoom": "ControlRoomReinforcementSide",
@@ -1279,6 +1806,9 @@ def _extract(args):
             "MoonpoolShort": "MoonpoolReinforcementSideShort",
             "LargeRoom": "LargeRoomReinforcementSide",
             "LargeRoomShort": "LargeRoomReinforcementSideShort",
+            "Corridor": "CorridorReinforcementSide",
+            "MapRoom": "MapRoomReinforcementSide",
+            "MoonpoolExpansionE": "MoonpoolExpansionReinforcementSide",
         },
     }
     templates = (
@@ -1395,7 +1925,7 @@ def _extract(args):
     hierarchy = {}
     physics = transform_physics = merge_physics = None
     cache = None
-    if not args.catalog_only:
+    if not catalog_only:
         paths = {
             key: "Base/GeneratorPieces/" + generators[key] + ".prefab"
             for key in templates
@@ -1435,14 +1965,16 @@ def _extract(args):
             for records in constructors.values()
             for record in records
         }
+        shared = shared_model_cache(getattr(args, "model_cache", None))
         cache = BundleCache(
-            work / "bundle-cache",
+            shared / "bundles" if shared else work / "bundle-cache",
             bundle_dir(game),
             args.assetstudio,
             args.dotnet,
             game / "Managed",
             args.schema_probe,
             extra_dump_types=COLLIDER_TYPES,
+            canonical=shared is not None,
         )
         # Reactor module bundles join the main cache instead of a second
         # cache root re-exporting overlapping bundles with its own
@@ -1454,7 +1986,9 @@ def _extract(args):
                 for values in [
                     *names.values(),
                     *construction_names.values(),
-                    *module_names.values(),
+                    # Reactor module components feed placement
+                    # power rules only; models mode skips them.
+                    *([] if only == "builder-models" else module_names.values()),
                 ]
                 for name in values
             ],
@@ -1462,13 +1996,15 @@ def _extract(args):
         )
         module_cache = cache
     else:
+        shared = shared_model_cache(getattr(args, "model_cache", None))
         module_cache = BundleCache(
-            work / "power-module-cache",
+            shared / "bundles" if shared else work / "power-module-cache",
             bundle_dir(game),
             args.assetstudio,
             args.dotnet,
             game / "Managed",
             args.schema_probe,
+            canonical=shared is not None,
         )
         _prepare_bundles(
             module_cache,
@@ -1611,9 +2147,11 @@ def _extract(args):
                 }
         return components
 
-    early_jobs = [("model", key, path) for key, path in paths.items()] + [
-        ("module", tech, path) for tech, path in module_paths.items()
-    ]
+    early_jobs = [("model", key, path) for key, path in paths.items()] + (
+        []
+        if only == "builder-models"
+        else [("module", tech, path) for tech, path in module_paths.items()]
+    )
     prefabs = {}
     job_counts = {"model": 0, "prefab": 0}
 
@@ -1746,7 +2284,7 @@ def _extract(args):
         icon_index = json.loads(
             (existing / "crafting-icons.json").read_text(encoding="utf-8-sig")
         )
-    icons = output / "base-planner-models/icons"
+    icons = model_output / "base-planner-models/icons"
     ensure_dir(icons, parents=True, exist_ok=True)
     if not icon_index:
         recipes_file = work / "builder-recipes.json"
@@ -1777,11 +2315,11 @@ def _extract(args):
                 work / "icon-work",
             ]
         )
-        icon_index = {
-            i["tech_type"]: i["icon"]
-            for i in json.loads(recipes_file.read_text(encoding="utf-8-sig"))
-            if i.get("icon")
-        }
+        # Recipes are immutable input; icon links live in the
+        # icons tool's owned index.
+        icon_index = json.loads(
+            (work / "icons/crafting-icons.json").read_text(encoding="utf-8-sig")
+        )
         icon_root = work / "icons"
     else:
         icon_root = existing
@@ -1948,7 +2486,7 @@ def _extract(args):
                     90 if cell == "Connector" else 0,
                 )
             )
-        elif not args.catalog_only:
+        elif not catalog_only:
             path = doc.get("model")
             source = (
                 Path(doc["model_file"])
@@ -2148,7 +2686,7 @@ def _extract(args):
                 if "RoomWaterParkSide" in model_paths
                 else []
             )
-        if cell and not args.catalog_only:
+        if cell and not catalog_only:
             cell_entry = merge_physics(
                 [
                     transform_physics(
@@ -2166,7 +2704,7 @@ def _extract(args):
                     for i, part in enumerate(geometry)
                     if cover_metadata.get(i, {}).get("role") != "exterior_support"
                 ],
-                output / relative,
+                model_output / relative,
             )
             if geometry
             else None
@@ -2190,7 +2728,7 @@ def _extract(args):
             # ceiling and floor pieces so fitting windows/doors never leaves a
             # closed white panel behind them in the planner.
             body_mesh = "base-planner-models/" + tech + "-body.bin"
-            if not combine(geometry[:1], output / body_mesh):
+            if not combine(geometry[:1], model_output / body_mesh):
                 body_mesh = ""
             for part_index, (file, position, yaw) in enumerate(geometry[1:], 1):
                 role = (
@@ -2211,7 +2749,7 @@ def _extract(args):
                 part_path = (
                     "base-planner-models/" + tech + "-part-" + str(part_index) + ".bin"
                 )
-                if file and combine([(file, position, yaw)], output / part_path):
+                if file and combine([(file, position, yaw)], model_output / part_path):
                     part = dict(
                         mesh=part_path,
                         role=role,
@@ -2238,7 +2776,7 @@ def _extract(args):
                                 + str(part_index)
                                 + ".bin"
                             )
-                            if combine([(opened, position, yaw)], output / opened_path):
+                            if combine([(opened, position, yaw)], model_output / opened_path):
                                 part["opened_mesh"] = opened_path
 
                     if role == "wall" and cell != "Corridor":
@@ -2260,17 +2798,21 @@ def _extract(args):
                                 + str(part["wall_slot"])
                                 + ".bin"
                             )
+                            connection_parts = [(model_paths[key], position, yaw)]
                             if combine(
-                                [(model_paths[key], position, yaw)],
-                                output / connection_path,
+                                connection_parts,
+                                model_output / connection_path,
                             ):
                                 part["connection_mesh"] = connection_path
+                                part["connection_floorplan"] = (
+                                    floorplan_from_geometry(connection_parts)
+                                )
                     mesh_parts.append(part)
         if cell == "Corridor" and tech in corridor_defs:
             support = model_paths.get(corridor_defs[tech]["support"])
             if support:
                 part_path = "base-planner-models/" + tech + "-foundation-support.bin"
-                if combine([(support, center, 0)], output / part_path):
+                if combine([(support, center, 0)], model_output / part_path):
                     for part in mesh_parts:
                         if part["role"] == "exterior_support":
                             part["foundation_mesh"] = part_path
@@ -2281,16 +2823,17 @@ def _extract(args):
             support = model_paths.get(cell + "AdjustableSupport")
             if support:
                 part_path = "base-planner-models/" + tech + "-support.bin"
-                if combine([(support, center, 0)], output / part_path):
+                if combine([(support, center, 0)], model_output / part_path):
                     mesh_parts.append(dict(mesh=part_path, role="exterior_support"))
             foundation = model_paths.get(cell + "ExteriorFoundationBottom")
             if foundation:
                 part_path = "base-planner-models/" + tech + "-foundation-bottom.bin"
-                if combine([(foundation, center, 0)], output / part_path):
+                if combine([(foundation, center, 0)], model_output / part_path):
                     for part in mesh_parts:
                         if part["role"] == "exterior_floor":
                             part["foundation_mesh"] = part_path
         mesh_variants = {}
+        floorplan_variants = {}
         for owner, key in variant_templates.get(tech, {}).items():
             if key not in model_paths:
                 continue
@@ -2299,10 +2842,10 @@ def _extract(args):
             # Observatory/map-room side geometry uses FaceRotation (East=0),
             # while the planner's boundary-facing anchors use North=0.
             variant_yaw = 90 if owner == "Observatory" else 0
-            if combine(
-                [(model_paths[key], position, variant_yaw)], output / variant_path
-            ):
+            variant_parts = [(model_paths[key], position, variant_yaw)]
+            if combine(variant_parts, model_output / variant_path):
                 mesh_variants[owner] = variant_path
+                floorplan_variants[owner] = floorplan_from_geometry(variant_parts)
         if tech == "BaseWaterPark":
             for owner, keys in {
                 "Room": [
@@ -2328,20 +2871,28 @@ def _extract(args):
                         for yaw in (0, 90, 180, 270)
                     ]
                 variant_path = "base-planner-models/" + tech + "-" + owner + ".bin"
-                if combine(parts, output / variant_path):
+                if combine(parts, model_output / variant_path):
                     mesh_variants[owner] = variant_path
+                    floorplan_variants[owner] = floorplan_from_geometry(parts)
         if tech == "BaseLadder":
             for owner, parts in ladder_mesh_parts(model_paths, size).items():
                 variant_path = "base-planner-models/" + tech + "-" + owner + ".bin"
-                if combine(parts, output / variant_path):
+                if combine(parts, model_output / variant_path):
                     mesh_variants[owner] = variant_path
+                    floorplan_variants[owner] = floorplan_from_geometry(parts)
         partition_meshes = {}
+        partition_floorplans = {}
         if tech in ("BasePartition", "BasePartitionDoor"):
             for key in sorted(k for k in model_paths if k.startswith("Partition")):
                 part_path = "base-planner-models/partition-" + key + ".bin"
-                if combine([(model_paths[key], [0, 0, 0], 0)], output / part_path):
+                partition_parts = [(model_paths[key], [0, 0, 0], 0)]
+                if combine(partition_parts, model_output / part_path):
                     partition_meshes[key] = part_path
+                    partition_floorplans[key] = floorplan_from_geometry(
+                        partition_parts
+                    )
         opening_meshes = {}
+        opening_connection_floorplan = {}
         if cell == "Observatory":
             for role, key in [
                 ("opening_cover_mesh", "ObservatoryCoverSide"),
@@ -2350,13 +2901,18 @@ def _extract(args):
                 if key not in model_paths:
                     continue
                 part_path = "base-planner-models/" + tech + "-" + role + ".bin"
-                if combine([(model_paths[key], [0, 0, 0], 0)], output / part_path):
+                opening_parts = [(model_paths[key], [0, 0, 0], 0)]
+                if combine(opening_parts, model_output / part_path):
                     opening_meshes[role] = part_path
+                    if role == "opening_connection_mesh":
+                        opening_connection_floorplan = floorplan_from_geometry(
+                            opening_parts
+                        )
         icon = icon_index.get(tech)
         icon_path = ""
         if icon and (icon_root / icon).is_file():
             icon_path = "base-planner-models/icons/" + tech + ".png"
-            shutil.copy2(icon_root / icon, output / icon_path)
+            shutil.copy2(icon_root / icon, model_output / icon_path)
         allowed = []
         if occupancy == "center":
             allowed = ["Room", "LargeRoom"]
@@ -2380,10 +2936,20 @@ def _extract(args):
             allowed = ["Room", "LargeRoom", "Corridor"]
         if face_name == "FiltrationMachine":
             allowed = ["Room", "LargeRoom"]
+        if tech == "BaseHatch" and "Observatory" not in allowed:
+            allowed.append("Observatory")
         # Serialized corridor-ghost flag; the tech-name check is only
         # a fallback for imports whose scalar capture did not carry it.
         glass_flag = (
             doc.get("scalars", {}).get("BaseAddCorridorGhost", {}).get("isGlass")
+        )
+        floorplan = floorplan_from_geometry(
+            [
+                part
+                for i, part in enumerate(geometry)
+                if cover_metadata.get(i, {}).get("role") != "exterior_support"
+            ],
+            connections,
         )
         piece = dict(
             **opening_meshes,
@@ -2404,7 +2970,10 @@ def _extract(args):
             body_mesh=body_mesh,
             mesh_parts=mesh_parts,
             mesh_variants=mesh_variants,
+            floorplan_variants=floorplan_variants,
             partition_meshes=partition_meshes,
+            partition_floorplans=partition_floorplans,
+            opening_connection_floorplan=opening_connection_floorplan,
             bounds=bounds or [0] * 6,
             grid_cells=[
                 [x, y, z]
@@ -2433,6 +3002,7 @@ def _extract(args):
             model_status="Imported game generator/prefab meshes"
             if bounds
             else "No supported visible model was resolved from this game prefab",
+            floorplan=floorplan,
         )
         return piece, cell_entry
 
@@ -2506,7 +3076,7 @@ def _extract(args):
             texture_error.append(error)
 
     texture_thread = None
-    if not args.catalog_only:
+    if not catalog_only and only in (None, "builder-models"):
         status("Preparing base model textures", 0.82)
         texture_thread = threading.Thread(target=textures, daemon=True)
         texture_thread.start()
@@ -2515,14 +3085,29 @@ def _extract(args):
     # publishing a catalog whose placement/power totals are silently
     # empty. The texture thread is still joined before raising.
     try:
-        rules = apply_rules(pieces, base, prefabs, evidence, args, built_components)
+        # Models mode publishes geometry/textures/icons only;
+        # placement/integrity/power rules are not resolved there.
+        # Catalogue mode still applies rules because apply_rules
+        # also normalises catalogue fields (partition kind/
+        # occupancy/allowed_on, face/cell names).
+        rules = (
+            {}
+            if only == "builder-models"
+            else apply_rules(pieces, base, prefabs, evidence, args, built_components)
+        )
     finally:
         if texture_thread is not None:
             texture_thread.join()
     if texture_error:
         raise texture_error[0]
+    floorplan_counts = (
+        validate_floorplans(pieces)
+        if only in (None, "builder-catalogue")
+        else {}
+    )
     result = dict(
         schema_version=1,
+        floorplan_version=FLOORPLAN_VERSION,
         game_id=profile.id,
         cell_size=size,
         pieces=pieces,
@@ -2532,20 +3117,30 @@ def _extract(args):
         geometry_note="Static default cell assemblies; dynamic doors/openings follow planner placement state separately.",
     )
     status("Writing base catalog, connections and model references", 0.97)
-    (output / "base-planner.json").write_text(
-        json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    document = split_document(result, only)
+    filename = {
+        None: "base-planner.json",
+        "builder-catalogue": "builder-catalogue.json",
+        "placement-rules": "placement-rules.json",
+    }.get(only)
+    if filename is not None:
+        (output / filename).write_text(
+            json.dumps(document, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
     print(
         json.dumps(
             dict(
                 event="base-planner",
                 pieces=len(pieces),
                 models=sum(bool(p["mesh"]) for p in pieces),
+                floorplan_version=FLOORPLAN_VERSION,
+                floorplan_counts=floorplan_counts,
             )
         ),
         flush=True,
     )
-    return result
+    return document
 
 
 def extract(args):
@@ -2560,7 +3155,9 @@ def main():
     p.add_argument("--data", type=Path)
     p.add_argument("--events", type=Path)
     p.add_argument("--dotnet", default="dotnet")
+    p.add_argument("--model-cache", type=Path)
     p.add_argument("--catalog-only", action="store_true")
+    p.add_argument("--only", choices=BASE_PLANNER_PARTS)
     p.add_argument("--wait-file", type=Path)
     extract(p.parse_args())
 

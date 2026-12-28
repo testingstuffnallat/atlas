@@ -4,6 +4,52 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const MAX_SHARE_BYTES: usize = 16 * 1024 * 1024;
+/// Component cap for a shared base, matching the planner's limit:
+/// preview floorplan/hash work must never run on an unbounded plan.
+pub const MAX_SHARED_COMPONENTS: usize = 50_000;
+
+/// Validate a shared base design's structure and component counts
+/// before any preview, floorplan or hashing work touches it. This
+/// is the cheap structural gate; full semantic validation (IDs,
+/// parents, tech) still runs when the plan is loaded.
+pub fn validate_base_value(base: &serde_json::Value) -> Result<(), String> {
+    let Some(object) = base.as_object() else {
+        return Err("This file contains no readable base design.".into());
+    };
+    let mut total = 0usize;
+    for key in ["placements", "attachments", "disabled_partitions"] {
+        match object.get(key) {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::Array(items)) => {
+                if items.iter().any(|item| !item.is_object()) {
+                    return Err("This base design contains invalid component records.".into());
+                }
+                total = total.saturating_add(items.len());
+            }
+            Some(_) => {
+                return Err("This base design contains invalid component records.".into());
+            }
+        }
+    }
+    if total > MAX_SHARED_COMPONENTS {
+        return Err("This base design contains too many components.".into());
+    }
+    if let Some(names) = object.get("base_names")
+        && !names.is_null()
+        && names
+            .as_object()
+            .is_none_or(|names| names.len() > MAX_SHARED_COMPONENTS)
+    {
+        return Err("This base design contains invalid base names.".into());
+    }
+    if let Some(gathered) = object.get("gathered")
+        && !gathered.is_null()
+        && gathered.as_array().is_none_or(|items| items.len() > 10_000)
+    {
+        return Err("This base design contains invalid gathered items.".into());
+    }
+    Ok(())
+}
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Site {
@@ -103,6 +149,9 @@ impl SharedPlan {
             {
                 return Err("Invalid marker.".into());
             }
+        }
+        if let Some(base) = &self.base {
+            validate_base_value(base)?;
         }
         if let Some(f) = &self.farm
             && (f.crops.len() > 1000
@@ -289,6 +338,24 @@ mod tests {
         assert!(p.encode().is_err());
         assert!(SharedPlan::decode(br#"{"format":"other"}"#).is_err());
         assert!(SharedPlan::decode(&vec![0; MAX_SHARE_BYTES + 1]).is_err());
+    }
+    #[test]
+    fn shared_base_counts_and_structure_are_validated() {
+        let mut plan = SharedPlan::empty("Big".into());
+        plan.base = Some(serde_json::json!({
+            "placements": vec![serde_json::json!({"id": 1}); MAX_SHARED_COMPONENTS],
+            "attachments": [{"id": 2}],
+        }));
+        assert!(plan.validate().is_err(), "over-cap base must not validate");
+        plan.base = Some(serde_json::json!({"placements": "not-an-array"}));
+        assert!(plan.validate().is_err());
+        plan.base = Some(serde_json::json!({"placements": [42]}));
+        assert!(plan.validate().is_err());
+        plan.base = Some(serde_json::json!({
+            "placements": [{"id": 1}],
+            "disabled_partitions": [{"id": 2}],
+        }));
+        assert!(plan.validate().is_ok());
     }
     #[test]
     fn food_and_water_decay_independently() {

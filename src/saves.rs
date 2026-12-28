@@ -28,7 +28,7 @@ impl Saves {
     /// and the selected path is passed as an argument rather than interpolated as code.
     // Decode on a worker; a failed refresh must leave the previous usable snapshot in place.
     fn read(&mut self, ctx: &egui::Context) {
-        let folder = self.folder.trim().to_owned();
+        let folder = self.folder.clone();
         self.error = None;
         // Capture game and roots at read start: switching game
         // mid-read must not retag or re-root this snapshot.
@@ -178,7 +178,9 @@ impl Saves {
         egui::CentralPanel::default().show(ctx, |ui| {
           crate::ui_polish::reading_column(ui, |ui| {
             crate::ui_polish::page_header(ui, "Saves");
-            ui.label("Choose your save folder. Saves are read-only; refresh after saving in-game.");
+            ui.label("Read-Only Saves").hover_text_once(
+                "Choose your save folder. Saves are read-only; refresh after saving in-game.",
+            );
             ui.add_enabled_ui(self.receiver.is_none() && self.picker.is_none(), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let reserved = crate::ui_polish::button_width(ui, "Choose Save…")
@@ -192,7 +194,7 @@ impl Saves {
                             ctx.clone(),
                         ));
                     }
-                    let load = ui.add_enabled(!self.folder.trim().is_empty(), egui::Button::new("Load and Refresh")); if self.folder.trim().is_empty() { load.disabled_hover_text_once("Choose a save folder first."); } else if load.clicked() { self.read(ctx); }
+                    let load = ui.add_enabled(!self.folder.is_empty(), egui::Button::new("Load and Refresh")); if self.folder.is_empty() { load.disabled_hover_text_once("Choose a save folder first."); } else if load.clicked() { self.read(ctx); }
                     if ui.button("Unload").clicked() { self.snapshot = None; self.loaded = None; self.error = None; }
                 });
             });
@@ -235,50 +237,31 @@ impl Saves {
             // know which sections contain matches. Sections use an
             // open-set: searching forces matching sections open without
             // touching the set, so clearing restores them exactly.
-            let sections: Vec<(&str, &str, Vec<String>)> = [
+            let sections: Vec<(&str, &str, Vec<SaveRow>)> = [
                 ("encyclopedia", "Discovered Encyclopedia"),
                 ("pda_log", "Recorded PDA Messages"),
                 ("pending_radio", "Queued radio messages"),
                 ("scheduled", "Scheduled Goals"),
                 ("completed_goals", "Completed Goals"),
-                ("scanned_tech", "Completed scans (internal IDs)"),
+                ("scanned_tech", "Completed scans"),
                 ("partial_scans", "Partial Scans"),
-                ("known_tech", "Additional unlocked technology (internal IDs)"),
-                ("analyzed_tech", "Analysed technology (internal IDs)"),
+                ("known_tech", "Additional unlocked technology"),
+                ("analyzed_tech", "Analysed technology"),
             ]
             .into_iter()
             .map(|(key, title)| {
                 let values = save[key].as_array().map(Vec::as_slice).unwrap_or_default();
-                let labels = values
-                    .iter()
-                    .map(|value| {
-                        if key == "scheduled" {
-                            let remaining = value["time"].as_f64().unwrap_or_default()
-                                - save["world_time"].as_f64().unwrap_or_default();
-                            format!(
-                                "{}, {} from save time",
-                                value["goal"].as_str().unwrap_or_default(),
-                                crate::format::duration_seconds(remaining.max(0.))
-                            )
-                        } else {
-                            value
-                                .as_str()
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| value.to_string())
-                        }
-                    })
-                    .collect();
-                (key, title, labels)
+                let rows = values.iter().map(|value| save_row(save, key, value)).collect();
+                (key, title, rows)
             })
             .collect();
-            let matching = |labels: &[String]| {
-                labels
-                    .iter()
-                    .filter(|label| label.to_lowercase().contains(&query))
+            let matching = |rows: &[SaveRow]| {
+                rows.iter()
+                    .filter(|row| row.search.contains(&query))
                     .count()
             };
-            let total: usize = sections.iter().map(|(_, _, labels)| labels.len()).sum();
-            let shown: usize = sections.iter().map(|(_, _, labels)| matching(labels)).sum();
+            let total: usize = sections.iter().map(|(_, _, rows)| rows.len()).sum();
+            let shown: usize = sections.iter().map(|(_, _, rows)| matching(rows)).sum();
             ui.weak(format!(
                 "{} of {} records, in save order",
                 crate::format::grouped(shown),
@@ -295,8 +278,8 @@ impl Saves {
                 }
             }
             crate::ui_polish::central_scroll(ui, "save-progress-scroll", |ui| {
-                for (key, title, labels) in &sections {
-                    let matches = matching(labels);
+                for (key, title, rows) in &sections {
+                    let matches = matching(rows);
                     if searching && matches == 0 {
                         continue;
                     }
@@ -304,13 +287,13 @@ impl Saves {
                     let (_, header_clicked) = crate::ui_polish::collapsing_section_state(
                         ui,
                         &format!("save-{key}"),
-                        &format!("{title} ({})", labels.len()),
+                        &format!("{title} ({})", rows.len()),
                         false,
                         Some(open),
                         |ui| {
-                            for label in labels {
-                                if label.to_lowercase().contains(&query) {
-                                    ui.label(label);
+                            for row in rows {
+                                if row.search.contains(&query) {
+                                    row.ui(ui);
                                 }
                             }
                         },
@@ -326,6 +309,158 @@ impl Saves {
             });
           });
         });
+    }
+}
+/// One formatted save-progress row: imported display name first, raw
+/// internal identity as a secondary badge, never raw JSON.
+struct SaveRow {
+    label: String,
+    badges: Vec<(String, egui::Color32)>,
+    search: String,
+    partial: Option<PartialScan>,
+}
+struct PartialScan {
+    fraction: Option<f32>,
+    status: String,
+}
+impl SaveRow {
+    fn ui(&self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(&self.label);
+            for (text, color) in &self.badges {
+                crate::ui_polish::badge(ui, text, *color);
+            }
+        });
+        if let Some(partial) = &self.partial {
+            crate::ui_polish::bar_row(
+                ui,
+                None,
+                partial.fraction,
+                &partial.status,
+                crate::ui_polish::BAR_HEIGHT,
+            );
+        }
+    }
+}
+fn tech_row(save: &Value, id: u64) -> SaveRow {
+    let label = &save["tech_labels"][id.to_string()];
+    let tech = label["tech"].as_str();
+    let name = label["name"].as_str();
+    let (text, badge) = match (name, tech) {
+        (Some(name), Some(tech)) if crate::identifiers::prefer_ids() => (
+            format!("{tech} [{id}]"),
+            (name != tech).then(|| name.to_owned()),
+        ),
+        (Some(name), Some(tech)) => (name.to_owned(), Some(format!("{tech} [{id}]"))),
+        _ => (id.to_string(), None),
+    };
+    let search = format!("{text} {} {id}", tech.unwrap_or_default()).to_lowercase();
+    SaveRow {
+        label: text,
+        badges: badge
+            .into_iter()
+            .map(|badge| (badge, crate::ui_polish::MUTED()))
+            .collect(),
+        search,
+        partial: None,
+    }
+}
+fn entry_row(save: &Value, key: &str) -> SaveRow {
+    let title = save["entry_labels"][key].as_str();
+    let (text, badge) = match title {
+        Some(title) if crate::identifiers::prefer_ids() => {
+            (key.to_owned(), (title != key).then(|| title.to_owned()))
+        }
+        Some(title) => (title.to_owned(), (title != key).then(|| key.to_owned())),
+        None => (key.to_owned(), None),
+    };
+    let search = format!("{text} {key}").to_lowercase();
+    SaveRow {
+        label: text,
+        badges: badge
+            .into_iter()
+            .map(|badge| (badge, crate::ui_polish::MUTED()))
+            .collect(),
+        search,
+        partial: None,
+    }
+}
+fn partial_row(save: &Value, value: &Value) -> SaveRow {
+    let id = value["tech"].as_u64().unwrap_or_default();
+    let mut row = tech_row(save, id);
+    let unlocked = value["unlocked"].as_u64().unwrap_or_default();
+    let required = save["tech_labels"][id.to_string()]["required"]
+        .as_u64()
+        .filter(|required| *required > 0);
+    let target = save["tech_labels"][id.to_string()]["target"].as_str();
+    let known = save["known_tech"].as_array().is_some_and(|known| {
+        known.iter().any(|known| {
+            known.as_u64() == Some(id)
+                || target.is_some_and(|target| {
+                    save["tech_labels"].as_object().is_some_and(|labels| {
+                        labels.iter().any(|(known_id, label)| {
+                            label["tech"].as_str() == Some(target)
+                                && known
+                                    .as_u64()
+                                    .is_some_and(|known| known.to_string() == *known_id)
+                        })
+                    })
+                })
+        })
+    });
+    let is_unlocked = known || required.is_some_and(|required| unlocked >= required);
+    row.badges.push((
+        if is_unlocked { "Unlocked" } else { "Locked" }.to_owned(),
+        if is_unlocked {
+            crate::ui_polish::GREEN()
+        } else {
+            crate::ui_polish::GOLD()
+        },
+    ));
+    // `progress` is the current scan's completion fraction and
+    // `unlocked` is the count of completed scans toward the route's
+    // required count, matching the Blueprints progress bar.
+    let progress = value["progress"].as_f64().unwrap_or_default();
+    let (fraction, status) = if (0.0..=1.0).contains(&progress) {
+        let scans = match required {
+            Some(required) => format!("{unlocked} of {required} scans"),
+            None => format!("{unlocked} scanned"),
+        };
+        (
+            Some(progress as f32),
+            format!("{}%, {scans}", (progress * 100.0).round() as u64),
+        )
+    } else {
+        (None, format!("Progress {progress}, {unlocked} scanned"))
+    };
+    row.search.push_str(&format!(
+        " {status} {}",
+        if is_unlocked { "unlocked" } else { "locked" }
+    ));
+    row.partial = Some(PartialScan { fraction, status });
+    row
+}
+fn save_row(save: &Value, key: &str, value: &Value) -> SaveRow {
+    match key {
+        "scanned_tech" | "known_tech" | "analyzed_tech" => {
+            tech_row(save, value.as_u64().unwrap_or_default())
+        }
+        "partial_scans" => partial_row(save, value),
+        "scheduled" => {
+            let goal = value["goal"].as_str().unwrap_or_default();
+            let mut row = entry_row(save, goal);
+            let remaining = value["time"].as_f64().unwrap_or_default()
+                - save["world_time"].as_f64().unwrap_or_default();
+            row.badges.push((
+                format!(
+                    "{} from save time",
+                    crate::format::duration_seconds(remaining.max(0.))
+                ),
+                crate::ui_polish::MUTED(),
+            ));
+            row
+        }
+        _ => entry_row(save, value.as_str().unwrap_or_default()),
     }
 }
 pub fn contains(save: &Value, key: &str, id: &str) -> bool {
@@ -616,6 +751,30 @@ mod tests {
             .join("\n");
         assert!(!text.contains("Health"));
         assert!(!text.contains("Show on map"));
+    }
+    #[test]
+    fn partial_scan_rows_resolve_name_progress_and_lock_state() {
+        let save = serde_json::json!({
+            "known_tech": [],
+            "tech_labels": {"801": {"tech": "Fragment", "name": "Fragment", "required": 3, "target": "Part"}},
+        });
+        let row = super::partial_row(
+            &save,
+            &serde_json::json!({"progress": 0, "tech": 801, "unlocked": 0}),
+        );
+        assert_eq!(row.label, "Fragment");
+        assert!(
+            row.badges
+                .iter()
+                .any(|(badge, _)| badge == "Fragment [801]")
+        );
+        assert!(row.badges.iter().any(|(badge, _)| badge == "Locked"));
+        let partial = row.partial.unwrap();
+        assert_eq!(partial.fraction, Some(0.0));
+        assert_eq!(partial.status, "0%, 0 of 3 scans");
+        assert!(!row.search.contains('{'));
+        let unresolved = super::tech_row(&save, 999);
+        assert_eq!(unresolved.label, "999");
     }
     #[test]
     fn queued_radio_is_not_reported_as_played() {

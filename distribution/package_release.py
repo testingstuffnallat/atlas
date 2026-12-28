@@ -46,17 +46,16 @@ VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8-sig"))[
 def _catalog_data_names():
     """Generated dataset names from the one authored catalog.
 
-    The audit used to hand-list these beside distribution/
-    data-sections.json; the two lists had already drifted (catalog
+    The audit used to hand-list these beside importer/registry.json; the two lists had already drifted (catalog
     datasets the audit did not reject). Deriving from the catalog means
     a new section is rejected from packages automatically.
     """
-    sections = json.loads(
-        (ROOT / "distribution/data-sections.json").read_text(encoding="utf-8-sig")
+    registry = json.loads(
+        (ROOT / "importer/registry.json").read_text(encoding="utf-8-sig")
     )
     names = set()
-    for section in sections:
-        for entry in section.get("files", []) + section.get("requires", []):
+    for section in registry["sections"]:
+        for entry in section.get("files", []):
             names.add(entry.replace("\\", "/").rsplit("/", 1)[-1].lower())
     return names
 
@@ -65,7 +64,16 @@ def _catalog_data_names():
 # intermediates, save-derived files) still must never ship.
 EXTRA_DATA_NAMES = {
     "base-planner.json",
+    "mesh3d",
+    "terrain-colours",
+    "map-artifacts",
+    "sections",
+    "placement-ids.json",
+    # Legacy combined files (split parts are catalog-owned above).
     "planning.json",
+    "field-guide.json",
+    "encyclopedia-details.json",
+    "world-features.json",
     "encyclopedia-textures.json",
     "encyclopedia-models.json",
     "gameinfo.json",
@@ -236,7 +244,9 @@ def audit_tree(root, executable=None):
 # - files embedded in the binary (docs/MCP.md,
 #   docs/command-descriptions.json, tools/read_save.py,
 #   tools/save_base_plans.py, assets/base-plan-benchmark.json,
-#   assets/atlas-icon.rgba) are not duplicated beside it;
+#   assets/base-plan-floor-plan-test.json,
+#   assets/atlas-icon.rgba) are not
+#   duplicated beside it;
 # - C++ and C# helper sources stay out: packaged helpers are prebuilt
 #   and stamped, and bootstrap trusts a helper with no source beside
 #   it (source checkouts stale-check against the source they have);
@@ -267,6 +277,7 @@ NATIVE_ALLOWLIST = {
         "cache_key.py",
         "drillable_rules.py",
         "dump_parse.py",
+        "evidence_utils.py",
         "event_text.py",
         "extract_aurora_hazards.py",
         "extract_aurora_models.py",
@@ -312,21 +323,60 @@ NATIVE_ALLOWLIST = {
         "prepare_placeholder_census.py",
         "transforms.py",
         "vehicle_bay_mask.py",
+        "warper_info.py",
     },
     "importer": {
-        "data_sections.py",
+        "fs_ops.py",
         "import_game.py",
-        "import_sizes.py",
-        "manage_data.py",
-        "map_profiles.py",
-        "script_progress.py",
-        "terrain_cache.py",
+        "map_artifacts.py",
+        "orchestrator.py",
+        "registry.json",
         "timing.py",
+    } | {
+        "lib/" + name
+        for name in (
+            "__init__.py", "context.py", "dataset.py", "registry.py",
+            "planning_context.py", "script_main.py", "stages.py",
+        )
+    } | {
+        # Exact enumeration, not a glob: a new script does not
+        # ship until it is listed here (the classification test
+        # fails until then), like every other allowlisted folder.
+        "scripts/" + name
+        for name in (
+            "__init__.py", "assemble_map_objects.py", "build_grid.py",
+            "build_mesh.py", "build_mesh_depth.py", "build_small_caves.py",
+            "decode_world.py", "extract_acquisition.py",
+            "extract_alien_arch_links.py", "extract_aurora_hazards.py",
+            "extract_aurora_models.py", "extract_aurora_shape.py",
+            "extract_base_models.py", "extract_blueprint_rules.py",
+            "extract_brine_pools.py", "extract_builder_catalogue.py",
+            "extract_builder_models.py", "extract_commands.py",
+            "extract_encyclopedia_entries.py",
+            "extract_encyclopedia_images.py", "extract_event_audio.py",
+            "extract_events.py", "extract_food_rules.py",
+            "extract_fragment_models.py", "extract_fuel_power_rules.py",
+            "extract_game_reference.py", "extract_garden_rules.py",
+            "extract_icons.py", "extract_item_data.py",
+            "extract_lifepod_mask.py", "extract_object_models.py",
+            "extract_palette.py", "extract_placement_rules.py",
+            "extract_prefab_data.py", "extract_recipes.py",
+            "extract_renewable_rules.py", "extract_scanner_rules.py",
+            "extract_sea_treader_paths.py", "extract_sites.py",
+            "extract_statistics.py", "extract_temperature_rules.py",
+            "extract_vehicle_bay.py", "prepare_asset_exports.py",
+            "prepare_builder_census.py", "prepare_details_context.py",
+            "prepare_main_scene_dump.py", "prepare_model_cache.py",
+            "prepare_pda_entries.py", "prepare_pda_textures.py",
+            "prepare_planning_context.py", "prepare_prefab_dumps.py",
+            "prepare_schema_evidence.py", "prepare_techdata.py",
+            "prepare_terrain_stream.py", "prepare_world_feature_census.py",
+            "sample_mapping.py",
+        )
     },
     "distribution": {
         "bootstrap_tools.py",
         "build-tools.json",
-        "data-sections.json",
         "map-import-options.json",
         "python-requirements.lock",
         "tool-catalog.json",
@@ -762,7 +812,14 @@ def prepare_terrain(
 # come from here. Screenshots are not copied into packages (the audit
 # rejects stray PNGs), so the packaged README points at them in the repo.
 REPO_URL = "https://github.com/testingstuffnallat/atlas"
-REPO_RAW_URL = "https://raw.githubusercontent.com/testingstuffnallat/atlas/main"
+# Screenshots are pinned to this version's release tag (the release
+# workflow runs from that tag), so a packaged README keeps showing
+# the screenshots that shipped with it instead of whatever main has
+# moved on to. Maintainer-doc links below stay on main: some linked
+# docs postdate the current version's tag.
+REPO_RAW_URL = (
+    "https://raw.githubusercontent.com/testingstuffnallat/atlas/v" + VERSION
+)
 
 
 def packaged_readme(native=False):
@@ -781,7 +838,12 @@ def packaged_readme(native=False):
         "docs/screenshots/", REPO_RAW_URL + "/docs/screenshots/"
     )
     if native:
-        for doc in ("docs/RELEASING.md", "docs/TARGETED_RULES.md"):
+        for doc in (
+            "docs/RELEASING.md",
+            "docs/TARGETED_RULES.md",
+            "docs/BIOME_MESH.md",
+            "docs/MCP.md",
+        ):
             text = text.replace(
                 "](" + doc + ")", "](" + REPO_URL + "/blob/main/" + doc + ")"
             )

@@ -1,5 +1,4 @@
 //! Events and radio records extracted from the user's local game installation.
-use crate::ui_polish::HoverTextOnce as _;
 use eframe::egui::{self, RichText};
 use serde::Deserialize;
 use std::{
@@ -39,7 +38,11 @@ struct Event {
     source: String,
     #[serde(default)]
     code: String,
+    /// Internal import metadata only: never shown as a tag, filter
+    /// or bucket. Older imports keep whatever title/message they
+    /// were imported with until Events is reimported.
     #[serde(default)]
+    #[allow(dead_code)]
     placeholder: bool,
 }
 
@@ -59,7 +62,6 @@ enum ListRow {
 }
 struct ListCache {
     query: String,
-    only_unused: bool,
     closed: HashSet<String>,
     rows: std::sync::Arc<Vec<ListRow>>,
     categories: Vec<String>,
@@ -74,7 +76,6 @@ pub struct Events {
     document: Option<Document>,
     error: Option<String>,
     search: String,
-    show_only_unused: bool,
     selected: Option<usize>,
     closed: HashSet<String>,
     player: crate::audio::Player,
@@ -103,7 +104,6 @@ impl Events {
             document: None,
             error: None,
             search: String::new(),
-            show_only_unused: false,
             selected: None,
             closed: HashSet::new(),
             player: Default::default(),
@@ -128,9 +128,6 @@ impl Events {
     }
     pub fn invalidate(&mut self) {
         self.loaded = false;
-    }
-    pub(crate) fn clear_show_only_unused(&mut self) {
-        self.show_only_unused = false;
     }
     pub fn select_entry(&mut self, id: &str) -> bool {
         self.ensure_loaded();
@@ -265,9 +262,6 @@ impl Events {
                 .iter()
                 .map(|event| {
                     let mut badges = Vec::new();
-                    if event_is_unused(event) {
-                        badges.push(("Unused".to_owned(), crate::ui_polish::GOLD()));
-                    }
                     if let Some(save) = &self.save {
                         badges.push(event_badge(save, &event.id));
                     }
@@ -282,11 +276,11 @@ impl Events {
     }
 
     fn ensure_list(&mut self, query: &str) {
-        if self.list_cache.as_ref().is_some_and(|cache| {
-            cache.query == query
-                && cache.only_unused == self.show_only_unused
-                && cache.closed == self.closed
-        }) {
+        if self
+            .list_cache
+            .as_ref()
+            .is_some_and(|cache| cache.query == query && cache.closed == self.closed)
+        {
             return;
         }
         let Some(document) = &self.document else {
@@ -294,9 +288,6 @@ impl Events {
         };
         let mut groups = BTreeMap::<String, Vec<usize>>::new();
         for (index, event) in document.events.iter().enumerate() {
-            if self.show_only_unused && !event_is_unused(event) {
-                continue;
-            }
             if !query.is_empty()
                 && !self
                     .prepared_search
@@ -352,7 +343,6 @@ impl Events {
         rows.push(ListRow::Spacer);
         self.list_cache = Some(ListCache {
             query: query.to_owned(),
-            only_unused: self.show_only_unused,
             closed: self.closed.clone(),
             rows: std::sync::Arc::new(rows),
             categories,
@@ -363,10 +353,7 @@ impl Events {
     }
 
     /// Returns true when the user requests extraction from their installation.
-    pub fn ui(&mut self, ctx: &egui::Context, show_only_unused_enabled: bool) -> bool {
-        if !show_only_unused_enabled {
-            self.clear_show_only_unused();
-        }
+    pub fn ui(&mut self, ctx: &egui::Context) -> bool {
         self.ensure_loaded();
         if self.document.is_none() {
             let mut import = false;
@@ -383,18 +370,6 @@ impl Events {
         self.ensure_prepared();
         let mut import = false;
         let query = crate::ui_polish::normalised_query(&self.search);
-        if self.show_only_unused
-            && self.selected.is_some_and(|index| {
-                self.document
-                    .as_ref()
-                    .and_then(|document| document.events.get(index))
-                    .is_none_or(|event| !event_is_unused(event))
-            })
-        {
-            self.selected = None;
-            self.player.stop();
-            self.playing_entry = None;
-        }
         self.ensure_badges();
         self.ensure_list(&query);
         let (matching, categories, rows) = self
@@ -428,24 +403,14 @@ impl Events {
                 ui.set_max_width(width);
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                 crate::ui_polish::page_header(ui, crate::game_profile::capabilities().events_title);
-                import = ui
-                    .button(if document.media_version == 0 {
-                        "Import Audio"
-                    } else {
-                        "Refresh Events"
-                    })
-                    .clicked();
+                if document.media_version == 0 {
+                    import = ui.button("Import Audio").clicked();
+                }
                 crate::ui_polish::search_field(
                     ui,
                     &mut self.search,
                     "Search events, messages or triggers…",
                 );
-                if show_only_unused_enabled {
-                    ui.checkbox(&mut self.show_only_unused, "Show Only Unused")
-                        .hover_text_once(
-                            "Show placeholder events only, instead of the full event list.",
-                        );
-                }
                 ui.weak(format!("{matching} matching events"));
                 crate::ui_polish::button_group(ui, |ui| {
                     if ui.small_button("Expand All").clicked() {
@@ -557,17 +522,7 @@ impl Events {
                                                 self.selected = Some(*index);
                                             }
                                             for (badge, badge_color) in row_badges {
-                                                if badge == "Unused" {
-                                                    crate::ui_polish::classification_badge(
-                                                        ui, &badge,
-                                                    );
-                                                } else {
-                                                    crate::ui_polish::badge(
-                                                        ui,
-                                                        &badge,
-                                                        badge_color,
-                                                    );
-                                                }
+                                                crate::ui_polish::badge(ui, &badge, badge_color);
                                             }
                                         });
                                     }
@@ -596,9 +551,6 @@ impl Events {
                     let event = &document.events[index];
                     ui.add_space(crate::ui_polish::PAGE_TOP_INSET);
                     crate::ui_polish::heading(ui, event_label(event));
-                    if event_is_unused(event) {
-                        crate::ui_polish::classification_badge(ui, "Unused");
-                    }
                     if let Some(save) = &self.save {
                         let (text, color) = event_badge(save, &event.id);
                         crate::ui_polish::badge(ui, &text, color);
@@ -976,10 +928,6 @@ fn section(ui: &mut egui::Ui, title: &str, body: &str) {
     crate::ui_polish::section(ui, title, body);
 }
 
-// Filter first, then group matches so a search never leaves empty category headings.
-fn event_is_unused(event: &Event) -> bool {
-    event.placeholder || event.title.trim_end().ends_with("(Placeholder)")
-}
 pub(crate) fn load_document(data_dir: &Path) -> Result<Document, String> {
     let path = data_dir.join("events.json");
     let metadata =
@@ -1008,6 +956,47 @@ pub(crate) fn load_document(data_dir: &Path) -> Result<Document, String> {
     // event and must not make every valid record unavailable. Genuinely
     // duplicate or malformed named records are still rejected below.
     document.events.retain(|event| !event.id.trim().is_empty());
+    // Audio links live in the audio section's owned index; event
+    // entries themselves carry no audio fields in format v2.
+    #[derive(Deserialize, Default)]
+    struct AudioIndex {
+        #[serde(default)]
+        tracks: BTreeMap<String, AudioRow>,
+        #[serde(default)]
+        extra_events: Vec<Event>,
+        #[serde(default)]
+        media_version: u32,
+    }
+    #[derive(Deserialize, Default)]
+    struct AudioRow {
+        #[serde(default)]
+        audio: Vec<crate::audio::Track>,
+        #[serde(default)]
+        unavailable_audio: Vec<String>,
+    }
+    if let Ok(bytes) = std::fs::read(data_dir.join("event-audio.json"))
+        && bytes.len() <= 64 * 1024 * 1024
+        && let Ok(index) = serde_json::from_slice::<AudioIndex>(&bytes)
+    {
+        let existing: HashSet<String> = document
+            .events
+            .iter()
+            .map(|event| event.id.clone())
+            .collect();
+        document.events.extend(
+            index
+                .extra_events
+                .into_iter()
+                .filter(|event| !existing.contains(&event.id)),
+        );
+        for event in &mut document.events {
+            if let Some(row) = index.tracks.get(&event.id) {
+                event.audio = row.audio.clone();
+                event.unavailable_audio = row.unavailable_audio.clone();
+            }
+        }
+        document.media_version = index.media_version;
+    }
     for event in &mut document.events {
         if event.title.trim().is_empty() {
             event.title = crate::companion_data::pretty(&event.id);
@@ -1041,7 +1030,7 @@ pub(crate) fn load_document(data_dir: &Path) -> Result<Document, String> {
 mod tests {
     use super::*;
     fn sample() -> Document {
-        serde_json::from_str(r#"{"schema_version":1,"events":[{"id":"signal","title":"Arrival","category":"Radio","message":"A transmission","trigger":"Reach goal-a","conditions":["Have a receiver"],"effects":["Unlock destination"]},{"id":"timer","title":"Countdown","category":"Story","trigger":"Complete signal","delay_seconds":120},{"id":"placeholder","title":"Test Radio (Placeholder)","category":"Story","placeholder":true}]}"#).unwrap()
+        serde_json::from_str(r#"{"schema_version":1,"events":[{"id":"signal","title":"Arrival","category":"Radio","message":"A transmission","trigger":"Reach goal-a","conditions":["Have a receiver"],"effects":["Unlock destination"]},{"id":"timer","title":"Countdown","category":"Story","trigger":"Complete signal","delay_seconds":120},{"id":"placeholder","title":"Test Radio","category":"Radio","message":"No message text.","placeholder":true}]}"#).unwrap()
     }
     #[test]
     fn event_list_titles_share_a_left_edge_in_full_width_rows() {
@@ -1085,7 +1074,7 @@ mod tests {
         );
         assert_eq!(event_row_width(306.0, &[], 8.0), 306.0);
         assert_eq!(event_row_width(40.0, &[100.0], 8.0), 32.0);
-        // Unused plus a save-status badge reserve both pills.
+        // Two save-status badges reserve both pills.
         assert_eq!(
             event_row_width(306.0, &[40.0, 53.2], 8.0),
             306.0 - 40.0 - 53.2 - 28.0 - 16.0
@@ -1117,7 +1106,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    app.ui(ctx, false);
+                    app.ui(ctx);
                 },
             );
             let detail_x = output
@@ -1163,7 +1152,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    app.ui(ctx, false);
+                    app.ui(ctx);
                 },
             );
             output
@@ -1247,7 +1236,7 @@ mod tests {
         ));
         let ctx = egui::Context::default();
         let output = ctx.run(Default::default(), |ctx| {
-            app.ui(ctx, false);
+            app.ui(ctx);
         });
         let labels = output
             .shapes
@@ -1309,7 +1298,7 @@ mod tests {
                 ..Default::default()
             },
             |ctx| {
-                app.ui(ctx, false);
+                app.ui(ctx);
             },
         );
         assert!(output.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text) if text.galley.job.text == "Aurora explosion")));
@@ -1321,7 +1310,7 @@ mod tests {
         app.selected = Some(0);
         let ctx = egui::Context::default();
         let output = ctx.run(Default::default(), |ctx| {
-            app.ui(ctx, false);
+            app.ui(ctx);
         });
         for shape in output.shapes {
             if let egui::Shape::Text(text) = shape.shape {
@@ -1354,10 +1343,13 @@ mod tests {
         app.ensure_list("unavailable");
         assert!(indices(&app).is_empty());
         app.ensure_list("story");
-        assert_eq!(indices(&app), vec![1, 2]);
-        app.show_only_unused = true;
+        assert_eq!(indices(&app), vec![1]);
+        app.ensure_list("radio");
+        assert_eq!(indices(&app), vec![0, 2]);
+        // Every event shows by default, placeholder metadata included:
+        // there is no only-unused filter to narrow the list.
         app.ensure_list("");
-        assert_eq!(indices(&app), vec![2]);
+        assert_eq!(indices(&app), vec![0, 2, 1]);
     }
     #[test]
     fn synthetic_below_zero_list_virtualises_and_caches() {
@@ -1389,11 +1381,11 @@ mod tests {
         };
         let started = std::time::Instant::now();
         let mut output = ctx.run(input(), |ctx| {
-            app.ui(ctx, true);
+            app.ui(ctx);
         });
         for _ in 0..20 {
             output = ctx.run(input(), |ctx| {
-                app.ui(ctx, true);
+                app.ui(ctx);
             });
         }
         eprintln!(
@@ -1439,7 +1431,7 @@ mod tests {
         assert_eq!(app.selected, Some(3));
         let rows_before = cache.rows.clone();
         let _ = ctx.run(input(), |ctx| {
-            app.ui(ctx, true);
+            app.ui(ctx);
         });
         assert!(std::sync::Arc::ptr_eq(
             &rows_before,
@@ -1448,20 +1440,20 @@ mod tests {
         // Full dialogue remains searchable even though rows are concise.
         app.search = "uniquephrase1199".into();
         let _ = ctx.run(input(), |ctx| {
-            app.ui(ctx, true);
+            app.ui(ctx);
         });
         let _ = ctx.run(input(), |ctx| {
-            app.ui(ctx, true);
+            app.ui(ctx);
         });
         assert_eq!(app.list_cache.as_ref().unwrap().matching, 1);
         // Collapse state is honoured by the cached flattened rows.
         app.search.clear();
         app.closed.insert("Contacts".into());
         let _ = ctx.run(input(), |ctx| {
-            app.ui(ctx, true);
+            app.ui(ctx);
         });
         let _ = ctx.run(input(), |ctx| {
-            app.ui(ctx, true);
+            app.ui(ctx);
         });
         let cache = app.list_cache.as_ref().unwrap();
         assert_eq!(cache.matching, 1200);
@@ -1489,20 +1481,20 @@ mod tests {
         };
         let mut view = Events::new(std::env::temp_dir().join("atlas-nonexistent-events-test"));
         let _ = ctx.run(input(), |ctx| {
-            assert!(!view.ui(ctx, false));
+            assert!(!view.ui(ctx));
         });
         view.document = Some(sample());
         view.error = None;
         view.selected = Some(0);
         let output = ctx.run(input(), |ctx| {
-            assert!(!view.ui(ctx, false));
+            assert!(!view.ui(ctx));
         });
         assert!(output.shapes.iter().any(|shape| {
             matches!(&shape.shape, egui::epaint::Shape::Text(text) if text.galley.text().contains("A transmission"))
         }), "Selected message must be visible in the event details");
         view.search = "not present".into();
         let _ = ctx.run(input(), |ctx| {
-            assert!(!view.ui(ctx, false));
+            assert!(!view.ui(ctx));
         });
     }
     #[test]
@@ -1526,6 +1518,59 @@ mod tests {
         assert_eq!(document.events[0].id, "real");
         assert_eq!(document.events[0].title, "Real");
         assert_eq!(document.events[0].category, "Story");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
+    fn events_load_automatically_without_refresh_button() {
+        let directory = std::env::temp_dir().join(format!(
+            "atlas-event-no-refresh-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("events.json"),
+            r#"{"schema_version":1,"media_version":1,"events":[{"id":"signal","title":"Arrival","category":"Radio","message":"A transmission"}]}"#,
+        )
+        .unwrap();
+        let mut app = Events::new_lazy(directory.clone());
+        assert!(app.document.is_none());
+        let ctx = egui::Context::default();
+        crate::apply_atlas_theme(&ctx, 16.0);
+        let mut import = true;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1100.0, 750.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                import = app.ui(ctx);
+            },
+        );
+        assert!(!import);
+        assert_eq!(app.document.as_ref().unwrap().events.len(), 1);
+        let labels = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(!labels.contains(&"Refresh Events"), "{labels:?}");
+        assert!(labels.contains(&"Arrival"), "{labels:?}");
+        assert!(
+            labels
+                .iter()
+                .any(|label| label.contains("Search events, messages or triggers")),
+            "{labels:?}"
+        );
         std::fs::remove_dir_all(directory).unwrap();
     }
     #[test]

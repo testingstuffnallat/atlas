@@ -519,6 +519,103 @@ def inventory_ledger(objects, kinds, labels, player_groups):
     return result
 
 
+def _imported_json(data_dir, name):
+    if not data_dir:
+        return None
+    path = Path(data_dir) / name
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+
+
+def save_labels(data_dir, result, metadata):
+    """Resolve raw save IDs to imported names for display.
+
+    Numeric TechType IDs resolve through the imported blueprint rules
+    (TechType enum plus localized names), falling back to entity
+    identifiers and world metadata. String entry keys resolve through
+    imported encyclopedia and event titles. Only IDs present in this
+    save are emitted; unresolved IDs stay raw in the UI. No name is
+    invented: every label comes from imported game data.
+    """
+    wanted = set()
+    for key in ("known_tech", "analyzed_tech", "scanned_tech"):
+        wanted.update(v for v in result.get(key, []) if isinstance(v, int))
+    for entry in result.get("partial_scans", []):
+        if isinstance(entry.get("tech"), int):
+            wanted.add(entry["tech"])
+    tech_by_id = {}
+    names = {}
+    routes = {}
+    rules = _imported_json(data_dir, "blueprint-rules.json") or {}
+    if isinstance(rules, dict):
+        for tech, number in (rules.get("tech_ids") or {}).items():
+            if isinstance(number, int):
+                tech_by_id.setdefault(number, tech)
+        names = {
+            tech: name
+            for tech, name in (rules.get("names") or {}).items()
+            if isinstance(name, str) and name.strip()
+        }
+        for target, entries in (rules.get("blueprints") or {}).items():
+            for route in entries or []:
+                if isinstance(route, dict) and route.get("kind") == "scan":
+                    source = route.get("tech")
+                    if source and source not in routes:
+                        routes[source] = {
+                            "target": target,
+                            "required": route.get("count") or 1,
+                        }
+    identifiers = _imported_json(data_dir, "entity-identifiers.json") or {}
+    if isinstance(identifiers, dict):
+        for item in identifiers.values():
+            if isinstance(item, dict) and isinstance(item.get("tech_id"), int):
+                if item.get("tech_name"):
+                    tech_by_id.setdefault(item["tech_id"], item["tech_name"])
+    meta_names = {}
+    for item in (metadata or {}).values():
+        if isinstance(item, dict) and item.get("tech") and item.get("name"):
+            meta_names.setdefault(item["tech"], item["name"])
+    tech_labels = {}
+    for number in sorted(wanted):
+        tech = tech_by_id.get(number)
+        if not tech:
+            continue
+        label = {"tech": tech, "name": names.get(tech) or meta_names.get(tech) or tech}
+        if tech in routes:
+            label.update(routes[tech])
+        tech_labels[str(number)] = label
+    entry_labels = {}
+    encyclopedia = _imported_json(data_dir, "encyclopedia.json") or {}
+    if isinstance(encyclopedia, dict):
+        for entry in encyclopedia.get("entries") or []:
+            if isinstance(entry, dict) and entry.get("id") and entry.get("title"):
+                entry_labels.setdefault(entry["id"], entry["title"])
+    events = _imported_json(data_dir, "events.json") or {}
+    if isinstance(events, dict):
+        for event in events.get("events") or []:
+            if isinstance(event, dict) and event.get("id") and event.get("title"):
+                title = str(event["title"]).splitlines()[0].strip()
+                if title:
+                    entry_labels.setdefault(event["id"], title)
+                    entry_labels.setdefault(f"OnPlay{event['id']}", title)
+    present = set()
+    for key in ("encyclopedia", "pda_log", "pending_radio", "completed_goals"):
+        present.update(v for v in result.get(key, []) if isinstance(v, str))
+    present.update(
+        entry["goal"]
+        for entry in result.get("scheduled", [])
+        if isinstance(entry, dict) and isinstance(entry.get("goal"), str)
+    )
+    return {
+        "tech_labels": tech_labels,
+        "entry_labels": {k: v for k, v in entry_labels.items() if k in present},
+    }
+
+
 def read_save(folder, data_dir=None):
     """Build the UI snapshot from a slot without changing any file in it.
 
@@ -828,6 +925,7 @@ def read_save(folder, data_dir=None):
         }
         for f in (fields(value, allow_nonfinite=True) for value in scanner.get(3, []))
     ]
+    result.update(save_labels(data_dir, result, labels))
     after = [(p.stat().st_size, p.stat().st_mtime_ns) for p in paths]
     current_paths = [
         folder / name

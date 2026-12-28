@@ -145,12 +145,11 @@ def extract(dump, pda, language, tech_enum, code, output):
                 reason_inferred=False,
             )
             if key in placeholder_keys:
+                # Internal metadata only: no "(Placeholder)" is
+                # appended to the title and no tag/filter/bucket
+                # reads this flag.
                 records[key]["placeholder"] = True
-                records[key]["title"] += " (Placeholder)"
-                records[key]["message"] = (
-                    "Placeholder, empty PDA catalogue entry referenced "
-                    "by story data, with no message text."
-                )
+                records[key]["message"] = "No message text."
         if kind == 1:
             records[key]["category"] = "Radio"
         return records[key]
@@ -214,7 +213,7 @@ def extract(dump, pda, language, tech_enum, code, output):
         ):
             # Held back for now. If a goal table, unlock table,
             # precondition or serialized dump reference creates it
-            # later, record() publishes it labelled as a placeholder.
+            # later, record() publishes it with placeholder metadata only.
             placeholder_keys.add(key)
             continue
         record(key)
@@ -702,7 +701,7 @@ def extract(dump, pda, language, tech_enum, code, output):
             "Reference data only: no save-state tracking or live countdown prediction.",
             "Alternate trigger routes are OR; prerequisites within a compound route are AND. Delays use DayNightCycle game-time seconds unless explicitly identified as Unity Invoke time.",
             "Some PDA entries are triggered by scene/prefab/animation code outside the global tables. Unresolved initiating conditions are labelled explicitly.",
-            "Empty test, deprecated, unused or obsolete PDA catalogue placeholders are published, labelled as placeholders, only when story data in this import references them, including the targeted story prefab scan. A placeholder referenced only outside that scan stays hidden.",
+            "Empty test, deprecated, unused or obsolete PDA catalogue placeholders are published only when story data in this import references them, including the targeted story prefab scan. A placeholder referenced only outside that scan stays hidden.",
             "Transcripts are the selected game installation’s English text. Subtitle timing tags are removed.",
         ],
         provenance=dict(

@@ -235,7 +235,162 @@ fn sanitise_materials(materials: &mut [Material]) -> Vec<String> {
     }
     repairs
 }
+/// A composed or legacy profile root proven to be Mini2: its
+/// texture mapping is retained on disk but never offered, so
+/// Terrain Textures, PNG export and 3D all read unavailable
+/// even for a stale view composed before the disable.
+fn mini2_root(root: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(root.join("profile.json")) else {
+        return false;
+    };
+    if bytes.len() > 1024 * 1024 {
+        return false;
+    }
+    let Ok(profile) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    if profile["source"].as_str() == Some("mini2") {
+        return true;
+    }
+    ["mesh_id", "id"].into_iter().any(|key| {
+        profile[key]
+            .as_str()
+            .is_some_and(|id| id.starts_with("mini2-"))
+    })
+}
+
+/// Whether a composed view can offer Terrain Textures: mesh,
+/// mapping and palette must all be present. Bounded metadata checks
+/// only; `load` still validates geometry, types and images.
+/// Stamp-cached: called every Map frame while Terrain Textures is
+/// on, it previously re-read and re-parsed two indexes per frame.
+pub fn available(root: &Path) -> bool {
+    fn stamp(path: &Path) -> (u64, u128) {
+        std::fs::metadata(path)
+            .map(|meta| {
+                (
+                    meta.len(),
+                    meta.modified()
+                        .ok()
+                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|duration| duration.as_nanos())
+                        .unwrap_or(0),
+                )
+            })
+            .unwrap_or_default()
+    }
+    let dir = root.join("terrain-colours");
+    let key = (
+        root.to_path_buf(),
+        stamp(&root.join("mesh3d/terrain.bin")),
+        stamp(&dir.join("index.json")),
+        stamp(&dir.join("vertex-types.bin")),
+        stamp(&dir.join("material-sampling-index.json")),
+        stamp(&root.join("mesh3d/index.json")),
+        // Palette image presence is part of availability.
+        stamp(&dir),
+        stamp(&root.join("profile.json")),
+    );
+    type AvailabilityKey = (
+        std::path::PathBuf,
+        (u64, u128),
+        (u64, u128),
+        (u64, u128),
+        (u64, u128),
+        (u64, u128),
+        (u64, u128),
+        (u64, u128),
+    );
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(AvailabilityKey, bool)>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(cache) = cache.lock()
+        && let Some((cached_key, value)) = &*cache
+        && *cached_key == key
+    {
+        return *value;
+    }
+    let value = available_uncached(root);
+    if let Ok(mut cache) = cache.lock() {
+        *cache = Some((key, value));
+    }
+    value
+}
+
+fn available_uncached(root: &Path) -> bool {
+    if mini2_root(root) {
+        return false;
+    }
+    if !root.join("mesh3d/terrain.bin").is_file() {
+        return false;
+    }
+    let dir = root.join("terrain-colours");
+    let index_path = dir.join("index.json");
+    let Ok(index_bytes) = std::fs::read(&index_path) else {
+        return false;
+    };
+    if index_bytes.len() > 4 * 1024 * 1024 {
+        return false;
+    }
+    let Ok(index) = serde_json::from_slice::<Index>(&index_bytes) else {
+        return false;
+    };
+    if index.version != 1
+        || index.vertex_count == 0
+        || index.index_count == 0
+        || index.materials.is_empty()
+        || index.materials.len() > 256
+    {
+        return false;
+    }
+    let types_len = std::fs::metadata(dir.join("vertex-types.bin"))
+        .map(|meta| meta.len())
+        .unwrap_or_default();
+    if types_len != index.vertex_count as u64 {
+        return false;
+    }
+    // Palette: at least one referenced albedo must exist under a
+    // plain relative path.
+    let palette_present = index.materials.iter().any(|material| {
+        [&material.main, &material.side, &material.cap]
+            .into_iter()
+            .flatten()
+            .any(|name| {
+                !Path::new(name).is_absolute()
+                    && crate::common::all_components_normal(Path::new(name))
+                    && dir.join(name).is_file()
+            })
+    });
+    if !palette_present {
+        return false;
+    }
+    // Detail tiles need their material bindings when a tile index
+    // is present.
+    if root.join("mesh3d/index.json").is_file() {
+        let sampling = dir.join("material-sampling-index.json");
+        let Ok(bytes) = std::fs::read(&sampling) else {
+            return false;
+        };
+        if bytes.len() > 16 * 1024 * 1024 {
+            return false;
+        }
+        #[derive(Deserialize)]
+        struct SamplingIndex {
+            version: u32,
+            tiles: Vec<serde_json::Value>,
+        }
+        match serde_json::from_slice::<SamplingIndex>(&bytes) {
+            Ok(sampling) if sampling.version == 1 && !sampling.tiles.is_empty() => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 pub fn load(root: &Path, nv: usize, ni: usize) -> Result<Data, String> {
+    if mini2_root(root) {
+        return Err("Mini2 Texture Mapping Is Not Available".into());
+    }
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let dir = root
         .join("terrain-colours")
@@ -532,11 +687,14 @@ pub struct TileMaterials {
 }
 impl TileMaterials {
     pub fn open(root: &Path) -> Result<Option<Self>, String> {
+        if mini2_root(root) {
+            return Ok(None);
+        }
         let dir = root.join("terrain-colours");
         let path = dir.join("material-sampling-index.json");
         if !path.is_file() {
             return if dir.join("index.json").is_file() {
-                Err("Fine terrain texture bindings are missing; import this profile's textures again".into())
+                Err("No Texture Mapping".into())
             } else {
                 Ok(None)
             };
@@ -1120,6 +1278,38 @@ mod tests {
         let groups = material_groups(&materials[1..], &types, &faces);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].1, vec![3, 4, 5]);
+    }
+    #[test]
+    fn available_requires_mesh_mapping_and_palette() {
+        let root = std::env::temp_dir().join(format!(
+            "atlas-terrain-colours-available-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("terrain-colours")).unwrap();
+        std::fs::create_dir_all(root.join("mesh3d")).unwrap();
+        let index = serde_json::json!({"version":1,"vertex_count":3,"index_count":3,"geometry_signature":"x","materials":[{"type":1,"main":"albedo.png"}]});
+        std::fs::write(root.join("terrain-colours/index.json"), index.to_string()).unwrap();
+        std::fs::write(root.join("terrain-colours/vertex-types.bin"), [1, 1, 1]).unwrap();
+        // No mesh, no palette image yet.
+        assert!(!available(&root));
+        std::fs::write(root.join("mesh3d/terrain.bin"), b"mesh").unwrap();
+        assert!(!available(&root));
+        std::fs::write(root.join("terrain-colours/albedo.png"), b"png").unwrap();
+        assert!(available(&root));
+        // Detail tiles without bindings are not available.
+        std::fs::write(root.join("mesh3d/index.json"), "{}").unwrap();
+        assert!(!available(&root));
+        std::fs::write(
+            root.join("terrain-colours/material-sampling-index.json"),
+            serde_json::json!({"version":1,"tiles":[{}]}).to_string(),
+        )
+        .unwrap();
+        assert!(available(&root));
+        // A mapping for another mesh size is not available.
+        std::fs::write(root.join("terrain-colours/vertex-types.bin"), [1, 1]).unwrap();
+        assert!(!available(&root));
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn fingerprint_is_standard_fnv1a() {

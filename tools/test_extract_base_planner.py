@@ -7,6 +7,7 @@ path rather than a hand-written expectation.
 """
 
 import json
+import re
 import os
 import struct
 import threading
@@ -432,6 +433,267 @@ class LadderMeshPartsTests(unittest.TestCase):
         del paths["LargeRoomLadderBottom"]
         variants = planner.ladder_mesh_parts(paths, [5.0, 3.5, 5.0])
         self.assertNotIn("LargeRoom", variants)
+
+
+class FloorplanTests(unittest.TestCase):
+    def write_mesh(self, root, name, triangles):
+        points = []
+        faces = []
+        for triangle in triangles:
+            faces.extend(range(len(points), len(points) + 3))
+            points.extend(triangle)
+        path = root / name
+        payload = b"ATLAS3D1" + struct.pack(
+            "<II6f", len(points), len(faces), -5, -2, -5, 5, 2, 5
+        )
+        for point in points:
+            payload += struct.pack("<6f", *point, 0, 1, 0)
+        payload += struct.pack("<%dI" % len(faces), *faces)
+        path.write_bytes(payload)
+        return path
+
+    def test_projection_unions_shape_and_keeps_hole_and_ports(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            # A square ring, like a moonpool opening: four trapezoids
+            # around a 2x2 hole, plus a vertical triangle with no
+            # top-down area.
+            ring = [
+                [(-2, 1, -2), (2, 1, -2), (1, 1, -1)],
+                [(-2, 1, -2), (1, 1, -1), (-1, 1, -1)],
+                [(2, 1, -2), (2, 1, 2), (1, 1, 1)],
+                [(2, 1, -2), (1, 1, 1), (1, 1, -1)],
+                [(2, 1, 2), (-2, 1, 2), (-1, 1, 1)],
+                [(2, 1, 2), (-1, 1, 1), (1, 1, 1)],
+                [(-2, 1, 2), (-2, 1, -2), (-1, 1, -1)],
+                [(-2, 1, 2), (-1, 1, -1), (-1, 1, 1)],
+                [(0, -2, 0), (0, 2, 0), (1, 0, 0)],
+            ]
+            mesh = self.write_mesh(root, "ring.bin", ring)
+            ports = [
+                {
+                    "position": [2.5, 0, 0],
+                    "normal": [1, 0, 0],
+                    "kind": "connection",
+                }
+            ]
+            floorplan = planner.floorplan_from_geometry(
+                [(mesh, [10, 0, 20], 0)], ports
+            )
+            self.assertEqual(len(floorplan["polygons"]), 1)
+            polygon = floorplan["polygons"][0]
+            self.assertEqual(
+                sorted(polygon["exterior"]),
+                [[8.0, 18.0], [8.0, 22.0], [12.0, 18.0], [12.0, 22.0]],
+            )
+            self.assertEqual(
+                sorted(polygon["holes"][0]),
+                [[9.0, 19.0], [9.0, 21.0], [11.0, 19.0], [11.0, 21.0]],
+            )
+            self.assertEqual(floorplan["ports"], ports)
+            self.assertEqual(floorplan["y_bounds"], [-2.0, 2.0])
+
+    def test_structural_and_interior_floorplan_classification(self):
+        self.assertEqual(planner.FLOORPLAN_VERSION, 3)
+        rust = (
+            Path(__file__).resolve().parents[1]
+            / "src"
+            / "base_planner_rules.rs"
+        ).read_text()
+        match = re.search(r"pub const FLOORPLAN_VERSION: u64 = (\d+);", rust)
+        self.assertIsNotNone(match)
+        self.assertEqual(int(match.group(1)), planner.FLOORPLAN_VERSION)
+        self.assertEqual(
+            planner.floorplan_class("Miscellaneous", "base_cell"),
+            "structural",
+        )
+        self.assertEqual(
+            planner.floorplan_class("BasePieces", "face", "BaseHatch", "Hatch"),
+            "exterior",
+        )
+        self.assertTrue(planner.floorplan_piece("BasePieces", "base_cell"))
+        self.assertTrue(planner.floorplan_piece("ExteriorModules", "exterior"))
+        for group, kind in [
+            ("BasePieces", "face"),
+            ("BasePieces", "module"),
+            ("InteriorModules", "interior"),
+            ("InteriorPieces", "module"),
+            ("InteriorPieces", "face"),
+            ("Miscellaneous", "interior"),
+            ("Miscellaneous", "face"),
+        ]:
+            self.assertFalse(planner.floorplan_piece(group, kind))
+            self.assertTrue(planner.interior_floorplan_piece(group, kind))
+
+    def test_floorplan_cleanup_removes_strips_and_seam_holes(self):
+        from shapely.geometry import Polygon
+
+        main = Polygon(
+            [(0, 0), (10, 0), (10, 0), (10, 10), (5, 10), (0, 10)],
+            holes=[
+                [(1, 1), (1.1, 1), (1.1, 1.1), (1, 1.1)],
+                [(4, 4), (6, 4), (6, 6), (4, 6)],
+            ],
+        )
+        strip = Polygon([(0, 11), (4, 11), (4, 11.05), (0, 11.05)])
+        records = planner._clean_floorplan_polygons([main, strip])
+        self.assertEqual(len(records), 1)
+        self.assertEqual(len(records[0]["holes"]), 1)
+        self.assertEqual(records[0]["exterior"].count([10.0, 0.0]), 1)
+        self.assertNotIn([5.0, 10.0], records[0]["exterior"])
+
+    def test_floorplan_validation_names_piece_and_counts(self):
+        piece = {
+            "tech": "BaseRoom",
+            "name": "Multipurpose room",
+            "builder_group": "BasePieces",
+            "kind": "base_cell",
+            "bounds": [0, -1, 0, 10, 1, 10],
+            "grid_cells": [[1, 0, 1]],
+            "floorplan": {"polygons": [], "ports": [], "y_bounds": [0, 0]},
+        }
+        with self.assertRaisesRegex(ValueError, "Multipurpose room.*BaseRoom"):
+            planner.validate_floorplans([piece])
+        piece["floorplan"] = {
+            "polygons": [
+                {
+                    "exterior": [[0, 0], [10, 0], [10, 10], [0, 10]],
+                    "holes": [[[4, 4], [6, 4], [6, 6], [4, 6]]],
+                }
+            ],
+            "ports": [
+                {"position": [10, 0, 5], "normal": [1, 0, 0], "kind": "connection"}
+            ],
+            "y_bounds": [-1, 1],
+        }
+        self.assertEqual(
+            planner.validate_floorplans([piece]),
+            {
+                "structural_pieces": 1,
+                "exterior_pieces": 0,
+                "interior_pieces": 0,
+                "footprints": 1,
+                "interior_footprints": 0,
+                "variant_footprints": 0,
+                "partition_footprints": 0,
+                "connection_footprints": 0,
+                "zero_geometry_pieces": 0,
+                "polygons": 1,
+                "holes": 1,
+                "ports": 1,
+            },
+        )
+
+    def test_floorplan_validation_counts_interior_and_zero_geometry(self):
+        interior = {
+            "tech": "Fabricator",
+            "name": "Fabricator",
+            "builder_group": "InteriorModules",
+            "kind": "interior",
+            "bounds": [-0.5, 0, -0.5, 0.5, 1, 0.5],
+            "grid_cells": [],
+            "floorplan": {
+                "polygons": [
+                    {
+                        "exterior": [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]],
+                        "holes": [],
+                    }
+                ],
+                "ports": [],
+                "y_bounds": [0, 1],
+            },
+        }
+        sign = {
+            "tech": "Sign",
+            "name": "Sign",
+            "builder_group": "Miscellaneous",
+            "kind": "interior",
+            "bounds": [0, 0, 0, 0, 0, 0],
+            "grid_cells": [],
+            "floorplan": {"polygons": [], "ports": [], "y_bounds": [0, 0]},
+        }
+        counts = planner.validate_floorplans([interior, sign])
+        self.assertEqual(counts["interior_pieces"], 2)
+        self.assertEqual(counts["interior_footprints"], 1)
+        self.assertEqual(counts["zero_geometry_pieces"], 1)
+
+    def test_floorplan_validation_variants_partitions_and_caps(self):
+        record = {
+            "polygons": [
+                {
+                    "exterior": [[-1, -1], [1, -1], [1, 1], [-1, 1]],
+                    "holes": [],
+                }
+            ],
+            "ports": [],
+            "y_bounds": [-1, 1],
+        }
+        piece = {
+            "tech": "BaseHatch",
+            "name": "Hatch",
+            "builder_group": "BasePieces",
+            "kind": "face",
+            "face_type": "Hatch",
+            "bounds": [-1, -1, -1, 1, 1, 1],
+            "grid_cells": [],
+            "floorplan": record,
+            "mesh_variants": {"Room": "room.bin", "Corridor": "corridor.bin"},
+            "floorplan_variants": {"Room": record, "Corridor": record},
+            "partition_meshes": {"PartitionCentralI": "partition.bin"},
+            "partition_floorplans": {"PartitionCentralI": record},
+            "mesh_parts": [{"connection_floorplan": record}],
+        }
+        counts = planner.validate_floorplans([piece])
+        self.assertEqual(counts["exterior_pieces"], 1)
+        self.assertEqual(counts["variant_footprints"], 2)
+        self.assertEqual(counts["partition_footprints"], 1)
+        self.assertEqual(counts["connection_footprints"], 1)
+
+        missing = dict(piece)
+        missing["floorplan_variants"] = {"Room": record}
+        with self.assertRaisesRegex(ValueError, "variant keys differ"):
+            planner.validate_floorplans([missing])
+        with self.assertRaisesRegex(ValueError, "duplicate tech"):
+            planner.validate_floorplans([piece, piece])
+
+        too_many_ports = dict(piece)
+        too_many_ports["floorplan"] = {
+            **record,
+            "ports": [
+                {"position": [0, 0, 0], "normal": [1, 0, 0], "kind": "connection"}
+            ]
+            * 65,
+        }
+        with self.assertRaisesRegex(ValueError, "exceeds polygon/port limits"):
+            planner.validate_floorplans([too_many_ports])
+
+    def test_floorplan_is_catalogue_owned_in_split(self):
+        result = {
+            "schema_version": 1,
+            "pieces": [
+                {
+                    "tech": "BaseRoom",
+                    "floorplan": {"polygons": [{"exterior": [[0, 0]]}]},
+                    "floorplan_variants": {"Room": {"polygons": []}},
+                    "partition_floorplans": {"PartitionCentralI": {"polygons": []}},
+                    "opening_connection_floorplan": {"polygons": []},
+                    "integrity": 3,
+                }
+            ],
+            "recipes": [],
+            "rules": {},
+        }
+        catalogue = planner.split_document(result, "builder-catalogue")
+        rules = planner.split_document(result, "placement-rules")
+        self.assertEqual(catalogue["floorplan_version"], planner.FLOORPLAN_VERSION)
+        for field in (
+            "floorplan",
+            "floorplan_variants",
+            "partition_floorplans",
+            "opening_connection_floorplan",
+        ):
+            self.assertIn(field, catalogue["pieces"][0])
+            self.assertNotIn(field, rules["pieces"][0])
 
 
 if __name__ == "__main__":

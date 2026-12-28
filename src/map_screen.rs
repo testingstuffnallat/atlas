@@ -150,6 +150,13 @@ pub(crate) struct Atlas {
     pub(crate) meta: Metadata,
     pub(crate) map_biomes: Vec<u8>,
     pub(crate) map_data_root: std::path::PathBuf,
+    /// Active composed-view artifacts. Grids, mesh and textures are
+    /// independent; placeholder views stand in with no grids.
+    pub(crate) grids_available: bool,
+    pub(crate) mesh_available: bool,
+    pub(crate) terrain_textures_available: bool,
+    pub(crate) selected_terrain_grids: Option<String>,
+    pub(crate) selected_terrain_mesh: Option<String>,
     pub(crate) objects: Vec<Placement>,
     pub(crate) slots: Vec<Slot>,
     pub(crate) maps: Vec<maps::MapView>,
@@ -161,6 +168,9 @@ pub(crate) struct Atlas {
     pub(crate) terrain_lod: bool,
     pub(crate) trim_map_edge: bool,
     pub(crate) map_render_debug: debug::MapRenderDebug,
+    /// Settings → Debug Test Area button and framing, synced
+    /// from the persisted debug options each frame.
+    pub(crate) test_area: debug::TestArea,
     /// Trim mask texture with the background colour baked into it;
     /// rebuilt when the theme colour changes.
     pub(crate) trim_texture: Option<(Color32, egui::TextureHandle)>,
@@ -209,6 +219,7 @@ pub(crate) struct Atlas {
     pub(crate) start_area: bool,
     pub(crate) object_renders_enabled: bool,
     pub(crate) alien_arches_enabled: bool,
+    pub(crate) brine_pools_enabled: bool,
     pub(crate) render_wrecks: bool,
     pub(crate) render_lifepods: bool,
     pub(crate) render_props: bool,
@@ -239,8 +250,8 @@ pub(crate) struct Atlas {
     pub(crate) object_category_saved_open: BTreeMap<String, bool>,
     pub(crate) object_categories_expand: Option<bool>,
     pub(crate) filters: filters::TypeFilters,
-    pub(crate) left_open: bool,
-    pub(crate) right_open: bool,
+    pub(crate) left_panel: crate::ui_polish::HideablePanel,
+    pub(crate) right_panel: crate::ui_polish::HideablePanel,
     pub(crate) small_caves: bool,
     pub(crate) biome_step: MapLayer,
     pub(crate) cave_step: usize,
@@ -517,10 +528,31 @@ impl Atlas {
             serde_json::from_str(assets::text("cave-batches.json")).unwrap();
         let cave_batch_cells = crate::grids::cave_batch_cells(&batch_list);
         let batches: BTreeMap<_, _> = batch_list.into_iter().map(|b| (b.batch, b.biome)).collect();
-        let cave_intervals = maps::CaveIntervals::load();
-        let mut maps = maps::load(ctx, &meta, &batches, &cave_intervals);
-        let crater_lines = maps::crater_outline(&meta);
-        maps.push(cave_intervals.view(ctx, &meta, &batches, -100.0));
+        // Core grids are legacy only; the composed view selected by
+        // the app replaces them. With none, placeholder views keep
+        // the world usable until a selection is applied.
+        let core_grids = assets::has_grids() && meta.width > 0;
+        let (meta, cave_intervals, maps, crater_lines, core_biomes) = if core_grids {
+            let cave_intervals = maps::CaveIntervals::load();
+            let mut maps = maps::load(ctx, &meta, &batches, &cave_intervals);
+            let crater_lines = maps::crater_outline(&meta);
+            maps.push(cave_intervals.view(ctx, &meta, &batches, -100.0));
+            let biomes = assets::bytes("biomes.bin").to_vec();
+            (meta, cave_intervals, maps, crater_lines, biomes)
+        } else {
+            let (width, height, biomes, cave_intervals, views) =
+                crate::map_profile_view::placeholder_prepared(&meta, &batches)
+                    .expect("Placeholder Terrain Grids");
+            let mut meta = meta;
+            meta.width = width;
+            meta.height = height;
+            let mut maps: Vec<_> = views
+                .into_iter()
+                .map(|view| view.upload(ctx, &meta))
+                .collect();
+            maps.push(cave_intervals.view(ctx, &meta, &batches, -100.0));
+            (meta, cave_intervals, maps, Vec::new(), biomes)
+        };
         // Corrupt pins/visited are backed up and reported by load_state,
         // not silently emptied and overwritten on exit.
         let pins = state_path()
@@ -676,7 +708,12 @@ impl Atlas {
             cave_height: -100.0,
             cave_intervals,
             batches,
-            map_biomes: assets::bytes("biomes.bin").to_vec(),
+            map_biomes: core_biomes,
+            grids_available: core_grids,
+            mesh_available: false,
+            terrain_textures_available: false,
+            selected_terrain_grids: None,
+            selected_terrain_mesh: None,
             map_data_root: assets::loaded_directory()
                 .map(std::path::Path::to_path_buf)
                 .unwrap_or_else(storage::data_dir),
@@ -692,6 +729,7 @@ impl Atlas {
             terrain_lod: true,
             trim_map_edge: false,
             map_render_debug: debug::MapRenderDebug::Off,
+            test_area: debug::TestArea::default(),
             trim_texture: None,
             render_floating_island: true,
             floating_island_bounds: None,
@@ -731,6 +769,7 @@ impl Atlas {
             start_area: false,
             object_renders_enabled: false,
             alien_arches_enabled: false,
+            brine_pools_enabled: false,
             overlays,
             render_wrecks: false,
             render_lifepods: false,
@@ -761,8 +800,13 @@ impl Atlas {
             object_category_saved_open: Default::default(),
             object_categories_expand: None,
             filters: filters::TypeFilters::load(),
-            left_open: true,
-            right_open: true,
+            // Wider than the shared list default so paired
+            // controls such as the Aurora Before/After explosion
+            // buttons fit on one line without wrapping.
+            left_panel: crate::ui_polish::HideablePanel::new(360.0),
+            right_panel: crate::ui_polish::HideablePanel::new(
+                crate::ui_polish::INSPECTOR_SIDEBAR.default,
+            ),
             small_caves: false,
             biome_step: MapLayer::Surface,
             cave_step: 0,
@@ -981,6 +1025,19 @@ impl Atlas {
     pub(crate) fn floating_island_enabled(&self) -> bool {
         self.render_floating_island || !self.meta.capabilities().floating_island
     }
+    /// Effective Terrain Textures: toggle plus mesh/mapping/palette.
+    pub(crate) fn terrain_textures_effective(&self) -> bool {
+        self.terrain_colours && self.terrain_textures_available
+    }
+    /// Effective Biome Map shading (grid raster only).
+    pub(crate) fn biome_map_effective(&self) -> bool {
+        self.biome_map && self.grids_available
+    }
+    /// Effective Depth Map shading (grid raster only; Mesh Depth
+    /// has its own sidecar gate).
+    pub(crate) fn depth_view_effective(&self) -> bool {
+        self.depth_view && self.grids_available
+    }
     pub(crate) fn clear_mesh_depth_cache(&mut self) {
         self.mesh_discovery_stamp = None;
         self.mesh_texture = None;
@@ -1046,39 +1103,47 @@ impl Atlas {
     pub(crate) fn mesh_depth_effective(&self) -> bool {
         self.mesh_depth_enabled
             && self.mesh_depth_use
+            && self.grids_available
+            && self.mesh_available
             && self.mesh_sidecar.is_some()
             && self.layer == MapLayer::Surface
             && self.depth_view
             && self.floating_island_enabled()
-            && !self.terrain_colours
+            && !self.terrain_textures_effective()
     }
     pub(crate) fn mesh_depth_note(&self) -> String {
         if !self.mesh_depth_enabled {
-            return "Mesh Depth is not enabled.".into();
+            return "Mesh Depth Off".into();
+        }
+        if !self.grids_available {
+            return "No Terrain Grids".into();
+        }
+        if !self.mesh_available {
+            return "No Terrain Mesh".into();
         }
         if !self.mesh_status.is_available() {
             return self.mesh_status.note();
         }
         if self.layer != MapLayer::Surface {
-            return "Mesh Depth is surface only, so this layer uses the height grid.".into();
+            return "Surface Only".into();
         }
         if !self.floating_island_enabled() {
-            return "Mesh Depth contains the floating island, so Render Floating Island off uses the height grid.".into();
+            return "Floating Island Off".into();
         }
-        if self.terrain_colours {
-            return "Terrain Textures is showing instead of Mesh Depth.".into();
+        if self.terrain_textures_effective() {
+            return "Terrain Textures On".into();
         }
         if !self.depth_view {
-            return "Mesh Depth shades the Depth Map when it is on.".into();
+            return "Depth Map Off".into();
         }
         if !self.mesh_depth_use {
-            return "Mesh Depth is off, so the height grid is used.".into();
+            return "Mesh Depth Off".into();
         }
         if self.mesh_pending.is_some() {
-            return "Mesh Depth updating…".into();
+            return "Mesh Depth Updating…".into();
         }
-        if let Some((_, error)) = &self.mesh_failed {
-            return format!("Mesh Depth could not shade ({error}), so the height grid is used.");
+        if self.mesh_failed.is_some() {
+            return "Mesh Depth Failed".into();
         }
         self.mesh_status.note()
     }
@@ -1178,6 +1243,9 @@ impl Atlas {
     /// Locate the southwest landmass from imported terrain, rather than clipping
     /// the Mountain Island or the seafloor beneath the Floating Island.
     pub(crate) fn update_floating_island_depth(&mut self, ctx: &egui::Context) {
+        if !self.grids_available {
+            return;
+        }
         if self.surface_has_island == self.floating_island_enabled() {
             return;
         }
@@ -1233,7 +1301,7 @@ impl Atlas {
         layer: MapLayer,
         slot_tag: Option<&str>,
     ) -> bool {
-        if !self.only_current_layer {
+        if !self.only_current_layer || !self.grids_available {
             return true;
         }
         if self.layer == MapLayer::HeightSlice {
@@ -1282,15 +1350,19 @@ impl Atlas {
                 .map(|(_, p)| *p)
                 .collect();
             let map = &self.maps[self.layer.index()];
-            self.biome_inventory = inventory_for_regions_matching(
-                &self.meta,
-                &map.regions,
-                &map.names,
-                &objects,
-                &slots,
-                [self.min_y, self.max_y],
-                |i| self.filters.matches(&self.meta.types[i]),
-            );
+            self.biome_inventory = if self.grids_available {
+                inventory_for_regions_matching(
+                    &self.meta,
+                    &map.regions,
+                    &map.names,
+                    &objects,
+                    &slots,
+                    [self.min_y, self.max_y],
+                    |i| self.filters.matches(&self.meta.types[i]),
+                )
+            } else {
+                Vec::new()
+            };
             self.inventory_range = [self.min_y, self.max_y];
             self.inventory_layer = Some(self.layer);
         }
@@ -1379,6 +1451,7 @@ impl Atlas {
         self.marker_grid = cell_size;
     }
     pub(crate) fn select_biome(&mut self, ctx: &egui::Context, region: Option<usize>) {
+        let region = if self.grids_available { region } else { None };
         self.selected_biome = region;
         // In Biome Mesh mode the highlight is drawn from the cached
         // polygons, so no raster highlight texture is built. The
@@ -1419,6 +1492,9 @@ impl Atlas {
     /// loaded once on first use. None when this import has no
     /// usable tile index.
     pub(crate) fn import_tiles(&mut self) -> Option<&[crate::grids::ImportTile]> {
+        if !self.mesh_available {
+            return None;
+        }
         if self.import_tiles.is_none() {
             let path = self.map_data_root.join("mesh3d/index.json");
             self.import_tiles = Some(
@@ -1431,6 +1507,9 @@ impl Atlas {
     }
 
     pub(crate) fn height_slice_cells(&mut self) -> Option<&[crate::grids::DerivedGridCell]> {
+        if !self.grids_available {
+            return None;
+        }
         if self.height_slice_cells.is_none() {
             self.height_slice_cells = Some(crate::grids::height_slice_cells(
                 &self.meta,
@@ -1442,6 +1521,9 @@ impl Atlas {
     }
 
     pub(crate) fn world_edge_cells(&mut self) -> Option<&[crate::grids::DerivedGridCell]> {
+        if !self.grids_available {
+            return None;
+        }
         if self.world_edge_cells.is_none() {
             self.world_edge_cells =
                 Some(crate::grids::world_edge_cells(&self.meta, &self.map_biomes));
@@ -1488,7 +1570,8 @@ impl Atlas {
     /// surface map right now. Surface only for now: other layers,
     /// the web map, the 3D map and exports keep the biome raster.
     pub(crate) fn biome_mesh_effective(&self) -> bool {
-        self.biome_mesh_enabled
+        self.grids_available
+            && self.biome_mesh_enabled
             && self.biome_mesh_use
             && self.layer == MapLayer::Surface
             && self.biome_mesh.is_some()
@@ -1525,7 +1608,11 @@ impl Atlas {
                 }
             }
         }
-        if !self.biome_mesh_enabled || !self.biome_mesh_use || self.layer != MapLayer::Surface {
+        if !self.grids_available
+            || !self.biome_mesh_enabled
+            || !self.biome_mesh_use
+            || self.layer != MapLayer::Surface
+        {
             return;
         }
         let key = self.biome_mesh_key();
@@ -1547,32 +1634,32 @@ impl Atlas {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
     pub(crate) fn biome_mesh_note(&self) -> String {
+        if !self.grids_available {
+            return "No Terrain Grids".into();
+        }
         if !self.biome_mesh_enabled {
-            return "Biome Mesh is not enabled.".into();
+            return "Biome Mesh Off".into();
         }
         if !self.biome_mesh_use {
-            return "Biome Mesh is off, so the biome raster is used.".into();
+            return "Biome Mesh Off".into();
         }
         if self.layer != MapLayer::Surface {
-            return "Biome Mesh is surface only, so this layer uses the biome raster.".into();
+            return "Surface Only".into();
         }
         if self.biome_mesh_pending.is_some() {
-            return "Biome Mesh building\u{2026}".into();
+            return "Biome Mesh Building…".into();
         }
         if self.biome_mesh_failed.as_ref() == Some(&self.biome_mesh_key()) {
-            return "Biome Mesh could not be built from this import, so the biome raster is used."
-                .into();
+            return "Biome Mesh Failed".into();
         }
         match &self.biome_mesh {
             Some(mesh) if self.biome_mesh_effective() && mesh.degraded => {
-                "Biome Mesh is on, but a biome fill could not be triangulated exactly and may be incomplete.".into()
+                "Biome Mesh Incomplete".into()
             }
-            Some(mesh) if self.biome_mesh_effective() => format!(
-                "Surface fill, borders, highlights and picking use {} reconstructed biome polygons ({:.1} MB). Other layers, web map, 3D map and exports still use the raster.",
-                mesh.faces.len(),
-                mesh.estimated_bytes() as f64 / 1_000_000.0
-            ),
-            _ => "Biome Mesh building\u{2026}".into(),
+            Some(mesh) if self.biome_mesh_effective() => {
+                format!("Biome Mesh – {} Polygons", mesh.faces.len())
+            }
+            _ => "Biome Mesh Building…".into(),
         }
     }
     /// Biome at a world position for hover and click. In Biome Mesh
@@ -1580,6 +1667,9 @@ impl Atlas {
     /// picking agrees with the fill where smoothing moved the
     /// boundary; otherwise it is the native raster lookup.
     pub(crate) fn biome_at(&self, world: [f32; 2]) -> Option<usize> {
+        if !self.grids_available {
+            return None;
+        }
         if self.biome_mesh_effective()
             && let Some(mesh) = &self.biome_mesh
         {
@@ -1652,11 +1742,19 @@ impl Atlas {
     /// use these raster contours even in Biome Mesh mode; only
     /// the desktop 2D map draws mesh borders.
     pub(crate) fn biome_border_segments(&self) -> &[[[f32; 2]; 2]] {
-        &self.maps[self.layer.index()].borders
+        if self.grids_available {
+            &self.maps[self.layer.index()].borders
+        } else {
+            &[]
+        }
     }
     /// Exact crater/world outline segments.
     pub(crate) fn crater_segments(&self) -> &[[[f32; 2]; 2]] {
-        &self.crater_lines
+        if self.grids_available {
+            &self.crater_lines
+        } else {
+            &[]
+        }
     }
     /// Opaque map-background outside the world edge, transparent
     /// inside: drawn over the terrain raster/textures for Trim Map
@@ -1911,6 +2009,10 @@ impl Atlas {
         );
     }
     pub(crate) fn biome_panel(&mut self, ui: &mut egui::Ui) {
+        if !self.grids_available {
+            ui.weak("No Terrain Grids");
+            return;
+        }
         let Some(b) = self.selected_biome else {
             ui.weak("Select a biome.");
             return;
@@ -2276,7 +2378,7 @@ impl Atlas {
                             .weak(),
                     );
                 }
-                (p.position, p.source, format!("object:{i}"))
+                (p.position, p.source, atlas_core::assets::object_key(i))
             }
             Pick::Slot(i) => {
                 let s = self.slots[i];
@@ -2299,7 +2401,7 @@ impl Atlas {
                         .join(", "),
                     s.density
                 ));
-                (s.position, s.source, format!("slot:{i}"))
+                (s.position, s.source, atlas_core::assets::slot_key(i))
             }
         };
         crate::ui_polish::coordinates(ui, pos);

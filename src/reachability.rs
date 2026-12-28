@@ -27,12 +27,17 @@ use std::{
 };
 
 const MAX_EVIDENCE_BYTES: u64 = 64 * 1024 * 1024;
-const EVIDENCE_FILES: [&str; 6] = [
+/// Evidence files in load order. Field guide and planning
+/// evidence arrive as split parts; completeness requires every
+/// part, so a missing part hides nothing.
+const EVIDENCE_FILES: [&str; 8] = [
     "metadata.json",
     "entity-identifiers.json",
     "recipes.json",
-    "field-guide.json",
-    "planning.json",
+    "food-rules.json",
+    "garden-rules.json",
+    "renewable-rules.json",
+    "blueprint-rules.json",
     "tech-info.json",
 ];
 const MAX_CACHED_ROOTS: usize = 4;
@@ -81,7 +86,7 @@ impl Evidence {
     }
 
     /// Encyclopedia and Crafting reload independently, but they read the
-    /// same six evidence files from the same dataset. Share one parsed
+    /// same evidence files from the same dataset. Share one parsed
     /// snapshot per dataset root, keyed by the stamps of those files and
     /// the manifest. A changed stamp is a cache miss, so an import that
     /// replaces evidence cannot leave either screen classifying from the
@@ -98,17 +103,40 @@ impl Evidence {
             .iter()
             .map(|name| read_loaded_json(root, name))
             .collect();
-        let values: Vec<Option<&Value>> = loaded
-            .iter()
-            .map(|file| file.as_ref().map(|f| &f.value))
-            .collect();
-        let mut evidence = Self::from_values(
-            values[0], values[1], values[2], values[3], values[4], values[5],
+        let value = |index: usize| loaded[index].as_ref().map(|file| &file.value);
+        // Only blueprint rules feed planning evidence; only the
+        // three field-guide parts feed sourced evidence.
+        let (field_guide, guide_parts) =
+            crate::split_data::merge_field_guide(value(3), value(4), value(5));
+        let (planning, planning_parts) =
+            crate::split_data::merge_planning(value(6), None, None, None);
+        let parts_complete = guide_parts.all() && planning_parts.blueprint;
+        let mut evidence = Self::from_values_complete(
+            value(0),
+            value(1),
+            value(2),
+            (!field_guide.is_null()).then_some(&field_guide),
+            (!planning.is_null()).then_some(&planning),
+            value(7),
+            parts_complete,
         );
-        if !manifest_coherent(manifest.as_ref(), stamps[0].is_some(), values[0], &loaded) {
+        // Manifest coherence covers exactly the files the merged
+        // evidence relied on.
+        let mut used: Vec<(&str, Option<&LoadedJson>)> = vec![
+            (EVIDENCE_FILES[0], loaded[0].as_ref()),
+            (EVIDENCE_FILES[1], loaded[1].as_ref()),
+            (EVIDENCE_FILES[2], loaded[2].as_ref()),
+            (EVIDENCE_FILES[7], loaded[7].as_ref()),
+        ];
+        for index in [3, 4, 5, 6] {
+            if loaded[index].is_some() {
+                used.push((EVIDENCE_FILES[index], loaded[index].as_ref()));
+            }
+        }
+        if !manifest_coherent(manifest.as_ref(), stamps[0].is_some(), value(0), &used) {
             evidence.complete = false;
         }
-        // If any file changed while the snapshot was being read, the six
+        // If any file changed while the snapshot was being read, the
         // values may come from different generations. Fail safe and do
         // not cache the unstable snapshot.
         let stable = evidence_stamps(root) == stamps;
@@ -122,6 +150,7 @@ impl Evidence {
         evidence
     }
 
+    #[cfg(test)]
     fn from_values(
         metadata: Option<&Value>,
         identifiers: Option<&Value>,
@@ -130,15 +159,36 @@ impl Evidence {
         planning: Option<&Value>,
         tech_info: Option<&Value>,
     ) -> Self {
+        Self::from_values_complete(
+            metadata,
+            identifiers,
+            recipes,
+            field_guide,
+            planning,
+            tech_info,
+            true,
+        )
+    }
+
+    fn from_values_complete(
+        metadata: Option<&Value>,
+        identifiers: Option<&Value>,
+        recipes: Option<&Value>,
+        field_guide: Option<&Value>,
+        planning: Option<&Value>,
+        tech_info: Option<&Value>,
+        parts_complete: bool,
+    ) -> Self {
         let mut evidence = Self {
-            complete: validate_evidence(
-                metadata,
-                identifiers,
-                recipes,
-                field_guide,
-                planning,
-                tech_info,
-            ),
+            complete: parts_complete
+                && validate_evidence(
+                    metadata,
+                    identifiers,
+                    recipes,
+                    field_guide,
+                    planning,
+                    tech_info,
+                ),
             ..Self::default()
         };
 
@@ -610,7 +660,8 @@ fn read_bounded_bytes(path: &Path, limit: u64) -> Option<Vec<u8>> {
 
 /// When a manifest is present it must describe this dataset: supported
 /// schema, the same game as the world metadata, and, when it carries a
-/// file index, the exact size and SHA-256 of every evidence file. That
+/// file index, the exact size and SHA-256 of every evidence file the
+/// merged snapshot relied on. That
 /// is what stops evidence files left over from another import or game
 /// being joined as if they were one generation. A dataset with no
 /// manifest at all (an older import) is judged by schema and
@@ -619,7 +670,7 @@ fn manifest_coherent(
     manifest: Option<&LoadedJson>,
     manifest_present: bool,
     metadata: Option<&Value>,
-    loaded: &[Option<LoadedJson>],
+    used: &[(&str, Option<&LoadedJson>)],
 ) -> bool {
     if !manifest_present {
         return true;
@@ -627,7 +678,7 @@ fn manifest_coherent(
     let Some(manifest) = manifest.and_then(|file| file.value.as_object()) else {
         return false;
     };
-    if manifest.get("schema_version").and_then(Value::as_u64) != Some(1) {
+    if manifest.get("format_version").and_then(Value::as_u64) != Some(2) {
         return false;
     }
     let Some(game_id) = manifest.get("game_id").and_then(Value::as_str) else {
@@ -661,7 +712,7 @@ fn manifest_coherent(
     let Some(files) = files.as_object() else {
         return false;
     };
-    EVIDENCE_FILES.iter().zip(loaded).all(|(name, file)| {
+    used.iter().all(|(name, file)| {
         let Some(file) = file else {
             return false;
         };
@@ -1323,10 +1374,10 @@ fn sha256_hex(bytes: &[u8]) -> String {
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
-    for block in padded.chunks_exact(64) {
+    for block in padded.as_chunks::<64>().0 {
         let mut words = [0u32; 64];
-        for (index, chunk) in block.chunks_exact(4).enumerate() {
-            words[index] = u32::from_be_bytes(chunk.try_into().unwrap());
+        for (index, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+            words[index] = u32::from_be_bytes(*chunk);
         }
         for index in 16..64 {
             let s0 = words[index - 15].rotate_right(7)
@@ -1833,7 +1884,18 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let values = valid_values();
         let mut files = serde_json::Map::new();
-        for (name, value) in EVIDENCE_FILES.iter().zip(&values) {
+        for (name, value) in [
+            ("metadata.json", &values[0]),
+            ("entity-identifiers.json", &values[1]),
+            ("recipes.json", &values[2]),
+            ("food-rules.json", &values[3]),
+            ("garden-rules.json", &values[3]),
+            ("renewable-rules.json", &values[3]),
+            ("blueprint-rules.json", &values[4]),
+            ("tech-info.json", &values[5]),
+        ]
+        .iter()
+        {
             let bytes = serde_json::to_vec(value).unwrap();
             files.insert(
                 (*name).to_owned(),
@@ -1842,7 +1904,7 @@ mod tests {
             std::fs::write(root.join(name), bytes).unwrap();
         }
         let manifest = serde_json::json!({
-            "schema_version": 1,
+            "format_version": 2,
             "game_id": "subnautica",
             "files": files
         });
@@ -1870,6 +1932,35 @@ mod tests {
         assert!(!Arc::ptr_eq(&first, &stale));
         assert!(!stale.complete);
         assert!(!stale.resource_is_unobtainable("OrphanOre"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn split_evidence_is_complete_only_with_every_part() {
+        let root =
+            std::env::temp_dir().join(format!("atlas-reachability-split-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let values = valid_values();
+        let write = |name: &str, value: &Value| {
+            std::fs::write(root.join(name), serde_json::to_vec(value).unwrap()).unwrap();
+        };
+        write("metadata.json", &values[0]);
+        write("entity-identifiers.json", &values[1]);
+        write("recipes.json", &values[2]);
+        for part in ["food-rules", "garden-rules", "renewable-rules"] {
+            write(&format!("{part}.json"), &values[3]);
+        }
+        write("blueprint-rules.json", &values[4]);
+        write("tech-info.json", &values[5]);
+        let evidence = Evidence::load_cached(&root);
+        assert!(evidence.complete);
+        assert!(evidence.resource_is_unobtainable("OrphanOre"));
+        // A missing part hides nothing, however coherent the rest.
+        std::fs::remove_file(root.join("renewable-rules.json")).unwrap();
+        let evidence = Evidence::load_cached(&root);
+        assert!(!evidence.complete);
+        assert!(!evidence.resource_is_unobtainable("OrphanOre"));
         std::fs::remove_dir_all(root).unwrap();
     }
 

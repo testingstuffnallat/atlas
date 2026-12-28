@@ -40,6 +40,21 @@ fn command(executable: &Path, parent: u32) -> Command {
     command.arg("--atlas-wait-for").arg(parent.to_string());
     command
 }
+/// Unix `kill` takes an `i32` pid: a value above `i32::MAX` would
+/// wrap negative and probe a whole process group instead.
+fn pid_acceptable(pid: u32) -> bool {
+    pid != 0 && pid != std::process::id() && {
+        #[cfg(unix)]
+        {
+            pid <= i32::MAX as u32
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
+}
+
 pub fn launch() -> std::io::Result<Child> {
     command(&std::env::current_exe()?, std::process::id()).spawn()
 }
@@ -53,7 +68,7 @@ pub fn wait_for_previous() -> Result<(), String> {
         .ok_or("Missing previous process")?
         .parse()
         .map_err(|_| "Invalid previous process")?;
-    if pid == 0 || pid == std::process::id() {
+    if !pid_acceptable(pid) {
         return Err("Invalid previous process".into());
     }
     #[cfg(unix)]
@@ -96,8 +111,14 @@ pub fn wait_for_previous() -> Result<(), String> {
 }
 #[cfg(test)]
 mod tests {
-    #[cfg(target_os = "macos")]
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn pid_above_i32_max_is_rejected_on_unix() {
+        assert!(!pid_acceptable(i32::MAX as u32 + 1));
+        assert!(!pid_acceptable(0));
+        assert!(pid_acceptable(1));
+    }
     #[test]
     #[cfg(target_os = "macos")]
     fn packaged_restart_uses_launch_services_and_waits_for_previous_process() {

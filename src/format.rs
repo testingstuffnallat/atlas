@@ -250,10 +250,10 @@ fn event_fallback_title(id: &str) -> String {
 /// in the message and in search; this only changes presentation,
 /// so existing imports are fixed without a reimport.
 pub fn event_display_title(id: &str, title: &str, message: &str) -> String {
-    let (title, placeholder) = match title.trim().strip_suffix(" (Placeholder)") {
-        Some(title) => (title, true),
-        None => (title.trim(), false),
-    };
+    // Current import format only: no runtime stripping of a
+    // "(Placeholder)" suffix an older import appended. Such titles
+    // display as imported until Events is reimported.
+    let title = title.trim();
     let normalised = normalised_event_text(title);
     let message_normalised = normalised_event_text(message);
     let concise = !title.is_empty()
@@ -265,15 +265,10 @@ pub fn event_display_title(id: &str, title: &str, message: &str) -> String {
             && !message_normalised.is_empty()
             && (message_normalised.contains(&normalised)
                 || normalised.contains(&message_normalised)));
-    let display = if concise {
+    if concise {
         event_title(title)
     } else {
         event_fallback_title(id)
-    };
-    if placeholder {
-        format!("{display} (Placeholder)")
-    } else {
-        display
     }
 }
 
@@ -439,11 +434,18 @@ mod tests {
             event_display_title("RealLog", "A concise heading", "A much longer message"),
             "A concise heading"
         );
+        // Current format: a referenced empty entry keeps its plain
+        // title. An older import's appended suffix is not stripped
+        // at runtime; it displays as imported until reimport.
+        assert_eq!(
+            event_display_title("Test_Radio1", "Test Radio1", "No message text."),
+            "Test Radio1"
+        );
         assert_eq!(
             event_display_title(
                 "Test_Radio1",
-                "A very long dialogue title that repeats the whole message and keeps going with many more words than a heading should ever contain (Placeholder)",
-                "A very long dialogue title that repeats the whole message and keeps going with many more words than a heading should ever contain",
+                "Test Radio1 (Placeholder)",
+                "Placeholder, empty PDA catalogue entry referenced by story data, with no message text.",
             ),
             "Test Radio1 (Placeholder)"
         );

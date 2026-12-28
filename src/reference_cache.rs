@@ -244,10 +244,10 @@ mod tests {
     }
     #[test]
     fn schema_version_gate_allows_absent_and_current_but_rejects_future() {
-        assert!(check_schema_version("planning.json", 0, 1).is_ok());
-        assert!(check_schema_version("planning.json", 1, 1).is_ok());
-        let error = check_schema_version("planning.json", 2, 1).unwrap_err();
-        assert!(error.contains("planning.json"), "{error}");
+        assert!(check_schema_version("blueprint-rules.json", 0, 1).is_ok());
+        assert!(check_schema_version("blueprint-rules.json", 1, 1).is_ok());
+        let error = check_schema_version("blueprint-rules.json", 2, 1).unwrap_err();
+        assert!(error.contains("blueprint-rules.json"), "{error}");
         assert!(error.contains("version 2"), "{error}");
     }
     #[test]

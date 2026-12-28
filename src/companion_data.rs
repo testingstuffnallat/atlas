@@ -3,6 +3,17 @@
 use serde::Deserialize;
 use serde_json::Value;
 use std::{path::Path, sync::Arc};
+
+/// Explicit null means "not recorded" in split import files;
+/// collection and rule fields read it as their default.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Default, Deserialize, Clone)]
 #[serde(default)]
 pub struct Food {
@@ -29,6 +40,7 @@ pub struct Food {
     pub fruit_interval: Option<f64>,
     pub harvest_count: Option<u32>,
     pub fruit_capacity: Option<u32>,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub growth_variants: Vec<f64>,
 }
 #[derive(Default, Deserialize, Clone)]
@@ -46,12 +58,16 @@ pub struct Resource {
     pub name: String,
     pub category: String,
     pub rule: String,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub statistics: std::collections::BTreeMap<String, Value>,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub inputs: Vec<ResourceLink>,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub outputs: Vec<ResourceLink>,
     pub trigger: Option<String>,
     /// Importer provenance: the game components or code the rule
     /// was recovered from. Empty means none was recovered.
+    #[serde(default, deserialize_with = "null_as_default")]
     pub source: Vec<String>,
 }
 /// Missing extracted rates remain unknown rather than becoming zero.
@@ -66,8 +82,11 @@ pub struct SurvivalRules {
 #[serde(default)]
 pub struct Guide {
     pub schema_version: u32,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub foods: Vec<Food>,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub resources: Vec<Resource>,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub survival: SurvivalRules,
     pub coverage: Value,
 }
@@ -96,7 +115,7 @@ pub struct Knowledge {
     /// TechTypes whose encyclopedia category is Leviathans.
     pub leviathan_techs: std::collections::BTreeSet<String>,
     /// Fauna TechTypes with aggressive/attack behaviour components
-    /// in the encyclopedia-details import.
+    /// in the encyclopedia statistics import.
     pub hostile_fauna_techs: std::collections::BTreeSet<String>,
     /// Fauna TechTypes that only retaliate when provoked
     /// (AggressiveOnDamage with no proactive aggression). Shown
@@ -107,20 +126,34 @@ pub struct Knowledge {
     /// details import. Absence means behaviour is unknown, not
     /// proven passive.
     pub known_fauna_techs: std::collections::BTreeSet<String>,
+    /// Which field-guide parts were imported (directly or via the
+    /// split part). Food, Garden and Renewables each
+    /// degrade alone when their part is absent.
+    pub food_available: bool,
+    pub garden_available: bool,
+    pub renewable_available: bool,
     /// Lowercase search haystacks parallel to guide foods/resources,
     /// built once at load instead of per frame.
     pub food_search: Vec<String>,
     pub resource_search: Vec<String>,
 }
-const FILES: [&str; 8] = [
-    "field-guide.json",
+/// Reference files in load order: field-guide split parts, the
+/// joined reference files, encyclopedia-details split parts,
+/// then recipes.
+const FILES: [&str; 13] = [
+    "food-rules.json",
+    "garden-rules.json",
+    "renewable-rules.json",
     "encyclopedia.json",
     "events.json",
     "overlay-sites.json",
-    "base-planner.json",
+    "placement-rules.json",
     "crafting-icons.json",
-    "encyclopedia-details.json",
+    "encyclopedia-statistics.json",
+    "encyclopedia-acquisition.json",
+    "encyclopedia-game-reference.json",
     "recipes.json",
+    "event-audio.json",
 ];
 #[derive(Default)]
 pub struct Cache {
@@ -146,35 +179,50 @@ fn validate(index: usize, value: &Value) -> Result<(), String> {
     if value.is_null() {
         return Ok(());
     }
+    // Each split part validates alone: an invalid part is
+    // reported by the cache and treated as absent, never
+    // blocking the other parts.
     match index {
-        0 => {
+        0..=2 => {
             let guide: Guide = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
             crate::reference_cache::check_schema_version(
-                "field-guide.json",
+                FILES[index],
                 guide.schema_version,
                 SUPPORTED_GUIDE_SCHEMA_VERSION,
             )
         }
-        7 if value.is_array() => Ok(()),
-        7 => Err("Expected a recipe list".into()),
+        11 if value.is_array() => Ok(()),
+        11 => Err("Expected a recipe list".into()),
         _ if value.is_object() => Ok(()),
         _ => Err("Expected a reference object".into()),
     }
 }
 fn assemble(values: &[Arc<Value>], revisions: &[u64]) -> Result<Knowledge, String> {
-    let guide: Guide = if values[0].is_null() {
+    let part = |index: usize| {
+        values
+            .get(index)
+            .map(|value| value.as_ref())
+            .filter(|value| !value.is_null())
+            .filter(|value| {
+                value["schema_version"].as_u64().unwrap_or(0)
+                    <= u64::from(SUPPORTED_GUIDE_SCHEMA_VERSION)
+            })
+    };
+    let (guide_value, guide_parts) =
+        crate::split_data::merge_field_guide(part(0), part(1), part(2));
+    let mut guide: Guide = if guide_value.is_null() {
         Guide::default()
     } else {
-        serde_json::from_value((*values[0]).clone()).map_err(|e| e.to_string())?
+        serde_json::from_value(guide_value).unwrap_or_default()
     };
-    crate::reference_cache::check_schema_version(
-        "field-guide.json",
-        guide.schema_version,
-        SUPPORTED_GUIDE_SCHEMA_VERSION,
-    )?;
+    if guide.schema_version > SUPPORTED_GUIDE_SCHEMA_VERSION {
+        guide = Guide::default();
+    }
     let list = |index: usize, key: &str| values[index][key].as_array().cloned().unwrap_or_default();
-    let solar = values[4]["rules"]["energy"]["solar"].clone();
-    let details = &values[6];
+    let solar = values[6]["rules"]["energy"]["solar"].clone();
+    let (details_value, _details_parts) =
+        crate::split_data::merge_details(part(8), part(9), part(10));
+    let details = &details_value;
     let mut default_entries = std::collections::BTreeSet::new();
     let mut entry_techtypes = std::collections::BTreeMap::new();
     if let Some(entries) = details["entries"].as_object() {
@@ -197,11 +245,31 @@ fn assemble(values: &[Arc<Value>], revisions: &[u64]) -> Result<Knowledge, Strin
             }
         }
     }
-    let events = list(2, "events");
-    // Game Reference entries live in the details import's
-    // extra_entries; Encyclopedia merges them into its list, and
+    let mut events = list(4, "events");
+    // Audio-only synthetic records (music/runtime/bank) live in
+    // the audio section's owned index; join them here so
+    // Completion/Timeline see the same records as Events.
+    let mut event_ids: std::collections::BTreeSet<String> = events
+        .iter()
+        .filter_map(|event| event["id"].as_str().map(str::to_owned))
+        .collect();
+    for extra in values
+        .get(12)
+        .and_then(|value| value["extra_events"].as_array())
+        .into_iter()
+        .flatten()
+    {
+        if let Some(id) = extra["id"].as_str()
+            && event_ids.insert(id.to_owned())
+        {
+            events.push(extra.clone());
+        }
+    }
+    // Game Reference entries live in the game-reference part;
+    // Encyclopedia
+    // merges them into its list, and
     // Completion counts everything Encyclopedia shows.
-    let mut entries = list(1, "entries");
+    let mut entries = list(3, "entries");
     let mut entry_ids: std::collections::BTreeSet<String> = entries
         .iter()
         .filter_map(|entry| entry["id"].as_str().map(str::to_owned))
@@ -213,7 +281,7 @@ fn assemble(values: &[Arc<Value>], revisions: &[u64]) -> Result<Knowledge, Strin
             entries.push(extra.clone());
         }
     }
-    let recipe_categories = values[7]
+    let recipe_categories = values[11]
         .as_array()
         .into_iter()
         .flatten()
@@ -225,7 +293,7 @@ fn assemble(values: &[Arc<Value>], revisions: &[u64]) -> Result<Knowledge, Strin
         })
         .collect();
     let ingredient_techs = {
-        let recipes = values[7].as_array().cloned().unwrap_or_default();
+        let recipes = values[11].as_array().cloned().unwrap_or_default();
         let tech_by_id: std::collections::BTreeMap<String, String> = recipes
             .iter()
             .filter_map(|r| {
@@ -242,7 +310,7 @@ fn assemble(values: &[Arc<Value>], revisions: &[u64]) -> Result<Knowledge, Strin
             .collect()
     };
     let food_fauna_techs = {
-        let recipes = values[7].as_array().cloned().unwrap_or_default();
+        let recipes = values[11].as_array().cloned().unwrap_or_default();
         let tech_by_id: std::collections::BTreeMap<String, String> = recipes
             .iter()
             .filter_map(|r| {
@@ -419,11 +487,14 @@ fn assemble(values: &[Arc<Value>], revisions: &[u64]) -> Result<Knowledge, Strin
         known_fauna_techs,
         entries,
         events,
-        sites: list(3, "sites"),
+        sites: list(5, "sites"),
         solar,
-        icons: (*values[5]).clone(),
-        icons_revision: revisions[5],
-        events_revision: revisions[2],
+        icons: (*values[7]).clone(),
+        icons_revision: revisions[7],
+        events_revision: revisions[4] ^ revisions.get(12).copied().unwrap_or(0).rotate_left(32),
+        food_available: guide_parts.food,
+        garden_available: guide_parts.garden,
+        renewable_available: guide_parts.renewable,
     })
 }
 /// Game-based Food/Garden group for an item. Recipe category is the
@@ -638,19 +709,18 @@ mod tests {
         assert!(validate(0, &serde_json::json!({})).is_ok());
         assert!(validate(0, &Value::Null).is_ok());
         let error = validate(0, &serde_json::json!({"schema_version": 2})).unwrap_err();
-        assert!(error.contains("field-guide.json"), "{error}");
-        let values: Vec<Arc<Value>> = (0..8)
-            .map(|index| {
-                Arc::new(if index == 0 {
-                    serde_json::json!({"schema_version": 2})
-                } else if index == 7 {
-                    serde_json::json!([])
-                } else {
-                    serde_json::json!({})
-                })
-            })
-            .collect();
-        assert!(assemble(&values, &[0; 8]).is_err());
+        assert!(error.contains("food-rules.json"), "{error}");
+        // A future-schema part degrades alone; the rest loads.
+        let mut values: Vec<Arc<Value>> =
+            (0..12).map(|_| Arc::new(serde_json::json!({}))).collect();
+        values[0] = Arc::new(serde_json::json!({"schema_version": 2}));
+        values[1] = Arc::new(serde_json::json!({"schema_version":1,"foods":[
+            {"tech":"Seed","name":"Seed","growth_seconds":30}]}));
+        values[3] = Arc::new(Value::Null);
+        values[11] = Arc::new(serde_json::json!([]));
+        let data = assemble(&values, &[0; 12]).unwrap();
+        assert!(!data.food_available && data.garden_available);
+        assert_eq!(data.guide.foods.len(), 1);
     }
     #[test]
     fn missing_survival_rates_remain_unknown() {
@@ -697,12 +767,14 @@ mod tests {
     }
     #[test]
     fn fauna_sets_come_from_recipes_categories_and_components() {
-        let mut values: Vec<Arc<Value>> = (0..8).map(|_| Arc::new(serde_json::json!({}))).collect();
-        values[1] = Arc::new(serde_json::json!({"entries":[
+        let mut values: Vec<Arc<Value>> =
+            (0..12).map(|_| Arc::new(serde_json::json!({}))).collect();
+        values[11] = Arc::new(serde_json::json!([]));
+        values[3] = Arc::new(serde_json::json!({"entries":[
             {"id":"ReaperLeviathan","title":"Reaper leviathan","category":["Life","Fauna","Leviathans"],"body":""},
             {"id":"SeaTreader","title":"Sea treader","category":["Life","Fauna","Leviathans"],"body":""}
         ]}));
-        values[6] = Arc::new(serde_json::json!({"entries":{
+        values[8] = Arc::new(serde_json::json!({"entries":{
             "ReaperLeviathan":{"techtypes":["ReaperLeviathan"],"sections":[
                 {"title":"ReaperLeviathan – AggressiveWhenSeeTarget defaults","rows":[]},
                 {"title":"ReaperLeviathan – ReaperMeleeAttack defaults","rows":[]}]},
@@ -716,14 +788,14 @@ mod tests {
                 {"title":"Shuttlebug – ShuttlebugMeleeAttack defaults","rows":[]}]},
             "Gasopod":{"techtypes":["Gasopod"],"sections":[],"aggression":{"hostile":true,"retaliatory_only":true,"targets":["attacker"],"components":["AggressiveOnDamage"],"fields":{},"curves":{}}}
         }}));
-        values[7] = Arc::new(serde_json::json!([
+        values[11] = Arc::new(serde_json::json!([
             {"id":"peeper","tech_type":"Peeper","category":"Raw materials","ingredients":[]},
             {"id":"salt","tech_type":"Salt","category":"Raw materials","ingredients":[]},
             {"id":"cooked_peeper","tech_type":"CookedPeeper","category":"Cooked Food","ingredients":[{"item":"peeper","quantity":1}]},
             {"id":"cured_peeper","tech_type":"CuredPeeper","category":"Cured Food","ingredients":[{"item":"peeper","quantity":1},{"item":"salt","quantity":1}]},
             {"id":"old","tech_type":"Old","category":"Cooked Food","legacy":true,"ingredients":[{"item":"salt","quantity":1}]}
         ]));
-        let data = assemble(&values, &[0; 8]).unwrap();
+        let data = assemble(&values, &[0; 12]).unwrap();
         assert!(data.food_fauna_techs.contains("Peeper"));
         assert!(data.food_fauna_techs.contains("Salt"));
         assert!(data.leviathan_techs.contains("ReaperLeviathan"));
@@ -741,6 +813,7 @@ mod tests {
         assert!(!data.defensive_fauna_techs.contains("Stalker"));
     }
     #[test]
+    #[ignore = "requires a local field guide in ATLAS_FIELD_GUIDE_TEST"]
     fn selected_local_reference_deserializes() {
         if let Some(path) = std::env::var_os("ATLAS_FIELD_GUIDE_TEST") {
             let guide: Guide = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();

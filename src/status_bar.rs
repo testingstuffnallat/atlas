@@ -3,7 +3,7 @@
 //! and `bar_row` cannot drift apart.
 use crate::ui_polish::HoverTextOnce as _;
 use crate::ui_polish::{
-    BAR_HEIGHT, BAR_RADIUS, STATUS_BAR_FRACTION, STATUS_BAR_MIN_WIDTH, STATUS_BAR_WIDTH, TEXT_PAD,
+    BAR_HEIGHT, STATUS_BAR_FRACTION, STATUS_BAR_MIN_WIDTH, STATUS_BAR_WIDTH, TEXT_PAD,
 };
 use eframe::egui;
 pub fn row(
@@ -43,9 +43,10 @@ pub fn row(
                             ui.visuals().text_color(),
                         );
                     }
-                    // Status sized to its text and left-aligned, percentage
-                    // outside the bar: fixed centred boxes left "Stopped"
-                    // and "0%" cramped against each other at the left edge.
+                    // Status sized to its text and left-aligned. The
+                    // percentage sits inside the bar at the left, so
+                    // the floating game switcher over the bar's right
+                    // end cannot cover it.
                     let status_width = (crate::ui_polish::text_width(ui, status) + TEXT_PAD)
                         .clamp(48., crate::ui_polish::scaled_height(ui, 150.));
                     ui.allocate_ui_with_layout(
@@ -62,27 +63,24 @@ pub fn row(
                         // Unknown work is active, not a stalled numeric estimate.
                         "Working…".to_owned()
                     };
+                    let pct_width = crate::ui_polish::text_width(ui, &status_text) + TEXT_PAD;
                     let bar_width = STATUS_BAR_WIDTH.min(
                         (ui.available_width() * STATUS_BAR_FRACTION).max(STATUS_BAR_MIN_WIDTH),
+                    ) + pct_width;
+                    let (bar_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(bar_width, BAR_HEIGHT),
+                        egui::Sense::hover(),
                     );
-                    ui.add(
-                        egui::ProgressBar::new(if progress.is_finite() {
+                    crate::ui_polish::paint_progress_bar_label(
+                        ui,
+                        bar_rect,
+                        if progress.is_finite() {
                             progress.clamp(0., 1.)
                         } else {
                             0.
-                        })
-                        .desired_width(bar_width)
-                        .desired_height(BAR_HEIGHT)
-                        .corner_radius(BAR_RADIUS)
-                        .fill(crate::ui_polish::ACCENT()),
-                    );
-                    let pct_width = crate::ui_polish::text_width(ui, &status_text) + TEXT_PAD;
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(pct_width, height),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.label(&status_text);
                         },
+                        crate::ui_polish::ACCENT(),
+                        Some(&status_text),
                     );
                     let eta_width = if remaining.is_empty() {
                         0.
@@ -170,5 +168,19 @@ mod tests {
         );
         assert!(cancel.x > 1150.);
         assert!((status.y - cancel.y).abs() < 5.);
+        let track = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) if rect.fill == crate::ui_polish::TEXT_EDIT_FILL() => {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+            .expect("status bar track");
+        assert!(
+            (progress.x - track.left() - TEXT_PAD).abs() < 0.5,
+            "percentage must sit inside the bar at the left: text {progress:?}, track {track:?}"
+        );
     }
 }

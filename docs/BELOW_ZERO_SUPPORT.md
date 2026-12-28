@@ -7,7 +7,7 @@ The analysis below records the investigation before implementation.
 
 Implementation status (8 November 2026):
 
-- Shared Map, Encyclopedia, Crafting, Base Planning, Tools and Events navigation
+- Shared Map, Crafting, Base Planning, Tools, Encyclopedia and Events navigation
   now serves both isolated game profiles. Original Subnautica storage is preserved.
 - Below Zero uses current GameDataV2/PDADataV2 and source-qualified dependencies,
   including binary Addressables catalogs. Imported story branches, ordering,
@@ -157,7 +157,7 @@ visible-only loading and dependency-based exports rather than loading them all.
 `src/setup.rs`, `importer/import_game.py` and `tools/extract_world.py` assume the
 original game. `normalize_game` specifically requires
 `SNUnmanagedData/Build18/biomeMap.bin`; world extraction fixes that path too.
-`importer/data_sections.py`, `src/data_manager.rs` and `src/assets.rs` need a
+`importer/registry.json`, `src/data_manager.rs` and `src/assets.rs` need a
 capability-aware list of sections and required outputs. Current mandatory files
 include Aurora, sea-treader paths, lifepod start mask and original cave rasters.
 

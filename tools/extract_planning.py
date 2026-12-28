@@ -22,7 +22,15 @@ def curve(text, field):
     )
 
 
-def extract(evidence, dump, language, output, context=None, tech_data=None):
+PLANNING_PARTS = {
+    "blueprint-rules": ("tech_ids", "names", "default_blueprints", "blueprints", "databox_sites_present", "source_enum_sha256"),
+    "scanner-rules": ("scanner",),
+    "temperature-rules": ("temperature",),
+    "fuel-power-rules": ("fuels", "fuel_item_sizes", "reactor_rates", "day"),
+}
+
+
+def extract(evidence, dump, language, output, context=None, tech_data=None, only=None):
     def code(name):
         path = evidence / (name + ".cs")
         return path.read_text(encoding="utf-8-sig") if path.is_file() else ""
@@ -157,7 +165,7 @@ def extract(evidence, dump, language, output, context=None, tech_data=None):
         return None
 
     databox_sites_present = False
-    if contexts:
+    if contexts and only in (None, "blueprint-rules"):
         sites = context_file("overlay-sites.json")
         databox_sites_present = sites is not None
         if sites:
@@ -265,54 +273,55 @@ def extract(evidence, dump, language, output, context=None, tech_data=None):
 
     status("Reading fuel tables, biome temperatures and day/night rules", 0.45)
     fuels = {}
-    for name, kind in [
-        ("BaseBioReactor", "bioreactor"),
-        ("BaseNuclearReactor", "nuclear"),
-    ]:
-        text = code(name)
-        table = re.search(r"Dictionary<TechType, float> charge\s*=.*?;\n", text, re.S)
-        fuels[kind] = {
-            t: float(v)
-            for t, v in re.findall(
-                r"TechType\.(\w+),\s*([-\d.]+)f", table[0] if table else ""
-            )
-        }
-    # Fuel item sizes from TechData: TechData.GetItemSize returns
-    # its 1x1 default both when an entry carries no itemSize and
-    # when the tech has no entry at all. Conflicting entries stay
-    # unknown rather than assumed.
     fuel_item_sizes = {}
-    if tech_data is not None and Path(tech_data).is_file():
-        entries = jsonc(tech_data)
-        entries = entries.get("entries", []) if isinstance(entries, dict) else []
-        by_tech = {}
-        conflicting = set()
-        for entry in entries if isinstance(entries, list) else []:
-            if not isinstance(entry, dict):
-                continue
-            tech = enum.get(entry.get("techType")) if isinstance(entry.get("techType"), int) else entry.get("techType")
-            if not isinstance(tech, str) or not tech:
-                continue
-            if tech in by_tech and by_tech[tech] != entry:
-                conflicting.add(tech)
-                by_tech.pop(tech, None)
-            elif tech not in conflicting:
-                by_tech[tech] = entry
-        for table in fuels.values():
-            for tech in table:
-                if tech in conflicting:
+    if only in (None, "fuel-power-rules"):
+        for name, kind in [
+            ("BaseBioReactor", "bioreactor"),
+            ("BaseNuclearReactor", "nuclear"),
+        ]:
+            text = code(name)
+            table = re.search(r"Dictionary<TechType, float> charge\s*=.*?;\n", text, re.S)
+            fuels[kind] = {
+                t: float(v)
+                for t, v in re.findall(
+                    r"TechType\.(\w+),\s*([-\d.]+)f", table[0] if table else ""
+                )
+            }
+        # Fuel item sizes from TechData: TechData.GetItemSize returns
+        # its 1x1 default both when an entry carries no itemSize and
+        # when the tech has no entry at all. Conflicting entries stay
+        # unknown rather than assumed.
+        if tech_data is not None and Path(tech_data).is_file():
+            entries = jsonc(tech_data)
+            entries = entries.get("entries", []) if isinstance(entries, dict) else []
+            by_tech = {}
+            conflicting = set()
+            for entry in entries if isinstance(entries, list) else []:
+                if not isinstance(entry, dict):
                     continue
-                entry = by_tech.get(tech)
-                if entry is None:
-                    fuel_item_sizes[tech] = [1, 1]
+                tech = enum.get(entry.get("techType")) if isinstance(entry.get("techType"), int) else entry.get("techType")
+                if not isinstance(tech, str) or not tech:
                     continue
-                size = entry.get("itemSize")
-                if isinstance(size, dict):
-                    x, y = size.get("x"), size.get("y")
-                    if isinstance(x, (int, float)) and isinstance(y, (int, float)) and x >= 1 and y >= 1:
-                        fuel_item_sizes[tech] = [int(x), int(y)]
-                elif size is None:
-                    fuel_item_sizes[tech] = [1, 1]
+                if tech in by_tech and by_tech[tech] != entry:
+                    conflicting.add(tech)
+                    by_tech.pop(tech, None)
+                elif tech not in conflicting:
+                    by_tech[tech] = entry
+            for table in fuels.values():
+                for tech in table:
+                    if tech in conflicting:
+                        continue
+                    entry = by_tech.get(tech)
+                    if entry is None:
+                        fuel_item_sizes[tech] = [1, 1]
+                        continue
+                    size = entry.get("itemSize")
+                    if isinstance(size, dict):
+                        x, y = size.get("x"), size.get("y")
+                        if isinstance(x, (int, float)) and isinstance(y, (int, float)) and x >= 1 and y >= 1:
+                            fuel_item_sizes[tech] = [int(x), int(y)]
+                    elif size is None:
+                        fuel_item_sizes[tech] = [1, 1]
     biome = {}
     for block in re.split(r"\n\t{3}\[\d+\]\n", document("WaterBiomeManager")):
         name = re.search(r'string name = ("[^"\n]*")', block)
@@ -371,7 +380,13 @@ def extract(evidence, dump, language, output, context=None, tech_data=None):
             (evidence / "TechType.cs").read_bytes()
         ).hexdigest(),
     )
+    if only is not None:
+        result = {
+            "schema_version": 1,
+            **{field: result[field] for field in PLANNING_PARTS[only] if field in result},
+        }
     # Missing serialized rules are explicit; never invent temperatures or curve values.
+    output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(
         json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
         encoding="utf-8",
@@ -386,8 +401,9 @@ def main():
         p.add_argument("--" + name, type=Path, required=True)
     p.add_argument("--context", type=Path, action="append")
     p.add_argument("--tech-data", type=Path)
+    p.add_argument("--only", choices=sorted(PLANNING_PARTS))
     a = p.parse_args()
-    extract(a.evidence, a.dump, a.language, a.output, a.context, a.tech_data)
+    extract(a.evidence, a.dump, a.language, a.output, a.context, a.tech_data, only=a.only)
 
 
 if __name__ == "__main__":

@@ -7,10 +7,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from extract_encyclopedia_details import (
     component_rows,
     evaluate,
-    update_warper_info,
     event_acquisition_description,
     build as build_details,
 )
+from warper_info import update_warper_info
 from extract_encyclopedia_prefabs import (
     build_model,
     dependency_index,

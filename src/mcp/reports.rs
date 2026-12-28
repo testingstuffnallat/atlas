@@ -30,8 +30,11 @@ pub(super) fn revision(a: &crate::Atlas) -> String {
         "objects.bin",
         "slots.bin",
         "tech-info.json",
-        "planning.json",
-        "field-guide.json",
+        "blueprint-rules.json",
+        "temperature-rules.json",
+        "food-rules.json",
+        "garden-rules.json",
+        "renewable-rules.json",
         "recipes.json",
     ] {
         for root in [storage::data_dir(), a.map_data_root.clone()] {
@@ -131,14 +134,34 @@ impl World {
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .unwrap_or_else(|| a.tech_info.clone());
-        let planning = std::fs::read(reference_root.join("planning.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .unwrap_or_default();
-        let guide = std::fs::read(reference_root.join("field-guide.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .unwrap_or_default();
+        // Split parts merged directly; a non-v2 dataset yields
+        // no planning/guide evidence.
+        let read_part = |name: &str| {
+            std::fs::read(reference_root.join(name))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        };
+        let ready = crate::import_registry::dataset_gate(&reference_root, game_profile::active())
+            == crate::import_registry::DatasetGate::Ready;
+        let (planning, guide) = if ready {
+            (
+                crate::split_data::merge_planning(
+                    read_part("blueprint-rules.json").as_ref(),
+                    read_part("scanner-rules.json").as_ref(),
+                    read_part("temperature-rules.json").as_ref(),
+                    read_part("fuel-power-rules.json").as_ref(),
+                )
+                .0,
+                crate::split_data::merge_field_guide(
+                    read_part("food-rules.json").as_ref(),
+                    read_part("garden-rules.json").as_ref(),
+                    read_part("renewable-rules.json").as_ref(),
+                )
+                .0,
+            )
+        } else {
+            (Value::Null, Value::Null)
+        };
         let names: BTreeMap<String, String> =
             serde_json::from_value(planning["names"].clone()).unwrap_or_default();
         let entities:Vec<Entity>=a.meta.types.iter().map(|e| {
@@ -279,12 +302,12 @@ impl World {
                 })
                 .collect(),
             entities,
-            solar: std::fs::read(reference_root.join("base-planner.json"))
+            solar: std::fs::read(reference_root.join("placement-rules.json"))
                 .ok()
                 .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
                 .map(|v| v["rules"]["energy"]["solar"].clone())
                 .unwrap_or_default(),
-            coverage: json!({"reference_directory":reference_root,"map_directory":a.map_data_root,"localization_available":!names.is_empty(),"known_yield_source_types":known_yield_source_types,"yield_rules_available":tech_info["by_entity"].as_object().is_some_and(|v|!v.is_empty()),"source_assembly_sha256":manifest["source_assembly_sha256"],"calculation_version":2,"field_guide":guide["coverage"],"fixed_records":a.objects.len(),"spawn_slots":a.slots.len(),"entity_types":a.meta.types.len(),"provenance":"manifest.json, metadata.json, objects.bin, slots.bin, tech-info.json, planning.json","scope":"Installed static initial-world expectations; renewable production and remaining live-save resources are not finite population totals"}),
+            coverage: json!({"reference_directory":reference_root,"map_directory":a.map_data_root,"localization_available":!names.is_empty(),"known_yield_source_types":known_yield_source_types,"yield_rules_available":tech_info["by_entity"].as_object().is_some_and(|v|!v.is_empty()),"source_fingerprint":manifest["source_fingerprint"],"dataset_id":manifest["dataset_id"],"calculation_version":2,"field_guide":guide["coverage"],"fixed_records":a.objects.len(),"spawn_slots":a.slots.len(),"entity_types":a.meta.types.len(),"provenance":"manifest.json, metadata.json, objects.bin, slots.bin, tech-info.json, blueprint-rules.json, temperature-rules.json, food-rules.json, garden-rules.json, renewable-rules.json (split parts only)","scope":"Installed static initial-world expectations; renewable production and remaining live-save resources are not finite population totals"}),
             planning,
         }
     }

@@ -366,7 +366,7 @@ fn overlays_payload(
     });
     let lifepod = capabilities.lifepod_start
         && get("lifepod-start-mask.bin").is_some_and(|mask| mask.len() == 512 * 512);
-    let scanner = json("planning.json").and_then(|value| {
+    let scanner = json("scanner-rules.json").and_then(|value| {
         let scanner = &value["scanner"];
         let triple = |key: &str| {
             scanner[key].as_array().is_some_and(|items| {
@@ -401,14 +401,9 @@ fn overlays_payload(
                 .collect()
         })
         .unwrap_or_default();
-    let import_tiles = get("mesh3d/index.json")
-        .and_then(|bytes| crate::grids::parse_import_tiles(&bytes))
-        .map(|tiles| {
-            tiles
-                .into_iter()
-                .map(|tile| serde_json::json!({"key": tile.key, "bounds": tile.bounds}))
-                .collect::<Vec<_>>()
-        });
+    // Grids only: import tile footprints are mesh data and are
+    // never served. The field stays null for the page.
+    let import_tiles: Option<Vec<serde_json::Value>> = None;
     let derived_cells = |cells: Option<Vec<crate::grids::DerivedGridCell>>| {
         cells.map(|cells| {
             cells
@@ -426,8 +421,10 @@ fn overlays_payload(
     let surface_heights = get("depth-surface.bin").and_then(|bytes| {
         (bytes.len() % 4 == 0).then(|| {
             bytes
-                .chunks_exact(4)
-                .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| f32::from_le_bytes(*chunk))
                 .collect::<Vec<_>>()
         })
     });
@@ -774,11 +771,30 @@ impl Data {
         }
         let core_meta: Metadata = serde_json::from_str(asset_text("metadata.json")?)
             .map_err(|e| format!("Imported metadata is unreadable: {e}"))?;
+        // Same v2 gate as the desktop: legacy data is never
+        // served, it reimports in Basic Setup.
+        let game = core_meta.game()?;
+        if crate::import_registry::dataset_gate(&crate::storage::data_dir_for(game), game)
+            != crate::import_registry::DatasetGate::Ready
+        {
+            return Err("Imported data needs reimport in Basic Setup".into());
+        }
         // Serve the selected map profile when one is chosen: its
         // metadata, biome and depth rasters belong together.
         // Catalogue, objects and slots stay core.
         let profile = assets::loaded_directory().is_none_or(|core| core != root)
             && root.join("metadata.json").is_file();
+        // Fail closed without a complete Terrain Grids set.
+        let grids_present = if profile {
+            assets::GRID_FILES
+                .iter()
+                .all(|name| root.join(name).is_file())
+        } else {
+            assets::has_grids()
+        };
+        if !grids_present {
+            return Err("No Terrain Grids".into());
+        }
         let meta: Metadata = if profile {
             let bytes = std::fs::read(root.join("metadata.json"))
                 .map_err(|e| format!("Imported metadata is unreadable: {e}"))?;
@@ -787,23 +803,13 @@ impl Data {
             }
             let meta: Metadata = serde_json::from_slice(&bytes)
                 .map_err(|e| format!("Imported metadata is unreadable: {e}"))?;
-            if meta.game() != core_meta.game()
-                || meta.origin != core_meta.origin
-                || meta.world_size != core_meta.world_size
-                || meta.biomes != core_meta.biomes
-                || meta.types.len() != core_meta.types.len()
-                || meta
-                    .types
-                    .iter()
-                    .zip(&core_meta.types)
-                    .any(|(a, b)| a.id != b.id)
-            {
-                return Err("This map import belongs to different game data".into());
-            }
-            meta
+            Metadata::merged_grid_metadata(&core_meta, &meta)?
         } else {
             core_meta
         };
+        if meta.width == 0 || meta.height == 0 {
+            return Err("No Terrain Grids".into());
+        }
         let pixels = validate_meta(&meta)?;
         let depth_bytes = pixels
             .checked_mul(4)
@@ -927,8 +933,10 @@ impl Data {
             )?;
             let depth: &[u8] = &depth_owned;
             let heights: Vec<f32> = depth
-                .chunks_exact(4)
-                .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| f32::from_le_bytes(*chunk))
                 .collect();
             let region_names = &layer_region_names[layer.index()];
             let regions = layer_regions(&meta, &batches, layer, region_names, biomes, &heights);
@@ -1040,17 +1048,20 @@ impl Data {
             .map_err(|e| format!("Imported tech info is unreadable: {e}"))?;
         let sites_json = sites_json(asset_text("overlay-sites.json")?, &meta, &batches)?;
         let overlays_json = serde_json::to_vec(&overlays_payload(&meta, biomes, |name| {
-            assets::optional_bytes(name)
-                .map(<[u8]>::to_vec)
-                .or_else(|| {
-                    // The detail tile index is not part of the loaded
-                    // asset cache; read only that one bounded file from
-                    // the imported folder for the Import Tile Grid.
-                    (name == "mesh3d/index.json")
-                        .then(|| std::fs::read(root.join(name)).ok())
-                        .flatten()
-                        .filter(|bytes| bytes.len() <= 32 * 1024 * 1024)
-                })
+            // Grids only: mesh, texture and Mesh Depth files are
+            // never read, even if present in the composed view.
+            if name.starts_with("mesh3d/")
+                || name.starts_with("terrain-colours/")
+                || name.starts_with("mesh-depth/")
+            {
+                return None;
+            }
+            if profile && assets::GRID_FILES.contains(&name) {
+                return std::fs::read(root.join(name))
+                    .ok()
+                    .filter(|bytes| bytes.len() <= 256 * 1024 * 1024);
+            }
+            assets::optional_bytes(name).map(<[u8]>::to_vec)
         }))
         .map_err(|e| e.to_string())?;
         Ok(Self {
@@ -1109,8 +1120,10 @@ impl Data {
             } else {
                 let parse = |bytes: &[u8]| -> Vec<f32> {
                     bytes
-                        .chunks_exact(4)
-                        .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|chunk| f32::from_le_bytes(*chunk))
                         .collect()
                 };
                 alternate = crate::maps::heights_without_floating_island(
@@ -3033,6 +3046,18 @@ mod tests {
             route(&data, "/terrain-colours.bin", "").status,
             "404 Not Found"
         );
+        assert_eq!(
+            route(&data, "/mesh3d/terrain.bin", "").status,
+            "404 Not Found"
+        );
+        assert_eq!(
+            route(&data, "/mesh3d/index.json", "").status,
+            "404 Not Found"
+        );
+        assert_eq!(
+            route(&data, "/terrain-colours/index.json", "").status,
+            "404 Not Found"
+        );
         assert_eq!(route(&data, "/save.json", "").status, "404 Not Found");
         // Mesh Depth data is never served to the web map.
         assert_eq!(
@@ -3230,8 +3255,9 @@ mod tests {
             ("mvb-placement.json", br#"{"width":2,"height":2,"world_size":4096,"origin_xz":[-2048,-2048],"mask_orientation":"row0-maxZ"}"#.to_vec()),
             ("mvb-placement-mask.bin", vec![1, 0, 1, 1]),
             ("lifepod-start-mask.bin", vec![1; 512 * 512]),
-            ("planning.json", br#"{"scanner":{"range":[500,100,10],"interval":[10,30,1],"upgrade_slots":4},"temperature":{"biomes":{}}}"#.to_vec()),
-            ("world-features.json", br#"{"arches":[],"brine_pools":[]}"#.to_vec()),
+            ("scanner-rules.json", br#"{"schema_version":1,"scanner":{"range":[500,100,10],"interval":[10,30,1],"upgrade_slots":4}}"#.to_vec()),
+            ("alien-arch-links.json", br#"{"schema_version":1,"arches":[]}"#.to_vec()),
+            ("brine-pools.json", br#"{"schema_version":1,"brine_pools":[]}"#.to_vec()),
         ]);
         let payload = overlays_payload(&meta, &[0; 16], |name| files.get(name).cloned());
         assert_eq!(payload["world_edge_label"], "Outline Crater");

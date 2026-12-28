@@ -106,13 +106,12 @@ class BelowZeroReferenceTests(unittest.TestCase):
                     "Call_Alan_PrecursorArtifact_found3",
                 },
             )
-            # Referenced empty placeholder: published, labelled, no
-            # invented route. Listener-only placeholder stays hidden.
+            # Referenced empty placeholder: published with internal
+            # metadata only, no title suffix, no invented route.
+            # Listener-only placeholder stays hidden.
             self.assertTrue(records["Test_Radio1"]["placeholder"])
-            self.assertTrue(
-                records["Test_Radio1"]["title"].endswith("(Placeholder)")
-            )
-            self.assertIn("Placeholder", records["Test_Radio1"]["message"])
+            self.assertNotIn("(Placeholder)", records["Test_Radio1"]["title"])
+            self.assertEqual(records["Test_Radio1"]["message"], "No message text.")
             self.assertIn(
                 "PrecursorTeleporterActivationTerminal field onUseGoal",
                 records["Test_Radio1"]["conditions"][0],

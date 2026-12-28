@@ -7,6 +7,17 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const CELL_SIZE: [f32; 3] = [5.0, 3.5, 5.0];
+/// Current imported floorplan record version. Keep in step with
+/// `FLOORPLAN_VERSION` in tools/extract_base_planner.py; an older
+/// Builder Catalogue is Stale rather than silently drawn.
+pub const FLOORPLAN_VERSION: u64 = 3;
+/// Secondary decorative polygons below both limits are removed at
+/// import and again during catalogue preparation for older imports.
+/// The largest polygon is always retained for small exterior pieces.
+pub const FLOORPLAN_MIN_SECONDARY_AREA: f32 = 0.35;
+pub const FLOORPLAN_MIN_SECONDARY_FRACTION: f32 = 0.02;
+/// Holes below this area are mesh seams, not openings.
+pub const FLOORPLAN_MIN_HOLE_AREA: f32 = 0.10;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -18,6 +29,176 @@ pub struct Connector {
     pub rotation: f32,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FloorplanPolygon {
+    /// Local X/Z outline in metres, without a repeated closing point.
+    pub exterior: Vec<[f32; 2]>,
+    pub holes: Vec<Vec<[f32; 2]>>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Floorplan {
+    pub polygons: Vec<FloorplanPolygon>,
+    /// Connection ports copied at import so the floorplan does not
+    /// need to infer openings from the silhouette.
+    pub ports: Vec<Connector>,
+    pub y_bounds: [f32; 2],
+}
+impl Floorplan {
+    pub fn is_valid(&self) -> bool {
+        self.y_bounds.iter().all(|v| v.is_finite())
+            && self.y_bounds[0] <= self.y_bounds[1]
+            && self.polygons.len() <= 64
+            && self.ports.len() <= 64
+            && self.polygons.iter().all(|polygon| {
+                polygon.exterior.len() >= 3
+                    && polygon.exterior.len() <= 2048
+                    && ring_area(&polygon.exterior) > 0.0
+                    && polygon.holes.len() <= 64
+                    && polygon
+                        .exterior
+                        .iter()
+                        .chain(polygon.holes.iter().flatten())
+                        .all(|point| point.iter().all(|v| v.is_finite()))
+                    && polygon.holes.iter().all(|hole| {
+                        hole.len() >= 3
+                            && hole.len() <= 2048
+                            && ring_area(hole) >= FLOORPLAN_MIN_HOLE_AREA
+                    })
+            })
+            && self.ports.iter().all(|port| {
+                port.position.iter().all(|v| v.is_finite()) && port.normal.iter().any(|v| *v != 0)
+            })
+    }
+    pub fn area(&self) -> f32 {
+        self.polygons
+            .iter()
+            .map(|polygon| {
+                ring_area(&polygon.exterior)
+                    - polygon
+                        .holes
+                        .iter()
+                        .map(|hole| ring_area(hole))
+                        .sum::<f32>()
+            })
+            .sum()
+    }
+}
+
+pub fn ring_area(points: &[[f32; 2]]) -> f32 {
+    if points.len() < 3 {
+        return 0.0;
+    }
+    points
+        .iter()
+        .zip(points.iter().cycle().skip(1))
+        .map(|(a, b)| a[0] * b[1] - b[0] * a[1])
+        .sum::<f32>()
+        .abs()
+        * 0.5
+}
+
+pub fn sanitize_ring(points: &[[f32; 2]]) -> Vec<[f32; 2]> {
+    let mut out: Vec<[f32; 2]> = Vec::new();
+    for point in points {
+        if !point.iter().all(|value| value.is_finite()) {
+            return Vec::new();
+        }
+        if out
+            .last()
+            .is_none_or(|last| (point[0] - last[0]).hypot(point[1] - last[1]) > 0.005)
+        {
+            out.push(*point);
+        }
+    }
+    if out.len() > 1
+        && (out[0][0] - out[out.len() - 1][0]).hypot(out[0][1] - out[out.len() - 1][1]) <= 0.005
+    {
+        out.pop();
+    }
+    loop {
+        if out.len() <= 3 {
+            break;
+        }
+        let mut kept = Vec::with_capacity(out.len());
+        let mut changed = false;
+        for index in 0..out.len() {
+            let previous = out[(index + out.len() - 1) % out.len()];
+            let point = out[index];
+            let following = out[(index + 1) % out.len()];
+            if (previous[0] - following[0]).hypot(previous[1] - following[1]) <= 0.005 {
+                changed = true;
+                continue;
+            }
+            let edge = [following[0] - previous[0], following[1] - previous[1]];
+            let length2 = edge[0] * edge[0] + edge[1] * edge[1];
+            if length2 <= 0.005_f32.powi(2) {
+                changed = true;
+                continue;
+            }
+            let fraction =
+                ((point[0] - previous[0]) * edge[0] + (point[1] - previous[1]) * edge[1]) / length2;
+            let distance =
+                (edge[0] * (point[1] - previous[1]) - edge[1] * (point[0] - previous[0])).abs()
+                    / length2.sqrt();
+            if (0.0..=1.0).contains(&fraction) && distance <= 0.002 {
+                changed = true;
+                continue;
+            }
+            kept.push(point);
+        }
+        out = kept;
+        if !changed {
+            break;
+        }
+    }
+    if out.len() >= 3 && ring_area(&out) > 0.0 {
+        out
+    } else {
+        Vec::new()
+    }
+}
+
+/// One catalogue-preparation path for planner, Saved Bases and Base
+/// Sharing. Older imports get the same ring cleanup and decorative
+/// polygon/hole removal as a fresh import, without rewriting data.
+pub fn sanitize_floorplan(floorplan: &mut Floorplan) {
+    let mut polygons = Vec::new();
+    for polygon in &floorplan.polygons {
+        let exterior = sanitize_ring(&polygon.exterior);
+        if exterior.is_empty() {
+            continue;
+        }
+        let holes = polygon
+            .holes
+            .iter()
+            .map(|hole| sanitize_ring(hole))
+            .filter(|hole| ring_area(hole) >= FLOORPLAN_MIN_HOLE_AREA)
+            .collect();
+        polygons.push(FloorplanPolygon { exterior, holes });
+    }
+    if let Some(largest) = polygons
+        .iter()
+        .map(|polygon| ring_area(&polygon.exterior))
+        .max_by(f32::total_cmp)
+    {
+        polygons.retain(|polygon| {
+            let area = ring_area(&polygon.exterior);
+            area == largest
+                || area >= FLOORPLAN_MIN_SECONDARY_AREA
+                || area >= largest * FLOORPLAN_MIN_SECONDARY_FRACTION
+        });
+        polygons.sort_by(|a, b| ring_area(&b.exterior).total_cmp(&ring_area(&a.exterior)));
+    }
+    floorplan.polygons = polygons;
+    floorplan.ports.retain(|port| {
+        port.position.iter().all(|value| value.is_finite())
+            && port.normal.iter().any(|value| *value != 0)
+    });
+}
+
 /// Imported record shared with the catalog and rendering layer. Unknown fields
 /// remain available in `extra` so a new importer does not discard rule evidence.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -26,6 +207,7 @@ pub struct Piece {
     pub id: String,
     pub tech: String,
     pub name: String,
+    pub builder_group: String,
     pub category: Vec<String>,
     pub order: usize,
     pub recipe_id: String,
@@ -46,9 +228,40 @@ pub struct Piece {
     pub allowed_on: Vec<String>,
     pub integrity: f32,
     pub power: serde_json::Value,
+    pub floorplan: Floorplan,
+    /// Owner-specific silhouettes keyed exactly like `mesh_variants`.
+    #[serde(default)]
+    pub floorplan_variants: BTreeMap<String, Floorplan>,
+    /// Merged partition silhouettes keyed exactly like
+    /// `partition_meshes`.
+    #[serde(default)]
+    pub partition_floorplans: BTreeMap<String, Floorplan>,
+    /// Observatory authored connection-collar silhouette.
+    #[serde(default)]
+    pub opening_connection_floorplan: Floorplan,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FloorplanClass {
+    Structural,
+    Exterior,
+    Interior,
+}
+
+/// Shared owner-variant key for 3D mesh and floorplan silhouette
+/// selection, including Moonpool/Large Room short-end walls.
+pub fn attachment_variant_key(parent: &Piece, slot: Option<usize>) -> String {
+    let short = slot
+        .and_then(|slot| parent.walls.get(slot))
+        .is_some_and(|wall| wall.normal[0] != 0);
+    if short && matches!(parent.cell_type.as_str(), "Moonpool" | "LargeRoom") {
+        format!("{}Short", parent.cell_type)
+    } else {
+        parent.cell_type.clone()
+    }
+}
+
 impl Piece {
     pub fn key(&self) -> &str {
         if self.tech.is_empty() {
@@ -68,6 +281,66 @@ impl Piece {
     }
     pub fn is_interior(&self) -> bool {
         matches!(self.kind.as_str(), "face" | "interior" | "module") || !self.occupancy.is_empty()
+    }
+    pub fn is_hatch(&self) -> bool {
+        self.occupancy == "wall"
+            && (self.key() == "BaseHatch"
+                || self.extra.get("face_type").and_then(|value| value.as_str()) == Some("Hatch"))
+    }
+    /// Explicit floorplan visibility, decoupled from planner
+    /// Interior-panel membership (`is_interior`). Base cells are
+    /// structural even if a Below Zero catalogue groups them
+    /// differently; exterior placements and hatches are exterior;
+    /// windows, reinforcement, planters, glass domes, bulkheads,
+    /// ladders and all other pieces are interior.
+    pub fn floorplan_class(&self) -> FloorplanClass {
+        if self.is_hatch() {
+            FloorplanClass::Exterior
+        } else if self.kind == "base_cell" {
+            FloorplanClass::Structural
+        } else if self.kind == "exterior" {
+            FloorplanClass::Exterior
+        } else {
+            FloorplanClass::Interior
+        }
+    }
+    /// Always-shown structural/exterior pieces.
+    pub fn is_floorplan_piece(&self) -> bool {
+        self.floorplan_class() != FloorplanClass::Interior
+    }
+    pub fn is_interior_floorplan_piece(&self) -> bool {
+        self.floorplan_class() == FloorplanClass::Interior
+    }
+    /// Whether this piece has any owner-variant floorplan records.
+    pub fn has_floorplan_variants(&self) -> bool {
+        !self.floorplan_variants.is_empty()
+            || self
+                .extra
+                .get("mesh_variants")
+                .and_then(|value| value.as_object())
+                .is_some_and(|variants| !variants.is_empty())
+    }
+    /// Selected owner-variant silhouette. `None` means either the
+    /// piece has no variants (use the default shape) or the required
+    /// variant is missing; callers distinguish those with
+    /// `has_floorplan_variants` and must not silently fall back.
+    pub fn floorplan_variant(
+        &self,
+        parent: Option<&Piece>,
+        slot: Option<usize>,
+    ) -> Option<&Floorplan> {
+        let key = attachment_variant_key(parent?, slot);
+        self.floorplan_variants
+            .get(&key)
+            .or_else(|| {
+                (parent?.cell_type == "LargeRoomRotated")
+                    .then(|| self.floorplan_variants.get("LargeRoom"))
+                    .flatten()
+            })
+            .filter(|floorplan| floorplan.is_valid() && !floorplan.polygons.is_empty())
+    }
+    pub fn has_usable_geometry(&self) -> bool {
+        self.bounds.iter().any(|value| value.abs() > 1e-9)
     }
 }
 
@@ -116,6 +389,28 @@ pub struct Candidate {
 /// imported values win. Numeric hull values still come from the imported
 /// Base.FaceHullStrength table.
 pub fn normalize_piece(piece: &mut Piece) {
+    sanitize_floorplan(&mut piece.floorplan);
+    for floorplan in piece.floorplan_variants.values_mut() {
+        sanitize_floorplan(floorplan);
+    }
+    for floorplan in piece.partition_floorplans.values_mut() {
+        sanitize_floorplan(floorplan);
+    }
+    sanitize_floorplan(&mut piece.opening_connection_floorplan);
+    if let Some(parts) = piece
+        .extra
+        .get_mut("mesh_parts")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for part in parts {
+            if let Some(record) = part.get_mut("connection_floorplan")
+                && let Ok(mut floorplan) = serde_json::from_value::<Floorplan>(record.clone())
+            {
+                sanitize_floorplan(&mut floorplan);
+                *record = serde_json::to_value(floorplan).unwrap_or(serde_json::Value::Null);
+            }
+        }
+    }
     // Older Below Zero catalogues labelled Control Room mesh parts by
     // assuming wall covers were the final geometry entries. Its module
     // geometry actually follows the covers, so the first cover became
@@ -276,6 +571,110 @@ impl<const N: usize> PieceLookup for [Piece; N] {
         self.as_slice().lookup(key)
     }
 }
+#[derive(Clone, Debug, Default)]
+pub struct PreparedCatalogue {
+    pub schema_version: u32,
+    pub floorplan_version: u64,
+    pub pieces: PieceCatalog,
+    pub rules: serde_json::Value,
+    pub recipes: serde_json::Value,
+}
+
+const CATALOGUE_OWNED_FIELDS: &[&str] = &[
+    "opening_cover_mesh",
+    "opening_connection_mesh",
+    "opening_connection_floorplan",
+    "wall_replacement",
+    "id",
+    "tech",
+    "name",
+    "builder_group",
+    "category",
+    "order",
+    "recipe_id",
+    "icon",
+    "mesh",
+    "body_mesh",
+    "mesh_parts",
+    "mesh_variants",
+    "floorplan_variants",
+    "partition_meshes",
+    "partition_floorplans",
+    "bounds",
+    "grid_cells",
+    "connectors",
+    "walls",
+    "wall_slots",
+    "center_slots",
+    "cell_type",
+    "kind",
+    "occupancy",
+    "glass",
+    "face_type",
+    "allowed_on",
+    "constructable",
+    "model_status",
+    "floorplan",
+];
+
+/// Merge Builder Catalogue with Placement Rules exactly once, for
+/// Base Planner, Saved Bases and Base Sharing. Placement fields may
+/// add rule evidence, but can never overwrite catalogue-owned shape,
+/// connector, wall, cell or identity fields. PieceCatalog
+/// construction then applies the same normalisation/sanitisation.
+pub fn prepare_catalogue_documents(
+    catalogue: &serde_json::Value,
+    placement: Option<&serde_json::Value>,
+) -> Result<PreparedCatalogue, String> {
+    let placement_pieces: BTreeMap<String, serde_json::Value> = placement
+        .and_then(|document| document["pieces"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|piece| Some((piece["tech"].as_str()?.to_owned(), piece.clone())))
+        .collect();
+    let mut pieces = Vec::new();
+    for piece in catalogue["pieces"].as_array().into_iter().flatten() {
+        let mut merged = piece.clone();
+        if let (Some(merged), Some(extra)) = (
+            merged.as_object_mut(),
+            piece["tech"]
+                .as_str()
+                .and_then(|tech| placement_pieces.get(tech))
+                .and_then(|extra| extra.as_object()),
+        ) {
+            for (key, value) in extra {
+                if !CATALOGUE_OWNED_FIELDS.contains(&key.as_str()) {
+                    merged.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        pieces.push(merged);
+    }
+    let pieces: Vec<Piece> = serde_json::from_value(serde_json::Value::Array(pieces))
+        .map_err(|error| error.to_string())?;
+    if pieces.len() > 2000 {
+        return Err("Unsupported base planner dataset".into());
+    }
+    let mut seen = BTreeSet::new();
+    for piece in &pieces {
+        if piece.key().is_empty()
+            || !seen.insert(piece.key().to_owned())
+            || piece.bounds.iter().any(|value| !value.is_finite())
+        {
+            return Err("Invalid base planner piece metadata".into());
+        }
+    }
+    Ok(PreparedCatalogue {
+        schema_version: catalogue["schema_version"].as_u64().unwrap_or(0) as u32,
+        floorplan_version: catalogue["floorplan_version"].as_u64().unwrap_or(0),
+        pieces: PieceCatalog::from(pieces),
+        rules: placement
+            .map(|document| document["rules"].clone())
+            .unwrap_or(serde_json::Value::Null),
+        recipes: catalogue["recipes"].clone(),
+    })
+}
+
 pub fn find_piece<'a>(pieces: &'a (impl PieceLookup + ?Sized), key: &str) -> Option<&'a Piece> {
     pieces.lookup(key)
 }
@@ -796,6 +1195,29 @@ pub fn blocked_walls(
         }
     }
     blocked
+}
+
+/// Render yaw for a placement. Observatory placement yaw is fixed,
+/// while the game rotates its shell toward the sole connected face;
+/// the 3D planner and floorplan must use this same orientation.
+pub fn placement_render_yaw(
+    pieces: &(impl PieceLookup + ?Sized),
+    placements: &[Placement],
+    placement: &Placement,
+) -> f32 {
+    let mut render_yaw = placement.yaw as f32 * 90.0;
+    let Some(piece) = find_piece(pieces, &placement.tech) else {
+        return render_yaw;
+    };
+    if piece.cell_type == "Observatory"
+        && let Some(slot) = blocked_walls(pieces, placements, placement.id)
+            .into_iter()
+            .next()
+        && let Some((_, normal)) = wall_transform(piece, placement, slot)
+    {
+        render_yaw = (-normal[2]).atan2(normal[0]).to_degrees();
+    }
+    render_yaw
 }
 
 /// Restrictions apply to structural slots, not arbitrary decorative furniture.
@@ -2034,6 +2456,310 @@ fn is_partition_door(piece: &Piece) -> bool {
         || piece.extra.get("face_type").and_then(|v| v.as_str()) == Some("PartitionDoor")
 }
 
+/// Synthetic catalogue mirroring the extractor's authored geometry
+/// (cell footprints, wall slots and connection sockets in
+/// `tools/extract_base_planner.py`) for the seeded Floor Plan Test
+/// plan. Shapes are plain rectangles: tests using this fixture prove
+/// placement, attachment and join logic, never imported silhouettes.
+#[cfg(test)]
+pub(crate) fn floor_plan_test_catalogue() -> Vec<Piece> {
+    fn connector(position: [f32; 3], normal: [i32; 3], cell: Option<[i32; 3]>) -> Connector {
+        Connector {
+            position,
+            normal,
+            kind: "connection".into(),
+            cell,
+            rotation: match normal {
+                [1, 0, 0] => 0.0,
+                [0, 0, 1] => 90.0,
+                [-1, 0, 0] => 180.0,
+                _ => 270.0,
+            },
+        }
+    }
+    fn rectangle(x: [f32; 2], z: [f32; 2]) -> Floorplan {
+        Floorplan {
+            polygons: vec![FloorplanPolygon {
+                exterior: vec![[x[0], z[0]], [x[1], z[0]], [x[1], z[1]], [x[0], z[1]]],
+                holes: Vec::new(),
+            }],
+            ports: Vec::new(),
+            y_bounds: [-CELL_SIZE[1] * 0.5, CELL_SIZE[1] * 0.5],
+        }
+    }
+    fn cell_piece(
+        tech: &str,
+        cell_type: &str,
+        dims: [i32; 3],
+        walls: Vec<Connector>,
+        connectors: Vec<Connector>,
+    ) -> Piece {
+        Piece {
+            tech: tech.into(),
+            name: tech.into(),
+            kind: "base_cell".into(),
+            cell_type: cell_type.into(),
+            grid_cells: (0..dims[0])
+                .flat_map(|x| (0..dims[1]).flat_map(move |y| (0..dims[2]).map(move |z| [x, y, z])))
+                .collect(),
+            bounds: [
+                -2.5,
+                -CELL_SIZE[1] * 0.5,
+                -2.5,
+                (dims[0] - 1) as f32 * CELL_SIZE[0] + 2.5,
+                CELL_SIZE[1] * 0.5,
+                (dims[2] - 1) as f32 * CELL_SIZE[2] + 2.5,
+            ],
+            wall_slots: walls.len(),
+            center_slots: match cell_type {
+                "Room" => 1,
+                "LargeRoom" => 4,
+                _ => 0,
+            },
+            connectors,
+            walls,
+            floorplan: rectangle(
+                [-2.5, (dims[0] - 1) as f32 * CELL_SIZE[0] + 2.5],
+                [-2.5, (dims[2] - 1) as f32 * CELL_SIZE[2] + 2.5],
+            ),
+            ..Default::default()
+        }
+    }
+    // Room-like owners: wall anchors sit on their grid cell, sockets
+    // half a cell further out. Only cardinal multipurpose-room walls
+    // are sockets; the diagonal walls accept accessories only.
+    fn room_piece(
+        tech: &str,
+        cell_type: &str,
+        dims: [i32; 3],
+        spec: &[([i32; 3], [i32; 3])],
+        cardinal_sockets_only: bool,
+    ) -> Piece {
+        let walls: Vec<Connector> = spec
+            .iter()
+            .enumerate()
+            .map(|(index, (cell, normal))| {
+                let mut wall = connector(
+                    std::array::from_fn(|axis| cell[axis] as f32 * CELL_SIZE[axis]),
+                    *normal,
+                    Some(*cell),
+                );
+                if cardinal_sockets_only && index % 2 == 1 {
+                    wall.rotation += 45.0;
+                }
+                wall
+            })
+            .collect();
+        let connectors = walls
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !cardinal_sockets_only || index % 2 == 0)
+            .map(|(_, wall)| {
+                connector(
+                    std::array::from_fn(|axis| {
+                        wall.position[axis] + wall.normal[axis] as f32 * CELL_SIZE[axis] * 0.5
+                    }),
+                    wall.normal,
+                    wall.cell,
+                )
+            })
+            .collect();
+        cell_piece(tech, cell_type, dims, walls, connectors)
+    }
+    fn opening_piece(
+        tech: &str,
+        cell_type: &str,
+        normals: &[[i32; 3]],
+        vertical_sockets: bool,
+    ) -> Piece {
+        let walls: Vec<Connector> = normals
+            .iter()
+            .map(|normal| {
+                connector(
+                    std::array::from_fn(|axis| normal[axis] as f32 * CELL_SIZE[axis] * 0.5),
+                    *normal,
+                    None,
+                )
+            })
+            .collect();
+        let mut connectors = walls.clone();
+        if vertical_sockets {
+            for sign in [-1, 1] {
+                connectors.push(connector(
+                    [0.0, sign as f32 * CELL_SIZE[1] * 0.5, 0.0],
+                    [0, sign, 0],
+                    None,
+                ));
+            }
+        }
+        cell_piece(tech, cell_type, [1, 1, 1], walls, connectors)
+    }
+    let mut pieces = vec![
+        room_piece(
+            "BaseRoom",
+            "Room",
+            [3, 1, 3],
+            &[
+                ([2, 0, 1], [1, 0, 0]),
+                ([2, 0, 0], [0, 0, -1]),
+                ([1, 0, 0], [0, 0, -1]),
+                ([0, 0, 0], [-1, 0, 0]),
+                ([0, 0, 1], [-1, 0, 0]),
+                ([0, 0, 2], [0, 0, 1]),
+                ([1, 0, 2], [0, 0, 1]),
+                ([2, 0, 2], [1, 0, 0]),
+            ],
+            true,
+        ),
+        room_piece(
+            "BaseLargeRoom",
+            "LargeRoom",
+            [6, 1, 3],
+            &[
+                ([1, 0, 0], [0, 0, -1]),
+                ([2, 0, 0], [0, 0, -1]),
+                ([3, 0, 0], [0, 0, -1]),
+                ([4, 0, 0], [0, 0, -1]),
+                ([0, 0, 1], [-1, 0, 0]),
+                ([5, 0, 1], [1, 0, 0]),
+                ([1, 0, 2], [0, 0, 1]),
+                ([2, 0, 2], [0, 0, 1]),
+                ([3, 0, 2], [0, 0, 1]),
+                ([4, 0, 2], [0, 0, 1]),
+            ],
+            false,
+        ),
+        room_piece(
+            "BaseMoonpool",
+            "Moonpool",
+            [4, 1, 3],
+            &[
+                ([1, 0, 0], [0, 0, -1]),
+                ([2, 0, 0], [0, 0, -1]),
+                ([1, 0, 2], [0, 0, 1]),
+                ([2, 0, 2], [0, 0, 1]),
+                ([3, 0, 1], [1, 0, 0]),
+                ([0, 0, 1], [-1, 0, 0]),
+            ],
+            false,
+        ),
+        room_piece(
+            "BaseMapRoom",
+            "MapRoom",
+            [3, 1, 3],
+            &[([0, 0, 1], [-1, 0, 0]), ([2, 0, 1], [1, 0, 0])],
+            false,
+        ),
+        opening_piece(
+            "BaseObservatory",
+            "Observatory",
+            &[[0, 0, 1], [1, 0, 0], [0, 0, -1], [-1, 0, 0]],
+            false,
+        ),
+        opening_piece(
+            "BaseConnector",
+            "Connector",
+            &[[0, 1, 0], [0, -1, 0]],
+            false,
+        ),
+        cell_piece(
+            "BaseFoundation",
+            "Foundation",
+            [2, 1, 2],
+            Vec::new(),
+            Vec::new(),
+        ),
+    ];
+    for (tech, normals, vertical) in [
+        ("BaseCorridorI", &[[0, 0, 1], [0, 0, -1]][..], true),
+        ("BaseCorridorGlassI", &[[0, 0, 1], [0, 0, -1]][..], false),
+        ("BaseCorridorL", &[[0, 0, 1], [1, 0, 0]][..], false),
+        ("BaseCorridorGlassL", &[[0, 0, 1], [1, 0, 0]][..], false),
+        (
+            "BaseCorridorT",
+            &[[0, 0, 1], [1, 0, 0], [-1, 0, 0]][..],
+            true,
+        ),
+        (
+            "BaseCorridorX",
+            &[[0, 0, 1], [1, 0, 0], [0, 0, -1], [-1, 0, 0]][..],
+            true,
+        ),
+    ] {
+        pieces.push(opening_piece(tech, "Corridor", normals, vertical));
+    }
+    let wall_owners = ["Room", "LargeRoom", "Moonpool", "Corridor", "MapRoom"];
+    for (tech, kind, occupancy, allowed_on) in [
+        ("BaseHatch", "face", "wall", &wall_owners[..]),
+        ("BaseWindow", "face", "wall", &wall_owners[..]),
+        ("BaseReinforcement", "face", "wall", &wall_owners[..]),
+        ("BasePlanter", "module", "wall", &wall_owners[..]),
+        (
+            "BaseFiltrationMachine",
+            "module",
+            "wall",
+            &["Room", "LargeRoom"][..],
+        ),
+        ("BaseUpgradeConsole", "module", "console", &["Moonpool"][..]),
+        ("BaseBulkhead", "face", "bulkhead", &[][..]),
+        (
+            "BaseLadder",
+            "face",
+            "ladder",
+            &["Room", "LargeRoom", "Corridor"][..],
+        ),
+        (
+            "BaseWaterPark",
+            "module",
+            "center",
+            &["Room", "LargeRoom"][..],
+        ),
+        (
+            "BaseBioReactor",
+            "module",
+            "center",
+            &["Room", "LargeRoom"][..],
+        ),
+        (
+            "BaseNuclearReactor",
+            "module",
+            "center",
+            &["Room", "LargeRoom"][..],
+        ),
+        ("BaseGlassDome", "face", "ceiling", &["Room"][..]),
+        ("BaseLargeGlassDome", "face", "ceiling", &["LargeRoom"][..]),
+    ] {
+        let mut piece = Piece {
+            tech: tech.into(),
+            name: tech.into(),
+            kind: kind.into(),
+            occupancy: occupancy.into(),
+            allowed_on: allowed_on.iter().map(|owner| owner.to_string()).collect(),
+            bounds: [-1.0, -1.0, -1.0, 1.0, 1.0, 1.0],
+            floorplan: rectangle([-1.0, 1.0], [-1.0, 1.0]),
+            ..Default::default()
+        };
+        if tech == "BaseHatch" {
+            piece.allowed_on.push("Observatory".into());
+            piece
+                .extra
+                .insert("face_type".into(), serde_json::json!("Hatch"));
+        }
+        pieces.push(piece);
+    }
+    for tech in ["SolarPanel", "ThermalPlant"] {
+        pieces.push(Piece {
+            tech: tech.into(),
+            name: tech.into(),
+            kind: "exterior".into(),
+            bounds: [-1.0, -1.0, -1.0, 1.0, 1.0, 1.0],
+            floorplan: rectangle([-1.0, 1.0], [-1.0, 1.0]),
+            ..Default::default()
+        });
+    }
+    pieces
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2098,6 +2824,50 @@ mod tests {
             water_park.allowed_on,
             ["Room", "LargeRoom", "LargeRoomRotated"]
         );
+    }
+    #[test]
+    fn catalogue_preparation_sanitises_and_protects_floorplan() {
+        let catalogue = serde_json::json!({
+            "schema_version": 1,
+            "floorplan_version": FLOORPLAN_VERSION,
+            "pieces": [{
+                "tech": "BaseLargeRoom",
+                "name": "Large room",
+                "builder_group": "BasePieces",
+                "kind": "base_cell",
+                "bounds": [0, -1, 0, 10, 1, 10],
+                "floorplan": {
+                    "polygons": [
+                        {
+                            "exterior": [[0,0],[10,0],[10,0],[10,10],[5,10],[0,10]],
+                            "holes": [
+                                [[1,1],[1.1,1],[1.1,1.1],[1,1.1]],
+                                [[4,4],[6,4],[6,6],[4,6]]
+                            ]
+                        },
+                        {"exterior": [[0,11],[4,11],[4,11.05],[0,11.05]], "holes": []}
+                    ],
+                    "ports": [],
+                    "y_bounds": [-1, 1]
+                }
+            }],
+            "recipes": []
+        });
+        let placement = serde_json::json!({
+            "pieces": [{
+                "tech": "BaseLargeRoom",
+                "floorplan": {"polygons": [], "ports": [], "y_bounds": [0, 0]},
+                "integrity": 42
+            }],
+            "rules": {"energy": {}}
+        });
+        let prepared = prepare_catalogue_documents(&catalogue, Some(&placement)).unwrap();
+        assert_eq!(prepared.floorplan_version, FLOORPLAN_VERSION);
+        let piece = find_piece(&prepared.pieces, "BaseLargeRoom").unwrap();
+        assert_eq!(piece.floorplan.polygons.len(), 1);
+        assert_eq!(piece.floorplan.polygons[0].holes.len(), 1);
+        assert!(!piece.floorplan.polygons[0].exterior.contains(&[5.0, 10.0]));
+        assert_eq!(piece.integrity, 42.0);
     }
     #[test]
     fn cell_validation_rejects_rounded_occupancy_that_does_not_match_render_geometry() {

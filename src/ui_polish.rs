@@ -214,6 +214,7 @@ pub struct Palette {
     pub green: Color32,
     pub gold: Color32,
     pub red: Color32,
+    pub pink: Color32,
     pub panel_fill: Color32,
     pub window_fill: Color32,
     pub card_fill: Color32,
@@ -248,6 +249,7 @@ pub fn palette(theme: ThemeName, dark: bool) -> Palette {
             green: c(91, 220, 155),
             gold: c(248, 197, 95),
             red: c(247, 124, 128),
+            pink: c(255, 105, 180),
             panel_fill: c(9, 28, 43),
             window_fill: c(10, 36, 52),
             card_fill: c(6, 35, 48),
@@ -286,6 +288,11 @@ pub fn palette(theme: ThemeName, dark: bool) -> Palette {
             Color32::from_rgb(247, 124, 128)
         } else {
             Color32::from_rgb(190, 35, 45)
+        },
+        pink: if dark {
+            Color32::from_rgb(255, 105, 180)
+        } else {
+            Color32::from_rgb(199, 21, 133)
         },
         panel_fill: mix(base, base, 0.),
         window_fill: mix(base, toward, 0.06),
@@ -387,6 +394,7 @@ token!(ACCENT, accent);
 token!(GREEN, green);
 token!(GOLD, gold);
 token!(RED, red);
+token!(PINK, pink);
 token!(PANEL_FILL, panel_fill);
 token!(WINDOW_FILL, window_fill);
 token!(CARD_FILL, card_fill);
@@ -562,9 +570,201 @@ pub const NAV_SIDEBAR: SidebarWidths = SidebarWidths {
     min: 128.0,
     max: 320.0,
 };
-/// Map toolbar item spacing, one token for the import selector,
-/// save controls and the Display/Information toggles.
+/// Map toolbar item spacing, one token for the import selector
+/// and save controls.
 pub const MAP_TOOLBAR_SPACING: egui::Vec2 = egui::vec2(10.0, 7.0);
+
+/// Drag distance past a panel's minimum width that hides it.
+pub const PANEL_HIDE_DRAG: f32 = 72.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PanelSide {
+    Left,
+    Right,
+}
+
+/// State for a side panel that hides by dragging its edge fully
+/// outward past its minimum width and reopens from an edge arrow
+/// tab, instead of a toolbar toggle.
+#[derive(Clone, Copy)]
+pub struct HideablePanel {
+    pub open: bool,
+    pub width: f32,
+    restore_width: f32,
+    drag_raw_width: Option<f32>,
+}
+
+impl HideablePanel {
+    pub fn new(default_width: f32) -> Self {
+        Self {
+            open: true,
+            width: default_width,
+            restore_width: default_width,
+            drag_raw_width: None,
+        }
+    }
+}
+
+/// One hideable side panel. Dragging its inner edge resizes it
+/// within `range`; continuing `PANEL_HIDE_DRAG` past the minimum
+/// snaps it fully hidden, releasing before that snaps back to
+/// the minimum. Hidden, a vertically centred arrow tab at the
+/// screen edge reopens it at its previous width, clamped to the
+/// current range. Contents are clipped to the dragged width.
+pub fn hideable_side_panel<R>(
+    ctx: &egui::Context,
+    id: egui::Id,
+    side: PanelSide,
+    state: &mut HideablePanel,
+    range: std::ops::RangeInclusive<f32>,
+    reopen_tooltip: &str,
+    content: impl FnOnce(&mut egui::Ui) -> R,
+) -> Option<R> {
+    if !state.open {
+        edge_arrow_tab(ctx, id, side, state, &range, reopen_tooltip);
+        return None;
+    }
+    let width = state.width.clamp(*range.start(), *range.end());
+    let panel = match side {
+        PanelSide::Left => egui::SidePanel::left(id),
+        PanelSide::Right => egui::SidePanel::right(id),
+    };
+    let response = panel.exact_width(width).resizable(false).show(ctx, content);
+    let rect = response.response.rect;
+    // Drag handle straddling the panel's inner edge.
+    let handle_x = match side {
+        PanelSide::Left => rect.right() - 4.0,
+        PanelSide::Right => rect.left() - 4.0,
+    };
+    let handle_rect = egui::Rect::from_min_size(
+        egui::pos2(handle_x, rect.top()),
+        egui::vec2(8.0, rect.height()),
+    );
+    let handle = egui::Area::new(egui::Id::new((id, "drag-handle")))
+        .order(egui::Order::Foreground)
+        .fixed_pos(handle_rect.min)
+        .fade_in(false)
+        .movable(false)
+        .interactable(true)
+        .show(ctx, |ui| {
+            ui.interact(
+                handle_rect,
+                egui::Id::new((id, "drag-handle-widget")),
+                egui::Sense::drag(),
+            )
+        })
+        .inner
+        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+    if handle.hovered() || handle.dragged() {
+        let edge_x = match side {
+            PanelSide::Left => rect.right(),
+            PanelSide::Right => rect.left(),
+        };
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new((id, "drag-handle-line")),
+        ))
+        .line_segment(
+            [
+                egui::pos2(edge_x, rect.top()),
+                egui::pos2(edge_x, rect.bottom()),
+            ],
+            egui::Stroke::new(2.0_f32, ACCENT()),
+        );
+    }
+    if handle.drag_started() {
+        state.restore_width = width;
+        state.drag_raw_width = Some(width);
+    }
+    if handle.dragged() {
+        let raw = state.drag_raw_width.get_or_insert(width);
+        *raw += match side {
+            PanelSide::Left => handle.drag_delta().x,
+            PanelSide::Right => -handle.drag_delta().x,
+        };
+        if *raw < *range.start() - PANEL_HIDE_DRAG {
+            state.open = false;
+            state.width = state.restore_width;
+            state.drag_raw_width = None;
+        } else {
+            state.width = raw.clamp(*range.start(), *range.end());
+        }
+    }
+    if handle.drag_stopped()
+        && let Some(raw) = state.drag_raw_width.take()
+    {
+        state.width = raw.clamp(*range.start(), *range.end());
+        state.restore_width = state.width;
+    }
+    Some(response.inner)
+}
+
+/// Arrow-tab rect: centred vertically, a quarter of the available
+/// height, at the screen edge.
+fn edge_tab_rect(available: egui::Rect, side: PanelSide) -> egui::Rect {
+    let size = egui::vec2(24.0, available.height() * 0.25);
+    let pos = egui::pos2(
+        match side {
+            PanelSide::Left => available.left(),
+            PanelSide::Right => available.right() - size.x,
+        },
+        available.center().y - size.y / 2.0,
+    );
+    egui::Rect::from_min_size(pos, size)
+}
+
+/// Vertically centred arrow tab at the screen edge reopening a
+/// hidden panel: `›` on the left, `‹` on the right.
+fn edge_arrow_tab(
+    ctx: &egui::Context,
+    id: egui::Id,
+    side: PanelSide,
+    state: &mut HideablePanel,
+    range: &std::ops::RangeInclusive<f32>,
+    tooltip: &str,
+) {
+    let rect = edge_tab_rect(ctx.available_rect(), side);
+    let pos = rect.min;
+    let response = egui::Area::new(egui::Id::new((id, "edge-tab")))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos)
+        .fade_in(false)
+        .movable(false)
+        .interactable(true)
+        .show(ctx, |ui| {
+            ui.allocate_exact_size(rect.size(), egui::Sense::click()).1
+        })
+        .inner
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    let style = ctx.style();
+    let visuals = style.interact(&response);
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::new((id, "edge-tab-paint")),
+    ));
+    painter.rect(
+        rect,
+        visuals.corner_radius,
+        visuals.bg_fill,
+        visuals.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        match side {
+            PanelSide::Left => "›",
+            PanelSide::Right => "‹",
+        },
+        egui::TextStyle::Heading.resolve(&style),
+        visuals.fg_stroke.color,
+    );
+    if response.clicked() {
+        state.open = true;
+        state.width = state.restore_width.clamp(*range.start(), *range.end());
+    }
+}
 pub const LIST_SIDEBAR: SidebarWidths = SidebarWidths {
     default: 320.0,
     // Sensible floor, not a content width: list rows wrap or
@@ -700,6 +900,26 @@ pub fn checkbox_row(
     checked: &mut bool,
     text: impl Into<egui::WidgetText>,
 ) -> egui::Response {
+    checkbox_row_min_height(ui, checked, text, row_height(ui))
+}
+
+/// `checkbox_row` with a caller-chosen minimum hit height, for
+/// compact rows whose pitch is below the standard row height: the
+/// whole-row target must not extend into the next row.
+pub fn checkbox_row_compact(
+    ui: &mut egui::Ui,
+    checked: &mut bool,
+    text: impl Into<egui::WidgetText>,
+) -> egui::Response {
+    checkbox_row_min_height(ui, checked, text, 0.0)
+}
+
+fn checkbox_row_min_height(
+    ui: &mut egui::Ui,
+    checked: &mut bool,
+    text: impl Into<egui::WidgetText>,
+    min_height: f32,
+) -> egui::Response {
     let left = ui.cursor().min.x;
     let width = ui.available_width().max(0.0);
     let top = ui.cursor().min.y;
@@ -708,7 +928,7 @@ pub fn checkbox_row(
     // actual height, so a wrapped label's lower lines toggle too.
     let rect = egui::Rect::from_min_size(
         egui::pos2(left, top),
-        egui::vec2(width, response.rect.height().max(row_height(ui))),
+        egui::vec2(width, response.rect.height().max(min_height)),
     );
     // Register the whole-row sense after the checkbox, like group
     // headers: registering it first left the far-right row area
@@ -896,7 +1116,7 @@ pub fn page_header(ui: &mut egui::Ui, title: &str) {
 pub fn theme_picker(ui: &mut egui::Ui, name: &mut ThemeName, dark: &mut bool) -> bool {
     let mut changed = false;
     ui.horizontal_wrapped(|ui| {
-        ui.label("Theme");
+        field_label(ui, "Theme");
         egui::ComboBox::from_id_salt("theme-name")
             .selected_text(name.label())
             .show_ui(ui, |ui| {
@@ -2175,6 +2395,102 @@ pub fn group_header_row(
 /// wrapped layout can only move a whole button below its neighbours.
 /// Use for button-only and segmented groups; rows mixing labels,
 /// fields or sliders keep their own measured layout.
+/// Non-interactive field label beside selector option buttons:
+/// smaller and muted so it never reads as another option.
+pub fn field_label(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.label(RichText::new(text).small().color(MUTED()))
+}
+/// Square icon actions for base rows, one shared size and drawing
+/// style. Order in rows: Rename, Save, Share, Export 3D, Remove.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BaseIcon {
+    Rename,
+    Save,
+    Share,
+    Export3d,
+    Remove,
+}
+pub fn base_icon_size(ui: &egui::Ui) -> f32 {
+    row_height(ui).max(28.)
+}
+pub fn base_icon_button(ui: &mut egui::Ui, icon: BaseIcon, tooltip: &str) -> egui::Response {
+    let size = base_icon_size(ui);
+    let response = ui.add_sized([size, size], egui::Button::new(""));
+    let c = response.rect.center();
+    let unit = size * 0.32;
+    let color = if icon == BaseIcon::Remove {
+        RED()
+    } else {
+        ui.visuals().text_color()
+    };
+    let stroke = egui::Stroke::new(1.4_f32, color);
+    let p = |x: f32, y: f32| c + egui::vec2(x * unit, y * unit);
+    let line = |a: (f32, f32), b: (f32, f32)| {
+        ui.painter()
+            .line_segment([p(a.0, a.1), p(b.0, b.1)], stroke);
+    };
+    let rect = |a: (f32, f32), b: (f32, f32)| {
+        ui.painter().rect_stroke(
+            egui::Rect::from_two_pos(p(a.0, a.1), p(b.0, b.1)),
+            1.,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+    };
+    match icon {
+        BaseIcon::Rename => {
+            // Short text cursor with caps.
+            line((0., -0.55), (0., 0.55));
+            line((-0.3, -0.55), (0.3, -0.55));
+            line((-0.3, 0.55), (0.3, 0.55));
+        }
+        BaseIcon::Save => {
+            // Floppy disk.
+            rect((-0.75, -0.8), (0.75, 0.8));
+            rect((-0.4, -0.8), (0.35, -0.25));
+            rect((-0.45, 0.15), (0.45, 0.8));
+        }
+        BaseIcon::Share => {
+            for (x, y) in [(-0.6, 0.), (0.6, -0.65), (0.6, 0.65)] {
+                ui.painter().circle_stroke(p(x, y), unit * 0.28, stroke);
+            }
+            line((-0.35, -0.15), (0.35, -0.5));
+            line((-0.35, 0.15), (0.35, 0.5));
+        }
+        BaseIcon::Export3d => {
+            // Cube.
+            let top = (0., -0.85);
+            let upper_left = (-0.75, -0.42);
+            let upper_right = (0.75, -0.42);
+            let lower_left = (-0.75, 0.42);
+            let lower_right = (0.75, 0.42);
+            let bottom = (0., 0.85);
+            for (a, b) in [
+                (top, upper_left),
+                (top, upper_right),
+                (upper_left, lower_left),
+                (upper_right, lower_right),
+                (lower_left, bottom),
+                (lower_right, bottom),
+                (upper_left, (0., 0.)),
+                (upper_right, (0., 0.)),
+                ((0., 0.), bottom),
+            ] {
+                line(a, b);
+            }
+        }
+        BaseIcon::Remove => {
+            line((-0.7, -0.45), (0.7, -0.45));
+            line((-0.25, -0.75), (0.25, -0.75));
+            line((-0.55, -0.2), (-0.42, 0.75));
+            line((-0.42, 0.75), (0.42, 0.75));
+            line((0.42, 0.75), (0.55, -0.2));
+            line((-0.18, -0.05), (-0.14, 0.5));
+            line((0.18, -0.05), (0.14, 0.5));
+        }
+    }
+    response.hover_text_once(tooltip)
+}
 pub fn button_group<R>(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui) -> R) -> R {
     ui.horizontal_wrapped(|ui| {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
@@ -2187,13 +2503,15 @@ pub fn button_group<R>(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui) ->
 /// the button line height itself so Export Map PNG is never clipped.
 /// One-row map footer shared by desktop 2D and 3D: Fit Map at the
 /// left edge, the placed/slot counter centred in the bar, and
-/// Export Map PNG at the right edge. The side columns reserve the
-/// same width (the wider button), so the counter stays centred in
-/// the whole bar rather than in the leftover space. At narrow
-/// widths the counter truncates first; both button labels stay
-/// whole. The bar is exactly one interactive row high, so the map
-/// keeps every point the old multi-line status reserve wasted.
-/// Returns `(fit_clicked, export_clicked)`.
+/// Export Map PNG at the right edge. The optional debug Test Area
+/// button sits beside Fit Map, underneath the map rather than
+/// over it. The side columns reserve the same width (the wider
+/// side), so the counter stays centred in the whole bar rather
+/// than in the leftover space. At narrow widths the counter
+/// truncates first; button labels stay whole. The bar is exactly
+/// one interactive row high, so the map keeps every point the
+/// old multi-line status reserve wasted.
+/// Returns `(fit_clicked, test_area_clicked, export_clicked)`.
 pub fn map_bottom_bar_height(ui: &egui::Ui) -> f32 {
     let button_line = ui
         .painter()
@@ -2213,7 +2531,8 @@ pub fn map_bottom_bar(
     counter: &str,
     counter_hover: &str,
     export_enabled: bool,
-) -> (bool, bool) {
+    show_test_area: bool,
+) -> (bool, bool, bool) {
     let height = map_bottom_bar_height(ui);
     let width = ui.available_width().max(0.0);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
@@ -2230,14 +2549,29 @@ pub fn map_bottom_bar(
             + 2.0
     };
     let fit_width = button_width("Fit Map");
+    let test_area_width = if show_test_area {
+        button_width("Test Area")
+    } else {
+        0.0
+    };
     let export_width = button_width("Export Map PNG");
-    let side = fit_width.max(export_width).min(rect.width() / 2.0);
+    let gap = ui.spacing().item_spacing.x;
+    let left_width = fit_width
+        + if show_test_area {
+            gap + test_area_width
+        } else {
+            0.0
+        };
+    let side = left_width.max(export_width).min(rect.width() / 2.0);
     let fit_rect = egui::Rect::from_min_size(rect.min, egui::vec2(fit_width, height));
+    let test_area_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + fit_width + gap, rect.top()),
+        egui::vec2(test_area_width, height),
+    );
     let export_rect = egui::Rect::from_min_size(
         egui::pos2(rect.right() - export_width, rect.top()),
         egui::vec2(export_width, height),
     );
-    let gap = ui.spacing().item_spacing.x;
     let centre_rect = egui::Rect::from_min_max(
         egui::pos2(rect.left() + side + gap, rect.top()),
         egui::pos2(
@@ -2246,6 +2580,10 @@ pub fn map_bottom_bar(
         ),
     );
     let fit_clicked = ui.put(fit_rect, egui::Button::new("Fit Map")).clicked();
+    let test_area_clicked = show_test_area
+        && ui
+            .put(test_area_rect, egui::Button::new("Test Area"))
+            .clicked();
     if centre_rect.width() > 0.0 {
         let label_height = ui.text_style_height(&egui::TextStyle::Small);
         let label_rect = egui::Rect::from_center_size(
@@ -2269,7 +2607,7 @@ pub fn map_bottom_bar(
                 .clicked()
         })
         .inner;
-    (fit_clicked, export_clicked)
+    (fit_clicked, test_area_clicked, export_clicked)
 }
 
 pub fn expand_collapse_all(ui: &mut egui::Ui, open: &mut Option<bool>) {
@@ -2307,15 +2645,24 @@ pub fn expand_collapse_all_enabled(ui: &mut egui::Ui, open: &mut Option<bool>, e
 
 // ------------------------------------------------------------------ card
 fn card_frame<R>(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    card_frame_with(ui, CARD_MARGIN, egui::vec2(SPACE_SM, SPACE_SM), content)
+}
+
+fn card_frame_with<R>(
+    ui: &mut egui::Ui,
+    margin: f32,
+    spacing: egui::Vec2,
+    content: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
     egui::Frame::new()
         .fill(CARD_FILL())
         .stroke(egui::Stroke::new(1_f32, CARD_STROKE()))
-        .inner_margin(CARD_MARGIN)
+        .inner_margin(margin)
         .corner_radius(CARD_RADIUS)
         .show(ui, |ui| {
             // Frame margins sit outside this width; leave room for them.
-            ui.set_width((ui.available_width() - 2. * CARD_MARGIN).max(0.));
-            ui.spacing_mut().item_spacing = egui::vec2(SPACE_SM, SPACE_SM);
+            ui.set_width((ui.available_width() - 2. * margin).max(0.));
+            ui.spacing_mut().item_spacing = spacing;
             // Cards often sit in egui columns, whose justified
             // layout stretches wrapped label text with weird
             // letter spacing. Card content is always left-aligned
@@ -2329,6 +2676,16 @@ fn card_frame<R>(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui) -> R) ->
 /// The one card frame, full width of its column, with trailing space.
 pub fn card<R>(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let result = card_frame(ui, content);
+    ui.add_space(SPACE_SM);
+    result
+}
+
+/// Compact card for the one-screen Setup dashboard: 8pt margins
+/// and 4pt item spacing instead of the standard 12/8, same frame,
+/// fonts and checkbox sizes. Setup only; other screens keep
+/// `card`.
+pub fn card_compact<R>(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let result = card_frame_with(ui, SPACE_SM, egui::vec2(SPACE_XS, SPACE_XS), content);
     ui.add_space(SPACE_SM);
     result
 }
@@ -2369,6 +2726,28 @@ pub fn metric_row(ui: &mut egui::Ui, values: &[(&str, String)]) {
 pub const BADGE_HORIZONTAL_PADDING: f32 = 14.0;
 /// The one badge visual: a tinted pill. Returns its response and
 /// shows the full text on hover, since rows may truncate around it.
+/// Badge whose text wraps instead of truncating to an ellipsis:
+/// setup estimate/status badges must stay fully readable in their
+/// column, wrapping below the label when narrow.
+pub fn badge_wrapped(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
+    let response = egui::Frame::new()
+        .fill(color.gamma_multiply(0.12))
+        .inner_margin(egui::Margin::symmetric(
+            (BADGE_HORIZONTAL_PADDING / 2.0) as i8,
+            3,
+        ))
+        .corner_radius(BADGE_RADIUS)
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(RichText::new(text).small().strong().color(color))
+                    .wrap_mode(egui::TextWrapMode::Wrap)
+                    .selectable(false),
+            );
+        })
+        .response;
+    response.hover_text_once(text)
+}
+
 pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
     let response = egui::Frame::new()
         .fill(color.gamma_multiply(0.12))
@@ -2388,6 +2767,27 @@ pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
         })
         .response;
     response.hover_text_once(text)
+}
+
+/// Badge whose hover carries the full short assumption/omission
+/// text, instead of repeating the badge label.
+pub fn badge_hover(ui: &mut egui::Ui, text: &str, color: Color32, hover: &str) -> egui::Response {
+    let response = egui::Frame::new()
+        .fill(color.gamma_multiply(0.12))
+        .inner_margin(egui::Margin::symmetric(
+            (BADGE_HORIZONTAL_PADDING / 2.0) as i8,
+            3,
+        ))
+        .corner_radius(BADGE_RADIUS)
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(RichText::new(text).small().strong().color(color))
+                    .wrap_mode(egui::TextWrapMode::Truncate)
+                    .selectable(false),
+            );
+        })
+        .response;
+    response.hover_text_once(hover.to_owned())
 }
 
 /// Compact Legacy/Unused tag: the one classification badge style
@@ -2591,7 +2991,6 @@ pub fn selectable_frame_response<R>(
 /// The frame height is only known after layout, so the click rect
 /// uses the height measured last frame (the caller's estimate on
 /// the first frame).
-#[allow(clippy::too_many_arguments)]
 pub fn selectable_frame_clickable<R>(
     ui: &mut egui::Ui,
     id: impl std::hash::Hash,
@@ -2641,7 +3040,7 @@ pub fn stat(ui: &mut egui::Ui, label: &str, value: impl Into<String>, color: Col
     let gap = ROW_GAP;
     // Value is measured and shown in full; the label takes whatever is
     // left and only truncates when genuinely out of room. (A fixed 45/55
-    // split truncated "Total integrity" beside a short number.)
+    // split truncated "Total Integrity" beside a short number.)
     let value_width = (text_width(ui, &value) + 2.).min((width - gap - 40.).max(0.));
     let label_width = (width - value_width - gap).max(0.);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
@@ -2823,14 +3222,27 @@ pub fn list_label(
     response.hover_text_once(full_text)
 }
 
-/// Paint a progress bar with a visible background track.
+/// Paint a progress bar with a visible background track and an
+/// optional in-bar label.
 ///
 /// Atlas sets egui's extreme background to the panel fill for
 /// scrollbar tracks, which makes `egui::ProgressBar`'s own track
 /// invisible and leaves only its minimum-width fill blob at zero.
 /// Painting the track and fill directly keeps the full bar readable
 /// at every fraction, including 0%.
-pub fn paint_progress_bar(ui: &egui::Ui, rect: egui::Rect, fraction: f32, fill: Color32) {
+/// Paint a progress bar with its percentage/status inside the bar,
+/// left-aligned with normal text padding. The part of the text over
+/// the fill uses black or white, whichever contrasts with that fill;
+/// the part over the track uses the theme text colour. Splitting the
+/// text at the fill boundary keeps it readable at every fraction and
+/// in every theme, including while the fill crosses the text.
+pub fn paint_progress_bar_label(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    fraction: f32,
+    fill: Color32,
+    label: Option<&str>,
+) {
     let painter = ui.painter();
     painter.rect_filled(rect, BAR_RADIUS, TEXT_EDIT_FILL());
     painter.rect_stroke(
@@ -2844,18 +3256,73 @@ pub fn paint_progress_bar(ui: &egui::Ui, rect: egui::Rect, fraction: f32, fill: 
     } else {
         0.
     };
-    if fraction > 0. {
-        let width = (rect.width() * fraction).max((BAR_RADIUS as f32 * 2.).min(rect.width()));
-        let fill_rect = egui::Rect::from_min_size(rect.min, egui::vec2(width, rect.height()));
+    let fill_width = if fraction > 0. {
+        (rect.width() * fraction).max((BAR_RADIUS as f32 * 2.).min(rect.width()))
+    } else {
+        0.
+    };
+    if fill_width > 0. {
+        let fill_rect = egui::Rect::from_min_size(rect.min, egui::vec2(fill_width, rect.height()));
         painter.rect_filled(fill_rect, BAR_RADIUS, fill);
+    }
+    let Some(label) = label.filter(|label| !label.is_empty()) else {
+        return;
+    };
+    let small = egui::TextStyle::Small.resolve(ui.style()).size;
+    let font = egui::FontId::proportional(small.min((rect.height() - 3.).max(9.)));
+    let max_width = (rect.width() - TEXT_PAD * 2.).max(0.);
+    let job = egui::WidgetText::from(RichText::new(label).size(font.size)).into_layout_job(
+        ui.style(),
+        egui::FontSelection::FontId(font),
+        egui::Align::Min,
+    );
+    let mut job = (*job).clone();
+    job.wrap.max_width = max_width;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let galley = painter.layout_job(job);
+    let pos = egui::pos2(
+        rect.left() + TEXT_PAD,
+        rect.center().y - galley.size().y / 2.,
+    );
+    let text_rect = egui::Rect::from_min_size(pos, galley.size());
+    let fill_edge = rect.left() + fill_width;
+    if fill_edge <= text_rect.left() {
+        painter.with_clip_rect(rect).galley(pos, galley, TEXT());
+    } else if fill_edge >= text_rect.right() {
+        painter
+            .with_clip_rect(rect)
+            .galley(pos, galley, contrasting_text(fill));
+    } else {
+        let fill_clip = egui::Rect::from_min_max(rect.min, egui::pos2(fill_edge, rect.bottom()));
+        let track_clip = egui::Rect::from_min_max(egui::pos2(fill_edge, rect.top()), rect.max);
+        painter
+            .with_clip_rect(fill_clip)
+            .galley(pos, galley.clone(), contrasting_text(fill));
+        painter
+            .with_clip_rect(track_clip)
+            .galley(pos, galley, TEXT());
+    }
+}
+
+fn contrasting_text(background: Color32) -> Color32 {
+    let luminance = 0.2126 * background.r() as f32
+        + 0.7152 * background.g() as f32
+        + 0.0722 * background.b() as f32;
+    if luminance > 140. {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
     }
 }
 
 /// Label, progress bar and status text on one row with exact rects.
 ///
-/// Percentage/status text sits outside the bar, never inside it. The
-/// label truncates and the bar flexes, so nothing overlaps at any
-/// width.
+/// On a standard or headline bar the percentage/status sits inside
+/// the bar at the left, so a floating control over the bar's right
+/// end cannot cover it. The thin resource-meter bar is too short for
+/// in-bar text, so its status stays outside at the right. The label
+/// truncates and the bar flexes, so nothing overlaps at any width.
 pub fn bar_row(
     ui: &mut egui::Ui,
     label: Option<&str>,
@@ -2878,15 +3345,32 @@ pub fn bar_row_fill(
     let width = ui.available_width();
     let height = bar_height.max(row_height(ui));
     let gap = ROW_GAP;
-    let status_width = (text_width(ui, status) + 2.).min(width * 0.4);
+    let status_inside = bar_height >= BAR_HEIGHT;
+    let status_width = if status_inside {
+        0.
+    } else {
+        (text_width(ui, status) + 2.).min(width * 0.4)
+    };
     let label_width = label.map_or(0., |_| {
         (width * 0.32)
             .clamp(0., 230.)
             .min((width - status_width - gap * 2. - 80.).max(0.))
     });
-    let bar_width =
-        (width - status_width - label_width - gap * if label.is_some() { 2. } else { 1. })
-            .max(BAR_MIN_WIDTH);
+    let bar_width = (width
+        - status_width
+        - label_width
+        - gap
+            * if label.is_some() || !status_inside {
+                1.
+            } else {
+                0.
+            }
+        - if label.is_some() && !status_inside {
+            gap
+        } else {
+            0.
+        })
+    .max(BAR_MIN_WIDTH);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
     let mut x = rect.left();
     if let Some(label) = label {
@@ -2899,17 +3383,20 @@ pub fn bar_row_fill(
         egui::pos2(x, rect.center().y - bar_height / 2.),
         egui::vec2(bar_width, bar_height),
     );
-    paint_progress_bar(
+    paint_progress_bar_label(
         ui,
         bar_rect,
         fraction.unwrap_or(0.),
         fill.unwrap_or(ACCENT()),
+        status_inside.then_some(status),
     );
-    let status_rect = egui::Rect::from_min_size(
-        egui::pos2(rect.right() - status_width, rect.top()),
-        egui::vec2(status_width, height),
-    );
-    paint_truncated(ui, status_rect, RichText::new(status), true);
+    if !status_inside {
+        let status_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.right() - status_width, rect.top()),
+            egui::vec2(status_width, height),
+        );
+        paint_truncated(ui, status_rect, RichText::new(status), true);
+    }
 }
 
 // ------------------------------------------------------------------ slider
@@ -3499,6 +3986,27 @@ pub fn central_scroll<R>(
     id: impl std::hash::Hash,
     content: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
+    central_scroll_clearance(ui, id, true, content)
+}
+
+/// `central_scroll` without the switcher clearance gap, for a
+/// dashboard bounded by a sticky footer that already reserves the
+/// switcher's space: the clearance would force scrolling on a
+/// screen that otherwise fits.
+pub fn dashboard_scroll<R>(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    content: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    central_scroll_clearance(ui, id, false, content)
+}
+
+fn central_scroll_clearance<R>(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    switcher_clearance: bool,
+    content: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
     let width = ui.available_width();
     let mut area = vertical_scroll_area()
         .id_salt(id)
@@ -3513,7 +4021,9 @@ pub fn central_scroll<R>(
         ui.set_max_width(content_width);
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
         let result = content(ui);
-        ui.add_space(crate::game_profile::switcher_clearance());
+        if switcher_clearance {
+            ui.add_space(crate::game_profile::switcher_clearance());
+        }
         result
     })
     .inner
@@ -3596,6 +4106,7 @@ pub fn collapsing_header_height(ui: &egui::Ui, title: &str, width: f32) -> f32 {
 pub struct CollapsingHeader {
     title: egui::WidgetText,
     id_salt: egui::Id,
+    id_override: Option<egui::Id>,
     default_open: bool,
     open: Option<bool>,
 }
@@ -3614,6 +4125,7 @@ impl CollapsingHeader {
         Self {
             title,
             id_salt,
+            id_override: None,
             default_open: false,
             open: None,
         }
@@ -3634,6 +4146,14 @@ impl CollapsingHeader {
         self
     }
 
+    /// Use this exact persistent ID, independent of the surrounding
+    /// Ui scope. For headers rendered inside a scroll area whose
+    /// openness must also be read outside that scroll area.
+    pub fn id_override(mut self, id: egui::Id) -> Self {
+        self.id_override = Some(id);
+        self
+    }
+
     pub fn show<R>(
         self,
         ui: &mut egui::Ui,
@@ -3642,7 +4162,9 @@ impl CollapsingHeader {
         ui.scope_builder(
             egui::UiBuilder::new().layout(egui::Layout::top_down(egui::Align::Min)),
             |ui| {
-                let id = ui.make_persistent_id(self.id_salt);
+                let id = self
+                    .id_override
+                    .unwrap_or_else(|| ui.make_persistent_id(self.id_salt));
                 let width = ui.available_width().max(0.0);
                 let job = collapsing_title_job(ui, self.title.clone(), width);
                 let galley = ui.painter().layout_job(job);
@@ -3722,6 +4244,18 @@ pub fn collapsing_is_open(
         default_open,
     )
     .is_open()
+}
+
+/// Stored open state for a header using [`CollapsingHeader::id_override`].
+pub fn collapsing_is_open_id(ctx: &egui::Context, id: egui::Id, default_open: bool) -> bool {
+    egui::collapsing_header::CollapsingState::load_with_default_open(ctx, id, default_open)
+        .is_open()
+}
+
+/// Animated openness for a header using [`CollapsingHeader::id_override`].
+pub fn collapsing_openness_id(ctx: &egui::Context, id: egui::Id, default_open: bool) -> f32 {
+    egui::collapsing_header::CollapsingState::load_with_default_open(ctx, id, default_open)
+        .openness(ctx)
 }
 
 /// Collapsing header for tree rows whose header content is itself
@@ -3846,6 +4380,17 @@ pub fn collapsing_header_rich(ui: &egui::Ui, title: &str, color: Color32) -> Col
     )
 }
 
+/// `collapsing_header_rich` without strong weight, for plain
+/// grey headings such as Crafting spare items.
+pub fn collapsing_header_plain_rich(
+    ui: &egui::Ui,
+    title: &str,
+    color: Color32,
+) -> CollapsingHeader {
+    let _ = ui;
+    CollapsingHeader::new(RichText::new(title).color(color))
+}
+
 /// Plain collapsing section for navigation groups and settings
 /// categories whose contents do not need a drag-resizable height.
 /// Same header, open-state handling and separator as
@@ -3967,11 +4512,29 @@ pub fn resizable_section_enabled<R>(
     // section taller than the window and the outer panel scrolls.
     const MAX_SECTION_HEIGHT: f32 = 100_000.;
     let height_id = ui.make_persistent_id(("resizable-section-user-height-v2", id));
+    // Auto-fit floor: a short section (content no taller than its
+    // default height, e.g. Base Planning Options ending in Manage
+    // Data) never clips its last row or lets the next section
+    // overlap it, even at a dragged/persisted smaller height or
+    // after its content grows. Long sections keep internal
+    // scrolling at the dragged height.
+    let content_height_id = ui.make_persistent_id(("resizable-section-content-height", id));
+    let measured_content = ui
+        .ctx()
+        .data_mut(|data| data.get_temp::<f32>(content_height_id))
+        .filter(|height| height.is_finite() && *height > 0.0);
+    let auto_fit_floor = measured_content.map_or(min_height, |content| {
+        if content <= default_height.max(min_height) {
+            content.max(min_height)
+        } else {
+            min_height
+        }
+    });
     let user_height = ui
         .ctx()
         .data_mut(|data| data.get_persisted::<f32>(height_id))
         .filter(|height| height.is_finite())
-        .map(|height| height.clamp(min_height, MAX_SECTION_HEIGHT));
+        .map(|height| height.clamp(auto_fit_floor, MAX_SECTION_HEIGHT));
     let mut result = None;
     // Seed for a divider drag while closed (body not measured);
     // overwritten with the measured height whenever the body shows.
@@ -4011,6 +4574,9 @@ pub fn resizable_section_enabled<R>(
                                 content(ui)
                             });
                         body_height = output.inner_rect.height();
+                        ui.ctx().data_mut(|data| {
+                            data.insert_temp(content_height_id, output.content_size.y)
+                        });
                         result = Some(output.inner);
                     } else {
                         // Auto-fit: no scroll area at all, so the
@@ -4021,6 +4587,8 @@ pub fn resizable_section_enabled<R>(
                         ui.set_max_width(width);
                         result = Some(content(ui));
                         body_height = ui.cursor().top() - top;
+                        ui.ctx()
+                            .data_mut(|data| data.insert_temp(content_height_id, body_height));
                     }
                 })
         })
@@ -4071,6 +4639,112 @@ pub fn resizable_section_enabled<R>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hideable_panel_hides_past_minimum_and_reopens_from_edge_tab() {
+        let ctx = egui::Context::default();
+        let mut state = HideablePanel::new(360.0);
+        let frame = |state: &mut HideablePanel, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1450.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    hideable_side_panel(
+                        ctx,
+                        egui::Id::new("controls"),
+                        PanelSide::Left,
+                        state,
+                        176.0..=520.0,
+                        "Show Display Panel",
+                        |ui| {
+                            ui.label("Display");
+                        },
+                    );
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.label("Map");
+                    });
+                },
+            )
+        };
+        let press = |pos: egui::Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ]
+        };
+        frame(&mut state, vec![]);
+        // Drag the edge inward: still open, resized.
+        frame(
+            &mut state,
+            vec![egui::Event::PointerMoved(egui::pos2(362.0, 450.0))],
+        );
+        frame(&mut state, press(egui::pos2(362.0, 450.0)));
+        frame(
+            &mut state,
+            vec![egui::Event::PointerMoved(egui::pos2(196.0, 450.0))],
+        );
+        assert!(state.open);
+        assert!((state.width - 194.0).abs() < 2.0, "{}", state.width);
+        // 71pt past the 176 minimum (raw width 105) still stays
+        // open at the minimum; only beyond the 72pt threshold
+        // does it snap fully hidden.
+        frame(
+            &mut state,
+            vec![egui::Event::PointerMoved(egui::pos2(107.0, 450.0))],
+        );
+        assert!(state.open, "71pt past minimum hid the panel");
+        assert!((state.width - 176.0).abs() < 2.0, "{}", state.width);
+        frame(
+            &mut state,
+            vec![egui::Event::PointerMoved(egui::pos2(101.0, 450.0))],
+        );
+        assert!(!state.open);
+        frame(
+            &mut state,
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(101.0, 450.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+        );
+        // The arrow tab is centred and a quarter of the height.
+        let tab = edge_tab_rect(
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1450.0, 900.0)),
+            PanelSide::Left,
+        );
+        assert!((tab.height() - 225.0).abs() < 0.01, "{tab:?}");
+        assert!((tab.center().y - 450.0).abs() < 0.01, "{tab:?}");
+        assert_eq!(PANEL_HIDE_DRAG, 72.0);
+        // The edge arrow tab reopens at the pre-drag width.
+        frame(&mut state, vec![]);
+        frame(
+            &mut state,
+            vec![egui::Event::PointerMoved(egui::pos2(12.0, 450.0))],
+        );
+        frame(&mut state, press(egui::pos2(12.0, 450.0)));
+        frame(
+            &mut state,
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(12.0, 450.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+        );
+        assert!(state.open);
+        assert!((state.width - 360.0).abs() < 2.0, "{}", state.width);
+    }
     #[test]
     fn every_theme_has_dark_and_light_variants() {
         for theme in ThemeName::ALL {
@@ -4399,7 +5073,7 @@ mod tests {
 
     #[test]
     fn map_bottom_bar_is_one_row_with_centred_counter() {
-        for width in [900.0, 460.0] {
+        for (width, show_test_area) in [(900.0, false), (900.0, true), (460.0, true)] {
             let ctx = egui::Context::default();
             crate::apply_atlas_theme(&ctx, 18.0);
             let mut bar_height = 0.0;
@@ -4423,6 +5097,7 @@ mod tests {
                                 "1,234 Placed – 5,678 Slots – 90 Drawn",
                                 "1,234 Placed – 5,678 Slots – 90 Drawn",
                                 true,
+                                show_test_area,
                             );
                             bar_height = ui.cursor().top() - before - ui.spacing().item_spacing.y;
                         });
@@ -4452,6 +5127,17 @@ mod tests {
             let counter = centre("1,234 Placed – 5,678 Slots – 90 Drawn");
             let export = centre("Export Map PNG");
             assert!(fit.x < width * 0.25, "Fit Map not left at {width}: {fit:?}");
+            if show_test_area {
+                let test_area = centre("Test Area");
+                assert!(
+                    test_area.x > fit.x && test_area.x < width / 2.0,
+                    "Test Area not beside Fit Map at {width}: {test_area:?}"
+                );
+                assert!(
+                    (test_area.y - fit.y).abs() < 3.0,
+                    "Test Area not in footer row at {width}: {test_area:?}"
+                );
+            }
             assert!(
                 (counter.x - width / 2.0).abs() < 2.0,
                 "counter not centred at {width}: {counter:?}"
@@ -4594,6 +5280,27 @@ mod tests {
         let fills: Vec<_> = rects.iter().filter(|rect| rect.fill == ACCENT()).collect();
         assert_eq!(fills.len(), 1, "0% must not paint a fill blob");
         assert!(fills[0].rect.width() > BAR_MIN_WIDTH);
+        let tracks: Vec<_> = rects
+            .iter()
+            .filter(|rect| rect.fill == TEXT_EDIT_FILL())
+            .collect();
+        for (label, track) in ["0 of 3 scans", "1 of 3 scans"].iter().zip(&tracks) {
+            let text = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == *label => Some(text),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing in-bar status {label}"));
+            assert!(
+                (text.pos.x - track.rect.left() - TEXT_PAD).abs() < 0.5,
+                "{label} must sit inside the bar at the left: text {:?}, track {:?}",
+                text.pos,
+                track.rect
+            );
+            assert!(text.pos.x + text.galley.size().x <= track.rect.right());
+        }
     }
 
     #[test]
@@ -4697,7 +5404,7 @@ mod tests {
                                 ui.label("Base 1");
                             });
                             widths.push(response.response.rect.width());
-                            ui.weak("Adding places the loaded bases beside the current plan.");
+                            ui.weak("Beside Current Plan");
                         });
                 },
             );
@@ -4905,7 +5612,7 @@ mod tests {
                                 "2000 m",
                             );
                             card(ui, |ui| {
-                                stat(ui, "Total integrity", "12.34", GREEN());
+                                stat(ui, "Total Integrity", "12.34", GREEN());
                                 stat(ui, "Production", "1234.56 /s", GREEN());
                                 stat(ui, "Consumption", "9876.54 /s", GOLD());
                                 stat(ui, "Capacity", "100000 power", ACCENT());
@@ -4931,7 +5638,7 @@ mod tests {
         assert!(
             output.shapes.iter().any(|shape| matches!(
                 &shape.shape,
-                egui::Shape::Text(text) if text.galley.text() == "Total integrity"
+                egui::Shape::Text(text) if text.galley.text() == "Total Integrity"
             )),
             "label truncated despite room"
         );
@@ -4989,7 +5696,7 @@ mod tests {
                                     "A long list entry name",
                                     "A long list entry name",
                                 );
-                                ui.checkbox(&mut true, "Player and Vehicles Across Layers");
+                                ui.checkbox(&mut true, "Across Layers");
                             });
                         });
                     egui::CentralPanel::default().show(ctx, |ui| {
@@ -5423,6 +6130,74 @@ mod tests {
         assert!(
             scrolled < full - 50.,
             "outer panel did not scroll: {full} -> {scrolled}"
+        );
+    }
+
+    #[test]
+    fn short_section_never_clips_last_row_at_dragged_height() {
+        // Base Planning Options shape: a short fixed control list
+        // ending in Manage Data. Dragging its divider up (or a
+        // persisted smaller height) must not clip that last row or
+        // let the following section overlap it.
+        let ctx = egui::Context::default();
+        let last_bottom = std::cell::Cell::new(0f32);
+        let marker_top = std::cell::Cell::new(0f32);
+        let render = |events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(360., 900.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        resizable_section(ui, "test-short", "Options", 420., 70., |ui| {
+                            for i in 0..6 {
+                                ui.label(format!("option {i}"));
+                            }
+                            last_bottom.set(ui.button("Manage Data").rect.bottom());
+                        });
+                        marker_top.set(ui.label("next section marker").rect.top());
+                    });
+                },
+            )
+        };
+        render(vec![]);
+        render(vec![]);
+        let fitted_marker = marker_top.get();
+        assert!(last_bottom.get() < fitted_marker);
+        // Drag the divider well up into the section body.
+        let start = egui::pos2(180., fitted_marker - 10.);
+        let end = start - egui::vec2(0., 200.);
+        render(vec![egui::Event::PointerMoved(start)]);
+        render(vec![egui::Event::PointerButton {
+            pos: start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        render(vec![egui::Event::PointerMoved(end)]);
+        render(vec![egui::Event::PointerButton {
+            pos: end,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        render(vec![]);
+        render(vec![]);
+        assert!(
+            last_bottom.get() < marker_top.get(),
+            "last row {} overlaps next section {}",
+            last_bottom.get(),
+            marker_top.get()
+        );
+        assert!(
+            (marker_top.get() - fitted_marker).abs() < 30.,
+            "short section clipped instead of auto-fitting: {fitted_marker} -> {}",
+            marker_top.get()
         );
     }
 
@@ -6694,7 +7469,7 @@ mod tests {
                                     "A very long encyclopedia entry name that must not wrap",
                                     "A very long encyclopedia entry name that must not wrap",
                                 );
-                                stat(ui, "Total integrity", "12.34", GREEN());
+                                stat(ui, "Total Integrity", "12.34", GREEN());
                             });
                         });
                 },

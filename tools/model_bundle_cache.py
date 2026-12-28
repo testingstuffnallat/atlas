@@ -10,7 +10,7 @@ stale dumps until someone bumps a version string.
 
 import concurrent.futures, json, os, subprocess, xml.etree.ElementTree as ET
 from pathlib import Path
-from fs_utils import ensure_dir, resolve_path
+from fs_utils import ensure_dir, exclusive_lock, resolve_path
 import cache_key
 
 DUMP_TYPES = {
@@ -56,6 +56,24 @@ def batches(paths, max_bytes=32 * 1024 * 1024, max_files=24):
         size += n
     if group:
         yield group
+
+
+UNIVERSE = "all-bundles-v1"
+
+
+def shared_model_cache(argument=None):
+    """Resolve the shared model-cache root: argument, then environment.
+
+    Returns None for standalone legacy per-work caches.
+    """
+    value = argument or os.environ.get("ATLAS_MODEL_CACHE")
+    return Path(value) if value else None
+
+
+def _atomic_json(path, document):
+    temporary = path.with_name(path.name + f".{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(document) + "\n", encoding="utf-8")
+    os.replace(temporary, path)
 
 
 def key(paths, fingerprint=""):
@@ -157,6 +175,7 @@ class BundleCache:
         managed,
         schema_probe,
         extra_dump_types=None,
+        canonical=False,
     ):
         self.root = root
         self.bundles = bundles
@@ -170,6 +189,7 @@ class BundleCache:
         self.physics = bool(extra_dump_types)
         self.dump_types = ALL_DUMP_TYPES | set(extra_dump_types or [])
         self.spawns = 0
+        self.canonical = canonical
         self.fingerprint = _producer_fingerprint(
             assetstudio, dotnet, managed, schema_probe
         )
@@ -253,14 +273,47 @@ class BundleCache:
                 log,
             )
 
-    def prepare(self, names, universe=None):
+    def groups_for(self, names):
+        """Batch groups containing ``names``.
+
+        Canonical (shared-cache) grouping batches every bundle in the
+        game folder in sorted order, so the same bundle always lands
+        in the same group regardless of consumer or call order; that
+        is what makes one root actually shared. Legacy standalone
+        caches keep consumer-local grouping.
+        """
         needed = set(names)
-        paths = [self.bundles / n for n in sorted(set(universe or names))]
-        groups = [g for g in batches(paths) if any(p.name in needed for p in g)]
+        if self.canonical:
+            paths = sorted(self.bundles.glob("*.bundle"))
+        else:
+            paths = [self.bundles / n for n in sorted(needed)]
+        return [g for g in batches(paths) if any(p.name in needed for p in g)]
+
+    def _folder(self, group):
+        fingerprint = self.fingerprint
+        if self.canonical:
+            fingerprint = f"{fingerprint}:{UNIVERSE}"
+        return self.root / key(group, fingerprint)
+
+    def prepare(self, names, universe=None):
+        if self.canonical:
+            groups = self.groups_for(names)
+        else:
+            needed = set(names)
+            paths = [self.bundles / n for n in sorted(set(universe or names))]
+            groups = [g for g in batches(paths) if any(p.name in needed for p in g)]
         ensure_dir(self.root, parents=True, exist_ok=True)
 
         def export(group):
-            folder = self.root / key(group, self.fingerprint)
+            folder = self._folder(group)
+            locks = self.root.parent / "locks"
+            ensure_dir(locks, parents=True, exist_ok=True)
+            with exclusive_lock(
+                locks / f"bundles-{folder.name}.lock", blocking=True
+            ):
+                return export_locked(group, folder)
+
+        def export_locked(group, folder):
             ensure_dir(folder, parents=True, exist_ok=True)
             marker = folder / "complete.json"
             # Marker existence alone is not completeness: a partial or
@@ -274,6 +327,8 @@ class BundleCache:
                     recorded = {}
                 complete = (
                     recorded.get("fingerprint") == self.fingerprint
+                    and recorded.get("universe")
+                    == (UNIVERSE if self.canonical else None)
                     and recorded.get("bundles") == [p.name for p in group]
                     and (folder / "info/assets.xml").is_file()
                     and (folder / "dump/assets.xml").is_file()
@@ -304,16 +359,14 @@ class BundleCache:
                         stderr=stream,
                         check=True,
                     )
-                marker.write_text(
-                    json.dumps(
-                        {
-                            "fingerprint": self.fingerprint,
-                            "bundles": [p.name for p in group],
-                            "dump_types": sorted(self.dump_types),
-                        }
-                    )
-                    + "\n",
-                    encoding="utf-8",
+                _atomic_json(
+                    marker,
+                    {
+                        "fingerprint": self.fingerprint,
+                        "universe": UNIVERSE if self.canonical else None,
+                        "bundles": [p.name for p in group],
+                        "dump_types": sorted(self.dump_types),
+                    },
                 )
             # Batches cached before the union dump lack collider
             # types. Extend an existing batch in place with one
@@ -353,7 +406,7 @@ class BundleCache:
 
                     shutil.rmtree(resolve_path(extension), ignore_errors=True)
                 manifest["dump_types"] = sorted(self.dump_types)
-                marker.write_text(json.dumps(manifest) + "\n", encoding="utf-8")
+                _atomic_json(marker, manifest)
             state_file = folder / (
                 "physics-state.json" if self.physics else "render-state.json"
             )
@@ -384,7 +437,7 @@ class BundleCache:
             if sidecar.is_file():
                 try:
                     doc = json.loads(sidecar.read_text(encoding="utf-8-sig"))
-                except ValueError:
+                except (ValueError, OSError):
                     doc = None
                 if (
                     doc
@@ -437,18 +490,16 @@ class BundleCache:
             links = json.loads(
                 (folder / "sources.json").read_text(encoding="utf-8-sig")
             )
-            sidecar.write_text(
-                json.dumps(
-                    {
-                        "fingerprint": self.fingerprint,
-                        "dump_types": sorted(self.dump_types),
-                        "assets": assets,
-                        "meshes": meshes,
-                        "containers": containers,
-                        "links": links,
-                    }
-                ),
-                encoding="utf-8",
+            _atomic_json(
+                sidecar,
+                {
+                    "fingerprint": self.fingerprint,
+                    "dump_types": sorted(self.dump_types),
+                    "assets": assets,
+                    "meshes": meshes,
+                    "containers": containers,
+                    "links": links,
+                },
             )
             return (
                 group,
@@ -543,19 +594,28 @@ class BundleCache:
 class TextureCache:
     """Decode only requested Texture2D IDs, sharing work across dependency sets."""
 
-    def __init__(self, root, bundles, assetstudio, dotnet, managed):
-        self.cache = BundleCache(root, bundles, assetstudio, dotnet, managed, None)
+    def __init__(self, root, bundles, assetstudio, dotnet, managed, canonical=False):
+        self.cache = BundleCache(
+            root, bundles, assetstudio, dotnet, managed, None, canonical=canonical
+        )
         self.files = {}
 
     def prepare(self, names, identifiers, workers=2):
-        paths = [self.cache.bundles / n for n in sorted(set(names))]
         ensure_dir(self.cache.root, parents=True, exist_ok=True)
         ids = sorted(set(identifiers))
         if not ids:
             return
 
         def export(group):
-            folder = self.cache.root / key(group, self.cache.fingerprint)
+            folder = self.cache._folder(group)
+            locks = self.cache.root.parent / "locks"
+            ensure_dir(locks, parents=True, exist_ok=True)
+            with exclusive_lock(
+                locks / f"textures-{folder.name}.lock", blocking=True
+            ):
+                return export_locked(group, folder)
+
+        def export_locked(group, folder):
             ensure_dir(folder, parents=True, exist_ok=True)
             marker = folder / "texture-ids.json"
             done = set()
@@ -569,8 +629,18 @@ class TextureCache:
                 if (
                     isinstance(recorded, dict)
                     and recorded.get("fingerprint") == self.cache.fingerprint
+                    and recorded.get("universe")
+                    == (UNIVERSE if self.cache.canonical else None)
                 ):
                     done = set(recorded.get("ids", []))
+            # A marker without its PNGs (pruned or interrupted) must
+            # re-export those ids rather than fail consumers later.
+            if done:
+                present = {
+                    path.stem
+                    for path in (folder / "textures").rglob("*.png")
+                } if (folder / "textures").is_dir() else set()
+                done &= present
             missing = sorted(set(ids) - done)
             for i in range(0, len(missing), 700):
                 self.cache.run(
@@ -585,19 +655,17 @@ class TextureCache:
                     folder / "export.log",
                 )
             if missing:
-                marker.write_text(
-                    json.dumps(
-                        {
-                            "fingerprint": self.cache.fingerprint,
-                            "ids": sorted(done | set(ids)),
-                        }
-                    )
-                    + "\n",
-                    encoding="utf-8",
+                _atomic_json(
+                    marker,
+                    {
+                        "fingerprint": self.cache.fingerprint,
+                        "universe": UNIVERSE if self.cache.canonical else None,
+                        "ids": sorted(done | set(ids)),
+                    },
                 )
             return list((folder / "textures").rglob("*.png"))
 
-        groups = list(batches(paths))
+        groups = self.cache.groups_for(names)
         with concurrent.futures.ThreadPoolExecutor(
             max_workers=max(1, min(workers, len(groups) or 1))
         ) as pool:

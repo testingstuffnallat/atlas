@@ -280,6 +280,7 @@ impl DetailGeometry {
                     f32::from_ne_bytes(v[i * 4..i * 4 + 4].try_into().unwrap())
                 });
                 for c in atlas
+                    .filter(|a| a.grids_available)
                     .map(|a| biome_color(a, p))
                     .unwrap_or([0.65, 0.79, 0.82])
                 {

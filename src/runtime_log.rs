@@ -52,12 +52,17 @@ fn parse_args(args: impl Iterator<Item = String>) -> Option<Option<PathBuf>> {
     while let Some(arg) = args.next() {
         if arg == "--log" {
             return Some(match args.peek() {
-                Some(next) if !next.starts_with("--") => Some(PathBuf::from(args.next().unwrap())),
+                Some(next) if !next.is_empty() && !next.starts_with("--") => {
+                    Some(PathBuf::from(args.next().unwrap()))
+                }
                 _ => None,
             });
         }
         if let Some(path) = arg.strip_prefix("--log=") {
-            return Some(Some(PathBuf::from(path)));
+            // An empty explicit path is rejected as a path and
+            // falls back to the default location; it must never be
+            // persisted as a broken empty log path.
+            return Some((!path.is_empty()).then(|| PathBuf::from(path)));
         }
     }
     None
@@ -196,6 +201,9 @@ mod tests {
             parse(&["--mcp", "--log", "/tmp/atlas.log"]),
             Some(Some(PathBuf::from("/tmp/atlas.log")))
         );
+        // Empty explicit path: default location, never Some("").
+        assert_eq!(parse(&["--log="]), Some(None));
+        assert_eq!(parse(&["--log", ""]), Some(None));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Third-party software and game content
 
-Atlas is an unofficial companion to Subnautica, owned by Unknown Worlds Entertainment. No game files, extracted datasets, terrain, models, textures, dialogue, music, audio libraries, decompiled game source or player saves are included. Users supply their own installation. Imported content stays in the user's chosen local folder. Atlas's MIT license grants no permission to redistribute that content; applicable game/store terms and law still govern it.
+Atlas is an unofficial companion to Subnautica and Below Zero, owned by Unknown Worlds Entertainment. No game files, extracted datasets, terrain, models, textures, dialogue, music, audio libraries, decompiled game source or player saves are included. Users supply their own installation, and imported content stays in the user's chosen local folder.
 
 ## Software included in release downloads
 
@@ -25,9 +25,8 @@ Pinned download versions and hashes are recorded in `distribution/tool-catalog.j
 
 ## Atlas license
 
-Atlas's own code is MIT licensed; LICENSE is included in the application resources.
-That license does not relicense third-party components or any game-derived data.
-MIT does not require publishing Atlas source when distributing its binaries.
-Component-specific obligations, including the bundled MPL source above, remain.
-Import dependencies are installed from version-pinned, SHA-256-allowlisted wheels
-using distribution/python-requirements.lock; setup does not resolve unpinned packages.
+Atlas's own code is MIT licensed; LICENSE is included in the application
+resources. Third-party components keep their own licences, as listed above
+and in the THIRD-PARTY folder. Import dependencies are installed from
+version-pinned, SHA-256-allowlisted wheels using
+distribution/python-requirements.lock.

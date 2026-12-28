@@ -169,6 +169,21 @@ fn texture_bytes(root: &Path, name: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// The destination a chosen path actually exports to: a non-`.glb`
+/// extension is replaced. That adjusted destination was never shown
+/// in a save dialog, so overwriting an existing file there was
+/// never confirmed.
+pub(crate) fn glb_destination(path: &Path) -> PathBuf {
+    if path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("glb"))
+    {
+        path.to_owned()
+    } else {
+        path.with_extension("glb")
+    }
+}
+
 pub(crate) fn write_glb(
     root: &Path,
     name: &str,
@@ -179,14 +194,14 @@ pub(crate) fn write_glb(
     if instances.is_empty() {
         return Err("This base has no modelled pieces to export.".into());
     }
-    let path = if path
-        .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("glb"))
-    {
-        path.to_owned()
-    } else {
-        path.with_extension("glb")
-    };
+    let adjusted = glb_destination(path) != path;
+    let path = glb_destination(path);
+    if adjusted && std::fs::symlink_metadata(&path).is_ok() {
+        return Err(format!(
+            "{} already exists. Choose that .glb filename directly to confirm replacing it.",
+            path.display()
+        ));
+    }
 
     let mut binary = Binary::default();
     let mut meshes = Vec::new();
@@ -497,8 +512,27 @@ pub(crate) fn write_glb(
     glb.extend_from_slice(b"BIN\0");
     glb.extend_from_slice(&binary.bytes);
 
-    crate::persistence::write_bytes(&path, &glb)
-        .map_err(|error| format!("Cannot export this model: {error}"))?;
+    if adjusted {
+        // No-overwrite create: the adjusted destination must not
+        // silently replace a file created after the check above.
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("Cannot export this model: {error}"))?;
+        }
+        crate::persistence::create_new(&path, &glb).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                format!(
+                    "{} already exists. Choose that .glb filename directly to confirm replacing it.",
+                    path.display()
+                )
+            } else {
+                format!("Cannot export this model: {error}")
+            }
+        })?;
+    } else {
+        crate::persistence::write_bytes(&path, &glb)
+            .map_err(|error| format!("Cannot export this model: {error}"))?;
+    }
     Ok(ExportStats {
         path,
         pieces: children.len(),
@@ -677,6 +711,41 @@ mod tests {
             })
             .collect();
         assert_eq!(exported_uv, [[0.25, 0.5], [0.75, 0.5], [0.25, 0.25]]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn glb_adjusted_destination_never_silently_overwrites() {
+        let root = std::env::temp_dir().join(format!(
+            "atlas-glb-adjusted-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        write_mesh(&root);
+        std::fs::write(root.join("home.glb"), b"keep me").unwrap();
+        // Chosen home.model adjusts to existing home.glb: refused.
+        let error = write_glb(
+            &root,
+            "Home",
+            &[instance(1, [0.; 3], 0.)],
+            &root.join("home.model"),
+        )
+        .unwrap_err();
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(std::fs::read(root.join("home.glb")).unwrap(), b"keep me");
+        // Choosing home.glb directly confirms replacing it.
+        write_glb(
+            &root,
+            "Home",
+            &[instance(1, [0.; 3], 0.)],
+            &root.join("home.glb"),
+        )
+        .unwrap();
+        assert_eq!(&std::fs::read(root.join("home.glb")).unwrap()[..4], b"glTF");
         std::fs::remove_dir_all(root).unwrap();
     }
 

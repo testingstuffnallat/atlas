@@ -1,0 +1,959 @@
+"""Purpose-specific stage functions behind ``importer/scripts``.
+
+Each function produces exactly one published section, one map
+artifact, or one named intermediate. Shared evidence is prepared by
+named intermediates and retained in the import build tree; a section
+script copies only its own owned files into staging and the
+orchestrator publishes them. Scripts run in-process on orchestrator
+threads (see context.py) so intermediates are prepared once.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import struct
+import subprocess
+import uuid
+from pathlib import Path
+
+
+def _imp(context):
+    context.seed_build_data()
+    return context.importer
+
+
+def _data(context) -> Path:
+    return _imp(context).build / "data"
+
+
+def _copy(source: Path, destination: Path) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.is_dir() and not destination.is_symlink():
+        shutil.rmtree(destination)
+    elif destination.exists() or destination.is_symlink():
+        destination.unlink()
+    if source.is_dir():
+        shutil.copytree(source, destination)
+    elif source.is_file():
+        shutil.copy2(source, destination)
+    else:
+        raise ValueError(f"Import output is missing: {source}")
+
+
+def _stage_files(context, node, names) -> Path:
+    staging = context.staging(node["id"])
+    data = _data(context)
+    for name in names:
+        _copy(data / name, staging / name)
+    return staging
+
+
+def _state(context, name: str) -> set:
+    return context.__dict__.setdefault(name, set())
+
+
+def _language(importer) -> Path:
+    return importer.game / "StreamingAssets/SNUnmanagedData/LanguageFiles/English.json"
+
+
+def prepare_schema_evidence(context, node):
+    importer = _imp(context)
+    import import_game
+
+    importer.schema(
+        events=True,
+        reference=True,
+        types=import_game.PLANNING_TYPES + "," + import_game.FIELD_GUIDE_TYPES,
+    )
+    return context.intermediate_dir("schema-evidence")
+
+
+def prepare_asset_exports(context, node):
+    importer = _imp(context)
+    importer.world_profile()
+    importer.prepare_resources()
+    return context.intermediate_dir("asset-exports")
+
+
+def prepare_main_scene_dump(context, node):
+    importer = _imp(context)
+    import import_game
+
+    folder = importer.build / "work/main-scene"
+    importer.asset(
+        importer.reference_main(), folder,
+        "-m", "dump", "-t", "monoBehaviour",
+        "--filter-by-name", import_game.MAIN_SCENE_DUMP_FILTER,
+        "-g", "none", "-f", "assetName_pathID", "--export-asset-list", "xml",
+    )
+    importer.select_pda(folder)
+    return folder
+
+
+def prepare_techdata(context, node):
+    importer = _imp(context)
+    folder = importer.build / "work/field-guide-techdata"
+    importer.asset(
+        importer.game / "resources.assets", folder,
+        "-t", "textAsset", "--filter-by-name", "EntityDistributions,TechData",
+        "-g", "none",
+    )
+    return folder
+
+
+def decode_world(context, node):
+    importer = _imp(context)
+    with context.locks["world-catalog"]:
+        if "world-decode" not in _state(context, "_catalog_state"):
+            importer._world_decode()
+            _state(context, "_catalog_state").add("world-decode")
+            seed = context.intermediate_dir("world-decode") / "seed"
+            if seed.exists():
+                shutil.rmtree(seed)
+            seed.mkdir(parents=True)
+            for name in ("metadata.json", "biomes.bin", "slots.bin", "cave-batches.json", "objects.bin"):
+                source = importer.build / "data" / name
+                if source.is_file():
+                    shutil.copy2(source, seed / name)
+            context.seed_dir = seed
+    return context.seed_dir
+
+
+def prepare_prefab_dumps(context, node):
+    importer = _imp(context)
+    with context.locks["world-catalog"]:
+        if "prefab-dumps" not in _state(context, "_catalog_state"):
+            importer.prepare_prefabs()
+            _state(context, "_catalog_state").add("prefab-dumps")
+    return importer.build / "work"
+
+
+def prepare_terrain_stream(context, node):
+    importer = _imp(context)
+    source = node["source"]
+    grid_ids = [e["id"] for e in node.get("artifacts", []) if e["kind"] == "grids"]
+    mesh_ids = [e["id"] for e in node.get("artifacts", []) if e["kind"] == "mesh"]
+    stage_root = context.scratch / f"terrain-stream-{source}-{uuid.uuid4().hex}"
+    staged = importer.generate_source_group(
+        source, grid_ids, mesh_ids, context.seed_dir, stage_root, small_caves=False
+    )
+    context.terrain_streams[source] = (stage_root, staged)
+    return stage_root
+
+
+def prepare_pda_entries(context, node):
+    importer = _imp(context)
+    folder = importer.build / "work/main-scene"
+    if not (folder / "PDAData.txt").is_file():
+        prepare_main_scene_dump(context, node)
+    return folder
+
+
+def prepare_pda_textures(context, node):
+    importer = _imp(context)
+    folder = importer.build / "work/encyclopedia-textures"
+    importer.asset(
+        importer.reference_main(), folder,
+        "-t", "tex2d", "-f", "assetName_pathID", "-g", "none",
+        "--export-asset-list", "xml",
+    )
+    if importer.profile.pointer_reference:
+        importer.run(
+            [importer.args.dotnet, importer.schema_probe_path(), "--asset-references",
+             importer.args.assetstudio.parent / "AssetStudio.dll",
+             folder / "source-links.json", importer.reference_main()],
+            label="Resolving PDA image source files",
+        )
+    return folder
+
+
+def extract_prefab_data(context, node):
+    importer = _imp(context)
+    with context.locks["details-context"]:
+        if "prefab-data" not in _state(context, "_context_state"):
+            importer._encyclopedia_prefabs()
+            _state(context, "_context_state").add("prefab-data")
+    return _data(context) / "encyclopedia-prefab-data.json"
+
+
+def _ensure_overlay_evidence(context):
+    importer = _imp(context)
+    state = _state(context, "_catalog_state")
+    if "overlay" in state:
+        return
+    importer.tool("prepare_placeholder_census.py", importer.game,
+                  "--assetstudio", importer.args.assetstudio)
+    importer.tool("extract_overlay_sites.py", importer.game)
+    state.add("overlay")
+
+
+def _ensure_catalog_chain(context, *, catalog=False):
+    importer = _imp(context)
+    state = _state(context, "_catalog_state")
+    with context.locks["world-catalog"]:
+        _ensure_overlay_evidence(context)
+        if "augment" not in state:
+            importer.tool("augment_object_catalog.py", importer.game)
+            importer.tool("augment_placeholder_objects.py", importer.game)
+            state.add("augment")
+        if "item-data" not in state:
+            importer.prepare_stats()
+            importer.tool("extract_tech_info.py")
+            if importer.profile.ion_cube_augmentation:
+                importer.tool("augment_ion_cubes.py", importer.game)
+            importer.tool("extract_object_capabilities.py")
+            importer.tool("build_entity_identifiers.py")
+            state.add("item-data")
+        if catalog and "catalog" not in state:
+            importer.tool("build_catalog.py")
+            state.add("catalog")
+
+
+def prepare_planning_context(context, node):
+    importer = _imp(context)
+    import import_game
+
+    with context.locks["planning-context"]:
+        if "planning-context" in _state(context, "_context_state"):
+            return importer.build / "work/planning"
+        importer.schema(types=import_game.PLANNING_TYPES)
+        folder = importer.build / "work/planning"
+        for i, prefix in enumerate(("main.unity_", "essentials.unity_")):
+            importer.asset(
+                importer.reference_main() if i == 0 else importer.bundle(prefix),
+                folder / str(i), "-m", "dump", "-t", "monoBehaviour",
+                "--filter-by-name", import_game.MAIN_SCENE_DUMP_FILTER,
+                "-g", "none", "-f", "assetName_pathID", "--export-asset-list", "xml",
+            )
+            if i == 0:
+                importer.select_pda(folder / "0")
+        importer.asset(
+            importer.bundle("maproomfunctionality.prefab_"), folder / "2",
+            "-m", "dump", "-t", "monoBehaviour", "--filter-by-name", "MapRoomFunctionality",
+            "-g", "none", "-f", "assetName_pathID",
+        )
+        if not (_data(context) / "overlay-sites.json").is_file():
+            decode_world(context, node)
+            prepare_prefab_dumps(context, node)
+            with context.locks["world-catalog"]:
+                _ensure_overlay_evidence(context)
+        _state(context, "_context_state").add("planning-context")
+    return folder
+
+
+def _planning_tool(context, only, output):
+    importer = _imp(context)
+    prepare_planning_context(context, {"id": "intermediate:planning-context"})
+    importer.tool(
+        "extract_planning.py",
+        "--evidence", importer.build / "evidence",
+        "--dump", importer.build / "work/planning",
+        "--language", _language(importer),
+        "--output", output,
+        "--context", _data(context), "--context", context.output,
+        "--tech-data", importer.build / "work/field-guide-techdata/TechData.txt",
+        "--only", only,
+    )
+
+
+def _ensure_blueprint_evidence(context):
+    if "blueprint-evidence" in _state(context, "_context_state"):
+        return
+    _planning_tool(context, "blueprint-rules", _data(context) / "blueprint-rules.json")
+    _state(context, "_context_state").add("blueprint-evidence")
+
+
+def _ensure_recipes_evidence(context):
+    if "recipes-evidence" in _state(context, "_context_state"):
+        return
+    _imp(context).recipes(icons=False)
+    _state(context, "_context_state").add("recipes-evidence")
+
+
+def _ensure_events_evidence(context):
+    if "events-evidence" in _state(context, "_context_state"):
+        return
+    _imp(context).events(audio=False)
+    _state(context, "_context_state").add("events-evidence")
+
+
+def _ensure_encyclopedia_evidence(context):
+    if "encyclopedia-evidence" in _state(context, "_context_state"):
+        return
+    importer = _imp(context)
+    prepare_pda_entries(context, {"id": "intermediate:pda-entries"})
+    importer.tool(
+        "extract_encyclopedia.py",
+        "--dump", importer.build / "work/main-scene/PDAData.txt",
+        "--textures", importer.build / "work/encyclopedia-textures",
+        "--language", _language(importer), "--output", _data(context),
+        "--only", "entries",
+    )
+    _state(context, "_context_state").add("encyclopedia-evidence")
+
+
+def prepare_details_context(context, node):
+    with context.locks["details-context"]:
+        if "details-context" in _state(context, "_context_state"):
+            return _data(context)
+        extract_prefab_data(context, node)
+        _ensure_encyclopedia_evidence(context)
+        _ensure_recipes_evidence(context)
+        _ensure_events_evidence(context)
+        _ensure_catalog_chain(context)
+        _state(context, "_context_state").add("details-context")
+    return _data(context)
+
+
+def prepare_world_feature_census(context, node):
+    _ensure_catalog_chain(context, catalog=True)
+    return _data(context)
+
+
+def prepare_builder_census(context, node):
+    importer = _imp(context)
+    with context.locks["builder-census"]:
+        if "builder-census" in _state(context, "_context_state"):
+            return importer.build / "work/base-planner"
+        extract_prefab_data(context, node)
+        data = _data(context)
+        if not (data / "manifest.json").is_file():
+            (data / "manifest.json").write_text(
+                json.dumps({"format_version": 2, "game_id": context.game_id}) + "\n",
+                encoding="utf-8",
+            )
+        _state(context, "_context_state").add("builder-census")
+    return importer.build / "work/base-planner"
+
+
+def prepare_model_cache(context, node):
+    # Retained shared cache beside asset-export-cache; per-entry
+    # locks live in locks/ and are taken by the cache itself.
+    root = _imp(context).model_cache_path()
+    with context.locks["model-cache"]:
+        for name in ("bundles", "textures", "locks"):
+            (root / name).mkdir(parents=True, exist_ok=True)
+    return root
+
+
+# ---------------------------------------------------------------- map sections
+
+def _placement_ids(context):
+    data = _data(context)
+    metadata = json.loads((data / "metadata.json").read_text(encoding="utf-8-sig"))
+    types = metadata.get("types", [])
+    sources = metadata.get("sources", [])
+    raw = (data / "objects.bin").read_bytes()
+    if len(raw) % 20:
+        raise ValueError("Truncated placement records")
+    seen = {}
+    objects = []
+    for offset in range(0, len(raw), 20):
+        x, y, z, entity, source = struct.unpack_from("<fffII", raw, offset)
+        prefab = types[entity].get("prefab", "") if entity < len(types) else ""
+        batch = sources[source] if source < len(sources) else str(source)
+        key = (prefab, round(x, 3), round(y, 3), round(z, 3), batch)
+        ordinal = seen.get(key, 0)
+        seen[key] = ordinal + 1
+        digest = hashlib.sha256(
+            f"{prefab}\0{key[1]:.3f}\0{key[2]:.3f}\0{key[3]:.3f}\0{batch}\0{ordinal}".encode()
+        ).hexdigest()[:24]
+        objects.append(f"obj:{digest}")
+    slots_raw = (data / "slots.bin").read_bytes() if (data / "slots.bin").is_file() else b""
+    slots = []
+    seen = {}
+    for offset in range(0, len(slots_raw) - 27, 28):
+        x, y, z, biome, mask, density, source = struct.unpack_from("<fffIIfI", slots_raw, offset)
+        batch = sources[source] if source < len(sources) else str(source)
+        key = (biome, mask, round(x, 3), round(y, 3), round(z, 3), batch)
+        ordinal = seen.get(key, 0)
+        seen[key] = ordinal + 1
+        digest = hashlib.sha256(
+            f"slot\0{biome}\0{mask}\0{key[2]:.3f}\0{key[3]:.3f}\0{key[4]:.3f}\0{batch}\0{ordinal}".encode()
+        ).hexdigest()[:24]
+        slots.append(f"slot:{digest}")
+    document = {"schema_version": 1, "objects": objects, "slots": slots}
+    (data / "placement-ids.json").write_text(
+        json.dumps(document, indent=2) + "\n", encoding="utf-8"
+    )
+
+
+def assemble_map_objects(context, node):
+    _ensure_catalog_chain(context, catalog=True)
+    _placement_ids(context)
+    return _stage_files(context, node, [
+        "metadata.json", "objects.bin", "slots.bin", "biomes.bin",
+        "cave-batches.json", "catalog.json", "placement-ids.json",
+    ])
+
+
+def extract_item_data(context, node):
+    importer = _imp(context)
+    _ensure_catalog_chain(context)
+    extract_prefab_data(context, node)
+    staging = _stage_files(context, node, [
+        "tech-info.json", "object-capabilities.json", "entity-identifiers.json",
+    ])
+    # Warper properties belong to this section's tech-info output;
+    # derive the final file in staging from immutable evidence.
+    importer.tool(
+        "warper_info.py",
+        "--tech-info", _data(context) / "tech-info.json",
+        "--prefab-data", _data(context) / "encyclopedia-prefab-data.json",
+        "--metadata", _data(context) / "metadata.json",
+        "--code", importer.build / "evidence",
+        "--output", staging / "tech-info.json",
+    )
+    return staging
+
+
+def extract_sites(context, node):
+    with context.locks["world-catalog"]:
+        _ensure_overlay_evidence(context)
+    return _stage_files(context, node, ["overlay-sites.json"])
+
+
+def extract_lifepod_mask(context, node):
+    _imp(context).spawn_area()
+    return _stage_files(context, node, ["lifepod-start-mask.bin"])
+
+
+def _aurora_dump(context, *, meshes=False):
+    importer = _imp(context)
+    with context.locks["world-catalog"]:
+        if "aurora-dump" not in _state(context, "_catalog_state"):
+            aurora = importer.bundle("aurora.unity_")
+            importer.asset(
+                aurora, importer.build / "work/aurora-dump",
+                "-m", "dump", "--load-all",
+                "-t", "monoBehaviour,gameObject,transform,meshFilter",
+                "--export-asset-list", "xml", "-g", "none",
+            )
+            _state(context, "_catalog_state").add("aurora-dump")
+        if meshes and "aurora-meshes" not in _state(context, "_catalog_state"):
+            importer.asset(
+                importer.bundle("aurora.unity_"),
+                importer.build / "work/aurora-all-meshes",
+                "-t", "mesh", "--filter-by-name", "^starship_(crashed|exploded_)|^hull$",
+                "--filter-with-regex", "-f", "assetName_pathID", "-g", "none",
+            )
+            _state(context, "_catalog_state").add("aurora-meshes")
+
+
+def extract_aurora_shape(context, node):
+    importer = _imp(context)
+    _aurora_dump(context, meshes=True)
+    importer.tool(
+        "extract_aurora_shape.py",
+        "--dump", "work/aurora-dump", "--meshes", "work/aurora-all-meshes",
+        "--extra-meshes", "work/aurora-all-meshes",
+        "--bundle", importer.bundle("aurora.unity_"),
+    )
+    return _stage_files(context, node, ["aurora-shape.json"])
+
+
+def extract_aurora_hazards(context, node):
+    importer = _imp(context)
+    _aurora_dump(context)
+    importer.tool("extract_aurora_hazards.py", "--dump", "work/aurora-dump",
+                  "--game", importer.game)
+    return _stage_files(context, node, ["aurora-hazards.json"])
+
+
+def extract_sea_treader_paths(context, node):
+    importer = _imp(context)
+    importer.asset(
+        importer.bundle("seatreader.prefab_"), importer.build / "work/routes-source",
+        "-m", "dump", "-t", "monoBehaviour", "--export-asset-list", "xml",
+    )
+    importer.tool("extract_routes_placement.py", "--game", importer.game,
+                  "--only", "sea-treader")
+    return _stage_files(context, node, ["sea-treader-paths.json"])
+
+
+def extract_vehicle_bay(context, node):
+    importer = _imp(context)
+    constructor = importer.bundle("constructor.prefab_")
+    importer.asset(constructor, importer.build / "work/mvb-source",
+                   "-t", "monoBehaviour", "--export-asset-list", "xml", "-g", "none")
+    importer.asset(constructor, importer.build / "work/mvb-mask",
+                   "-t", "tex2d", "--filter-by-name", "ValidConstructorPlacementMask",
+                   "--export-asset-list", "xml", "-g", "none")
+    importer.asset(constructor, importer.build / "work/mvb-dump",
+                   "-m", "dump", "--load-all", "--export-asset-list", "xml", "-g", "none")
+    importer.tool("extract_routes_placement.py", "--game", importer.game,
+                  "--only", "vehicle-bay")
+    return _stage_files(context, node, ["mvb-placement.json", "mvb-placement-mask.bin"])
+
+
+# ---------------------------------------------------------------- artifacts
+
+def extract_palette(context, node):
+    importer = _imp(context)
+    import map_artifacts
+
+    with context.locks["terrain-colours"]:
+        colours = importer.terrain_colour_materials()
+        staging = context.staging(node["id"])
+        map_artifacts._split_colours(colours, palette_stage=staging)
+    return staging
+
+
+def _terrain_staged(context, kind, identity):
+    source = "mini2" if identity.startswith("mini2") else "full"
+    _root, staged = context.terrain_streams[source]
+    return staged[(kind, identity)]
+
+
+def build_small_caves(context, node):
+    importer = _imp(context)
+    identity = node["artifact"]["id"]
+    source = "mini2" if identity.startswith("mini2") else "full"
+    root, staged = context.terrain_streams[source]
+    importer.name_small_caves(staged[("grids", identity)], root, identity)
+    return staged[("grids", identity)]
+
+
+def build_grid(context, node):
+    import map_artifacts
+
+    identity = node["artifact"]["id"]
+    folder = _terrain_staged(context, "grids", identity)
+    if not map_artifacts.grids_ready(folder, identity):
+        raise ValueError(f"Terrain Grid {identity} did not generate completely")
+    staging = context.staging(node["id"])
+    for name in map_artifacts.GRID_FILES:
+        _copy(folder / name, staging / name)
+    return staging
+
+
+def build_mesh(context, node):
+    import import_game
+    import map_artifacts
+
+    identity = node["artifact"]["id"]
+    folder = _terrain_staged(context, "mesh", identity)
+    import_game.validate_view_mesh(folder / "mesh3d")
+    if not map_artifacts.mesh_ready(folder):
+        raise ValueError(f"Terrain Mesh {identity} did not generate completely")
+    staging = context.staging(node["id"])
+    _copy(folder / "mesh3d", staging / "mesh3d")
+    return staging
+
+
+def sample_mapping(context, node):
+    importer = _imp(context)
+    identity = node["artifact"]["id"]
+    if identity.startswith("mini2"):
+        raise ValueError("Mini2 Texture Mapping is disabled")
+    mesh_folder = context.output / "map-artifacts/meshes" / identity
+    palette_folder = context.output / "map-artifacts/palette"
+    stage_root = context.scratch / f"mapping-{identity}-{uuid.uuid4().hex}"
+    with context.locks["terrain-colours"]:
+        staged = importer.sample_mapping(
+            identity, mesh_folder, palette_folder, context.seed_dir, stage_root
+        )
+        staging = context.staging(node["id"])
+        for path in sorted(staged.iterdir()):
+            _copy(path, staging / path.name)
+    return staging
+
+
+def build_mesh_depth(context, node):
+    """Mesh Depth sidecar for one mesh/grid pair via the Atlas binary."""
+    entry = node["artifact"]
+    import map_artifacts
+
+    # A missing grid is a clear plan error, never a "none" folder.
+    map_artifacts.validate_artifact_entry(entry, context.game_id)
+    mesh_id, grid_id = entry["id"], entry["grid_id"]
+    tools = context.plan.get("tools") or {}
+    executable = tools.get("atlas_executable") or context.plan.get("atlas_executable")
+    if not executable:
+        raise ValueError("Mesh Depth requires the Atlas executable in the import plan")
+    options = context.plan.get("mesh_depth") or {}
+    resolution = int(options.get("resolution") or 8192)
+    memory = int(options.get("memory_mb") or 1024)
+    root = context.output / "map-artifacts"
+    view = context.scratch / f"mesh-depth-view-{mesh_id}-{grid_id}-{uuid.uuid4().hex}"
+    view.mkdir(parents=True)
+    grid = root / "grids" / grid_id
+    mesh = root / "meshes" / mesh_id
+    if not grid.is_dir():
+        raise ValueError(
+            f"Mesh Depth {mesh_id} requires Terrain Grid {grid_id}, "
+            "which is not imported"
+        )
+    if not (mesh / "mesh3d").is_dir():
+        raise ValueError(
+            f"Mesh Depth requires Terrain Mesh {mesh_id}, which is not imported"
+        )
+    for path in sorted(grid.iterdir()):
+        if path.is_file() and path.name != "artifact.json":
+            try:
+                os.link(path, view / path.name)
+            except OSError:
+                shutil.copy2(path, view / path.name)
+    _copy(mesh / "mesh3d", view / "mesh3d")
+    output = context.scratch / f"mesh-depth-out-{uuid.uuid4().hex}"
+    output.mkdir(parents=True)
+    command = [
+        str(executable), "--mesh-depth-prototype", str(view), str(output),
+        "--resolution", str(resolution), "--memory-mb", str(memory), "--no-compare",
+    ]
+    result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if result.returncode:
+        raise RuntimeError(
+            "Mesh Depth generation failed: " + (result.stderr or result.stdout)[-4000:]
+        )
+    cache = output / "mesh-depth-cache"
+    # Staging validates the sidecar manifest and its strips
+    # before the orchestrator describes or publishes anything.
+    map_artifacts.validate_mesh_depth_manifest(cache)
+    staging = context.staging(node["id"])
+    for path in sorted(cache.iterdir()):
+        if path.name == "bin":
+            continue
+        _copy(path, staging / path.name)
+    map_artifacts.validate_mesh_depth_manifest(staging)
+    return staging
+
+def _prune_unreferenced(context, folder_name: str, index_name: str) -> None:
+    """Remove seeded files the new index no longer references.
+
+    Icon/audio extraction writes into build/data seeded from the
+    published flat view. Without pruning, hash-named files from a
+    previous game version would be staged and published forever
+    even though the replacement index does not reference them.
+    """
+    data = _data(context)
+    index = json.loads((data / index_name).read_text(encoding="utf-8-sig"))
+    prefix = folder_name + "/"
+    referenced: set[str] = set()
+
+    def collect(value) -> None:
+        if isinstance(value, str):
+            if value.startswith(prefix):
+                referenced.add(value[len(prefix):])
+        elif isinstance(value, dict):
+            for child in value.values():
+                collect(child)
+        elif isinstance(value, list):
+            for child in value:
+                collect(child)
+
+    collect(index)
+    folder = data / folder_name
+    if not folder.is_dir():
+        raise ValueError(f"Import output is missing: {folder}")
+    missing = sorted(name for name in referenced if not (folder / name).is_file())
+    if missing:
+        raise ValueError(f"{index_name} references missing files: {missing}")
+    for path in sorted(folder.rglob("*"), reverse=True):
+        if path.is_file() or path.is_symlink():
+            if path.relative_to(folder).as_posix() not in referenced:
+                path.unlink()
+        elif path.is_dir():
+            try:
+                path.rmdir()
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------- crafting/events
+
+def extract_recipes(context, node):
+    _imp(context).recipes(icons=False)
+    _state(context, "_context_state").add("recipes-evidence")
+    return _stage_files(context, node, ["recipes.json"])
+
+
+def extract_icons(context, node):
+    importer = _imp(context)
+    _ensure_recipes_evidence(context)
+    importer.icons()
+    _prune_unreferenced(context, "crafting-icons", "crafting-icons.json")
+    return _stage_files(context, node, ["crafting-icons", "crafting-icons.json"])
+
+
+def extract_events(context, node):
+    _imp(context).events(audio=False)
+    _state(context, "_context_state").add("events-evidence")
+    return _stage_files(context, node, ["events.json"])
+
+
+def extract_event_audio(context, node):
+    importer = _imp(context)
+    _ensure_events_evidence(context)
+    importer.event_audio()
+    _prune_unreferenced(context, "event-audio", "event-audio.json")
+    return _stage_files(context, node, ["event-audio", "event-audio.json"])
+
+
+# ---------------------------------------------------------------- tools
+
+def _planning_section(context, node, only, filename):
+    staging = context.staging(node["id"])
+    _planning_tool(context, only, staging / filename)
+    _copy(staging / filename, _data(context) / filename)
+    if only == "blueprint-rules":
+        _state(context, "_context_state").add("blueprint-evidence")
+    return staging
+
+
+def extract_blueprint_rules(context, node):
+    return _planning_section(context, node, "blueprint-rules", "blueprint-rules.json")
+
+
+def extract_scanner_rules(context, node):
+    return _planning_section(context, node, "scanner-rules", "scanner-rules.json")
+
+
+def extract_temperature_rules(context, node):
+    return _planning_section(context, node, "temperature-rules", "temperature-rules.json")
+
+
+def extract_fuel_power_rules(context, node):
+    return _planning_section(context, node, "fuel-power-rules", "fuel-power-rules.json")
+
+
+def extract_commands(context, node):
+    importer = _imp(context)
+    prepare_planning_context(context, {"id": "intermediate:planning-context"})
+    helper = importer.schema_probe_path()
+    if not helper.is_file():
+        raise RuntimeError("SchemaProbe.dll is missing")
+    teleport = importer.build / "work/commands-teleport"
+    for index, source in enumerate((
+        importer.reference_main(), importer.bundle("essentials.unity_"),
+        importer.game / "resources.assets",
+    )):
+        importer.asset(
+            source, teleport / str(index), "-m", "dump", "-t", "monoBehaviour",
+            "--filter-by-text", "TeleportCommandData", "-g", "none",
+            "-f", "assetName_pathID",
+        )
+    evidence = importer.build / "evidence/console-commands.json"
+    importer.run(
+        [importer.args.dotnet, helper, "--console-commands",
+         importer.game / "Managed/Assembly-CSharp.dll", evidence],
+        label="Reading console commands",
+    )
+    staging = context.staging(node["id"])
+    importer.tool(
+        "extract_commands.py", "--evidence", evidence,
+        "--output", staging / "commands.json",
+        "--teleport-data", importer.build / "work/planning/0",
+        "--teleport-data", importer.build / "work/planning/1",
+        "--teleport-data", teleport,
+        "--addressables-catalog",
+        next((importer.game / "StreamingAssets/aa" / name
+              for name in ("catalog.json", "catalog.bin")
+              if (importer.game / "StreamingAssets/aa" / name).is_file()),
+             importer.game / "StreamingAssets/aa/catalog.json"),
+    )
+    return staging
+
+
+def _field_guide_section(context, node, only, filename):
+    importer = _imp(context)
+    import import_game
+
+    importer.schema(types=import_game.FIELD_GUIDE_TYPES)
+    extract_prefab_data(context, node)
+    _ensure_blueprint_evidence(context)
+    staging = context.staging(node["id"])
+    importer.tool(
+        "extract_field_guide.py",
+        "--context", _data(context), "--code", importer.build / "evidence",
+        "--tech-data", importer.build / "work/field-guide-techdata/TechData.txt",
+        "--output", staging / filename, "--only", only,
+    )
+    return staging
+
+
+def extract_food_rules(context, node):
+    return _field_guide_section(context, node, "food-rules", "food-rules.json")
+
+
+def extract_garden_rules(context, node):
+    return _field_guide_section(context, node, "garden-rules", "garden-rules.json")
+
+
+def extract_renewable_rules(context, node):
+    return _field_guide_section(context, node, "renewable-rules", "renewable-rules.json")
+
+
+# ---------------------------------------------------------------- encyclopedia
+
+def extract_encyclopedia_entries(context, node):
+    importer = _imp(context)
+    prepare_pda_entries(context, node)
+    staging = context.staging(node["id"])
+    importer.tool(
+        "extract_encyclopedia.py",
+        "--dump", importer.build / "work/main-scene/PDAData.txt",
+        "--textures", importer.build / "work/encyclopedia-textures",
+        "--language", _language(importer), "--output", staging,
+        "--only", "entries",
+    )
+    _copy(staging / "encyclopedia.json", _data(context) / "encyclopedia.json")
+    _state(context, "_context_state").add("encyclopedia-evidence")
+    return staging
+
+
+def extract_encyclopedia_images(context, node):
+    importer = _imp(context)
+    staging = context.staging(node["id"])
+    importer.tool(
+        "extract_encyclopedia.py",
+        "--dump", importer.build / "work/main-scene/PDAData.txt",
+        "--textures", importer.build / "work/encyclopedia-textures",
+        "--language", _language(importer), "--output", staging,
+        "--only", "images",
+    )
+    return staging
+
+
+def _details_section(context, node, only, filename, extra=()):
+    importer = _imp(context)
+    prepare_details_context(context, node)
+    staging = context.staging(node["id"])
+    data = _data(context)
+    importer.tool(
+        "extract_encyclopedia_details.py",
+        "--encyclopedia", data / "encyclopedia.json",
+        "--pda", importer.build / "work/main-scene/PDAData.txt",
+        "--enum", importer.build / "evidence/TechType.cs",
+        "--tech-data", importer.build / "work/field-guide-techdata/TechData.txt",
+        "--prefab-data", data / "encyclopedia-prefab-data.json",
+        "--code", importer.build / "evidence",
+        "--metadata", data / "metadata.json",
+        "--tech-info", data / "tech-info.json",
+        "--recipes", data / "recipes.json",
+        "--events", data / "events.json",
+        "--overlay-sites", data / "overlay-sites.json",
+        "--output", staging / filename, "--only", only,
+    )
+    for name in extra:
+        _copy(data / name, staging / name)
+    return staging
+
+
+def extract_statistics(context, node):
+    return _details_section(
+        context, node, "statistics", "encyclopedia-statistics.json",
+        extra=("encyclopedia-prefab-data.json",),
+    )
+
+
+def extract_acquisition(context, node):
+    return _details_section(context, node, "acquisition", "encyclopedia-acquisition.json")
+
+
+def extract_game_reference(context, node):
+    return _details_section(
+        context, node, "game-reference", "encyclopedia-game-reference.json"
+    )
+
+
+# ---------------------------------------------------------------- base planning
+
+def _base_planner_tool(context, node, only, staging):
+    importer = _imp(context)
+    prepare_builder_census(context, node)
+    data = _data(context)
+    arguments = [
+        "extract_base_planner.py",
+        "--game", importer.game, "--data", data, "--output", staging,
+        "--work", importer.build / "work/base-planner",
+        "--assetstudio", importer.args.assetstudio,
+        "--dotnet", importer.args.dotnet,
+        "--schema-probe", importer.schema_probe_path(),
+        "--model-cache", importer.model_cache_path(),
+        "--only", only,
+    ]
+    if importer.profile.events_before_planning and (data / "events.json").is_file():
+        arguments += ["--events", data / "events.json"]
+    with context.locks["builder-census"]:
+        importer.tool(*arguments)
+
+
+def extract_builder_catalogue(context, node):
+    staging = context.staging(node["id"])
+    _base_planner_tool(context, node, "builder-catalogue", staging)
+    return staging
+
+
+def extract_placement_rules(context, node):
+    staging = context.staging(node["id"])
+    _base_planner_tool(context, node, "placement-rules", staging)
+    return staging
+
+
+def extract_builder_models(context, node):
+    staging = context.staging(node["id"])
+    _base_planner_tool(context, node, "builder-models", staging)
+    return staging
+
+
+# ---------------------------------------------------------------- unfinished
+
+def _world_feature_section(context, node, only, filename):
+    importer = _imp(context)
+    prepare_world_feature_census(context, node)
+    staging = context.staging(node["id"])
+    importer.tool(
+        "extract_world_features.py",
+        "--game", importer.game, "--data", _data(context),
+        "--work", importer.build / "work/world-features",
+        "--output", staging / filename,
+        "--assetstudio", importer.args.assetstudio,
+        "--dotnet", importer.args.dotnet, "--only", only,
+    )
+    return staging
+
+
+def extract_alien_arch_links(context, node):
+    return _world_feature_section(context, node, "alien-arch-links", "alien-arch-links.json")
+
+
+def extract_brine_pools(context, node):
+    return _world_feature_section(context, node, "brine-pools", "brine-pools.json")
+
+
+def extract_aurora_models(context, node):
+    _imp(context).aurora_models()
+    return _stage_files(context, node, ["aurora-models"])
+
+
+def extract_base_models(context, node):
+    _ensure_catalog_chain(context, catalog=True)
+    _imp(context).base_models()
+    return _stage_files(context, node, ["base-models"])
+
+
+def extract_object_models(context, node):
+    _ensure_catalog_chain(context, catalog=True)
+    _imp(context).object_models()
+    return _stage_files(context, node, ["object-models"])
+
+
+def extract_fragment_models(context, node):
+    _ensure_catalog_chain(context, catalog=True)
+    _ensure_blueprint_evidence(context)
+    _imp(context).fragment_models()
+    return _stage_files(context, node, ["fragment-models"])
+
+
+def run(script_id: str, context, node: dict):
+    function = globals().get(script_id)
+    if function is None or not callable(function):
+        raise ValueError(f"Unknown import script: {script_id}")
+    context.check_cancel()
+    result = function(context, node)
+    context.check_cancel()
+    return str(result)

@@ -13,13 +13,19 @@ impl Dashboard {
         root: &Path,
         action: &mut Option<Action>,
     ) {
-        if data.guide.schema_version == 0 {
-            Self::import_hint(
-                ui,
-                "Import food and growing rules from your installed game.",
-                "field-guide",
-                action,
-            );
+        // Food and Garden each need only their own part.
+        let missing = if self.food_mode == 0 && !data.food_available {
+            Some(("Import Food Rules from your installed game.", "food-rules"))
+        } else if self.food_mode != 0 && !data.garden_available {
+            Some((
+                "Import Garden Rules from your installed game.",
+                "garden-rules",
+            ))
+        } else {
+            None
+        };
+        if let Some((label, section)) = missing {
+            Self::import_hint(ui, label, section, action);
             return;
         }
         ui.horizontal(|ui| {
@@ -183,19 +189,6 @@ impl Dashboard {
         // ratchets it wider after a resize. The list takes the full
         // remaining height instead of the old 50/50 columns, whose
         // height left the list cut off above the window bottom.
-        let garden_detail = |food: &crate::companion_data::Food| {
-            format!(
-                "{}, {}",
-                if food.land == Some(true) {
-                    "Land"
-                } else if food.water_crop == Some(true) {
-                    "Underwater"
-                } else {
-                    "Habitat unknown"
-                },
-                crate::format::duration_optional(food.growth_seconds)
-            )
-        };
         let gap = ui.spacing().item_spacing;
         let count_width = crate::ui_polish::text_width(ui, "× 100000")
             + ui.spacing().button_padding.x * 2.0
@@ -266,8 +259,37 @@ impl Dashboard {
                                 (list_width - crate::ui_polish::SCROLLBAR_INSET).max(24.0),
                             ),
                             Row::Item(_, food) => {
+                                // Garden cards carry Food/Water badges
+                                // under the habitat/growth line, each
+                                // only when that value is known. At
+                                // narrow widths the two badges stack
+                                // instead of forcing the panel wider.
+                                let garden_badges = if self.food_mode == 0 {
+                                    Vec::new()
+                                } else {
+                                    garden_nutrition_badges(food)
+                                };
+                                let garden_badge_height = match garden_badges.len() {
+                                    0 => 0.0,
+                                    1 => badge_height,
+                                    _ if badges_width > text_width => badge_height * 2.0 + gap.y,
+                                    _ => badge_height,
+                                };
+                                let detail = if self.food_mode == 0 {
+                                    String::new()
+                                } else {
+                                    garden_detail(food)
+                                };
                                 if !crate::ui_polish::list_entry_wrap() {
-                                    return row_height;
+                                    // With no detail line the badges
+                                    // take its slot in the baseline
+                                    // height; with one they need an
+                                    // extra line below it.
+                                    return if garden_badges.is_empty() || detail.is_empty() {
+                                        row_height
+                                    } else {
+                                        row_height + gap.y + garden_badge_height
+                                    };
                                 }
                                 let name_height = crate::ui_polish::wrapped_text_height(
                                     ui,
@@ -285,19 +307,37 @@ impl Dashboard {
                                     } else {
                                         badge_height
                                     }
+                                } else if detail.is_empty() {
+                                    0.0
                                 } else {
                                     crate::ui_polish::wrapped_text_height(
                                         ui,
-                                        garden_detail(food).into(),
+                                        detail.into(),
                                         text_width,
                                         egui::TextStyle::Body,
                                     )
                                 };
+                                // Badges below a detail line add a
+                                // line; badges with no detail line
+                                // are that second line, so they add
+                                // no blank gap of their own.
+                                let badge_extra = if garden_badges.is_empty() {
+                                    0.0
+                                } else if second_height == 0.0 {
+                                    garden_badge_height
+                                } else {
+                                    gap.y + garden_badge_height
+                                };
                                 // Entry scale already applies to the baseline
                                 // row_height; scaling the wrapped content too
                                 // made multi-line cards several lines too tall.
-                                row_height
-                                    .max(name_height + gap.y + second_height + CARD_MARGIN * 2.0)
+                                row_height.max(
+                                    name_height
+                                        + gap.y
+                                        + second_height
+                                        + badge_extra
+                                        + CARD_MARGIN * 2.0,
+                                )
                             }
                         })
                         .collect();
@@ -464,13 +504,66 @@ impl Dashboard {
                                                                 }
                                                             } else {
                                                                 let detail = garden_detail(food);
-                                                                ui.add(
-                                                                    egui::Label::new(crate::ui_polish::wrapped_list_text(ui, detail.clone(), text_width, egui::TextStyle::Body))
-                                                                        .wrap_mode(if crate::ui_polish::list_entry_wrap() { egui::TextWrapMode::Extend } else { egui::TextWrapMode::Truncate })
-                                                                        .halign(egui::Align::Min)
-                                                                        .selectable(false),
-                                                                )
-                                                                .hover_text_once(detail);
+                                                                if !detail.is_empty() {
+                                                                    ui.add(
+                                                                        egui::Label::new(crate::ui_polish::wrapped_list_text(ui, detail.clone(), text_width, egui::TextStyle::Body))
+                                                                            .wrap_mode(if crate::ui_polish::list_entry_wrap() { egui::TextWrapMode::Extend } else { egui::TextWrapMode::Truncate })
+                                                                            .halign(egui::Align::Min)
+                                                                            .selectable(false),
+                                                                    )
+                                                                    .hover_text_once(detail);
+                                                                }
+                                                                // Same Food/Water badges
+                                                                // as the Food tool, but
+                                                                // each only when known:
+                                                                // an unavailable value
+                                                                // shows no badge at all
+                                                                // instead of "Food –".
+                                                                let badges =
+                                                                    garden_nutrition_badges(food);
+                                                                if !badges.is_empty() {
+                                                                    let show_badges =
+                                                                        |ui: &mut egui::Ui| {
+                                                                            for (label, value) in
+                                                                                &badges
+                                                                            {
+                                                                                badge(
+                                                                                    ui,
+                                                                                    &format!(
+                                                                                        "{label} {}",
+                                                                                        amount(
+                                                                                            Some(*value),
+                                                                                            ""
+                                                                                        )
+                                                                                    ),
+                                                                                    if *value < 0. {
+                                                                                        RED()
+                                                                                    } else if *label
+                                                                                        == "Food"
+                                                                                    {
+                                                                                        GREEN()
+                                                                                    } else {
+                                                                                        ACCENT()
+                                                                                    },
+                                                                                );
+                                                                            }
+                                                                        };
+                                                                    if badges.len() > 1
+                                                                        && badges_width
+                                                                            > text_width
+                                                                    {
+                                                                        ui.vertical(|ui| {
+                                                                            ui.spacing_mut()
+                                                                                .item_spacing
+                                                                                .y = gap.y;
+                                                                            show_badges(ui);
+                                                                        });
+                                                                    } else {
+                                                                        ui.horizontal(|ui| {
+                                                                            show_badges(ui);
+                                                                        });
+                                                                    }
+                                                                }
                                                             }
                                                         },
                                                     );
@@ -533,127 +626,12 @@ impl Dashboard {
                             card(ui, |ui| {
                                 ui.strong(food_label(food));
                                 crate::ui_polish::stat_grid(ui, "food-statistics", |ui| {
-                                    for (label, value) in [
-                                        ("Fresh Food", amount(food.food, "")),
-                                        ("Fresh Water", amount(food.water, "")),
-                                        (
-                                            "Charges",
-                                            match (
-                                                crate::companion_model::item_uses(food.charges),
-                                                crate::companion_model::item_uses(food.max_charges),
-                                            ) {
-                                                (Some(uses), Some(max)) if max != uses => {
-                                                    format!("{uses} of {max}")
-                                                }
-                                                (Some(uses), _) => uses.to_string(),
-                                                _ => "–".into(),
-                                            },
-                                        ),
-                                        ("Health", amount(food.health_value, "")),
-                                        ("Cold", amount(food.cold_meter_value, "")),
-                                        (
-                                            "Growth Time",
-                                            crate::format::duration_optional(food.growth_seconds),
-                                        ),
-                                        (
-                                            "Fruit Interval",
-                                            crate::format::duration_optional(food.fruit_interval),
-                                        ),
-                                        (
-                                            "Fruit Capacity",
-                                            food.fruit_capacity
-                                                .map(|n| n.to_string())
-                                                .unwrap_or_else(|| "Unknown".into()),
-                                        ),
-                                        (
-                                            "Items per harvest",
-                                            food.harvest_count
-                                                .map(|v| v.to_string())
-                                                .unwrap_or_else(|| "–".into()),
-                                        ),
-                                        (
-                                            "Spoilage",
-                                            if food.decomposes == Some(false) {
-                                                "Does not spoil".into()
-                                            } else if food.decomposes == Some(true) {
-                                                amount(food.decay_rate.map(|v| v * 60.), " / min")
-                                            } else {
-                                                "–".into()
-                                            },
-                                        ),
-                                        (
-                                            "Habitat",
-                                            match (food.land, food.water_crop) {
-                                                (Some(true), Some(true)) => "Land & underwater",
-                                                (Some(true), _) => "Land",
-                                                (_, Some(true)) => "Underwater",
-                                                _ => "Unknown",
-                                            }
-                                            .into(),
-                                        ),
-                                        ("Stomach volume", amount(food.stomach_volume, "")),
-                                    ] {
-                                        let crop = food.land.is_some()
-                                            || food.water_crop.is_some()
-                                            || food.growth_seconds.is_some();
-                                        if matches!(
-                                            label,
-                                            "Growth Time"
-                                                | "Fruit Interval"
-                                                | "Fruit Capacity"
-                                                | "Habitat"
-                                        ) && !crop
-                                        {
-                                            continue;
-                                        }
-                                        if label == "Stomach volume" {
-                                            continue;
-                                        }
-                                        // Imported extras only appear when
-                                        // known; unknown stays off the card
-                                        // instead of reading as zero.
-                                        if (label == "Charges"
-                                            && crate::companion_model::item_uses(food.charges)
-                                                .is_none())
-                                            || (label == "Health"
-                                                && food.health_value.is_none_or(|v| v == 0.))
-                                            || (label == "Cold"
-                                                && food.cold_meter_value.is_none_or(|v| v == 0.))
-                                        {
-                                            continue;
-                                        }
+                                    for (label, value) in food_detail_rows(food, self.food_mode) {
                                         ui.weak(label);
                                         ui.label(value);
                                         ui.end_row();
                                     }
                                 });
-                                crate::ui_polish::collapsing_header(ui, "More Statistics").show(
-                                    ui,
-                                    |ui| {
-                                        if let Some(v) = food.stomach_volume {
-                                            ui.label(format!("Stomach volume: {v:.1}"));
-                                        }
-                                        if let Some(remove) = food.remove_on_use {
-                                            ui.label(if remove {
-                                                "Removed on use"
-                                            } else {
-                                                "Kept after use"
-                                            });
-                                        }
-                                        if food.growth_variants.len() > 1 {
-                                            ui.label(format!(
-                                                "Growth variants: {}",
-                                                food.growth_variants
-                                                    .iter()
-                                                    .map(|v| crate::format::duration_optional(
-                                                        Some(*v)
-                                                    ))
-                                                    .collect::<Vec<_>>()
-                                                    .join(", ")
-                                            ));
-                                        }
-                                    },
-                                );
                                 if self.food_mode == 0 && food.decomposes.is_none() {
                                     ui.weak("Spoilage Unknown");
                                 }
@@ -866,7 +844,8 @@ impl Dashboard {
                     ui.add_space(crate::ui_polish::SPACE_XS);
                 }
             }
-            ui.weak("Spoilage included; meals spaced evenly through the trip.");
+            ui.weak("Spoilage Included")
+                .hover_text_once("Spoilage included; meals spaced evenly through the trip.");
             for (incomplete, message) in [
                 (
                     food_incomplete,
@@ -897,7 +876,7 @@ impl Dashboard {
     }
     fn garden_summary(&mut self, ui: &mut egui::Ui, data: &Knowledge) {
         let planned = self.farm.crops.values().copied().sum::<u32>();
-        let mut first = 0.;
+        let mut first: Option<f64> = None;
         let mut food_total = 0.;
         let mut water_total = 0.;
         let mut reserved_total = 0.;
@@ -985,7 +964,9 @@ impl Dashboard {
                     ));
                 }
                 let growth = crop.growth_seconds;
-                first = f64::max(first, growth.unwrap_or(0.));
+                if let Some(growth) = growth.filter(|v| v.is_finite()) {
+                    first = Some(first.map_or(growth, |known| known.max(growth)));
+                }
                 let product = data.guide.foods.iter().find(|f| f.tech == effective);
                 let projection = crate::companion_model::garden_projection(
                     count,
@@ -1011,12 +992,8 @@ impl Dashboard {
                     }
                 }
                 if crop.fruit_interval.is_none() {
-                    ui.weak("One harvest counted; regrowth is not assumed.");
-                } else {
-                    // FruitPlant regrows one fruit per interval up
-                    // to its capacity; the projection only holds
-                    // if ripe fruit is picked promptly.
-                    ui.weak("Heuristic – Prompt Harvest");
+                    ui.weak("One Harvest")
+                        .hover_text_once("One harvest counted; regrowth is not assumed.");
                 }
                 if effective.is_empty() || product.is_none() {
                     incomplete = true;
@@ -1063,10 +1040,14 @@ impl Dashboard {
             ],
         );
         if planned > 0 {
-            ui.weak(format!(
-                "All known first harvests ready by {}",
-                crate::format::duration_optional(Some(first))
-            ));
+            // No known growth time means no ready-by line at all,
+            // rather than a misleading "ready by 0 seconds".
+            if let Some(first) = first {
+                ui.weak(format!(
+                    "All known first harvests ready by {}",
+                    crate::format::duration_optional(Some(first))
+                ));
+            }
             if reserved_total > 0. {
                 ui.weak(format!(
                     "Totals are after reserving {} for replanting.",
@@ -1081,6 +1062,156 @@ impl Dashboard {
             }
         }
     }
+}
+
+/// A field value that carries no information: a dash (the grid
+/// uses an en dash, list text a hyphen) or "Unknown".
+fn unknown_field_value(value: &str) -> bool {
+    let value = value.trim();
+    matches!(value, "-" | "–" | "—") || value.eq_ignore_ascii_case("unknown")
+}
+
+/// Second line of a Garden list card: habitat and growth time,
+/// each only when known. Unknown parts are omitted entirely, so
+/// the line never reads "Habitat unknown, –" and a card with
+/// neither known shows no second line at all.
+fn garden_detail(food: &crate::companion_data::Food) -> String {
+    let mut parts = Vec::new();
+    if food.land == Some(true) {
+        parts.push("Land".to_owned());
+    } else if food.water_crop == Some(true) {
+        parts.push("Underwater".to_owned());
+    }
+    if let Some(growth) = food.growth_seconds {
+        parts.push(crate::format::duration_optional(Some(growth)));
+    }
+    parts.join(", ")
+}
+
+/// Food/Water values a Garden list card badges, in display
+/// order. Unavailable values are omitted, never badged as a dash.
+fn garden_nutrition_badges(food: &crate::companion_data::Food) -> Vec<(&'static str, f64)> {
+    [("Food", food.food), ("Water", food.water)]
+        .into_iter()
+        .filter_map(|(label, value)| value.filter(|v| v.is_finite()).map(|v| (label, v)))
+        .collect()
+}
+
+/// Label/value rows for the selected Food/Garden item, in display
+/// order. Filtering here, rather than while painting the grid,
+/// means a hidden field leaves no label, value cell or blank row
+/// behind: the rows below it simply move up.
+fn food_detail_rows(
+    food: &crate::companion_data::Food,
+    food_mode: u8,
+) -> Vec<(&'static str, String)> {
+    let crop = food.land.is_some() || food.water_crop.is_some() || food.growth_seconds.is_some();
+    let mut rows: Vec<(&'static str, String)> = [
+        ("Fresh Food", amount(food.food, "")),
+        ("Fresh Water", amount(food.water, "")),
+        (
+            "Charges",
+            match (
+                crate::companion_model::item_uses(food.charges),
+                crate::companion_model::item_uses(food.max_charges),
+            ) {
+                (Some(uses), Some(max)) if max != uses => format!("{uses} of {max}"),
+                (Some(uses), _) => uses.to_string(),
+                _ => "–".into(),
+            },
+        ),
+        ("Health", amount(food.health_value, "")),
+        ("Cold", amount(food.cold_meter_value, "")),
+        (
+            "Growth Time",
+            crate::format::duration_optional(food.growth_seconds),
+        ),
+        (
+            "Fruit Interval",
+            crate::format::duration_optional(food.fruit_interval),
+        ),
+        (
+            "Fruit Capacity",
+            food.fruit_capacity
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "Unknown".into()),
+        ),
+        (
+            "Items per harvest",
+            food.harvest_count
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "–".into()),
+        ),
+        (
+            "Spoilage",
+            if food.decomposes == Some(false) {
+                "Does not spoil".into()
+            } else if food.decomposes == Some(true) {
+                amount(food.decay_rate.map(|v| v * 60.), " / min")
+            } else {
+                "–".into()
+            },
+        ),
+        (
+            "Habitat",
+            match (food.land, food.water_crop) {
+                (Some(true), Some(true)) => "Land & underwater",
+                (Some(true), _) => "Land",
+                (_, Some(true)) => "Underwater",
+                _ => "Unknown",
+            }
+            .into(),
+        ),
+    ]
+    .into_iter()
+    .filter(|(label, value)| {
+        // Harvest yield belongs to Garden planning, not the Food
+        // tool, so Food never shows it even when it is known.
+        if food_mode == 0 && *label == "Items per harvest" {
+            return false;
+        }
+        // Garden hides every field whose value is only a dash or
+        // "Unknown", label and value cell together.
+        if food_mode != 0 && unknown_field_value(value) {
+            return false;
+        }
+        if matches!(
+            *label,
+            "Growth Time" | "Fruit Interval" | "Fruit Capacity" | "Habitat"
+        ) && !crop
+        {
+            return false;
+        }
+        // Imported extras only appear when known; unknown stays
+        // off the card instead of reading as zero.
+        !((*label == "Charges" && crate::companion_model::item_uses(food.charges).is_none())
+            || (*label == "Health" && food.health_value.is_none_or(|v| v == 0.))
+            || (*label == "Cold" && food.cold_meter_value.is_none_or(|v| v == 0.)))
+    })
+    .collect();
+    // Formerly behind a "More Statistics" collapsible, in both
+    // tools: these are regular properties now, each only when
+    // known, so unavailable values show no dash/Unknown row.
+    // Stomach Volume was the field visible there; the other two
+    // only appeared for items carrying them and are kept rather
+    // than dropped with the wrapper.
+    if let Some(volume) = food.stomach_volume.filter(|v| v.is_finite()) {
+        rows.push(("Stomach Volume", format!("{volume:.1}")));
+    }
+    if let Some(remove) = food.remove_on_use {
+        rows.push(("On Use", if remove { "Removed" } else { "Kept" }.into()));
+    }
+    if food.growth_variants.len() > 1 {
+        rows.push((
+            "Growth Variants",
+            food.growth_variants
+                .iter()
+                .map(|v| crate::format::duration_optional(Some(*v)))
+                .collect::<Vec<_>>()
+                .join(", "),
+        ));
+    }
+    rows
 }
 
 /// Inner margin of a Food/Garden list card.
@@ -1119,6 +1250,173 @@ mod tests {
         assert_eq!(food_row_height(16.0, 16.0, 6.0, 20.0), 56.0);
         // Large text: lines grow, height follows.
         assert_eq!(food_row_height(32.0, 32.0, 6.0, 34.0), 88.0);
+    }
+    #[test]
+    fn food_tool_hides_items_per_harvest_but_garden_keeps_it() {
+        let crop = crate::companion_data::Food {
+            tech: "Crop".into(),
+            food: Some(10.),
+            growth_seconds: Some(120.),
+            land: Some(true),
+            harvest_count: Some(3),
+            ..Default::default()
+        };
+        let food_rows = food_detail_rows(&crop, 0);
+        assert!(
+            !food_rows
+                .iter()
+                .any(|(label, _)| *label == "Items per harvest"),
+            "Food rows: {food_rows:?}"
+        );
+        let garden_rows = food_detail_rows(&crop, 1);
+        assert!(
+            garden_rows
+                .iter()
+                .any(|(label, value)| *label == "Items per harvest" && value == "3"),
+            "Garden rows: {garden_rows:?}"
+        );
+    }
+
+    #[test]
+    fn garden_hides_dash_and_unknown_detail_fields() {
+        // A crop with almost nothing imported: every dash/Unknown
+        // row must go, label included, leaving no blank rows.
+        let sparse = crate::companion_data::Food {
+            tech: "Sparse".into(),
+            land: Some(true),
+            ..Default::default()
+        };
+        let rows = food_detail_rows(&sparse, 1);
+        assert_eq!(rows, vec![("Habitat", "Land".to_owned())]);
+        // Known values stay, in the usual order.
+        let known = crate::companion_data::Food {
+            tech: "Known".into(),
+            food: Some(10.),
+            water: Some(5.),
+            growth_seconds: Some(120.),
+            fruit_capacity: Some(4),
+            harvest_count: Some(3),
+            decomposes: Some(false),
+            land: Some(true),
+            ..Default::default()
+        };
+        let labels: Vec<&str> = food_detail_rows(&known, 1)
+            .iter()
+            .map(|(label, _)| *label)
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "Fresh Food",
+                "Fresh Water",
+                "Growth Time",
+                "Fruit Capacity",
+                "Items per harvest",
+                "Spoilage",
+                "Habitat",
+            ]
+        );
+        // Food keeps its dash/Unknown rows; only Garden hides them.
+        assert!(
+            food_detail_rows(&sparse, 0)
+                .iter()
+                .any(|(label, value)| *label == "Fresh Water" && value == "–")
+        );
+        assert!(unknown_field_value("-"));
+        assert!(unknown_field_value("–"));
+        assert!(unknown_field_value("Unknown"));
+        assert!(!unknown_field_value("-5.0"));
+        assert!(!unknown_field_value("Land"));
+    }
+    #[test]
+    fn garden_list_detail_omits_unknown_parts() {
+        let both = crate::companion_data::Food {
+            land: Some(true),
+            growth_seconds: Some(5400.),
+            ..Default::default()
+        };
+        assert_eq!(garden_detail(&both), "Land, 1.5 hours");
+        let habitat_only = crate::companion_data::Food {
+            water_crop: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(garden_detail(&habitat_only), "Underwater");
+        let growth_only = crate::companion_data::Food {
+            growth_seconds: Some(120.),
+            ..Default::default()
+        };
+        assert_eq!(garden_detail(&growth_only), "2 minutes");
+        let neither = crate::companion_data::Food::default();
+        assert_eq!(garden_detail(&neither), "");
+    }
+
+    #[test]
+    fn garden_badges_show_only_available_food_and_water() {
+        let both = crate::companion_data::Food {
+            food: Some(10.),
+            water: Some(-5.),
+            ..Default::default()
+        };
+        assert_eq!(
+            garden_nutrition_badges(&both),
+            vec![("Food", 10.), ("Water", -5.)]
+        );
+        let food_only = crate::companion_data::Food {
+            food: Some(10.),
+            ..Default::default()
+        };
+        assert_eq!(garden_nutrition_badges(&food_only), vec![("Food", 10.)]);
+        let water_only = crate::companion_data::Food {
+            water: Some(5.),
+            ..Default::default()
+        };
+        assert_eq!(garden_nutrition_badges(&water_only), vec![("Water", 5.)]);
+        assert!(garden_nutrition_badges(&crate::companion_data::Food::default()).is_empty());
+    }
+
+    #[test]
+    fn former_more_statistics_fields_are_regular_known_only_rows() {
+        let known = crate::companion_data::Food {
+            tech: "Known".into(),
+            food: Some(10.),
+            stomach_volume: Some(2.5),
+            remove_on_use: Some(false),
+            growth_variants: vec![120., 240.],
+            ..Default::default()
+        };
+        for mode in [0, 1] {
+            let rows = food_detail_rows(&known, mode);
+            for expected in [
+                ("Stomach Volume", "2.5"),
+                ("On Use", "Kept"),
+                ("Growth Variants", "2 minutes, 4 minutes"),
+            ] {
+                assert_eq!(
+                    rows.iter()
+                        .filter(|(label, value)| *label == expected.0 && value == expected.1)
+                        .count(),
+                    1,
+                    "mode {mode} rows: {rows:?}"
+                );
+            }
+        }
+        // Unavailable in both tools: no row, no dash/Unknown.
+        let unknown = crate::companion_data::Food {
+            tech: "Unknown".into(),
+            food: Some(10.),
+            growth_variants: vec![120.],
+            ..Default::default()
+        };
+        for mode in [0, 1] {
+            let rows = food_detail_rows(&unknown, mode);
+            assert!(
+                !rows.iter().any(|(label, _)| matches!(
+                    *label,
+                    "Stomach Volume" | "On Use" | "Growth Variants"
+                )),
+                "mode {mode} rows: {rows:?}"
+            );
+        }
     }
     #[test]
     fn planting_material_uses_serialized_plant_identity() {

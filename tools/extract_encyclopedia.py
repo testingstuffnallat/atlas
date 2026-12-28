@@ -54,12 +54,58 @@ def entries_from_dump(text):
 
 
 # Join authored category paths, localized text, and image references by entry identifier.
-def extract(dump, textures, language, output):
-    from PIL import Image
-
-    lang = jsonc(language)
+def extract(dump, textures, language, output, only=None):
+    if only not in (None, "entries", "images"):
+        raise ValueError("Unknown encyclopedia split: " + str(only))
+    # Entries mode publishes the authored relative image paths
+    # (a hash of the entry key) without touching texture exports;
+    # images mode copies/verifies those files without needing
+    # localization. Combined mode keeps both validations.
+    if only != "images":
+        if language is None:
+            raise ValueError("Encyclopedia entries require --language")
+        lang = jsonc(language)
+    if only != "entries" and textures is None:
+        raise ValueError("Encyclopedia images require --textures")
     text = dump.read_text(encoding="utf-8-sig").replace("\r\n", "\n")
     records = entries_from_dump(text)
+    if only == "entries":
+        ensure_dir(output, parents=True, exist_ok=True)
+        entries = []
+        for record in records:
+            key = record["id"]
+            parts = [v for v in re.split(r"[/\\]", record["path"]) if v]
+
+            def localized(k):
+                if k not in lang:
+                    raise ValueError("Missing game localization: " + k)
+                return lang[k]
+
+            entry = dict(
+                id=key,
+                title=localized("Ency_" + key),
+                category=[
+                    localized("EncyPath_" + "/".join(parts[: i + 1]))
+                    for i in range(len(parts))
+                ],
+                category_ids=parts,
+                body=localized("EncyDesc_" + key),
+                kind=record["kind"],
+                unlocked=record["unlocked"],
+            )
+            if record["image_id"]:
+                entry["image"] = (
+                    "encyclopedia-images/"
+                    + hashlib.sha256(key.encode()).hexdigest()[:24]
+                    + ".png"
+                )
+            entries.append(entry)
+        result = dict(schema_version=1, language="English", entries=entries)
+        (output / "encyclopedia.json").write_text(
+            json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        return result
+    from PIL import Image
     marker = dump.parent / "selected-pda.json"
     selected = (
         json.loads(marker.read_text(encoding="utf-8")) if marker.is_file() else None
@@ -110,7 +156,9 @@ def extract(dump, textures, language, output):
                 raise ValueError("Missing game localization: " + k)
             return lang[k]
 
-        entry = dict(
+        # Images mode needs only the key and its image reference;
+        # localized text fields are not built (or required) there.
+        entry = dict(id=key) if only == "images" else dict(
             id=key,
             title=localized("Ency_" + key),
             category=[
@@ -155,20 +203,26 @@ def extract(dump, textures, language, output):
             entry["image"] = relative
         entries.append(entry)
     result = dict(schema_version=1, language="English", entries=entries)
-    (output / "encyclopedia.json").write_text(
-        json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    if only != "images":
+        (output / "encyclopedia.json").write_text(
+            json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
     return result
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--dump", type=Path, required=True)
-    p.add_argument("--textures", type=Path, required=True)
-    p.add_argument("--language", type=Path, required=True)
+    # Each split needs only its own inputs; combined mode (the
+    # default) still requires both, enforced in extract().
+    p.add_argument("--textures", type=Path)
+    p.add_argument("--language", type=Path)
     p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--only", choices=("entries", "images"))
     a = p.parse_args()
-    data = extract(a.dump, a.textures, a.language, a.output)
+    if a.only is None and (a.textures is None or a.language is None):
+        p.error("--textures and --language are required without --only")
+    data = extract(a.dump, a.textures, a.language, a.output, only=a.only)
     print(
         json.dumps(
             dict(

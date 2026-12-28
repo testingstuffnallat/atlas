@@ -10,7 +10,6 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from import_game import Importer, validate_terrain_colours, validate_view_mesh
-from manage_data import delete
 
 
 class TerrainColourTests(unittest.TestCase):
@@ -212,14 +211,37 @@ class TerrainColourTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "another mesh"):
                 validate_terrain_colours(root, workers=2)
 
-    def test_delete_colours_keeps_mesh_and_map(self):
+    def test_delete_mesh_keeps_palette_and_grid(self):
+        # Palette, mapping, mesh and grid are separate artifacts:
+        # deleting a mesh deletes exactly that artifact, keeping
+        # its mapping, the palette and the grid for reuse.
+        import io
+        from contextlib import redirect_stdout
+
+        import orchestrator
+        from lib import dataset
+        from lib.registry import Registry
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "data"
             root.mkdir()
-            self.fixture(root)
-            (root / "depth-surface.bin").write_bytes(b"map fixture")
-            before = (root / "mesh3d/terrain.bin").read_bytes()
-            delete(root, "terrain-colours")
-            self.assertFalse((root / "terrain-colours").exists())
-            self.assertEqual((root / "mesh3d/terrain.bin").read_bytes(), before)
-            self.assertEqual((root / "depth-surface.bin").read_bytes(), b"map fixture")
+            dataset.ensure_root_manifest(root, "subnautica", "fp")
+            folders = {}
+            for parts in (("meshes", "full-1m"), ("mappings", "full-1m"),
+                          ("grids", "full-1m"), ("palette",)):
+                folder = root / "map-artifacts" / Path(*parts)
+                folder.mkdir(parents=True)
+                (folder / "artifact.json").write_text("{}")
+                folders[parts[0]] = folder
+            plan = {
+                "game_id": "subnautica",
+                "output": str(root),
+                "scratch": str(Path(tmp) / "scratch"),
+                "artifacts": [{"kind": "mesh", "id": "full-1m"}],
+            }
+            with redirect_stdout(io.StringIO()):
+                orchestrator.run_delete(plan, Registry())
+            self.assertFalse(folders["meshes"].exists())
+            self.assertTrue(folders["mappings"].exists())
+            self.assertTrue(folders["palette"].exists())
+            self.assertTrue(folders["grids"].exists())

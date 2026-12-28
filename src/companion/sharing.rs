@@ -1,8 +1,6 @@
 use super::*;
 use crate::ui_polish::HoverTextOnce as _;
 use std::io::Read;
-/// Base-layout diagram room fill (diagram categorical, muted teal).
-const DIAGRAM_ROOM_FILL: Color32 = Color32::from_rgb(38, 99, 114);
 impl Dashboard {
     pub(super) fn begin_model_picker(&mut self, ctx: &egui::Context, name: String, plan: Value) {
         if self.picker.is_some() {
@@ -49,7 +47,7 @@ impl Dashboard {
     }
     pub(super) fn read_shared(&mut self) {
         let result = (|| {
-            let p = Path::new(self.share_path.trim());
+            let p = Path::new(&self.share_path);
             let meta = std::fs::metadata(p).map_err(|e| e.to_string())?;
             if meta.len() > crate::companion_model::MAX_SHARE_BYTES as u64 {
                 return Err("Plan exceeds the 16 MB limit.".into());
@@ -77,9 +75,11 @@ impl Dashboard {
         &mut self,
         ui: &mut egui::Ui,
         ctx: &egui::Context,
+        root: &Path,
         input: Option<ShareInput>,
         action: &mut Option<Action>,
     ) {
+        self.load_floorplan_catalog(root);
         crate::ui_polish::central_scroll(ui, "base-sharing-page", |ui| {
             let pieces = input
                 .as_ref()
@@ -153,12 +153,11 @@ impl Dashboard {
                     if export.clicked() {
                         let mut plan = SharedPlan::empty(self.share_name.trim().into());
                         plan.base = current_base.cloned();
-                        self.status.set(
-                            match write_share(Path::new(self.share_path.trim()), &plan) {
+                        self.status
+                            .set(match write_share(Path::new(&self.share_path), &plan) {
                                 Ok(()) => "Base design exported.".into(),
                                 Err(e) => e,
-                            },
-                        );
+                            });
                     }
                     let model = ui.add_enabled(
                         pieces > 0 && self.picker.is_none(),
@@ -202,12 +201,37 @@ impl Dashboard {
                             ("Interior pieces", count("attachments")),
                         ],
                     );
-                    base_diagram(ui, base);
+                    let preview_error = crate::companion_model::validate_base_value(base).err();
+                    let floorplan_key = match &preview_error {
+                        Some(error) => format!("invalid:{error}"),
+                        None => format!(
+                            "{}:{}:{}:{}",
+                            plan.name,
+                            count("placements"),
+                            count("attachments"),
+                            floorplan_plan_key(base)
+                        ),
+                    };
+                    if self.shared_floorplan_key != floorplan_key {
+                        self.shared_floorplan_key = floorplan_key;
+                        self.shared_floorplan = Default::default();
+                    }
+                    if let Some(error) = &preview_error {
+                        ui.colored_label(crate::ui_polish::RED(), error);
+                    } else {
+                        base_floorplan(
+                            ui,
+                            &self.floorplan_catalog,
+                            self.floorplan_version,
+                            base,
+                            &mut self.shared_floorplan,
+                        );
+                    }
                     // Mode switch, not a checkbox; replacing is
                     // destructive and confirms like the other
                     // Replace current plan paths.
                     crate::ui_polish::button_group(ui, |ui| {
-                        ui.selectable_value(&mut self.replace, false, "Add to current plan");
+                        ui.selectable_value(&mut self.replace, false, "Add to Plan");
                         ui.selectable_value(&mut self.replace, true, "Replace Current Plan");
                     });
                     if self.replace && self.confirm_replace_base {
@@ -237,7 +261,7 @@ impl Dashboard {
                         {
                             self.confirm_replace_base = true;
                         }
-                    } else if ui.button("Add to current base plan").clicked() {
+                    } else if ui.button("Add to Plan").clicked() {
                         *action = Some(Action::Base {
                             plan: base.clone(),
                             replace: false,
@@ -253,7 +277,8 @@ impl Dashboard {
                     if model.clicked() {
                         export_model = true;
                     }
-                    ui.weak("Base changes remain unsaved until you save them.");
+                    ui.weak("Save to Keep Changes")
+                        .hover_text_once("Base changes remain unsaved until you save them.");
                 });
                 if export_model {
                     self.begin_model_picker(ctx, plan.name.clone(), base.clone());
@@ -266,16 +291,20 @@ impl Dashboard {
 /// sections can never modify food, garden, crafting, markers or locations.
 fn base_only(mut plan: SharedPlan) -> Result<SharedPlan, String> {
     if plan.game_id != crate::game_profile::active().id() {
+        // Game label, never the raw stored id.
+        let owner = crate::game_profile::Game::from_legacy_id(Some(&plan.game_id))
+            .map(|game| game.label())
+            .unwrap_or("another game");
         return Err(format!(
-            "This design belongs to {}. Switch games before opening it.",
-            plan.game_id
+            "This design belongs to {owner}. Switch games before opening it."
         ));
     }
-    if plan
-        .base
-        .as_ref()
-        .is_none_or(|b| b["placements"].as_array().is_none_or(|v| v.is_empty()))
-    {
+    let Some(base) = plan.base.as_ref() else {
+        return Err("This file contains no base design.".into());
+    };
+    // Counts/structure gate before the preview hashes or draws it.
+    crate::companion_model::validate_base_value(base)?;
+    if base["placements"].as_array().is_none_or(|v| v.is_empty()) {
         return Err("This file contains no base design.".into());
     }
     plan.crafting.clear();
@@ -302,61 +331,77 @@ fn write_share(path: &Path, plan: &SharedPlan) -> Result<(), String> {
         .map_err(|e| format!("Cannot export this plan: {e}"))
 }
 
-pub(super) fn base_diagram(ui: &mut egui::Ui, plan: &Value) {
-    let Some(pieces) = plan["placements"].as_array().filter(|v| !v.is_empty()) else {
+/// Split off suspended partition attachments; returns the rest
+/// and how many were suspended.
+fn without_suspended_partitions(
+    attachments: Vec<crate::base_planner_rules::Attachment>,
+) -> (Vec<crate::base_planner_rules::Attachment>, usize) {
+    let before = attachments.len();
+    let kept: Vec<_> = attachments
+        .into_iter()
+        .filter(|a| !matches!(a.tech.as_str(), "BasePartition" | "BasePartitionDoor"))
+        .collect();
+    let suspended = before - kept.len();
+    (kept, suspended)
+}
+
+pub(super) fn base_floorplan(
+    ui: &mut egui::Ui,
+    catalog: &crate::base_planner_rules::PieceCatalog,
+    floorplan_version: u64,
+    plan: &Value,
+    state: &mut crate::base_floorplan::FloorplanState,
+) {
+    if let Err(error) = crate::companion_model::validate_base_value(plan) {
+        ui.colored_label(crate::ui_polish::RED(), error);
         return;
+    }
+    let placements: Vec<crate::base_planner_rules::Placement> =
+        match serde_json::from_value(plan["placements"].clone()) {
+            Ok(placements) => placements,
+            Err(error) => {
+                ui.colored_label(
+                    crate::ui_polish::RED(),
+                    format!("Could not read this base design: {error}"),
+                );
+                return;
+            }
+        };
+    if placements.is_empty() {
+        return;
+    }
+    let attachments: Vec<crate::base_planner_rules::Attachment> = match plan.get("attachments") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(value) => match serde_json::from_value(value.clone()) {
+            Ok(attachments) => attachments,
+            Err(error) => {
+                ui.colored_label(
+                    crate::ui_polish::RED(),
+                    format!("Could not read this base design: {error}"),
+                );
+                return;
+            }
+        },
     };
-    let points = pieces
-        .iter()
-        .filter_map(|p| {
-            let v = p["position"].as_array()?;
-            Some((
-                v.first()?.as_f64()? as f32,
-                v.get(2)?.as_f64()? as f32,
-                label(p, "tech"),
-            ))
-        })
-        .collect::<Vec<_>>();
-    if points.is_empty() {
-        return;
-    }
-    let minx = points.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
-    let maxx = points.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
-    let minz = points.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
-    let maxz = points.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
-    let (rect, _) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 180.), egui::Sense::hover());
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(
-        rect,
-        crate::ui_polish::CARD_RADIUS,
-        crate::ui_polish::TEXT_EDIT_FILL(),
-    );
-    let scale = ((rect.width() - 30.) / (maxx - minx + 15.))
-        .min((rect.height() - 30.) / (maxz - minz + 15.));
-    let center = [(minx + maxx) / 2., (minz + maxz) / 2.];
-    for (x, z, tech) in points.iter().take(5000) {
-        let p = rect.center() + egui::vec2((x - center[0]) * scale, -(z - center[1]) * scale);
-        let r = (scale * 2.).clamp(2., 12.);
-        if tech.contains("Room") || tech.contains("Moonpool") {
-            painter.circle_filled(p, r, DIAGRAM_ROOM_FILL);
-            painter.circle_stroke(p, r, Stroke::new(1_f32, ACCENT()));
-        } else {
-            painter.rect_filled(
-                egui::Rect::from_center_size(p, egui::vec2(r * 1.5, r * 1.5)),
-                2.,
-                ACCENT(),
-            );
-        }
-    }
-    crate::ui_polish::painted_label(
-        &painter,
-        rect.left_bottom() + egui::vec2(8., -8.),
-        egui::Align2::LEFT_BOTTOM,
-        "Layout preview – top down",
-        crate::ui_polish::diagram_font(ui, 0.61),
-        MUTED(),
-        (rect.width() - 16.).max(1.),
+    // Suspended partitions never render in previews, matching the
+    // planner: legacy partition attachments and the plan's
+    // disabled_partitions are counted in the omitted badge instead.
+    let (attachments, suspended) = without_suspended_partitions(attachments);
+    let suspended = suspended
+        + plan["disabled_partitions"]
+            .as_array()
+            .map(Vec::len)
+            .unwrap_or(0);
+    let height = crate::base_floorplan::total_height(ui, 220.0);
+    crate::base_floorplan::show(
+        ui,
+        catalog,
+        &placements,
+        &attachments,
+        state,
+        height,
+        floorplan_version,
+        suspended,
     );
 }
 #[cfg(test)]
@@ -399,5 +444,39 @@ mod tests {
         );
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn suspended_partitions_are_excluded_from_previews() {
+        let attachment = |id: u64, tech: &str| crate::base_planner_rules::Attachment {
+            id,
+            parent_id: 1,
+            tech: tech.into(),
+            ..Default::default()
+        };
+        let (kept, suspended) = without_suspended_partitions(vec![
+            attachment(2, "BasePartition"),
+            attachment(3, "BasePartitionDoor"),
+            attachment(4, "Fabricator"),
+        ]);
+        assert_eq!(suspended, 2);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].tech, "Fabricator");
+    }
+
+    #[test]
+    fn wrong_game_error_uses_game_label_not_raw_id() {
+        let active = crate::game_profile::active();
+        let other = crate::game_profile::Game::ALL
+            .into_iter()
+            .find(|game| *game != active)
+            .unwrap();
+        let mut plan = SharedPlan::empty("Other".into());
+        plan.game_id = other.id().into();
+        plan.base =
+            Some(serde_json::json!({"placements":[{"tech":"BaseRoom","position":[0,0,0]}]}));
+        let error = base_only(plan).err().unwrap();
+        assert!(error.contains(other.label()), "{error}");
+        assert!(!error.contains(other.id()), "{error}");
     }
 }

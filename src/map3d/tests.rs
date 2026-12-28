@@ -1201,6 +1201,7 @@ fn scene_uses_shared_selection_and_cave_occupancy() {
     assert!(!atlas.cave_intervals.encloses(&atlas.meta, [0., 1000., 0.]));
 }
 #[test]
+#[ignore = "requires an extracted terrain mesh in ATLAS_TEST_MESH3D"]
 fn extracted_game_mesh_loads_without_height_map_reconstruction() {
     let Some(path) = std::env::var_os("ATLAS_TEST_MESH3D") else {
         return;
@@ -1318,7 +1319,7 @@ fn successful_map_counts_are_diagnostic_but_failures_are_actionable() {
         "33 / 2325 detail tiles loaded, 2941040 triangles, distance-based LOD"
     ));
     assert!(detail_status_is_diagnostic(
-        "Full Mesh – 1 m, fixed resolution, 33 / 2325 sections, 2941040 triangles"
+        "Full Terrain – 1 m, fixed resolution, 33 / 2325 sections, 2941040 triangles"
     ));
     assert!(!detail_status_is_diagnostic(
         "Map tiles do not match the selected import. Reimport this map."

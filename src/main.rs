@@ -11,6 +11,7 @@
 
 mod audio;
 mod aurora;
+mod base_floorplan;
 mod base_planner;
 mod base_planner_collision;
 mod base_planner_energy;
@@ -41,6 +42,7 @@ mod grids;
 mod icon_cache;
 mod identifiers;
 mod import_failures;
+mod import_registry;
 mod map3d;
 mod map_imports;
 mod map_profile_view;
@@ -58,6 +60,7 @@ mod resource_estimates;
 mod runtime_log;
 mod saves;
 mod setup;
+mod split_data;
 mod status_bar;
 mod storage;
 mod structures;
@@ -102,9 +105,10 @@ fn main() -> eframe::Result {
     let mut debug_options = debug::Options::load(&app_dir);
     if let Some(path) = runtime_log::launch_request() {
         debug_options.runtime_log = true;
-        if path.is_some() {
-            debug_options.runtime_log_path = path;
-        }
+        // Plain --log (including a rejected empty --log=) means the
+        // default location, clearing any explicit path; an explicit
+        // path replaces it. An empty path is never persisted.
+        debug_options.runtime_log_path = path.filter(|path| !path.as_os_str().is_empty());
         debug_options.save(&app_dir);
     }
     crate::maps::set_depth_params(debug_options.depth);

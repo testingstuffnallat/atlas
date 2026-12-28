@@ -95,7 +95,7 @@ def selected_path(path):
     ) or "/atmosphere/lostriver/" in lower
 
 
-def load_template(folder, cid):
+def load_template(folder, cid, only=None):
     records = list(ET.parse(folder / "assets.xml").getroot())
     sources = {e.findtext("Source") for e in records}
     if len(sources) != 1:
@@ -135,7 +135,7 @@ def load_template(folder, cid):
     brine = []
     acidic = []
     for name, text, pathid in monos:
-        if name == "PrecursorTeleporter":
+        if name == "PrecursorTeleporter" and only != "brine-pools":
             key = re.search(r'string teleporterIdentifier = "([^"]*)"', text)
             tid = go_to_t[pointer(text, "m_GameObject")]
             fx = pointer(text, "portalFxSpawnPoint")
@@ -150,11 +150,13 @@ def load_template(folder, cid):
                     always_on=bool(re.search(r"bool alwaysOn = True", text)),
                 )
             )
-        elif name == "AcidicBrineDamageTrigger":
+        elif name == "AcidicBrineDamageTrigger" and only != "alien-arch-links":
             acidic.append(pointer(text, "box"))
     # Acid triggers are exact hazardous bounds. Non-acidic pool volumes (e.g. Tree Cove)
     # use their authored atmosphere collider, and are labelled as atmosphere bounds.
-    if acidic:
+    if only == "alien-arch-links":
+        chosen = []
+    elif acidic:
         chosen = [(bid, True, "AcidicBrineDamageTrigger.box") for bid in acidic]
     else:
         chosen = []
@@ -191,7 +193,32 @@ def load_template(folder, cid):
     return dict(arches=arches, brine=brine)
 
 
+def split_document(result, only):
+    """Partition world features into one format-v2 section shape."""
+    provenance = (
+        {"provenance": result["provenance"]}
+        if isinstance(result.get("provenance"), dict)
+        else {}
+    )
+    if only == "alien-arch-links":
+        return {
+            "schema_version": result.get("schema_version", 1),
+            "arches": result.get("arches") or [],
+            **provenance,
+        }
+    if only == "brine-pools":
+        return {
+            "schema_version": result.get("schema_version", 1),
+            "brine_pools": result.get("brine_pools") or [],
+            **provenance,
+        }
+    return result
+
+
 def run(args):
+    only = getattr(args, "only", None)
+    if only not in (None, "alien-arch-links", "brine-pools"):
+        raise ValueError("Unknown world-features split: " + str(only))
     os.environ["ATLAS_GAME_ROOT"] = str(args.game)
     import extract_world as world
     from game_layout import bundle_dir
@@ -250,7 +277,7 @@ def run(args):
         ]
         identified = cache.export_many(jobs)
         raw_jobs = []
-        for stem, bundle, folder in pending.values():
+        for stem, bundle, folder in pending.values() if only != "alien-arch-links" else []:
             ids = [
                 e.findtext("PathID")
                 for e in ET.parse(folder / "assets.xml").getroot()
@@ -280,10 +307,18 @@ def run(args):
                 )
         if raw_jobs:
             cache.export_many(raw_jobs)
-        for stem, bundle, folder in pending.values():
-            (folder / "complete.json").write_text("{}", encoding="utf-8")
+        # Arch-only runs skipped the raw collider export, so they
+        # must not mark folders complete for a later brine run.
+        if only != "alien-arch-links":
+            for stem, bundle, folder in pending.values():
+                (folder / "complete.json").write_text("{}", encoding="utf-8")
+    # Target selection stays the union in split modes: a prefab
+    # matched for one part could in principle carry the other, so
+    # only derivation (not census) is guarded by ``only``.
     templates = {
-        cid: load_template(args.work / Path(entity["prefab"]).stem.lower(), cid)
+        cid: load_template(
+            args.work / Path(entity["prefab"]).stem.lower(), cid, only=only
+        )
         for cid, entity in targets.items()
     }
     templates = {cid: v for cid, v in templates.items() if v["arches"] or v["brine"]}
@@ -318,7 +353,7 @@ def run(args):
             seen.add(obj["id"])
             template = templates[obj["cid"]]
             entity = targets[obj["cid"]]
-            for arch in template["arches"]:
+            for arch in template["arches"] if only != "brine-pools" else []:
                 p = world.point(obj, arch["position"], objects)
                 arches.append(
                     dict(
@@ -332,7 +367,7 @@ def run(args):
                         source=source,
                     )
                 )
-            for pool in template["brine"]:
+            for pool in template["brine"] if only != "alien-arch-links" else []:
                 corners = [world.point(obj, p, objects) for p in pool["corners"]]
                 brine.append(
                     dict(
@@ -381,7 +416,7 @@ def run(args):
         }.values()
     )
     exits = []
-    for arch in arches:
+    for arch in arches if only != "brine-pools" else []:
         nearest = min(
             (other for other in arches if other["id"] != arch["id"]),
             key=lambda other: sum(
@@ -418,7 +453,8 @@ def run(args):
         ),
     )
     ensure_dir(args.output.parent, parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    document = split_document(result, only)
+    args.output.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
     report = dict(
         arches=len(arches),
         links=sum("destination_xyz" in a for a in arches),
@@ -433,13 +469,14 @@ def run(args):
         json.dumps(report, indent=2) + "\n", encoding="utf-8"
     )
     print(json.dumps({k: v for k, v in report.items() if k != "source_sha256"}))
-    return result
+    return document
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for key in ["game", "data", "work", "output", "assetstudio", "dotnet"]:
         p.add_argument("--" + key, type=Path, required=True)
+    p.add_argument("--only", choices=("alien-arch-links", "brine-pools"))
     run(p.parse_args())
 
 

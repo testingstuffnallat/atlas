@@ -1,4 +1,8 @@
 //! Switch only terrain datasets; object catalogues and user selections remain shared.
+//!
+//! The root is a composed view: Terrain Grids, Terrain Mesh and
+//! Terrain Textures are each optional. With no grids, placeholder
+//! views keep every layer index valid while grid features stay off.
 use crate::{Atlas, MapLayer, Metadata, classify_layer, egui, maps};
 use std::{
     collections::BTreeMap,
@@ -40,6 +44,9 @@ impl Atlas {
             crater,
             object_layers,
             slot_layers,
+            grids_available,
+            mesh_available,
+            terrain_textures_available,
         } = prepared;
         let mut profile_meta = self.meta.clone();
         profile_meta.width = width;
@@ -59,6 +66,9 @@ impl Atlas {
             crater,
             object_layers,
             slot_layers,
+            grids_available,
+            mesh_available,
+            terrain_textures_available,
         };
         let current = self.take_map_profile();
         self.profile_cache = (current.root != incoming.root
@@ -118,6 +128,9 @@ impl Atlas {
             crater: std::mem::take(&mut self.crater_lines),
             object_layers: std::mem::take(&mut self.object_layers),
             slot_layers: std::mem::take(&mut self.slot_layers),
+            grids_available: self.grids_available,
+            mesh_available: self.mesh_available,
+            terrain_textures_available: self.terrain_textures_available,
         }
     }
 
@@ -133,13 +146,30 @@ impl Atlas {
             crater,
             object_layers,
             slot_layers,
+            grids_available,
+            mesh_available,
+            terrain_textures_available,
         } = profile;
+        self.grids_available = grids_available;
+        self.mesh_available = mesh_available;
+        self.terrain_textures_available = terrain_textures_available;
+        if !grids_available {
+            self.layer = MapLayer::Surface;
+            self.biome_step = MapLayer::Surface;
+            self.small_caves = false;
+        }
+        if !terrain_textures_available {
+            self.terrain_colours = false;
+        }
         self.meta.width = width;
         self.meta.height = height;
         maps.push(caves.view(ctx, &self.meta, &self.batches, self.cave_height));
-        if self.layer == MapLayer::SmallCaves {
+        if grids_available && self.layer == MapLayer::SmallCaves {
             maps.push(caves.small_view(ctx, &self.meta, &self.batches, self.cave_step));
         }
+        self.import_tiles = None;
+        self.height_slice_cells = None;
+        self.world_edge_cells = None;
         self.map_biomes = biomes;
         self.trim_texture = None;
         // Island and mesh-depth state belong to the previous
@@ -194,6 +224,9 @@ pub(crate) struct CachedMapProfile {
     crater: Vec<[[f32; 2]; 2]>,
     object_layers: Vec<MapLayer>,
     slot_layers: Vec<MapLayer>,
+    grids_available: bool,
+    mesh_available: bool,
+    terrain_textures_available: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FileStamp {
@@ -237,11 +270,100 @@ pub(crate) struct PreparedMapProfile {
     crater: Vec<[[f32; 2]; 2]>,
     object_layers: Vec<MapLayer>,
     slot_layers: Vec<MapLayer>,
+    grids_available: bool,
+    mesh_available: bool,
+    terrain_textures_available: bool,
 }
 impl PreparedMapProfile {
     pub(crate) fn root(&self) -> &Path {
         &self.root
     }
+}
+
+/// Placeholder grid side. Small enough to build instantly, large
+/// enough that every layer view, cave view and raster helper keeps
+/// its usual shape with no Terrain Grids selected.
+pub(crate) const PLACEHOLDER_SIDE: usize = 64;
+
+/// Synthetic empty grids: NaN heights, void biome, no cave
+/// intervals. Built through the normal profile loader so layer
+/// views match real grids exactly in shape. `src/maps.rs` has no
+/// placeholder constructor, hence the temporary files.
+#[allow(clippy::type_complexity)] // placeholder tuple mirrors prepared view parts
+pub(crate) fn placeholder_prepared(
+    core_meta: &Metadata,
+    batches: &BTreeMap<[i32; 3], String>,
+) -> Result<
+    (
+        usize,
+        usize,
+        Vec<u8>,
+        maps::CaveIntervals,
+        Vec<maps::PreparedView>,
+    ),
+    String,
+> {
+    static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let side = PLACEHOLDER_SIDE;
+    let pixels = side * side;
+    let mut meta = core_meta.clone();
+    meta.width = side;
+    meta.height = side;
+    let void = meta
+        .biomes
+        .iter()
+        .position(|name| name == meta.capabilities().void_biome)
+        .unwrap_or(0) as u8;
+    let biomes = vec![void; pixels];
+    let root = std::env::temp_dir().join(format!(
+        "atlas-placeholder-grids-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let build = || -> Result<_, String> {
+        std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+        let nan = vec![f32::NAN; pixels]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>();
+        for name in [
+            "depth-islands.bin",
+            "depth-surface.bin",
+            "depth-jellyshroom.bin",
+            "depth-lost-river.bin",
+            "depth-ilz.bin",
+            "depth-lava-lakes.bin",
+            "small-cave-surface-ceilings.bin",
+        ] {
+            std::fs::write(root.join(name), &nan).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(root.join("biomes.bin"), &biomes).map_err(|e| e.to_string())?;
+        std::fs::write(
+            root.join("cave-interval-offsets.bin"),
+            vec![0u8; (pixels + 1) * 4],
+        )
+        .map_err(|e| e.to_string())?;
+        std::fs::write(root.join("cave-intervals.bin"), []).map_err(|e| e.to_string())?;
+        std::fs::write(root.join("small-cave-groups.bin"), []).map_err(|e| e.to_string())?;
+        std::fs::write(
+            root.join("small-cave-surface-groups.bin"),
+            vec![0u8; pixels],
+        )
+        .map_err(|e| e.to_string())?;
+        let caves = maps::CaveIntervals::load_from(&root, &meta)?;
+        let views = maps::prepare_profile(&meta, batches, &caves, &biomes, &root)?;
+        Ok((side, side, biomes.clone(), caves, views))
+    };
+    let result = build();
+    let _ = std::fs::remove_dir_all(&root);
+    result
+}
+
+/// Whether a composed view carries a complete Terrain Grids set.
+pub(crate) fn grids_present(root: &Path) -> bool {
+    atlas_core::assets::GRID_FILES
+        .iter()
+        .all(|name| root.join(name).is_file())
 }
 
 pub(crate) fn prepare_map_profile(
@@ -252,42 +374,74 @@ pub(crate) fn prepare_map_profile(
     slots: Vec<atlas_core::Slot>,
 ) -> Result<PreparedMapProfile, String> {
     let before = profile_source_stamp(&root);
-    let metadata = std::fs::read(root.join("metadata.json"))
-        .map_err(|e| format!("Cannot read map metadata: {e}"))?;
-    if metadata.len() > 64 * 1024 * 1024 {
-        return Err("Map metadata is too large".into());
+    let grid_count = atlas_core::assets::GRID_FILES
+        .iter()
+        .filter(|name| root.join(name).is_file())
+        .count();
+    // Mesh-only and empty composed views link core metadata and
+    // biomes.bin alone; that is no grids, not a partial grid set.
+    let lone_biomes = grid_count == 1 && root.join("biomes.bin").is_file();
+    if grid_count != 0 && !lone_biomes && grid_count != atlas_core::assets::GRID_FILES.len() {
+        return Err("Incomplete Terrain Grids".into());
     }
-    let meta: Metadata =
-        serde_json::from_slice(&metadata).map_err(|e| format!("Invalid map metadata: {e}"))?;
-    let pixels = meta
-        .width
-        .checked_mul(meta.height)
-        .filter(|n| *n > 0 && *n <= 4096 * 4096)
-        .ok_or("Unsupported map dimensions")?;
-    if meta.game() != core_meta.game()
-        || meta.origin != core_meta.origin
-        || meta.world_size != core_meta.world_size
-        || meta.biomes != core_meta.biomes
-        || meta.types.len() != core_meta.types.len()
-        || meta
-            .types
-            .iter()
-            .zip(&core_meta.types)
-            .any(|(a, b)| a.id != b.id)
-    {
-        return Err("This map import belongs to different game data".into());
-    }
-    let biomes = std::fs::read(root.join("biomes.bin"))
-        .map_err(|e| format!("Cannot read biome grid: {e}"))?;
-    if biomes.len() != pixels || biomes.iter().any(|b| *b as usize >= meta.biomes.len()) {
-        return Err("Invalid biome grid".into());
-    }
-    let caves = maps::CaveIntervals::load_from(&root, &meta)?;
-    let views = maps::prepare_profile(&meta, &batches, &caves, &biomes, &root)?;
-    let crater = maps::crater_outline_from(&meta, &biomes);
+    let grids_available = grid_count == atlas_core::assets::GRID_FILES.len();
+    let mesh_available = root.join("mesh3d/terrain.bin").is_file();
+    let terrain_textures_available = crate::terrain_colours::available(&root);
+    // Composed metadata is the grid artifact's when grids are
+    // selected; mesh-only and empty views may carry core metadata
+    // (zero grid dimensions) or none at all.
+    let meta: Metadata = match std::fs::read(root.join("metadata.json")) {
+        Ok(metadata) => {
+            if metadata.len() > 64 * 1024 * 1024 {
+                return Err("Map metadata is too large".into());
+            }
+            let meta: Metadata = serde_json::from_slice(&metadata)
+                .map_err(|e| format!("Invalid map metadata: {e}"))?;
+            if grids_available {
+                Metadata::merged_grid_metadata(&core_meta, &meta)?
+            } else {
+                // Mesh-only and empty views carry core metadata,
+                // whose grid dimensions may be zero. Validate the
+                // same identity/catalogue-prefix rule without
+                // treating those dimensions as a grid.
+                let mut identity = meta;
+                identity.width = identity.width.max(1);
+                identity.height = identity.height.max(1);
+                Metadata::merged_grid_metadata(&core_meta, &identity)?;
+                core_meta.clone()
+            }
+        }
+        Err(_) if !grids_available => core_meta.clone(),
+        Err(e) => return Err(format!("Cannot read map metadata: {e}")),
+    };
+    let (width, height, biomes, caves, views, crater) = if grids_available {
+        let pixels = meta
+            .width
+            .checked_mul(meta.height)
+            .filter(|n| *n > 0 && *n <= 4096 * 4096)
+            .ok_or("Unsupported map dimensions")?;
+        let biomes = std::fs::read(root.join("biomes.bin"))
+            .map_err(|e| format!("Cannot read biome grid: {e}"))?;
+        if biomes.len() != pixels || biomes.iter().any(|b| *b as usize >= meta.biomes.len()) {
+            return Err("Invalid biome grid".into());
+        }
+        let caves = maps::CaveIntervals::load_from(&root, &meta)?;
+        let views = maps::prepare_profile(&meta, &batches, &caves, &biomes, &root)?;
+        let crater = maps::crater_outline_from(&meta, &biomes);
+        (meta.width, meta.height, biomes, caves, views, crater)
+    } else {
+        let (width, height, biomes, caves, views) = placeholder_prepared(&core_meta, &batches)?;
+        (width, height, biomes, caves, views, Vec::new())
+    };
+    let mut classify_meta = meta.clone();
+    classify_meta.width = width;
+    classify_meta.height = height;
     let classify = |position, tag: Option<&str>| {
-        let layer = classify_layer(&meta, &batches, position, tag);
-        if layer == MapLayer::Surface && caves.small_group(&meta, position, tag).is_some() {
+        let layer = classify_layer(&classify_meta, &batches, position, tag);
+        if grids_available
+            && layer == MapLayer::Surface
+            && caves.small_group(&classify_meta, position, tag).is_some()
+        {
             MapLayer::SmallCaves
         } else {
             layer
@@ -299,7 +453,8 @@ pub(crate) fn prepare_map_profile(
         .map(|s| {
             classify(
                 s.position,
-                meta.slot_biomes
+                classify_meta
+                    .slot_biomes
                     .get(&s.biome.to_string())
                     .map(String::as_str),
             )
@@ -312,18 +467,24 @@ pub(crate) fn prepare_map_profile(
     Ok(PreparedMapProfile {
         root,
         source_stamp: after,
-        width: meta.width,
-        height: meta.height,
+        width,
+        height,
         biomes,
         caves,
         views,
         crater,
         object_layers,
         slot_layers,
+        grids_available,
+        mesh_available,
+        terrain_textures_available,
     })
 }
 
 fn profile_source_stamp(root: &Path) -> Option<Vec<FileStamp>> {
+    // Every file is optional in a composed view. Symlinks are
+    // followed: composed views link artifact files, and the stamp
+    // must change when a different artifact is linked in.
     let names = [
         "metadata.json",
         "biomes.bin",
@@ -338,30 +499,17 @@ fn profile_source_stamp(root: &Path) -> Option<Vec<FileStamp>> {
         "small-cave-groups.bin",
         "small-cave-surface-groups.bin",
         "small-cave-surface-ceilings.bin",
-    ];
-    let mut stamps = Vec::with_capacity(names.len() + 1);
-    for name in names {
-        let metadata = std::fs::symlink_metadata(root.join(name)).ok()?;
-        if !metadata.is_file() || metadata.file_type().is_symlink() {
-            return None;
-        }
-        stamps.push(FileStamp {
-            name: name.into(),
-            length: metadata.len(),
-            modified: metadata.modified().ok()?,
-        });
-    }
-    // Optional files whose change must invalidate a cached
-    // profile: its record, the mesh index and the mesh-depth
-    // sidecar manifest. A regenerated sidecar therefore never
-    // shades from a stale cached profile.
-    for name in [
         "profile.json",
         "mesh3d/index.json",
+        "mesh3d/terrain.bin",
+        "terrain-colours/index.json",
+        "terrain-colours/material-sampling-index.json",
         "mesh-depth/manifest.json",
-    ] {
-        if let Ok(metadata) = std::fs::symlink_metadata(root.join(name)) {
-            if !metadata.is_file() || metadata.file_type().is_symlink() {
+    ];
+    let mut stamps = Vec::with_capacity(names.len());
+    for name in names {
+        if let Ok(metadata) = std::fs::metadata(root.join(name)) {
+            if !metadata.is_file() {
                 return None;
             }
             stamps.push(FileStamp {
@@ -403,6 +551,58 @@ mod tests {
         std::fs::write(root.join("biomes.bin"), [0, 1]).unwrap();
         let after = profile_source_stamp(&root).unwrap();
         assert_ne!(before, after);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn mesh_only_and_empty_views_prepare_with_placeholder_grids() {
+        let meta: Metadata = serde_json::from_value(serde_json::json!({
+            "width": 0, "height": 0, "world_size": 4096.0,
+            "origin": [-2048.0, 0.0, -2048.0],
+            "biomes": ["void", "safeShallows"],
+            "types": [], "sources": [], "slot_biomes": {}, "candidates": {}
+        }))
+        .unwrap();
+        let root =
+            std::env::temp_dir().join(format!("atlas-mesh-only-view-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("mesh3d")).unwrap();
+        std::fs::write(root.join("mesh3d/terrain.bin"), b"mesh").unwrap();
+        let prepared =
+            prepare_map_profile(root.clone(), meta.clone(), BTreeMap::new(), vec![], vec![])
+                .unwrap();
+        assert!(!prepared.grids_available);
+        assert!(prepared.mesh_available);
+        assert!(!prepared.terrain_textures_available);
+        assert_eq!(
+            (prepared.width, prepared.height),
+            (PLACEHOLDER_SIDE, PLACEHOLDER_SIDE)
+        );
+        assert_eq!(prepared.views.len(), MapLayer::MAJOR.len());
+        assert!(prepared.crater.is_empty());
+        // Neither grids nor mesh also prepares.
+        std::fs::remove_dir_all(root.join("mesh3d")).unwrap();
+        let prepared =
+            prepare_map_profile(root.clone(), meta, BTreeMap::new(), vec![], vec![]).unwrap();
+        assert!(!prepared.grids_available);
+        assert!(!prepared.mesh_available);
+        // A partial grid set fails closed.
+        std::fs::write(root.join("depth-surface.bin"), [0]).unwrap();
+        assert!(
+            prepare_map_profile(
+                root.clone(),
+                serde_json::from_value(serde_json::json!({
+                    "width": 0, "height": 0, "world_size": 4096.0,
+                    "origin": [-2048.0, 0.0, -2048.0],
+                    "biomes": ["void"], "types": [], "sources": [],
+                    "slot_biomes": {}, "candidates": {}
+                }))
+                .unwrap(),
+                BTreeMap::new(),
+                vec![],
+                vec![]
+            )
+            .is_err()
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]

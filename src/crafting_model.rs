@@ -11,6 +11,8 @@ pub struct Item {
     pub tech_type: String,
     pub category: String,
     #[serde(default)]
+    pub menu_paths: Vec<Vec<String>>,
+    #[serde(default)]
     pub icon: Option<String>,
     #[serde(default = "one")]
     pub output: u64,
@@ -25,6 +27,100 @@ pub struct Item {
 }
 fn one() -> u64 {
     1
+}
+
+/// Fallback Crafting/Blueprints category mapping for imports made
+/// before CraftTree menu paths were recorded. New imports prefer
+/// the imported menu path; this table only fills missing or
+/// single-level evidence. Unmapped categories fall back to Other.
+pub fn category_path<'a>(category: &'a str, id: &str, legacy_group: bool) -> Vec<&'a str> {
+    if legacy_group {
+        return vec!["Legacy Recipes", category];
+    }
+    match category {
+        "Raw materials" => vec!["Raw Materials"],
+        "Cooked Food" => vec!["Fabricator", "Food", "Cooked Food"],
+        "Cured Food" => vec!["Fabricator", "Food", "Cured Food"],
+        "Water" => vec!["Fabricator", "Water"],
+        "Basic Materials" | "Advanced Materials" | "Electronics" | "Crafted items" => {
+            vec!["Fabricator", "Resources", category]
+        }
+        "Equipment" | "Tools" => vec!["Fabricator", "Personal", category],
+        "Machines" => vec!["Fabricator", "Deployables"],
+        "Interior Module" => vec!["Builder Tool", "Interior Modules"],
+        "Interior Piece" | "Interior Room" => vec!["Builder Tool", "Interior Pieces"],
+        "Exterior Module" | "Exterior Other" | "Exterior Light" => {
+            vec!["Builder Tool", "Exterior Modules"]
+        }
+        "Base Piece" | "Base Room" | "Base Wall" => vec!["Builder Tool", "Base Pieces"],
+        "Misc" | "Misc Hullplates" => vec!["Builder Tool", "Miscellaneous"],
+        "Workbench" => vec!["Modification Station"],
+        "Vehicle Upgrades" => vec!["Vehicle Upgrade Console"],
+        "Map Room Upgrades" => vec!["Scanner Room"],
+        "Cyclops Upgrades" => vec!["Cyclops Fabricator"],
+        // Neptune stages are built on the launch platform; the
+        // platform itself (rocket_base) is a Mobile Vehicle Bay craft.
+        "Constructor" if id.starts_with("rocket_") && id != "rocket_base" => {
+            vec!["Neptune Launch Platform"]
+        }
+        "Constructor" | "Cyclops" => vec!["Mobile Vehicle Bay"],
+        _ => vec!["Other", category],
+    }
+}
+
+/// Imported CraftTree path when it carries hierarchy; otherwise the
+/// category fallback above. A single-level imported path still wins
+/// over Other, so a newly imported station is not hidden there.
+pub fn item_category_path(item: &Item, legacy_group: bool) -> Vec<&str> {
+    if legacy_group {
+        return vec!["Legacy Recipes", &item.category];
+    }
+    if let Some(path) = item.menu_paths.iter().find(|path| path.len() > 1) {
+        return path.iter().map(String::as_str).collect();
+    }
+    let fallback = category_path(&item.category, &item.id, false);
+    if fallback.first() == Some(&"Other")
+        && let Some(path) = item.menu_paths.iter().find(|path| !path.is_empty())
+    {
+        return path.iter().map(String::as_str).collect();
+    }
+    fallback
+}
+
+/// Blueprints construction-group label derived from the same
+/// mapping: the first two hierarchy levels, or Other for the
+/// unmapped fallback.
+#[cfg(test)]
+pub fn construction_label(category: &str, id: &str, legacy: bool) -> String {
+    construction_label_with_paths(category, id, legacy, &[])
+}
+pub fn construction_label_with_paths(
+    category: &str,
+    id: &str,
+    legacy: bool,
+    menu_paths: &[Vec<String>],
+) -> String {
+    if legacy {
+        return "Legacy Recipes".into();
+    }
+    let item = Item {
+        id: id.into(),
+        name: String::new(),
+        tech_type: String::new(),
+        category: category.into(),
+        menu_paths: menu_paths.to_vec(),
+        icon: None,
+        output: 1,
+        ingredients: vec![],
+        linked_items: vec![],
+        linked_item_ids: vec![],
+        legacy,
+    };
+    let path = item_category_path(&item, false);
+    if path.first() == Some(&"Other") {
+        return "Other".into();
+    }
+    path.iter().take(2).copied().collect::<Vec<_>>().join(": ")
 }
 #[derive(Clone, Deserialize)]
 pub struct Ingredient {
@@ -165,6 +261,20 @@ impl Catalog {
         }
         Ok(catalog)
     }
+    /// Join the icons section's owned index onto recipe items.
+    /// Recipes themselves carry no icon links in format v2.
+    pub fn apply_icon_index(&mut self, json: &str) {
+        let Ok(index) = serde_json::from_str::<BTreeMap<String, String>>(json) else {
+            return;
+        };
+        for item in self.items.values_mut() {
+            item.icon = index
+                .get(&item.tech_type)
+                .or_else(|| index.get(&item.tech_type.to_lowercase()))
+                .filter(|path| valid_icon_path(path))
+                .cloned();
+        }
+    }
     pub fn expand(&self, id: &str, quantity: u64) -> Result<Node, String> {
         self.walk(id, quantity, &mut BTreeSet::new())
     }
@@ -218,6 +328,22 @@ impl Catalog {
         plan: &Plan,
         stock: &BTreeMap<String, u64>,
     ) -> Result<(Vec<Node>, u64), String> {
+        let (nodes, spares) = self.with_inventory_and_spare_breakdown(plan, stock)?;
+        let spare_items = spares
+            .values()
+            .try_fold(0u64, |total, count| total.checked_add(*count))
+            .ok_or("Quantity overflow")?;
+        Ok((nodes, spare_items))
+    }
+
+    /// As [`Catalog::with_inventory_and_spare_items`], with the
+    /// net spare count per item. Duplicates are already combined
+    /// by item id; zero entries are omitted.
+    pub fn with_inventory_and_spare_breakdown(
+        &self,
+        plan: &Plan,
+        stock: &BTreeMap<String, u64>,
+    ) -> Result<(Vec<Node>, BTreeMap<String, u64>), String> {
         fn walk(
             catalog: &Catalog,
             id: &str,
@@ -314,11 +440,8 @@ impl Catalog {
                 result.push(node)
             }
         }
-        let spare_items = spare_stock
-            .values()
-            .try_fold(0u64, |total, count| total.checked_add(*count))
-            .ok_or("Quantity overflow")?;
-        Ok((result, spare_items))
+        spare_stock.retain(|_, count| *count > 0);
+        Ok((result, spare_stock))
     }
     /// Reference implementation for tests; production uses inventory-aware levels.
     #[cfg(test)]
@@ -429,6 +552,66 @@ pub fn valid_icon_path(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_category_mapping_agrees_for_crafting_and_blueprints() {
+        // Neptune stages on the platform, platform itself in the bay.
+        assert_eq!(
+            category_path("Constructor", "rocket_stage", false),
+            ["Neptune Launch Platform"]
+        );
+        assert_eq!(
+            construction_label("Constructor", "rocket_stage", false),
+            "Neptune Launch Platform"
+        );
+        assert_eq!(
+            category_path("Constructor", "rocket_base", false),
+            ["Mobile Vehicle Bay"]
+        );
+        assert_eq!(
+            construction_label("Constructor", "rocket_base", false),
+            "Mobile Vehicle Bay"
+        );
+        // Crafted items are Fabricator resources on both screens.
+        assert_eq!(
+            category_path("Crafted items", "part", false),
+            ["Fabricator", "Resources", "Crafted items"]
+        );
+        assert_eq!(
+            construction_label("Crafted items", "part", false),
+            "Fabricator: Resources"
+        );
+        assert_eq!(
+            construction_label("Misc Hullplates", "plate", false),
+            "Builder Tool: Miscellaneous"
+        );
+        // Unmapped (including not-yet-mapped Below Zero) categories
+        // fall back to Other on both screens.
+        assert_eq!(
+            category_path("Unmapped BZ Category", "x", false),
+            ["Other", "Unmapped BZ Category"]
+        );
+        assert_eq!(
+            construction_label("Unmapped BZ Category", "x", false),
+            "Other"
+        );
+        assert_eq!(construction_label("Tools", "x", true), "Legacy Recipes");
+        // Imported CraftTree hierarchy wins over the fallback table,
+        // including a station/category the table does not know.
+        let paths = vec![vec![
+            "Fabricator".into(),
+            "Food".into(),
+            "Cooked Food".into(),
+        ]];
+        assert_eq!(
+            construction_label_with_paths("Cooked Food", "fish", false, &paths),
+            "Fabricator: Food"
+        );
+        let paths = vec![vec!["New Station".into(), "New Group".into()]];
+        assert_eq!(
+            construction_label_with_paths("New Category", "x", false, &paths),
+            "New Station: New Group"
+        );
+    }
     fn catalog() -> Catalog {
         Catalog::parse(r#"[
             {"id":"salvage","name":"Salvage","category":"Raw materials"},
@@ -497,6 +680,11 @@ mod tests {
         // part consumes 5 (3 spare plus 2 newly crafted, leaving 2),
         // so 2 spare items remain in total.
         assert_eq!(spare_items, 2);
+        let (_, breakdown) = c
+            .with_inventory_and_spare_breakdown(&p, &BTreeMap::new())
+            .unwrap();
+        assert_eq!(breakdown.values().sum::<u64>(), 2);
+        assert!(breakdown.values().all(|count| *count > 0));
         for field in [r#""linked_item_ids":["ore"]"#, r#""linked_items":["Ore"]"#] {
             let json = format!(
                 r#"[{{"id":"a","name":"A","category":"x","ingredients":[{{"item":"raw","quantity":1}}],{field}}},{{"id":"ore","name":"Ore","category":"x"}},{{"id":"raw","name":"Raw","category":"x"}}]"#
