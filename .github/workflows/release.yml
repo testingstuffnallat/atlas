@@ -18,6 +18,8 @@ jobs:
   # whose commit has not passed the full Python and Rust suites.
   test:
     uses: ./.github/workflows/tests.yml
+    with:
+      ref: ${{ inputs.tag || github.ref_name }}
   build:
     needs: test
     strategy:
@@ -126,7 +128,8 @@ jobs:
               exit 1
             fi
           else
-            gh release create "$RELEASE_TAG" --verify-tag --draft --title "Atlas $RELEASE_TAG" --notes "Downloads: macOS Apple Silicon (osx-arm64), macOS Intel (osx-x64), Linux x64, and Windows x64. Extract the complete ZIP before running Atlas. No game assets are included; select your installed Subnautica folder on first launch. Builds are unsigned (macOS uses an ad-hoc signature). Linux requires desktop OpenGL, ALSA, and X11 or Wayland libraries. These packages are built on their native operating systems; game import and interactive UI workflows have not been verified on Windows or Linux."
+            echo "Release $RELEASE_TAG does not exist. Create an empty draft with the approved exact release notes before pushing the tag; refusing to invent fallback notes." >&2
+            exit 1
           fi
           gh release upload "$RELEASE_TAG" downloads/*
           if [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+- ]]; then

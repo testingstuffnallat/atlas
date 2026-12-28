@@ -6,6 +6,12 @@ on:
   # The release workflow calls this as its test gate: a tag must not
   # build or publish from a commit that has not passed these tests.
   workflow_call:
+    inputs:
+      ref:
+        description: Exact ref to test (release tag); empty uses the triggering ref
+        required: false
+        type: string
+        default: ''
 permissions:
   contents: read
 concurrency:
@@ -19,14 +25,25 @@ jobs:
         # Every release platform family, plus linux-arm64, which the
         # catalog/bootstrap support: macos-15-intel covers the Intel
         # release build that previously was never tested.
-        os: [ubuntu-22.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2022]
+        include:
+          - { os: ubuntu-22.04, python: '3.12' }
+          - { os: ubuntu-24.04-arm, python: '3.12' }
+          - { os: macos-15, python: '3.12' }
+          - { os: macos-15-intel, python: '3.12' }
+          - { os: windows-2022, python: '3.12' }
+          # Supported-range boundaries. Packaging needs Python 3.11+
+          # for tomllib, so 3.10 covers importer/tools only below.
+          - { os: ubuntu-22.04, python: '3.10' }
+          - { os: ubuntu-22.04, python: '3.13' }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.12'
+          python-version: ${{ matrix.python }}
       - name: Install Python test dependencies
         # Versions come from the tool catalog, the same pins bootstrap
         # installs for users, instead of floating latest.
@@ -38,6 +55,7 @@ jobs:
       - name: Importer tests
         run: python -m unittest discover -s importer/tests -v
       - name: Distribution tests
+        if: matrix.python != '3.10'
         run: python -m unittest discover -s distribution/tests -v
       - name: Tools tests
         run: python -m unittest discover -s tools -p 'test_*.py' -v
@@ -55,6 +73,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           # Matches rust-version in Cargo.toml instead of floating stable.
@@ -68,5 +88,8 @@ jobs:
         run: cargo fmt --check
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Clippy all features
+        if: matrix.os == 'ubuntu-22.04'
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Cargo tests
         run: cargo test --locked

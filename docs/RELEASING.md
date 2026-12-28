@@ -47,9 +47,9 @@ visual checks, and any follow-up scripts or reruns, in the same message.
    reports present, and the latest/prerelease flag correct. A successful
    workflow run is not proof the live body is right.
 
-If the empty-draft step is missed, the workflow creates the draft with short
-fallback notes instead. That fallback is a safety net, not the release notes:
-replace it with the approved exact text and verify the live body as above.
+If the empty-draft step is missed, the workflow fails instead of inventing
+fallback notes. Create the empty draft with the approved exact text, then
+rerun the release workflow for the existing tag.
 Release notes must carry the macOS quarantine warning from the README and
 site (`xattr -dr com.apple.quarantine "/Applications/Atlas.app"`), since Atlas
 is not notarized.
