@@ -11,10 +11,14 @@ pub struct CommandParameter {
     pub optional: bool,
     #[serde(default)]
     pub values: Vec<String>,
-    /// Proven effective range from a clamp in the handler; either
-    /// bound may be open. Absent means no range is proven.
+    /// Proven effective range from a clamp or guard in the handler;
+    /// either bound may be open. Absent means no range is proven.
     #[serde(default)]
     pub range: Option<(Option<f64>, Option<f64>)>,
+    /// Which range bounds are exclusive (a `value > 0` guard), as
+    /// `[low_exclusive, high_exclusive]`.
+    #[serde(default)]
+    pub range_exclusive: Option<(bool, bool)>,
     /// Enum type whose members are this parameter's allowed values;
     /// resolved into `values` at parse time.
     #[serde(default)]
@@ -50,9 +54,9 @@ struct CommandFile {
     value_domains: std::collections::BTreeMap<String, Vec<String>>,
 }
 
-/// Command descriptions verified against handler code, kept in a
-/// separate repo file. Assumed descriptions carry an "Assumed: "
-/// prefix in the file itself, so uncertainty is visible in the UI.
+/// Command descriptions verified against handler code and game
+/// data, kept in a separate repo file. Every description is
+/// proven; none carries an assumption prefix.
 fn command_description(name: &str) -> Option<&'static str> {
     static DESCRIPTIONS: std::sync::OnceLock<std::collections::BTreeMap<String, String>> =
         std::sync::OnceLock::new();
@@ -66,41 +70,68 @@ fn command_description(name: &str) -> Option<&'static str> {
         .map(|(_, value)| value.as_str())
 }
 
+/// Commands proven registered (or with registration code present)
+/// but non-functional in the shipped game, with the reason. This
+/// is a curated judgement list kept in a separate repo file, not
+/// import behaviour: brokenness here comes from dead flags,
+/// missing scenes and uncalled registration code, which import
+/// must not heuristically decide.
+fn command_broken_reason(name: &str) -> Option<&'static str> {
+    static BROKEN: std::sync::OnceLock<std::collections::BTreeMap<String, String>> =
+        std::sync::OnceLock::new();
+    let broken = BROKEN.get_or_init(|| {
+        serde_json::from_str(include_str!("../../docs/command-broken.json")).unwrap_or_default()
+    });
+    broken
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
 /// Command groups in display order. Known commands are grouped by
-/// what they do; anything imported that is not listed here (extra
+/// what their handler actually does (audited against the corrected
+/// descriptions); anything imported that is not listed here (extra
 /// or undocumented commands from a modified install) falls into
 /// Other rather than being hidden.
-const COMMAND_GROUPS: [&str; 10] = [
-    "Travel", "Items", "Player", "Building", "Story", "Vehicles", "World", "Camera", "Debug",
+const COMMAND_GROUPS: [&str; 13] = [
+    "Travel",
+    "Items",
+    "Player",
+    "Building",
+    "Story",
+    "Vehicles",
+    "World",
+    "Camera",
+    "Audio",
+    "Performance",
+    "System",
+    "Debug",
     "Other",
 ];
 
 fn command_group(name: &str) -> &'static str {
     let name = name.to_ascii_lowercase();
     match name.as_str() {
-        // Teleporting and scene loading.
+        // Moving the player: teleporting, flying and respawning.
         "batch" | "biome" | "chunk" | "goto" | "gotofast" | "gotospam" | "gotostop"
-        | "hatchingtime" | "randomstart" | "sandbox" | "scene" | "spawnnearby" | "sub" | "warp"
-        | "warpforward" | "warpme" => "Travel",
-        // Giving, spawning and managing items.
-        "charge" | "clearinventory" | "create" | "cyclopsupgrades" | "eggs" | "equipment"
-        | "exosuitarms" | "exosuitupgrades" | "fishes" | "item" | "logpendingitems" | "madloot"
-        | "niceloot" | "pendingitem" | "precursorkeys" | "randomloot" | "randomsupplyloot"
-        | "resourcesfor" | "resizestorage" | "rotfood" | "seaglide" | "seamothupgrades"
-        | "sizeref" | "spawn" | "spawnloot" | "tools" | "vehicleupgrades" => "Items",
-        // Player state, movement and game mode.
-        "creative" | "damage" | "fastswim" | "firstuse" | "fly" | "freecam" | "freedom"
-        | "ghost" | "hardcore" | "infect" | "infectionreveal" | "instagib" | "interpolate"
-        | "invisible" | "kill" | "nitrogen" | "nodamage" | "nosurvival" | "oxygen"
-        | "playerinfection" | "radiation" | "resetmotormode" | "seal" | "shark" | "shotgun"
-        | "sonic" | "survival" | "swimx" | "takedamage" => "Player",
-        // Bases, building, crafting and blueprints.
+        | "randomstart" | "spawnnearby" | "warp" | "warpforward" | "warpme" => "Travel",
+        // Giving, spawning and managing items and inventory.
+        "charge" | "clearinventory" | "create" | "eggs" | "equipment" | "firstuse" | "fishes"
+        | "hatchingtime" | "item" | "madloot" | "niceloot" | "pendingitem" | "precursorkeys"
+        | "randomloot" | "randomsupplyloot" | "resizestorage" | "resourcesfor" | "rotfood"
+        | "seaglide" | "spawn" | "spawnloot" | "tools" => "Items",
+        // Player state, movement, survival and game mode.
+        "creative" | "damage" | "fastswim" | "fly" | "freedom" | "hardcore" | "infectionreveal"
+        | "instagib" | "invisible" | "kill" | "nitrogen" | "nodamage" | "nosurvival" | "oxygen"
+        | "radiation" | "resetmotormode" | "seal" | "shark" | "shotgun" | "sonic" | "survival"
+        | "swimx" | "takedamage" => "Player",
+        // Bases, building, crafting, blueprints and doors.
         "addlocked"
         | "autobuildbase"
         | "baseflood"
         | "bobthebuilder"
         | "damagebase"
-        | "decontaminate"
+        | "dbbf"
         | "fastbuild"
         | "fastgrow"
         | "fasthatch"
@@ -108,7 +139,6 @@ fn command_group(name: &str) -> &'static str {
         | "filterfast"
         | "filtersalt"
         | "filterwater"
-        | "fixleaks"
         | "flood"
         | "lock"
         | "magic"
@@ -122,65 +152,63 @@ fn command_group(name: &str) -> &'static str {
         | "unlockallbuildables"
         | "unlockdoors"
         | "unlockforced" => "Building",
-        // Story goals, PDA, radio and scripted events.
+        // Story goals, PDA, radio, Aurora/Sunbeam and scripted events.
         "countdownship"
         | "cureplayergoaltrigger"
+        | "decontaminate"
         | "ency"
         | "explodeforce"
         | "explodeship"
+        | "fixleaks"
         | "forcerocketready"
         | "goal"
         | "hellofish"
-        | "newsfeed"
-        | "newsfeedreset"
         | "notificationadd"
         | "notificationlist"
         | "notificationremove"
         | "ongoal"
         | "pdaintro"
         | "pdalog"
+        | "playerinfection"
         | "playsunbeamfx"
         | "precursorgunaim"
         | "pulseradio"
-        | "resetachievements"
         | "restoreship"
-        | "schedule"
         | "startsunbeamstoryevent"
-        | "subtitles"
         | "sunbeamcountdownstart" => "Story",
-        // Vehicles and submarines.
-        "attacksub" | "autopilot" | "autopilotstop" | "crush" | "damagesub" | "destroycyclops"
-        | "restorecyclops" | "vfx" => "Vehicles",
-        // Time, creatures, terrain and the wider world.
-        "cure"
+        // Vehicles, submarines and their upgrade modules.
+        "attacksub" | "autopilot" | "autopilotstop" | "crush" | "cyclopsupgrades" | "damagesub"
+        | "destroycyclops" | "exosuitarms" | "exosuitupgrades" | "restorecyclops"
+        | "seamothupgrades" | "vehicleupgrades" => "Vehicles",
+        // Time, creatures, terrain, physics and the wider world.
+        "buoyoff"
+        | "buoyon"
+        | "cure"
         | "day"
         | "daynight"
         | "daynightspeed"
-        | "debugcreatures"
-        | "dbc"
-        | "debugstartmap"
         | "dig"
+        | "drones"
+        | "dummy"
         | "entreset"
-        | "entityslot"
         | "erupt"
         | "gamereset"
+        | "infect"
         | "killent"
         | "lavashell"
         | "lldetach"
-        | "lootgrid"
-        | "lootprobability"
         | "night"
-        | "printbiome"
-        | "savestartmap"
+        | "pcannon"
+        | "scene"
         | "schoolfishai"
         | "schoolfishrepulsedbyplayer"
         | "schoolfishrepulsor"
-        | "seeall"
         | "setwpcage"
-        | "showresources"
-        | "speed" => "World",
-        // Camera and rendering.
-        "cambob"
+        | "speed"
+        | "sub" => "World",
+        // Camera, rendering, effects and photo tours.
+        "bubbles"
+        | "cambob"
         | "camerabobbing"
         | "camshake"
         | "dblit"
@@ -190,86 +218,100 @@ fn command_group(name: &str) -> &'static str {
         | "farplane"
         | "fog"
         | "fov"
+        | "freecam"
+        | "ghost"
         | "limitshadows"
         | "nearplane"
         | "nobloom"
+        | "nobubbles"
         | "noshadows"
         | "overdraw"
+        | "phototour"
+        | "recordtour"
         | "shaderkw"
+        | "stopphototour"
+        | "stoprecording"
         | "togglewaterfrustumcull"
         | "togglewatershadowcast"
         | "togglewatershadowrecieve"
-        | "viewmodels" => "Camera",
-        // Debug overlays, profiling, logging and engine toggles.
+        | "vfx" => "Camera",
+        // Music, ambience, sound debugging and subtitles.
+        "debugmusic" | "debugsound" | "listambience" | "listmusic" | "subtitles" => "Audio",
+        // Profiling, frame rate, memory and performance statistics.
         "abflip"
         | "animculloff"
         | "animstat"
-        | "bubbles"
-        | "buoyoff"
-        | "buoyon"
-        | "clearhistory"
         | "collect"
-        | "commands"
-        | "dbbf"
-        | "dbregion"
-        | "dbslots"
         | "dcstats"
-        | "debuginput"
-        | "debuginputhandlerstack"
-        | "debugmusic"
-        | "debugquickslots"
-        | "debugsound"
-        | "developermode"
-        | "disablepoolpurge"
-        | "drones"
-        | "dummy"
-        | "dumpgameobjectpool"
-        | "ecoevent"
-        | "ecostats"
-        | "enablepoolpurge"
-        | "endsession"
-        | "entstats"
-        | "evdb"
-        | "evprof"
         | "fps"
         | "gcc"
+        | "octrees"
+        | "perf"
+        | "photoprofile"
+        | "rbdist"
+        | "resstats"
+        | "rigids"
+        | "spawnperf"
+        | "stopwatch"
+        | "targetframerate"
+        | "togglefixedtimestep"
+        | "tsram"
+        | "vsync" => "Performance",
+        // Console, input, language, platform and engine system toggles.
+        "clearhistory"
+        | "commands"
+        | "developermode"
+        | "disablepoolpurge"
+        | "dumpgameobjectpool"
+        | "enablepoolpurge"
+        | "endsession"
         | "input2json"
         | "inputoverrides2json"
         | "language"
-        | "listambience"
-        | "listmusic"
-        | "nohints"
-        | "nobubbles"
-        | "octrees"
-        | "osgui"
-        | "pcannon"
-        | "perf"
-        | "photoprofile"
-        | "phototour"
-        | "rbdist"
-        | "rebuild"
-        | "recordtour"
-        | "region"
-        | "resstats"
+        | "newsfeed"
+        | "newsfeedreset"
+        | "resetachievements"
         | "rib"
-        | "rigids"
-        | "spark"
-        | "spawnperf"
-        | "stopphototour"
-        | "stoprecording"
-        | "stopwatch"
-        | "target"
-        | "targetframerate"
         | "techtype"
         | "testexception"
-        | "togglefixedtimestep"
+        | "translationkey"
+        | "vranim" => "System",
+        // Debug overlays, logging, tests and developer visualisations.
+        "dbc"
+        | "dbregion"
+        | "dbslots"
+        | "debugcreatures"
+        | "debuginput"
+        | "debuginputhandlerstack"
+        | "debugquickslots"
+        | "debugstartmap"
+        | "ecoevent"
+        | "ecostats"
+        | "entityslot"
+        | "entstats"
+        | "evdb"
+        | "evprof"
+        | "interpolate"
+        | "logpendingitems"
+        | "lootgrid"
+        | "lootprobability"
+        | "nohints"
+        | "osgui"
+        | "printbiome"
+        | "rebuild"
+        | "region"
+        | "sandbox"
+        | "savestartmap"
+        | "schedule"
+        | "seeall"
+        | "showresources"
+        | "sizeref"
+        | "spark"
+        | "target"
         | "tooltipdebug"
         | "trace"
-        | "translationkey"
         | "tsgui"
-        | "tsram"
-        | "vranim"
-        | "vsync" => "Debug",
+        | "viewmodels" => "Debug",
         _ => "Other",
     }
 }
@@ -290,7 +332,7 @@ fn grouped_command_rows(commands: &[Command], rows: &[usize]) -> Vec<(&'static s
         .collect()
 }
 
-fn range_label(range: (Option<f64>, Option<f64>)) -> String {
+fn range_label(range: (Option<f64>, Option<f64>), exclusive: Option<(bool, bool)>) -> String {
     fn number(value: f64) -> String {
         if value.fract() == 0.0 {
             format!("{}", value as i64)
@@ -298,9 +340,12 @@ fn range_label(range: (Option<f64>, Option<f64>)) -> String {
             format!("{value}")
         }
     }
+    let (low_exclusive, high_exclusive) = exclusive.unwrap_or((false, false));
     match range {
         (Some(low), Some(high)) => format!("{}–{}", number(low), number(high)),
+        (Some(low), None) if low_exclusive => format!(">{}", number(low)),
         (Some(low), None) => format!("≥{}", number(low)),
+        (None, Some(high)) if high_exclusive => format!("<{}", number(high)),
         (None, Some(high)) => format!("≤{}", number(high)),
         (None, None) => String::new(),
     }
@@ -585,6 +630,8 @@ impl Dashboard {
                                     },
                                     GOLD(),
                                 );
+                            } else if let Some(reason) = command_broken_reason(&command.name) {
+                                crate::ui_polish::badge_hover(ui, "Broken", RED(), reason);
                             }
                         });
                         if command.parameters.is_empty() {
@@ -615,7 +662,8 @@ impl Dashboard {
                                             badge(ui, "Optional", GOLD());
                                         }
                                         if let Some(range) = parameter.range {
-                                            let label = range_label(range);
+                                            let label =
+                                                range_label(range, parameter.range_exclusive);
                                             if !label.is_empty() {
                                                 badge(ui, &label, ACCENT());
                                             }
@@ -698,7 +746,9 @@ mod tests {
             commands[0].parameters[0].range,
             Some((Some(0.0), Some(10.0)))
         );
-        assert_eq!(range_label((None, Some(10000.0))), "≤10000");
+        assert_eq!(range_label((None, Some(10000.0)), None), "≤10000");
+        assert_eq!(range_label((Some(0.0), None), Some((true, false))), ">0");
+        assert_eq!(range_label((Some(1.0), None), None), "≥1");
         assert_eq!(commands[0].unavailable.as_deref(), Some("not-registered"));
     }
 
@@ -730,8 +780,69 @@ mod tests {
             serde_json::from_str(include_str!("../../docs/command-descriptions.json")).unwrap();
         assert_eq!(descriptions.len(), 248);
         assert!(descriptions.values().all(|value| !value.trim().is_empty()));
+        // Guardrail: every description is proven from game code
+        // or data; none may carry an Assumed: prefix.
+        assert!(
+            descriptions
+                .values()
+                .all(|value| !value.starts_with("Assumed:"))
+        );
         assert!(command_description("biome").is_some());
         assert!(command_description("BIOME").is_some());
+    }
+
+    #[test]
+    fn broken_commands_are_curated_and_disjoint_from_unavailable() {
+        // Guardrail: Broken is a curated list, so every entry
+        // must be a described command with a reason, the list
+        // must stay exactly the audited ten, and none may also
+        // be classified unavailable (Not Registered / No
+        // Handler) — the badges are mutually exclusive.
+        let broken: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(include_str!("../../docs/command-broken.json")).unwrap();
+        assert_eq!(broken.len(), 10);
+        assert!(broken.values().all(|value| !value.trim().is_empty()));
+        for name in broken.keys() {
+            let description = command_description(name).expect("broken command described");
+            assert!(
+                description.contains("Does nothing") || description.contains("no effect"),
+                "{name} description must state it has no effect: {description}"
+            );
+            assert!(command_broken_reason(name).is_some());
+        }
+        assert!(command_broken_reason("SANDBOX").is_some());
+        assert!(command_broken_reason("biome").is_none());
+        let unavailable = [
+            "addlocked",
+            "entityslot",
+            "equipment",
+            "fishes",
+            "fov",
+            "lock",
+            "lootgrid",
+            "lootprobability",
+            "magic",
+            "notificationadd",
+            "notificationlist",
+            "notificationremove",
+            "pendingitem",
+            "randomloot",
+            "randomsupplyloot",
+            "rbdist",
+            "rebuild",
+            "region",
+            "resizestorage",
+            "tsgui",
+            "tsram",
+            "unlockforced",
+        ];
+        for name in unavailable {
+            assert!(command_broken_reason(name).is_none(), "{name} both");
+        }
+        // Guardrail: the detail pane shows the red Broken badge
+        // with its reason on hover.
+        let source = include_str!("commands.rs");
+        assert!(source.contains("badge_hover(ui, \"Broken\", RED(), reason)"));
     }
 
     #[test]
@@ -791,7 +902,45 @@ mod tests {
         assert_eq!(command_group("biome"), "Travel");
         assert_eq!(command_group("goto"), "Travel");
         assert_eq!(command_group("item"), "Items");
+        // Regrouped from the corrected handler audit: hatchingtime
+        // only gives items, sandbox is a broken dev scene-loader,
+        // vehicle modules sit with Vehicles, and the former
+        // 69-command Debug group is split by function.
+        assert_eq!(command_group("hatchingtime"), "Items");
+        assert_eq!(command_group("sandbox"), "Debug");
+        assert_eq!(command_group("cyclopsupgrades"), "Vehicles");
+        assert_eq!(command_group("freecam"), "Camera");
+        assert_eq!(command_group("playerinfection"), "Story");
+        assert_eq!(command_group("subtitles"), "Audio");
+        assert_eq!(command_group("fps"), "Performance");
+        assert_eq!(command_group("language"), "System");
         assert_eq!(command_group("some-mod-command"), "Other");
+        // Exact group sizes for the 248 described commands.
+        let mut counts = std::collections::BTreeMap::new();
+        for name in descriptions.keys() {
+            *counts.entry(command_group(name)).or_insert(0usize) += 1;
+        }
+        assert_eq!(
+            COMMAND_GROUPS
+                .iter()
+                .map(|group| (*group, counts.get(group).copied().unwrap_or(0)))
+                .collect::<Vec<_>>(),
+            [
+                ("Travel", 12),
+                ("Items", 22),
+                ("Player", 23),
+                ("Building", 26),
+                ("Story", 23),
+                ("Vehicles", 12),
+                ("World", 25),
+                ("Camera", 28),
+                ("Audio", 5),
+                ("Performance", 19),
+                ("System", 18),
+                ("Debug", 35),
+                ("Other", 0),
+            ]
+        );
         // Grouped rows keep group order and list each matching
         // command exactly once.
         let commands: Vec<Command> = ["item", "biome", "some-mod-command", "goto"]

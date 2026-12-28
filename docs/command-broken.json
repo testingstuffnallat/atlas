@@ -1,0 +1,12 @@
+{
+  "debugrt": "Registration code is never called, so the command never registers",
+  "debugsound": "Toggles a flag that nothing in the game reads",
+  "debugspriteasset": "Registration code is never called, so the command never registers",
+  "ecoevent": "Handler is empty",
+  "endsession": "Handler only writes a debug log line",
+  "evdb": "Handler is empty",
+  "evprof": "Toggles a flag that nothing in the game reads",
+  "sandbox": "CreatureSandbox scene is not included in the game",
+  "schoolfishai": "Toggles a flag that nothing in the game reads",
+  "spark": "Handler parses and discards its argument without any effect"
+}

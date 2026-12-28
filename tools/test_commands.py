@@ -6,7 +6,17 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from extract_commands import extract, key_domains, teleport_tables
+from extract_commands import (
+    create_prefab_values,
+    extract,
+    key_domains,
+    language_value_domains,
+    prefab_array_pointers,
+    prefab_file_values,
+    recipe_tech_types,
+    resolve_prefab_names,
+    teleport_tables,
+)
 
 
 class CommandExtractionTests(unittest.TestCase):
@@ -17,8 +27,12 @@ class CommandExtractionTests(unittest.TestCase):
         evidence = {
             "registrations": [],
             "enums": {"Example.Mode": ["Off", "On"]},
+            "enum_values": {},
+            "field_initializers": [],
             **evidence,
         }
+        for handler in evidence.get("handlers") or []:
+            handler.setdefault("callees", [])
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             source = root / "evidence.json"
@@ -658,6 +672,708 @@ class CommandExtractionTests(unittest.TestCase):
         self.assertEqual(domains["Language"], ["English", "French"])
         self.assertEqual(domains["PhotoTour"], ["allbiomes", "gun"])
 
+    def test_language_value_domains(self):
+        domains = language_value_domains(
+            {
+                "Quartz": "Quartz",
+                "Titanium": "Titanium",
+                "Plain": "quartz",
+                "Intro": "First line\nSecond line",
+                "Delayed": "<delay=2>Wait for it",
+                "Timed": "<duration=3>Shown briefly",
+                "Empty": "",
+                "Space": " ",
+            },
+            ["Quartz", "Titanium"],
+        )
+        # Timed entries only: newline or delay/duration tag.
+        self.assertEqual(domains["SubtitleKey"], ["Delayed", "Intro", "Timed"])
+        # Case-insensitive duplicates collapse; whitespace-only
+        # values a console argument cannot carry are omitted.
+        self.assertEqual(
+            domains["TranslatedString"],
+            [
+                "<delay=2>Wait for it",
+                "<duration=3>Shown briefly",
+                "First line\nSecond line",
+                "Quartz",
+                "Titanium",
+            ],
+        )
+        self.assertEqual(domains["TranslatedTechType"], ["Quartz", "Titanium"])
+
+    def test_language_boolean_contains_and_numeric_switch_values(self):
+        def handler(command, type_name, source):
+            return {
+                "command": command,
+                "type": type_name,
+                "method": f"OnConsoleCommand_{command}",
+                "via": "handler",
+                "parameters": [
+                    {"name": "n", "type": "NotificationCenter.Notification"}
+                ],
+                "source": source,
+            }
+
+        evidence = {
+            "handlers": [
+                handler(
+                    "subtitles",
+                    "Subtitles",
+                    "OnConsoleCommand_subtitles(NotificationCenter.Notification n) { "
+                    "if (n.data.Count == 1) { Add((string)n.data[0]); } }",
+                ),
+                handler(
+                    "techtype",
+                    "ExampleCommands",
+                    "OnConsoleCommand_techtype(NotificationCenter.Notification n) { "
+                    "string text = (string)n.data[0]; "
+                    "string[] keysFor = Language.main.GetKeysFor(text, StringComparison.OrdinalIgnoreCase); "
+                    "for (int i = 0; i < keysFor.Length; i++) { "
+                    "if (TechTypeExtensions.FromString(keysFor[i], out var techType, ignoreCase: true)) { } } }",
+                ),
+                handler(
+                    "translationkey",
+                    "Language",
+                    "OnConsoleCommand_translationkey(NotificationCenter.Notification n) { "
+                    "string text = (string)n.data[0]; "
+                    "string[] keysFor = GetKeysFor(text, StringComparison.OrdinalIgnoreCase); }",
+                ),
+                handler(
+                    "vranim",
+                    "ExampleCommands",
+                    "OnConsoleCommand_vranim(NotificationCenter.Notification n) { "
+                    "bool enabled = bool.Parse((string)n.data[0]); }",
+                ),
+                handler(
+                    "vfx",
+                    "ExampleCommands",
+                    "OnConsoleCommand_vfx(NotificationCenter.Notification n) { "
+                    'bool flag = ((string)n.data[0]).Contains("cyclopssmoke"); '
+                    "float value; if (float.TryParse((string)n.data[1], out value) && flag) { } }",
+                ),
+                handler(
+                    "phototour",
+                    "ExampleCommands",
+                    "OnConsoleCommand_phototour(NotificationCenter.Notification n) { "
+                    "string text = (string)n.data[0]; "
+                    'if (!text.Contains(".tour")) { text += ".tour"; } }',
+                ),
+                handler(
+                    "playerinfection",
+                    "ExampleCommands",
+                    "OnConsoleCommand_playerinfection(NotificationCenter.Notification n) { "
+                    "string key = int.Parse((string)n.data[0]) switch { "
+                    '1 => "Progress1", 2 => "Progress2", 3 => "Progress3", '
+                    '4 => "Progress4", _ => "Progress5" }; }',
+                ),
+            ],
+            "registrations": [
+                {"command": name, "type": "Example", "method": "Awake"}
+                for name in [
+                    "subtitles", "techtype", "translationkey", "vranim",
+                    "vfx", "phototour", "playerinfection",
+                ]
+            ],
+            "failures": [],
+        }
+        domains = {
+            "SubtitleKey": ["Intro"],
+            "TranslatedTechType": ["Quartz"],
+            "TranslatedString": ["Quartz", "Hello"],
+            "PhotoTour": ["gun"],
+        }
+        result = self.run_extract(evidence, domains=domains)
+        by_name = {c["name"]: c for c in result["commands"]}
+        self.assertEqual(
+            by_name["subtitles"]["parameters"][0]["domain"], "SubtitleKey"
+        )
+        self.assertEqual(
+            by_name["techtype"]["parameters"][0]["domain"], "TranslatedTechType"
+        )
+        self.assertEqual(
+            by_name["translationkey"]["parameters"][0]["domain"],
+            "TranslatedString",
+        )
+        self.assertEqual(
+            by_name["vranim"]["parameters"][0]["values"], ["true", "false"]
+        )
+        self.assertEqual(
+            by_name["vfx"]["parameters"][0]["values"], ["cyclopssmoke"]
+        )
+        # The negated extension check is string rewriting, not a value.
+        self.assertNotIn("values", by_name["phototour"]["parameters"][0])
+        # Arms 1-4 plus the canonical default value 5.
+        self.assertEqual(
+            by_name["playerinfection"]["parameters"][0]["values"],
+            ["1", "2", "3", "4", "5"],
+        )
+        # A language domain with no exported table fails loudly.
+        with self.assertRaisesRegex(ValueError, "SubtitleKey table"):
+            self.run_extract(evidence, domains={"PhotoTour": ["gun"]})
+
+    def test_dictionary_and_language_index_values(self):
+        evidence = {
+            "handlers": [
+                {
+                    "command": "newsfeed",
+                    "type": "NewsfeedPopup",
+                    "method": "OnConsoleCommand_newsfeed",
+                    "via": "handler",
+                    "parameters": [
+                        {"name": "n", "type": "NotificationCenter.Notification"}
+                    ],
+                    "source": (
+                        "OnConsoleCommand_newsfeed(NotificationCenter.Notification n) { "
+                        "string text2 = (string)n.data[0]; "
+                        "string text3 = (string)n.data[1]; "
+                        "int result; BackendPlatform val = BackendPlatform.PC; "
+                        "if (int.TryParse(text2, out result) && "
+                        "Enum.IsDefined(typeof(BackendPlatform), result)) { val = (BackendPlatform)result; } "
+                        "else { foreach (KeyValuePair<BackendPlatform, string> platformBackendId in platformBackendIds) { "
+                        "if (string.Equals(text2, platformBackendId.Value, StringComparison.OrdinalIgnoreCase)) { "
+                        "val = platformBackendId.Key; break; } } } "
+                        "string[] languages = Language.main.GetLanguages(); "
+                        "int result3; string val2 = \"English\"; "
+                        "if (int.TryParse(text3, out result3) && result3 >= 0 && result3 < languages.Length) { "
+                        "val2 = languages[result3]; } else { "
+                        "string[] array = languages; "
+                        "foreach (string item in array) { "
+                        "if (string.Equals(text3, item, StringComparison.OrdinalIgnoreCase)) { val2 = item; break; } } } }"
+                    ),
+                }
+            ],
+            "registrations": [
+                {"command": "newsfeed", "type": "Example", "method": "Awake"}
+            ],
+            "enums": {"BackendPlatform": ["None", "Test", "PC"]},
+            "enum_values": {"BackendPlatform": {"None": 0, "Test": 1, "PC": 2}},
+            "field_initializers": [
+                {
+                    "type": "NewsfeedPopup",
+                    "field": "platformBackendIds",
+                    "source": (
+                        "private static readonly Dictionary<BackendPlatform, string> "
+                        "platformBackendIds = new Dictionary<BackendPlatform, string> "
+                        '{ [BackendPlatform.None] = null, [BackendPlatform.Test] = "test", '
+                        '[BackendPlatform.PC] = "pc" };'
+                    ),
+                }
+            ],
+            "failures": [],
+        }
+        result = self.run_extract(
+            evidence, domains={"Language": ["English", "French"]}
+        )
+        parameters = result["commands"][0]["parameters"]
+        # Names and indices are both accepted, so the type is Text.
+        self.assertEqual(parameters[0]["type"], "Text")
+        self.assertEqual(
+            parameters[0]["values"], ["test", "pc", "0", "1", "2"]
+        )
+        self.assertEqual(parameters[1]["type"], "Text")
+        self.assertEqual(parameters[1]["domain"], "Language")
+        self.assertEqual(parameters[1]["values"], ["0", "1"])
+        # A dictionary table with no recorded initializer fails loudly.
+        evidence["field_initializers"] = []
+        with self.assertRaisesRegex(ValueError, "platformBackendIds"):
+            self.run_extract(evidence, domains={"Language": ["English"]})
+
+    def test_guard_and_callee_clamp_ranges(self):
+        def handler(command, source, callees=None):
+            return {
+                "command": command,
+                "type": "ExampleCommands",
+                "method": f"OnConsoleCommand_{command}",
+                "via": "handler",
+                "parameters": [
+                    {"name": "n", "type": "NotificationCenter.Notification"}
+                ],
+                "source": source,
+                "callees": callees or [],
+            }
+
+        evidence = {
+            "handlers": [
+                handler(
+                    "cure",
+                    "OnConsoleCommand_cure(NotificationCenter.Notification n) { "
+                    "if (DevConsole.ParseFloat(n, 0, out var value) && value > 0f) { Apply(value); } "
+                    'else { ErrorMessage.AddDebug("Usage: cure radius"); } }',
+                ),
+                handler(
+                    "resize",
+                    "OnConsoleCommand_resize(NotificationCenter.Notification n) { "
+                    "int result; int result2; "
+                    "if (int.TryParse((string)n.data[0], out result) && "
+                    "int.TryParse((string)n.data[1], out result2) && "
+                    "result >= 1 && result2 >= 1) { Apply(result, result2); } "
+                    'else { ErrorMessage.AddDebug("Usage: resize width height"); } }',
+                ),
+                handler(
+                    "targetframerate",
+                    "OnConsoleCommand_targetframerate(NotificationCenter.Notification n) { "
+                    "int frameRate = 60; "
+                    "if (n.data.Count > 0) { frameRate = int.Parse((string)n.data[0]); } "
+                    "GraphicsUtil.SetFrameRate(frameRate); }",
+                    callees=[
+                        {
+                            "type": "GraphicsUtil",
+                            "method": "SetFrameRate",
+                            "parameters": [{"name": "frameRate", "type": "System.Int32"}],
+                            "source": (
+                                "SetFrameRate(int frameRate) { "
+                                "Application.targetFrameRate = "
+                                "Mathf.Clamp(frameRate, frameRateMin, frameRateMax); }"
+                            ),
+                        }
+                    ],
+                ),
+                handler(
+                    "notificationadd",
+                    "OnConsoleCommand_notificationadd(NotificationCenter.Notification n) { "
+                    "float value = 5f; "
+                    "if (n.data.Count > 2) { float.TryParse((string)n.data[2], out value); } "
+                    "string text = (string)n.data[1]; int result = 0; "
+                    "NotificationManager.main.Add(result, text, value); }",
+                    callees=[
+                        {
+                            "type": "NotificationManager",
+                            "method": "Add",
+                            "parameters": [
+                                {"name": "group", "type": "Group"},
+                                {"name": "key", "type": "System.String"},
+                                {"name": "duration", "type": "System.Single"},
+                            ],
+                            "source": (
+                                "Add(Group group, string key, float duration) { "
+                                "float num = Mathf.Max(0.1f, duration); }"
+                            ),
+                        }
+                    ],
+                ),
+                handler(
+                    "debugmusic",
+                    "OnConsoleCommand_debugmusic(NotificationCenter.Notification n) { "
+                    "int result = int.Parse((string)n.data[0]); "
+                    "debugMusic = result > 0; }",
+                ),
+                handler(
+                    "talkinghead",
+                    "OnConsoleCommand_talkinghead(NotificationCenter.Notification n) { "
+                    "float result2 = 5f; "
+                    "if (n.data.Count > 1 && float.TryParse((string)n.data[1], out result2) "
+                    "&& result2 < 0f) { result2 = 5f; } "
+                    'else { ErrorMessage.AddError("Usage: talkinghead actor [duration]"); } }',
+                ),
+                handler(
+                    "setwpcage",
+                    "OnConsoleCommand_setwpcage(NotificationCenter.Notification n) { "
+                    "float value; float.TryParse((string)n.data[0], out value); "
+                    "value = Mathf.Clamp01(value); "
+                    'ErrorMessage.AddDebug("Setting creature age"); age = value; '
+                    "if (age < 0f) { timeNextBreed = -1f; } }",
+                ),
+            ],
+            "registrations": [
+                {"command": name, "type": "Example", "method": "Awake"}
+                for name in [
+                    "cure", "resize", "targetframerate",
+                    "notificationadd", "debugmusic", "talkinghead", "setwpcage",
+                ]
+            ],
+            "field_initializers": [
+                {
+                    "type": "GraphicsUtil",
+                    "field": "frameRateMin",
+                    "source": "public static int frameRateMin = 30;",
+                },
+                {
+                    "type": "GraphicsUtil",
+                    "field": "frameRateMax",
+                    "source": "public static int frameRateMax = 500;",
+                },
+            ],
+            "failures": [],
+        }
+        result = self.run_extract(evidence)
+        by_name = {c["name"]: c for c in result["commands"]}
+        cure = by_name["cure"]["parameters"][0]
+        self.assertEqual(cure["range"], [0, None])
+        self.assertEqual(cure["range_exclusive"], [True, False])
+        for parameter in by_name["resize"]["parameters"]:
+            self.assertEqual(parameter["range"], [1, None])
+            self.assertNotIn("range_exclusive", parameter)
+        self.assertEqual(
+            by_name["targetframerate"]["parameters"][0]["range"], [30, 500]
+        )
+        self.assertEqual(
+            by_name["notificationadd"]["parameters"][2]["range"], [0.1, None]
+        )
+        # Behaviour-selecting comparisons prove no range.
+        self.assertNotIn("range", by_name["debugmusic"]["parameters"][0])
+        self.assertEqual(
+            by_name["setwpcage"]["parameters"][0]["range"], [0, 1]
+        )
+        # A correction branch inverts: duration < 0 resets to the
+        # default, so the effective bound is duration >= 0.
+        self.assertEqual(
+            by_name["talkinghead"]["parameters"][1]["range"], [0, None]
+        )
+
+    def test_enum_domain_filtering(self):
+        def handler(command, source):
+            return {
+                "command": command,
+                "type": "ExampleCommands",
+                "method": f"OnConsoleCommand_{command}",
+                "via": "handler",
+                "parameters": [
+                    {"name": "n", "type": "NotificationCenter.Notification"}
+                ],
+                "source": source,
+            }
+
+        evidence = {
+            "handlers": [
+                handler(
+                    "item",
+                    "OnConsoleCommand_item(NotificationCenter.Notification n) { "
+                    "string text = (string)n.data[0]; "
+                    "if (UWE.Utils.TryParseEnum<TechType>(text, out var result)) { "
+                    "if (CraftData.IsAllowed(result)) { Give(result); } } }",
+                ),
+                handler(
+                    "unlock",
+                    "OnConsoleCommand_unlock(NotificationCenter.Notification n) { "
+                    "string text = (string)n.data[0]; "
+                    "if (UWE.Utils.TryParseEnum<TechType>(text, out var result) && "
+                    "CraftData.IsAllowed(result) && KnownTech.Add(result, verbose: false)) { } }",
+                ),
+                handler(
+                    "resourcesfor",
+                    "OnConsoleCommand_resourcesfor(NotificationCenter.Notification n) { "
+                    "if (UWE.Utils.TryParseEnum<TechType>((string)n.data[0], out var result)) { "
+                    "var ingredients = TechData.GetIngredients(result); } }",
+                ),
+                handler(
+                    "unlockallbuildables",
+                    "OnConsoleCommand_unlockallbuildables(NotificationCenter.Notification n) { "
+                    "foreach (TechType techType in sTechTypes) { "
+                    "if (CraftData.IsAllowed(techType)) { KnownTech.Add(techType); } } }",
+                ),
+                handler(
+                    "spawnperf",
+                    "OnConsoleCommand_spawnperf(NotificationCenter.Notification n) { "
+                    "string filter = (string)n.data[0]; "
+                    "var list = PrefabDatabase.prefabFiles.ToList(); "
+                    "foreach (var item in list) { string fname = item.Value; "
+                    "if (fname.IndexOf(filter, StringComparison.OrdinalIgnoreCase) < 0) { continue; } } }",
+                ),
+            ],
+            "registrations": [
+                {"command": name, "type": "Example", "method": "Awake"}
+                for name in [
+                    "item", "unlock", "resourcesfor",
+                    "unlockallbuildables", "spawnperf",
+                ]
+            ],
+            "enums": {
+                "TechType": ["None", "Quartz", "DevTestItem", "Titanium"]
+            },
+            "field_initializers": [
+                {
+                    "type": "CraftData",
+                    "field": "blacklist",
+                    "source": (
+                        "private static readonly HashSet<TechType> blacklist = "
+                        "new HashSet<TechType> { TechType.DevTestItem };"
+                    ),
+                }
+            ],
+            "failures": [],
+        }
+        domains = {
+            "TechTypeWithRecipe": ["Titanium"],
+            "PrefabFile": ["quartz.prefab", "titanium.prefab"],
+        }
+        result = self.run_extract(evidence, domains=domains)
+        by_name = {c["name"]: c for c in result["commands"]}
+        self.assertEqual(
+            by_name["item"]["parameters"][0]["domain"], "TechTypeAllowed"
+        )
+        self.assertEqual(
+            result["value_domains"]["TechTypeAllowed"],
+            ["None", "Quartz", "Titanium"],
+        )
+        self.assertEqual(
+            by_name["unlock"]["parameters"][0]["domain"],
+            "TechTypeAllowedKnown",
+        )
+        self.assertEqual(
+            result["value_domains"]["TechTypeAllowedKnown"],
+            ["Quartz", "Titanium"],
+        )
+        self.assertEqual(
+            by_name["resourcesfor"]["parameters"][0]["domain"],
+            "TechTypeWithRecipe",
+        )
+        self.assertEqual(
+            by_name["spawnperf"]["parameters"][0]["domain"], "PrefabFile"
+        )
+        # Filtering an iteration narrows no parameter.
+        self.assertEqual(by_name["unlockallbuildables"]["parameters"], [])
+        # Missing filter tables fail loudly, never unfiltered.
+        evidence["field_initializers"] = []
+        with self.assertRaisesRegex(ValueError, "blacklist"):
+            self.run_extract(evidence, domains=domains)
+        with self.assertRaisesRegex(ValueError, "recipe table"):
+            self.run_extract(
+                {**evidence, "field_initializers": [
+                    {
+                        "type": "CraftData",
+                        "field": "blacklist",
+                        "source": "blacklist = new HashSet<TechType> { TechType.DevTestItem };",
+                    }
+                ]},
+                domains={"PrefabFile": ["quartz.prefab"]},
+            )
+
+    def test_allowed_filter_reads_exclusion_fields_from_callee(self):
+        # Below Zero shape: IsAllowed checks an exclusion list and
+        # a creative-mode list; the domain is accepted in every
+        # mode, so both lists are excluded.
+        evidence = {
+            "handlers": [
+                {
+                    "command": "item",
+                    "type": "ExampleCommands",
+                    "method": "OnConsoleCommand_item",
+                    "via": "handler",
+                    "parameters": [
+                        {"name": "n", "type": "NotificationCenter.Notification"}
+                    ],
+                    "source": (
+                        "OnConsoleCommand_item(NotificationCenter.Notification n) { "
+                        "string text = (string)n.data[0]; "
+                        "if (UWE.Utils.TryParseEnum<TechType>(text, out var result) && "
+                        "CraftData.IsAllowed(result)) { } }"
+                    ),
+                    "callees": [
+                        {
+                            "type": "CraftData",
+                            "method": "IsAllowed",
+                            "parameters": [
+                                {"name": "techType", "type": "TechType"}
+                            ],
+                            "source": (
+                                "IsAllowed(TechType techType) { "
+                                "if (!exclusionList.Contains(techType)) { "
+                                "return !creativeExclusionList.Contains(techType); } "
+                                "return false; }"
+                            ),
+                        }
+                    ],
+                }
+            ],
+            "registrations": [
+                {"command": "item", "type": "Example", "method": "Awake"}
+            ],
+            "enums": {
+                "TechType": ["None", "Quartz", "DevTestItem", "StoryOnly"]
+            },
+            "field_initializers": [
+                {
+                    "type": "CraftData",
+                    "field": "exclusionList",
+                    "source": "exclusionList = new HashSet<TechType> { TechType.DevTestItem };",
+                },
+                {
+                    "type": "CraftData",
+                    "field": "creativeExclusionList",
+                    "source": "creativeExclusionList = new HashSet<TechType> { TechType.StoryOnly };",
+                },
+            ],
+            "failures": [],
+        }
+        result = self.run_extract(evidence)
+        self.assertEqual(
+            result["value_domains"]["TechTypeAllowed"], ["None", "Quartz"]
+        )
+
+    def test_recipe_and_prefab_file_tables(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            techdata = root / "TechData.txt"
+            techdata.write_text(
+                json.dumps(
+                    {
+                        "entries": [
+                            {
+                                "techType": 16,
+                                "ingredients": [
+                                    {"techType": 1, "amount": 2}
+                                ],
+                            },
+                            {"techType": 1, "ingredients": []},
+                            {
+                                "techType": 2,
+                                "ingredients": [
+                                    {"techType": 0, "amount": 1}
+                                ],
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                recipe_tech_types(
+                    techdata, {"None": 0, "Quartz": 1, "ScrapMetal": 2, "Titanium": 16}
+                ),
+                ["Titanium"],
+            )
+
+            def binary_string(text):
+                raw = text.encode()
+                return bytes([len(raw)]) + raw
+
+            prefabs = root / "prefabs.db"
+            prefabs.write_bytes(
+                struct.pack("<i", 3)
+                + binary_string("id-1") + binary_string("Quartz.prefab")
+                + binary_string("id-2") + binary_string("quartz.PREFAB")
+                + binary_string("id-3") + binary_string("Titanium.prefab")
+            )
+            # Case-insensitive duplicates collapse to the first name.
+            self.assertEqual(
+                prefab_file_values(prefabs),
+                ["Quartz.prefab", "Titanium.prefab"],
+            )
+            prefabs.write_bytes(struct.pack("<i", 1) + b"\x05ab")
+            with self.assertRaisesRegex(ValueError, "prefabs.db"):
+                prefab_file_values(prefabs)
+
+    def test_create_prefab_resolution(self):
+        dump = (
+            "MonoBehaviour Base\n"
+            "\tGameObject[] prefabList\n"
+            "\t\tArray Array\n"
+            "\t\tint size = 2\n"
+            "\t\t\t[0]\n"
+            "\t\t\tPPtr<GameObject> data\n"
+            "\t\t\t\tint m_FileID = 11\n"
+            "\t\t\t\tSInt64 m_PathID = 4072531645454271559\n"
+            "\t\t\t[1]\n"
+            "\t\t\tPPtr<GameObject> data\n"
+            "\t\t\t\tint m_FileID = 0\n"
+            "\t\t\t\tSInt64 m_PathID = 0\n"
+        )
+        pointers = prefab_array_pointers(dump, "prefabList")
+        self.assertEqual(
+            pointers, [(11, 4072531645454271559), (0, 0)]
+        )
+        references = {
+            "CAB-essentials.sharedAssets": [f"CAB-{i}" for i in range(10)]
+            + ["CAB-target"]
+        }
+        index = {
+            "CAB-target": Path("drillablegold.bundle"),
+            "CAB-essentials.sharedAssets": Path("essentials.bundle"),
+        }
+
+        def scene_loader(bundle):
+            if bundle == Path("drillablegold.bundle"):
+                return {
+                    "CAB-target": {
+                        "objects": {
+                            "4072531645454271559": {
+                                "kind": "GameObject",
+                                "name": "DrillableGold",
+                            }
+                        }
+                    }
+                }
+            return {"CAB-essentials.sharedAssets": {"objects": {}}}
+
+        self.assertEqual(
+            resolve_prefab_names(
+                pointers,
+                "CAB-essentials.sharedAssets",
+                references,
+                index,
+                scene_loader,
+            ),
+            ["DrillableGold"],
+        )
+        # Unresolvable pointers fail loudly, never silently empty.
+        with self.assertRaisesRegex(ValueError, "external"):
+            resolve_prefab_names(
+                [(99, 1)],
+                "CAB-essentials.sharedAssets",
+                references,
+                index,
+                scene_loader,
+            )
+        with self.assertRaisesRegex(ValueError, "not in the essentials dump"):
+            prefab_array_pointers("MonoBehaviour Base\n", "prefabList")
+
+        evidence = {
+            "handlers": [
+                {
+                    "command": "create",
+                    "type": "CreateConsoleCommand",
+                    "source": (
+                        "string text = (string)n.data[0]; "
+                        "GameObject val = prefabList[i]; "
+                        "string.Equals(((Object)val).name, text, "
+                        "StringComparison.OrdinalIgnoreCase)"
+                    ),
+                }
+            ]
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "CreateConsoleCommand @2319.txt").write_text(dump)
+            (root / "assets.xml").write_text(
+                "<Assets><Asset><Name>CreateConsoleCommand</Name>"
+                "<PathID>2319</PathID>"
+                "<Source>/game/CAB-essentials.sharedAssets</Source>"
+                "</Asset></Assets>"
+            )
+            references_path = root / "refs.json"
+            references_path.write_text(json.dumps(references))
+            # No bundle folder: resolution fails loudly instead of
+            # listing no create values.
+            with self.assertRaisesRegex(ValueError, "No bundle carries"):
+                create_prefab_values(
+                    evidence, root, references_path, root, scene_loader
+                )
+            from test_bundle_index import bundle_bytes
+
+            bundles = root / "bundles"
+            bundles.mkdir()
+            (bundles / "drillablegold.bundle").write_bytes(
+                bundle_bytes(["CAB-target"])
+            )
+            (bundles / "essentials.bundle").write_bytes(
+                bundle_bytes(["CAB-essentials.sharedAssets"])
+            )
+
+            def folder_scene_loader(bundle):
+                return scene_loader(Path(bundle.name))
+
+            self.assertEqual(
+                create_prefab_values(
+                    evidence,
+                    root,
+                    references_path,
+                    bundles,
+                    folder_scene_loader,
+                ),
+                ["DrillableGold"],
+            )
+
     def test_no_commands_fails_loudly(self):
         with self.assertRaises(ValueError):
             self.run_extract({"handlers": [], "registrations": []})
@@ -689,6 +1405,7 @@ class CommandExtractionTests(unittest.TestCase):
                     "command": "sub",
                     "type": "ExampleCommands",
                     "method": "OnConsoleCommand_sub",
+                    "callees": [],
                     "parameters": [],
                     "source": (
                         "OnConsoleCommand_sub(Notification n) { "
@@ -706,6 +1423,8 @@ class CommandExtractionTests(unittest.TestCase):
                     {
                         "registrations": [],
                         "enums": {"Example.Mode": ["Off"]},
+                        "enum_values": {},
+                        "field_initializers": [],
                         **evidence,
                     }
                 ),

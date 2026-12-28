@@ -185,6 +185,22 @@ class _Evidence:
         self.ranges = {}
         self.enum_types = {}
         self.key_domains = {}
+        # Parameters accepted as either an index or a name (a platform
+        # or language argument): the integer conversion in the handler
+        # is only one of its forms, so the type shown is Text.
+        self.text_override = set()
+        # Index values accepted beside a name domain (language 0..38
+        # beside the language names), filled once the domain table
+        # size is known.
+        self.index_values = set()
+        # Enum-domain filters proved by calls on the parsed value:
+        # "allowed" (CraftData.IsAllowed blacklist), "known"
+        # (KnownTech.Add excludes None), "recipe"
+        # (TechData.GetIngredients only answers for recipe types).
+        self.enum_filters = {}
+        # Parameter matched against the GameObject names in a
+        # serialized prefab array field on the handler component.
+        self.prefab_fields = {}
         self.locations = False
         self.scenes = False
         self.phototour = False
@@ -202,12 +218,21 @@ class _Evidence:
         if value and value not in self.values.setdefault(index, []):
             self.values[index].append(value)
 
-    def add_range(self, index, low, high):
-        current = self.ranges.setdefault(index, [None, None])
+    def add_range(self, index, low, high, low_exclusive=False, high_exclusive=False):
+        # [low, high, low_exclusive, high_exclusive]; a guard such as
+        # value > 0 proves an exclusive bound a plain [low, high]
+        # pair cannot spell, so exclusivity is recorded beside it.
+        current = self.ranges.setdefault(index, [None, None, False, False])
         if low is not None:
-            current[0] = low if current[0] is None else max(current[0], low)
+            if current[0] is None or low > current[0]:
+                current[0], current[2] = low, low_exclusive
+            elif low == current[0]:
+                current[2] = current[2] or low_exclusive
         if high is not None:
-            current[1] = high if current[1] is None else min(current[1], high)
+            if current[1] is None or high < current[1]:
+                current[1], current[3] = high, high_exclusive
+            elif high == current[1]:
+                current[3] = current[3] or high_exclusive
 
 
 def _usage_parameters(source, command, accessed_count=0):
@@ -259,7 +284,8 @@ def _usage_parameters(source, command, accessed_count=0):
     return None
 
 
-def _source_evidence(source, command, evidence):
+def _source_evidence(source, command, evidence, handler_type="", context=None):
+    context = context or {}
     # Locals aliasing the argument table: Hashtable data = n.data;
     containers = {"data"}
     assignments = ASSIGNMENT.findall(source)
@@ -324,8 +350,12 @@ def _source_evidence(source, command, evidence):
 
     # Literal values compared against an argument: equality and
     # string.Equals in either order, and switch cases on the read or
-    # its alias. Contains/StartsWith are substring tests, not value
-    # lists, and an empty-string comparison proves nothing.
+    # its alias. An empty-string comparison proves nothing. A positive
+    # Contains test on the argument is a substring gate, not an exact
+    # value list, but its literal is the canonical value that passes
+    # the gate, so it is listed; a negated Contains that rewrites the
+    # input (appending a missing ".tour" extension) and literals with
+    # path/extension punctuation are string manipulation, not values.
     def literal_values(expr, value):
         index = expression_index(expr)
         if index is not None:
@@ -350,9 +380,28 @@ def _source_evidence(source, command, evidence):
     ):
         literal_values(match.group(2), match.group(1))
     for match in re.finditer(
-        r'\bswitch\s*\(\s*(?:\([\w.]+\)\s*)?([^)]+)\)\s*\{', source
+        r'([\w.\[\]() ]+?)\.Contains\(\s*"([^"]+)"\s*\)', source
     ):
-        index = expression_index(match.group(1))
+        literal = match.group(2)
+        if any(char in literal for char in "./\\ \t"):
+            continue
+        if source[: match.start()].rstrip().endswith("!"):
+            continue
+        literal_values(match.group(1), literal)
+    # Switch cases, string and numeric, in both statement and
+    # expression form. A numeric default arm proves one further
+    # canonical value past a contiguous arm run (arms 1-4 with a
+    # default arm: 5 is the value that selects the default outcome
+    # deliberately, even though any other number reaches it too).
+    for match in re.finditer(
+        r"\bswitch\b\s*(?:\(\s*(?:\([\w.]+\)\s*)?([^)]*)\)\s*)?\{", source
+    ):
+        subject = match.group(1)
+        if subject is None:
+            # Expression form: int.Parse((string)n.data[0]) switch {
+            before = source[max(0, match.start() - 120) : match.start()]
+            subject = before
+        index = expression_index(subject)
         if index is None:
             continue
         depth = 0
@@ -365,8 +414,21 @@ def _source_evidence(source, command, evidence):
                 if depth == 0:
                     break
             body.append(char)
-        for value in re.findall(r'case\s+"([^"]+)"\s*:', "".join(body)):
+        text = "".join(body)
+        for value in re.findall(r'case\s+"([^"]+)"\s*:', text):
             evidence.add_value(index, value)
+        arms = [int(value) for value in re.findall(r"case\s+(-?\d+)\s*:", text)]
+        arms += [
+            int(value)
+            for value in re.findall(r"(?:^|[{,])\s*(-?\d+)\s*=>", text)
+        ]
+        if arms:
+            for value in sorted(set(arms)):
+                evidence.add_value(index, str(value))
+            if re.search(r"(?m)(?:^|[{,])\s*_\s*=>|^\s*default\s*:", text):
+                ordered = sorted(set(arms))
+                if ordered == list(range(ordered[0], ordered[-1] + 1)):
+                    evidence.add_value(index, str(ordered[-1] + 1))
 
     for pattern, label in CONVERSIONS:
         for match in re.finditer(pattern, source):
@@ -408,6 +470,130 @@ def _source_evidence(source, command, evidence):
             if index is not None:
                 evidence.key_domains[index] = domain
 
+    # Subtitles.Add(key): only keys whose language entry carries
+    # timed lines (a newline or delay/duration tag) play as
+    # subtitles; the domain table is built from English.json, so it
+    # is the English timed-key set (see key_domains).
+    if handler_type.rsplit(".", 1)[-1].rsplit("+", 1)[-1] == "Subtitles" or re.search(
+        r"\bSubtitles\.Add\(", source
+    ):
+        for match in re.finditer(
+            r"\b(?:Subtitles\.)?Add\(\s*(?:\([\w.]+\)\s*)?([^,()]+(?:\[[^]]*\])?)\s*\)",
+            source,
+        ):
+            index = expression_index(match.group(1))
+            if index is not None:
+                evidence.key_domains[index] = "SubtitleKey"
+
+    # Language.GetKeysFor(translated): the argument is a translated
+    # string, so the accepted values are the language file's values.
+    # When the returned keys are then parsed as a TechType, only
+    # values whose key is a TechType name can succeed. Both domains
+    # are English-derived: in another language the same command
+    # matches that language's strings instead.
+    for match in re.finditer(
+        r"\bGetKeysFor\(\s*([^,()]+(?:\[[^]]*\])?)", source
+    ):
+        index = expression_index(match.group(1))
+        if index is None:
+            continue
+        if re.search(r"\bTechType\w*\.FromString\(|\bFromString\([^)]*out var techType", source):
+            evidence.key_domains[index] = "TranslatedTechType"
+        else:
+            evidence.key_domains[index] = "TranslatedString"
+
+    # A parameter matched against the string values of a static
+    # enum-to-string dictionary, with the enum index accepted beside
+    # the name (Enum.IsDefined): the dictionary initializer in the
+    # handler type's field evidence lists the names, and the enum's
+    # numeric values list the indices. A missing initializer is a
+    # loud failure, never a silently empty value list.
+    for match in re.finditer(
+        r"foreach\s*\(\s*KeyValuePair<\s*([\w.]+)\s*,\s*string\s*>\s+(\w+)\s+in\s+(\w+)\s*\)",
+        source,
+    ):
+        enum_written, pair, field = match.groups()
+        equals = re.search(
+            r"string\.Equals\(\s*(\w+)\s*,\s*" + re.escape(pair) + r"\.Value\b",
+            source[match.end() : match.end() + 600],
+        ) or re.search(
+            r"string\.Equals\(\s*" + re.escape(pair) + r"\.Value\s*,\s*(\w+)\b",
+            source[match.end() : match.end() + 600],
+        )
+        if not equals:
+            continue
+        index = expression_index(equals.group(1))
+        if index is None:
+            continue
+        initializer = _field_initializer(context, handler_type, field)
+        if initializer is None:
+            raise ValueError(
+                f"Console command {command!r} matches its argument against "
+                f"the {field} table, but no field initializer was recorded "
+                "for it; accepted values cannot be shown. Rebuild "
+                "SchemaProbe and reimport Commands."
+            )
+        names = re.findall(r'"([^"]+)"', initializer)
+        if not names:
+            raise ValueError(
+                f"Console command {command!r} matches its argument against "
+                f"the {field} table, but its initializer lists no string "
+                "values; accepted values cannot be shown. Reimport Commands."
+            )
+        for name in names:
+            evidence.add_value(index, name)
+        if re.search(
+            r"Enum\.IsDefined\(\s*typeof\(\s*" + re.escape(enum_written) + r"\s*\)",
+            source,
+        ):
+            domain = _resolve_enum(
+                enum_written, handler_type, context.get("enums") or {}
+            )
+            values = (context.get("enum_values") or {}).get(domain or "", {})
+            if not values:
+                raise ValueError(
+                    f"Console command {command!r} accepts {enum_written} "
+                    "indices, but no numeric enum values were recorded; "
+                    "accepted values cannot be shown. Rebuild SchemaProbe "
+                    "and reimport Commands."
+                )
+            for value in sorted(values.values()):
+                evidence.add_value(index, str(value))
+        evidence.text_override.add(index)
+
+    # A parameter matched against Language.GetLanguages() names with
+    # a numeric index accepted beside the name: the Language domain
+    # lists the names and the index values are added once the table
+    # size is known.
+    for match in re.finditer(
+        r"\bstring\[\]\s+(\w+)\s*=\s*(?:[\w.]+\.)?GetLanguages\(\)", source
+    ):
+        array = match.group(1)
+        # The array may be aliased before iteration
+        # (string[] array = languages; foreach (string x in array)).
+        arrays = {array}
+        for alias, expr in assignments:
+            if expr.strip() == array:
+                arrays.add(alias)
+        equals = re.search(
+            r"foreach\s*\(\s*string\s+(\w+)\s+in\s+(?:\w+\s*=\s*)?(?:"
+            + "|".join(re.escape(name) for name in sorted(arrays))
+            + r")\b[^}]*?string\.Equals\(\s*(\w+)\s*,\s*\1\b",
+            source,
+            re.S,
+        )
+        if not equals:
+            continue
+        index = expression_index(equals.group(2))
+        if index is None:
+            continue
+        evidence.key_domains[index] = "Language"
+        if re.search(
+            r"\bint\.TryParse\(\s*" + re.escape(equals.group(2)) + r"\b", source
+        ):
+            evidence.index_values.add(index)
+            evidence.text_override.add(index)
+
     # Parser helpers and notification getters read by index. An
     # explicit default argument proves the parameter may be omitted;
     # a getter tolerates absence by construction. A parser call with
@@ -440,11 +626,14 @@ def _source_evidence(source, command, evidence):
                 evidence.required_weak.add(index)
 
 
-    # Effective numeric ranges: a clamp applied to the parsed value.
-    # Track which parameter(s) each local came from (direct alias,
-    # parser-helper out variable, TryParse out variable, plain copy),
-    # then read Clamp/Clamp01/Min/Max over those locals. A comparison
-    # alone (value > 0 enabling a mode) is not a range and is ignored.
+    # Effective numeric ranges: a clamp applied to the parsed value,
+    # a clamp in a direct callee the value is passed to, or a guard
+    # comparison the handler enforces with a usage/error path. Track
+    # which parameter(s) each local came from (direct alias,
+    # parser-helper out variable, TryParse out variable, Parse
+    # assignment, plain copy), then read those patterns over the
+    # locals. A bare comparison that only selects behaviour
+    # (debugMusic = result > 0) is not a range and is ignored.
     origins = {name: {index} for name, index in aliases.items()}
     for pattern in (PARSER_HELPER, NOTIFICATION_GETTER):
         for match in pattern.finditer(source):
@@ -466,30 +655,244 @@ def _source_evidence(source, command, evidence):
         expr = expr.strip()
         if re.fullmatch(r"\w+", expr) and expr in origins:
             origins.setdefault(name, set()).update(origins[expr])
+        elif re.search(r"\b(?:Parse|ToInt32|ToInt64|ToSingle|ToDouble)\(", expr):
+            index = expression_index(expr)
+            if index is not None:
+                origins.setdefault(name, set()).add(index)
+    for match in re.finditer(
+        r"\b(?:TryParseEnum<[\w.]+>|FromString)\(\s*(?:\([\w.]+\)\s*)?"
+        r"([^,()]+(?:\[[^]]*\])?)\s*,\s*(?:out|ref)\s+(?:var\s+)?(\w+)",
+        source,
+    ):
+        index = expression_index(match.group(1))
+        if index is not None:
+            origins.setdefault(match.group(2), set()).add(index)
+
+    # Enum-domain filters: a call on the parsed enum value that
+    # rejects part of the enum narrows the accepted values to the
+    # rest. Only a variable that came from a parameter counts, so a
+    # handler filtering its own iteration over every TechType
+    # (unlockallbuildables) narrows no parameter.
+    for pattern, kind in (
+        (r"\bCraftData\.IsAllowed\(\s*(\w+)\s*\)", "allowed"),
+        (r"\bKnownTech\.Add\(\s*(\w+)\b", "known"),
+        (r"\bTechData\.GetIngredients\(\s*(\w+)\s*\)", "recipe"),
+    ):
+        for match in re.finditer(pattern, source):
+            for index in origins.get(match.group(1), ()):
+                evidence.enum_filters.setdefault(index, set()).add(kind)
+
+    # A parameter matched against GameObject names in a serialized
+    # prefab array: the loop reads field[i] into a local and
+    # compares its .name with the argument. The array's pointers
+    # are resolved from the essentials dump (see
+    # create_prefab_values); the field name is recorded here.
+    for match in re.finditer(
+        r"\bGameObject\s+(\w+)\s*=\s*(\w+)\s*\[\s*\w+\s*\]", source
+    ):
+        local, field = match.groups()
+        name_expr = (
+            r"(?:\(\([\w.]+\)\s*|\([\w.]+\)\s*)?"
+            + re.escape(local)
+            + r"\)?\.name"
+        )
+        equals = re.search(
+            r"string\.Equals\(\s*" + name_expr + r"\s*,\s*(\w+)\b",
+            source,
+        ) or re.search(
+            r"string\.Equals\(\s*(\w+)\s*,\s*" + name_expr + r"\b",
+            source,
+        )
+        if not equals:
+            continue
+        index = expression_index(equals.group(1))
+        if index is not None:
+            evidence.prefab_fields[index] = field
+
+    # A filter matched as a substring of every prefab filename in
+    # PrefabDatabase.prefabFiles: the filenames are the canonical
+    # values that pass, as with a Contains literal.
+    if "PrefabDatabase.prefabFiles" in source:
+        for match in re.finditer(
+            r"\.(?:IndexOf|Contains)\(\s*(\w+)\b", source
+        ):
+            index = expression_index(match.group(1))
+            if index is not None:
+                evidence.key_domains[index] = "PrefabFile"
 
     def number(text):
         value = float(text.rstrip("fF"))
         return int(value) if value == int(value) else value
 
-    def clamped(var, low, high):
-        for index in origins.get(var, ()):
-            evidence.add_range(index, low, high)
+    def bound(text, type_name):
+        """A clamp bound: a numeric literal or a field's initializer."""
+        text = text.strip()
+        if re.fullmatch(r"-?[\d.]+f?", text):
+            return number(text)
+        if re.fullmatch(r"\w+", text):
+            initializer = _field_initializer(context, type_name, text)
+            if initializer:
+                match = re.search(r"=\s*(-?[\d.]+f?)\s*;", initializer)
+                if match:
+                    return number(match.group(1))
+        return None
 
-    for match in re.finditer(
-        r"\b(?:Mathf|Math)\.Clamp\(\s*(\w+)\s*,\s*(-?[\d.]+f?)\s*,\s*(-?[\d.]+f?)\s*\)",
-        source,
-    ):
-        clamped(match.group(1), number(match.group(2)), number(match.group(3)))
-    for match in re.finditer(r"\b(?:Mathf|Math)\.Clamp01\(\s*(\w+)\s*\)", source):
-        clamped(match.group(1), 0, 1)
-    for match in re.finditer(
-        r"\b(?:Mathf|Math)\.Min\(\s*(\w+)\s*,\s*(-?[\d.]+f?)\s*\)", source
-    ):
-        clamped(match.group(1), None, number(match.group(2)))
-    for match in re.finditer(
-        r"\b(?:Mathf|Math)\.Max\(\s*(\w+)\s*,\s*(-?[\d.]+f?)\s*\)", source
-    ):
-        clamped(match.group(1), number(match.group(2)), None)
+    def clamp_ranges(text, var, type_name):
+        """(low, high) pairs a clamp over var in text proves."""
+        found = []
+        var = re.escape(var)
+        for match in re.finditer(
+            r"\b(?:Mathf|Math)\.Clamp\(\s*" + var + r"\s*,\s*([\w.-]+f?)\s*,\s*([\w.-]+f?)\s*\)",
+            text,
+        ):
+            low, high = bound(match.group(1), type_name), bound(
+                match.group(2), type_name
+            )
+            if low is not None or high is not None:
+                found.append((low, high))
+        if re.search(r"\b(?:Mathf|Math)\.Clamp01\(\s*" + var + r"\s*\)", text):
+            found.append((0, 1))
+        for match in re.finditer(
+            r"\b(?:Mathf|Math)\.Min\(\s*(?:"
+            + var
+            + r"\s*,\s*([\w.-]+f?)|([\w.-]+f?)\s*,\s*"
+            + var
+            + r")\s*\)",
+            text,
+        ):
+            high = bound(match.group(1) or match.group(2), type_name)
+            if high is not None:
+                found.append((None, high))
+        for match in re.finditer(
+            r"\b(?:Mathf|Math)\.Max\(\s*(?:"
+            + var
+            + r"\s*,\s*([\w.-]+f?)|([\w.-]+f?)\s*,\s*"
+            + var
+            + r")\s*\)",
+            text,
+        ):
+            low = bound(match.group(1) or match.group(2), type_name)
+            if low is not None:
+                found.append((low, None))
+        return found
+
+    for var, indices in origins.items():
+        for low, high in clamp_ranges(source, var, handler_type):
+            for index in indices:
+                evidence.add_range(index, low, high)
+
+    # A clamp in a direct callee: the handler passes a parsed local
+    # to a method whose body clamps the corresponding parameter
+    # (GraphicsUtil.SetFrameRate, NotificationManager.Add). The call
+    # must name the callee's type or be an unqualified same-type
+    # call, so a common method name alone proves nothing.
+    for callee in context.get("callees") or []:
+        method = str(callee.get("method", ""))
+        callee_type = str(callee.get("type", ""))
+        callee_source = callee.get("source") or ""
+        parameters = callee.get("parameters") or []
+        if not method or not callee_source or not parameters:
+            continue
+        simple_type = callee_type.rsplit(".", 1)[-1].rsplit("+", 1)[-1]
+        for match in re.finditer(
+            r"(?:([\w.]+)\.)?" + re.escape(method) + r"\s*\(", source
+        ):
+            prefix = match.group(1) or ""
+            if prefix:
+                if simple_type not in prefix.split("."):
+                    continue
+            elif callee_type != handler_type:
+                continue
+            args = _call_arguments(source, source.index("(", match.start()))
+            for position, arg in enumerate(args):
+                if position >= len(parameters):
+                    break
+                arg = arg.strip()
+                indices = set(origins.get(arg, ()))
+                direct = expression_index(arg)
+                if direct is not None and re.search(r"\bParse\(", arg):
+                    indices.add(direct)
+                if not indices:
+                    continue
+                parameter_name = str(parameters[position].get("name", ""))
+                if not parameter_name:
+                    continue
+                for low, high in clamp_ranges(
+                    callee_source, parameter_name, callee_type
+                ):
+                    for index in indices:
+                        evidence.add_range(index, low, high)
+
+    # Guard comparisons: a parameter local compared against a
+    # literal inside an if condition, in a handler that reports a
+    # usage/error when the guard fails, proves the bound the
+    # command enforces (radius > 0, width >= 1). Without the error
+    # path a comparison only selects behaviour. A branch that
+    # reassigns the guarded local is a correction branch: its
+    # condition is the invalid case, so the bound inverts
+    # (if (duration < 0) duration = 5 proves duration >= 0).
+    if re.search(r"[Uu]sage:|AddError|Must specify", source):
+        branches = []
+        for match in re.finditer(r"\bif\s*\(", source):
+            depth = 0
+            start = source.index("(", match.start())
+            condition = None
+            body_at = None
+            for position in range(start, len(source)):
+                if source[position] == "(":
+                    depth += 1
+                elif source[position] == ")":
+                    depth -= 1
+                    if depth == 0:
+                        condition = source[start + 1 : position]
+                        body_at = position + 1
+                        break
+            if condition is None:
+                continue
+            rest = source[body_at:].lstrip()
+            if rest.startswith("{"):
+                depth = 0
+                body = []
+                for char in rest:
+                    if char == "{":
+                        depth += 1
+                        if depth == 1:
+                            continue
+                    elif char == "}":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    body.append(char)
+                body = "".join(body)
+            else:
+                body = rest.split(";", 1)[0]
+            branches.append((condition, body))
+
+        def guard(var, op, literal, body):
+            if re.search(r"\b" + re.escape(var) + r"\s*(?<![=!<>])=(?!=)", body):
+                op = {">": "<=", ">=": "<", "<": ">=", "<=": ">"}[op]
+            for index in origins.get(var, ()):
+                value = number(literal)
+                if op == ">":
+                    evidence.add_range(index, value, None, low_exclusive=True)
+                elif op == ">=":
+                    evidence.add_range(index, value, None)
+                elif op == "<":
+                    evidence.add_range(index, None, value, high_exclusive=True)
+                else:
+                    evidence.add_range(index, None, value)
+
+        for condition, body in branches:
+            for match in re.finditer(
+                r"\b(\w+)\s*(>=|<=|>|<)\s*(-?[\d.]+f?)\b", condition
+            ):
+                guard(match.group(1), match.group(2), match.group(3), body)
+            for match in re.finditer(
+                r"\b(-?[\d.]+f?)\s*(>=|<=|>|<)\s*(\w+)\b", condition
+            ):
+                literal, op, var = match.groups()
+                flipped = {">": "<", ">=": "<=", "<": ">", "<=": ">="}[op]
+                guard(var, flipped, literal, body)
 
     for match in NOTIFICATION_FLAG.finditer(source):
         if match.group(1) not in evidence.flags:
@@ -535,6 +938,31 @@ def _source_evidence(source, command, evidence):
 
 
 
+def _field_initializer(context, type_name, field):
+    """Recorded initializer source for one field, or None.
+
+    Matched by full type name when known, else by the type's simple
+    name; an ambiguous simple-name match resolves to nothing rather
+    than another type's table.
+    """
+    entries = [
+        entry
+        for entry in (context or {}).get("field_initializers") or []
+        if entry.get("field") == field
+    ]
+    exact = [entry for entry in entries if entry.get("type") == type_name]
+    if len(exact) == 1:
+        return exact[0].get("source")
+    simple = type_name.rsplit(".", 1)[-1].rsplit("+", 1)[-1]
+    named = [
+        entry
+        for entry in entries
+        if str(entry.get("type", "")).rsplit(".", 1)[-1].rsplit("+", 1)[-1]
+        == simple
+    ]
+    return named[0].get("source") if len(named) == 1 else None
+
+
 def _resolve_enum(written, handler_type, enums):
     """Full enum type name for a conversion as written in a handler.
 
@@ -564,8 +992,93 @@ def _resolve_enum(written, handler_type, enums):
     return written if written in enums else None
 
 
+def _filtered_domain(handler, domain, filters, enums, key_domains, context):
+    """Domain name for an enum parameter narrowed by filter calls.
+
+    The narrowed member list is recorded in the shared context so
+    extract() publishes it beside the full enum. A filter whose
+    table cannot be read (no blacklist initializer, no recipe
+    table) fails loudly rather than publishing the unfiltered list
+    as accepted values the handler would reject.
+    """
+    if not filters:
+        return domain
+    command = handler.get("command", "")
+    if "recipe" in filters:
+        name = f"{domain}WithRecipe"
+        values = (key_domains or {}).get(name)
+        if not values:
+            raise ValueError(
+                f"Console command {command!r} only accepts {domain} "
+                "values with a recipe, but no recipe table was "
+                "exported; accepted values cannot be shown. "
+                "Reimport Commands."
+            )
+        context.setdefault("filtered_domains", {})[name] = list(values)
+        return name
+    members = list(enums.get(domain) or [])
+    name = domain
+    if "allowed" in filters:
+        # The exclusion fields are read from the IsAllowed callee
+        # itself (blacklist in one game, exclusionList plus a
+        # creative-mode list in the other), never assumed by name.
+        # Their union is the set accepted in every game mode; a
+        # mode-specific exclusion therefore also omits values the
+        # other mode would accept, rather than listing values a
+        # mode rejects.
+        fields = []
+        for callee in handler.get("callees") or []:
+            if callee.get("method") == "IsAllowed":
+                fields = re.findall(
+                    r"\b(\w+)\.Contains\(\s*\w+\s*\)",
+                    callee.get("source") or "",
+                )
+                break
+        if not fields:
+            # A handler whose helper calls IsAllowed may carry no
+            # callee record of its own; the fields another handler's
+            # IsAllowed callee proved are the same game's table.
+            fields = list(context.get("allowed_fields") or ["blacklist"])
+        blocked = []
+        for field in fields:
+            initializer = _field_initializer(context, "CraftData", field)
+            excluded = (
+                re.findall(r"\b" + re.escape(domain) + r"\.(\w+)", initializer)
+                if initializer
+                else []
+            )
+            if not excluded:
+                raise ValueError(
+                    f"Console command {command!r} rejects excluded "
+                    f"{domain} values, but no {field} initializer was "
+                    "recorded; accepted values cannot be shown. Rebuild "
+                    "SchemaProbe and reimport Commands."
+                )
+            blocked += excluded
+        members = [member for member in members if member not in set(blocked)]
+        name += "Allowed"
+    if "known" in filters:
+        # KnownTech.Add returns false for None, so it is not an
+        # accepted value even though it parses.
+        members = [member for member in members if member != "None"]
+        name += "Known"
+    if not members:
+        raise ValueError(
+            f"Console command {command!r} has no accepted {domain} "
+            "values after filtering; accepted values cannot be "
+            "shown. Reimport Commands."
+        )
+    context.setdefault("filtered_domains", {})[name] = members
+    return name
+
+
 def _handler_parameters(
-    handler, enums=None, teleport_tables=None, scene_values=None, key_domains=None
+    handler,
+    enums=None,
+    teleport_tables=None,
+    scene_values=None,
+    key_domains=None,
+    context=None,
 ):
     """Parameters proved by one handler and the helpers it forwards to."""
     signature = handler.get("parameters") or []
@@ -578,8 +1091,13 @@ def _handler_parameters(
         sources = [handler["source"]]
 
     evidence = _Evidence()
+    context = dict(context or {})
+    context.setdefault("enums", enums or {})
+    context.setdefault("callees", handler.get("callees") or [])
     for source in sources:
-        _source_evidence(source, handler.get("command", ""), evidence)
+        _source_evidence(
+            source, handler.get("command", ""), evidence, handler.get("type", ""), context
+        )
 
     if not evidence.accessed and not evidence.flags:
         # Typed signature parameters (excluding the notification
@@ -591,14 +1109,17 @@ def _handler_parameters(
             if "Notification" not in str(p.get("type", ""))
             and str(p.get("type", "")).split(".")[-1] not in {"Object", "object"}
         ]
-        return [
-            {
+        parameters = []
+        for i, p in enumerate(typed):
+            parameter = {
                 "name": _clean_name(p.get("name"), i),
                 "type": _type_label(str(p.get("type", ""))),
                 "optional": bool(p.get("optional")),
             }
-            for i, p in enumerate(typed)
-        ]
+            if parameter["type"] == "Boolean":
+                parameter["values"] = ["true", "false"]
+            parameters.append(parameter)
+        return parameters
 
     count = max(evidence.accessed) + 1 if evidence.accessed else 0
     if evidence.usage:
@@ -656,9 +1177,17 @@ def _handler_parameters(
             optional = False
         if evidence.scenes and index == 0 and name.startswith("Arg"):
             name = "Scene"
+        if index in evidence.text_override:
+            type_label = "Text"
         parameter = {"name": name, "type": type_label, "optional": bool(optional)}
         if evidence.values.get(index):
             parameter["values"] = list(evidence.values[index])
+        if type_label == "Boolean":
+            # bool.Parse accepts exactly these spellings (any case);
+            # the canonical pair is the whole accepted set.
+            for value in ("true", "false"):
+                if value not in parameter.setdefault("values", []):
+                    parameter["values"].append(value)
         if evidence.scenes and scene_values and type_label == "Text" and index == 0:
             for value in scene_values:
                 if value not in parameter.setdefault("values", []):
@@ -683,13 +1212,21 @@ def _handler_parameters(
                 if value not in parameter.setdefault("values", []):
                     parameter["values"].append(value)
         if type_label in {"Number", "Integer"} and index in evidence.ranges:
-            parameter["range"] = evidence.ranges[index]
+            low, high, low_exclusive, high_exclusive = evidence.ranges[index]
+            parameter["range"] = [low, high]
+            if low_exclusive or high_exclusive:
+                parameter["range_exclusive"] = [low_exclusive, high_exclusive]
         written = evidence.enum_types.get(index)
         if written and enums:
             domain = _resolve_enum(written, handler.get("type", ""), enums)
             if domain:
-                parameter["domain"] = domain
+                parameter["domain"] = _filtered_domain(
+                    handler, domain, evidence.enum_filters.get(index, set()),
+                    enums, key_domains, context,
+                )
         key_domain = evidence.key_domains.get(index)
+        if index in evidence.prefab_fields:
+            key_domain = "CreatePrefab"
         if key_domain is None and evidence.phototour and index == 0:
             key_domain = "PhotoTour"
         if key_domain and type_label == "Text" and "domain" not in parameter:
@@ -706,6 +1243,13 @@ def _handler_parameters(
                 )
             if key_domains and key_domains.get(key_domain):
                 parameter["domain"] = key_domain
+                if index in evidence.index_values:
+                    # The handler also accepts the entry's numeric
+                    # index, in table order.
+                    for position in range(len(key_domains[key_domain])):
+                        value = str(position)
+                        if value not in parameter.setdefault("values", []):
+                            parameter["values"].append(value)
         parameters.append(parameter)
 
     for flag in evidence.flags:
@@ -735,7 +1279,13 @@ def extract(
     # (the exact stale-helper failure this guards), so fail the import
     # instead: rebuilding SchemaProbe and reimporting Planning is the
     # fix, and a Failed Import label says so where a blank list cannot.
-    missing = [key for key in ("registrations", "enums") if key not in evidence]
+    missing = [
+        key
+        for key in ("registrations", "enums", "enum_values", "field_initializers")
+        if key not in evidence
+    ]
+    if any("callees" not in handler for handler in evidence.get("handlers") or []):
+        missing.append("handler callees")
     if missing:
         raise ValueError(
             "Console command evidence is missing "
@@ -776,6 +1326,24 @@ def extract(
     def canonical(command):
         return registered_spelling.get(command.casefold(), command)
 
+    context = {
+        "field_initializers": evidence.get("field_initializers") or [],
+        "enum_values": evidence.get("enum_values") or {},
+        "filtered_domains": {},
+        "allowed_fields": next(
+            (
+                re.findall(
+                    r"\b(\w+)\.Contains\(\s*\w+\s*\)",
+                    callee.get("source") or "",
+                )
+                for handler in evidence.get("handlers") or []
+                for callee in handler.get("callees") or []
+                if callee.get("method") == "IsAllowed"
+            ),
+            [],
+        ),
+    }
+
     for handler in evidence.get("handlers", []):
         command = canonical(str(handler.get("command", "")).strip())
         if not command:
@@ -792,6 +1360,7 @@ def extract(
             teleport_tables,
             scene_values,
             key_domains,
+            context,
         )
         # Keep the richest parameter list any handler proves; merge
         # types where a later handler proves more.
@@ -808,6 +1377,8 @@ def extract(
                         merged[i]["values"].append(value)
                 if "range" in old and "range" not in merged[i]:
                     merged[i]["range"] = old["range"]
+                    if "range_exclusive" in old:
+                        merged[i]["range_exclusive"] = old["range_exclusive"]
                 if "domain" in old and "domain" not in merged[i]:
                     merged[i]["domain"] = old["domain"]
             entry["parameters"] = merged
@@ -820,6 +1391,10 @@ def extract(
                         entry["parameters"][i]["values"].append(value)
                 if "range" in parameter and "range" not in entry["parameters"][i]:
                     entry["parameters"][i]["range"] = parameter["range"]
+                    if "range_exclusive" in parameter:
+                        entry["parameters"][i]["range_exclusive"] = parameter[
+                            "range_exclusive"
+                        ]
                 if "domain" in parameter and "domain" not in entry["parameters"][i]:
                     entry["parameters"][i]["domain"] = parameter["domain"]
     for registration in evidence.get("registrations", []):
@@ -875,11 +1450,14 @@ def extract(
         # Member lists only for domains a parameter actually uses, so
         # a 793-member TechType list is stored once, not per parameter.
         "value_domains": {
-            domain: (enums | (key_domains or {}))[domain]
+            domain: (
+                enums | (key_domains or {}) | context["filtered_domains"]
+            )[domain]
             for command in commands
             for parameter in command["parameters"]
             if (domain := parameter.get("domain")) in enums
             or domain in (key_domains or {})
+            or domain in context["filtered_domains"]
         },
         "failures": evidence.get("failures", []),
     }
@@ -1071,7 +1649,306 @@ def _story_goal_field_keys(text):
     return keys
 
 
-def key_domains(paths, language_dir=None, tours_dir=None):
+def language_value_domains(strings, tech_types=None):
+    """Accepted values derived from one language file's entries.
+
+    SubtitleKey: keys whose entry carries timed lines (a newline or
+    a delay/duration tag), the only entries Subtitles.Add can play.
+    TranslatedString: every distinct translated value, the set a
+    Language.GetKeysFor argument can match. TranslatedTechType: the
+    same restricted to entries whose key is a TechType name, for a
+    handler that parses the returned keys as TechTypes. Matching in
+    the game is case-insensitive, so duplicates differing only in
+    case collapse to the first spelling, and whitespace-only values
+    are omitted: a console argument cannot carry them and
+    GetKeysFor("") matches nothing. The domains are derived from
+    English.json; in another language the same commands match that
+    language's strings, so these lists are English accepted values.
+    """
+    subtitle_keys = []
+    translated = {}
+    translated_tech = {}
+    tech_type_keys = {name.casefold() for name in tech_types or []}
+    for key, value in (strings or {}).items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            continue
+        if "\n" in value or re.search(
+            r"<\s*(?:delay|duration)\s*=", value, re.I
+        ):
+            subtitle_keys.append(key)
+        if not value.strip():
+            continue
+        translated.setdefault(value.casefold(), value)
+        if key.casefold() in tech_type_keys:
+            translated_tech.setdefault(value.casefold(), value)
+    domains = {
+        "SubtitleKey": sorted(subtitle_keys, key=str.casefold),
+        "TranslatedString": sorted(translated.values(), key=str.casefold),
+    }
+    if tech_types:
+        domains["TranslatedTechType"] = sorted(
+            translated_tech.values(), key=str.casefold
+        )
+    return {name: values for name, values in domains.items() if values}
+
+
+def recipe_tech_types(techdata_path, enum_values):
+    """TechType names TechData.GetIngredients answers for.
+
+    The TechData text asset lists numeric TechTypes with their
+    ingredients; only entries with at least one real ingredient
+    (a non-None TechType with a positive amount) are cached by the
+    game, so only those are accepted recipe values. Numeric types
+    map to names through the recorded enum values, never through
+    declaration order.
+    """
+    if not techdata_path or not Path(techdata_path).is_file():
+        return []
+    from dump_parse import jsonc
+
+    by_value = {
+        value: name
+        for name, value in (enum_values or {}).items()
+    }
+    values = []
+    for entry in jsonc(Path(techdata_path)).get("entries") or []:
+        ingredients = [
+            ingredient
+            for ingredient in entry.get("ingredients") or []
+            if ingredient.get("techType") and ingredient.get("amount", 0) > 0
+        ]
+        name = by_value.get(entry.get("techType"))
+        if ingredients and name and name not in values:
+            values.append(name)
+    return values
+
+
+def prefab_file_values(prefabs_db):
+    """Prefab filenames from the game's prefabs.db.
+
+    Binary layout (PrefabDatabase.LoadPrefabDatabase): an Int32
+    count, then per entry a BinaryReader string key (class ID) and
+    a BinaryReader string value (filename). BinaryReader strings
+    are 7-bit-encoded length-prefixed UTF-8. A truncated or
+    malformed file raises rather than listing a partial table.
+    """
+    if not prefabs_db or not Path(prefabs_db).is_file():
+        return []
+    data = Path(prefabs_db).read_bytes()
+    if len(data) < 4:
+        raise ValueError("prefabs.db is truncated; prefab filenames cannot be shown.")
+    (count,) = struct.unpack_from("<i", data, 0)
+    offset = 4
+
+    def read_string():
+        nonlocal offset
+        length = 0
+        shift = 0
+        while True:
+            if offset >= len(data):
+                raise ValueError(
+                    "prefabs.db is truncated; prefab filenames cannot be shown."
+                )
+            byte = data[offset]
+            offset += 1
+            length |= (byte & 0x7F) << shift
+            if not byte & 0x80:
+                break
+            shift += 7
+            if shift > 28:
+                raise ValueError(
+                    "prefabs.db is malformed; prefab filenames cannot be shown."
+                )
+        if offset + length > len(data):
+            raise ValueError(
+                "prefabs.db is truncated; prefab filenames cannot be shown."
+            )
+        value = data[offset : offset + length].decode("utf-8")
+        offset += length
+        return value
+
+    values = {}
+    for _ in range(count):
+        read_string()  # class ID key
+        filename = read_string()
+        if filename.strip():
+            values.setdefault(filename.casefold(), filename)
+    return sorted(values.values(), key=str.casefold)
+
+
+def prefab_array_pointers(text, field):
+    """(fileID, pathID) pointers in one serialized prefab array.
+
+    Reads the AssetStudio MonoBehaviour dump section for the field:
+    a GameObject[] header, its size, then one PPtr per entry. A
+    missing field or a size/pointer mismatch raises, so a truncated
+    dump (the script class unresolved) fails loudly instead of
+    listing no prefabs.
+    """
+    match = re.search(
+        r"GameObject\[\]\s+" + re.escape(field) + r"\b(.*?)(?=\n\t\w|\Z)",
+        text,
+        re.S,
+    )
+    if not match:
+        raise ValueError(
+            f"Serialized prefab array {field} was not in the essentials "
+            "dump; create values cannot be shown. Reimport Commands."
+        )
+    section = match.group(1)
+    size = re.search(r"int size = (\d+)", section)
+    pointers = [
+        (int(file_id), int(path_id))
+        for file_id, path_id in re.findall(
+            r"int m_FileID = (-?\d+)\s*\n\s*SInt64 m_PathID = (-?\d+)", section
+        )
+    ]
+    if size is None or len(pointers) != int(size.group(1)):
+        raise ValueError(
+            f"Serialized prefab array {field} is incomplete in the "
+            "essentials dump; create values cannot be shown. "
+            "Reimport Commands."
+        )
+    return pointers
+
+
+def resolve_prefab_names(pointers, serialized, references, index, scene_loader):
+    """GameObject names for prefab pointers, or a loud failure.
+
+    fileID 0 names the serialized file the component lives in;
+    fileID n names the (n-1)th external that file references. The
+    bundle carrying that serialized file is found through the
+    bundle directory index, and its scene-transforms evidence
+    names the GameObject at each pathID. Null/whitespace names are
+    skipped and duplicates collapse case-insensitively, matching
+    the handler's OrdinalIgnoreCase name comparison.
+    """
+    externals = (references or {}).get(serialized)
+    names = {}
+    scenes = {}
+    for file_id, path_id in pointers:
+        if file_id == 0:
+            member = serialized
+        else:
+            if externals is None or not 1 <= file_id <= len(externals):
+                raise ValueError(
+                    f"Prefab pointer fileID {file_id} has no recorded "
+                    f"external for {serialized}; create values cannot "
+                    "be shown. Reimport Commands."
+                )
+            member = externals[file_id - 1]
+        bundle = (index or {}).get(member)
+        if bundle is None:
+            raise ValueError(
+                f"No bundle carries serialized file {member}; create "
+                "values cannot be shown. Reimport Commands."
+            )
+        if bundle not in scenes:
+            scenes[bundle] = scene_loader(bundle)
+        objects = (scenes[bundle].get(member) or {}).get("objects") or {}
+        entry = objects.get(str(path_id)) or {}
+        name = entry.get("name") if entry.get("kind") == "GameObject" else None
+        if name and name.strip():
+            names.setdefault(name.casefold(), name)
+        elif path_id != 0:
+            raise ValueError(
+                f"Prefab pointer {member} pathID {path_id} did not "
+                "resolve to a named GameObject; create values cannot "
+                "be shown. Reimport Commands."
+            )
+    return sorted(names.values(), key=str.casefold)
+
+
+def create_prefab_values(
+    evidence, dump_dir, references_path, bundle_dir, scene_loader
+):
+    """Accepted create values from every prefab-array handler.
+
+    Handler types and array fields come from the handler evidence
+    pattern, never a hardcoded component name. Each component's
+    dump in the essentials export carries the array pointers, and
+    assets.xml names the serialized file the component lives in.
+    """
+    wanted = {}
+    for handler in evidence.get("handlers") or []:
+        sources = [
+            entry.get("source") or ""
+            for entry in handler.get("sources") or []
+        ] or [handler.get("source") or ""]
+        for source in sources:
+            for match in re.finditer(
+                r"\bGameObject\s+(\w+)\s*=\s*(\w+)\s*\[\s*\w+\s*\]", source
+            ):
+                local, field = match.groups()
+                if re.search(
+                    r"string\.Equals\(\s*(?:"
+                    + r"(?:\(\([\w.]+\)\s*|\([\w.]+\)\s*)?"
+                    + re.escape(local)
+                    + r"\)?\.name\s*,\s*\w+|\w+\s*,\s*"
+                    + r"(?:\(\([\w.]+\)\s*|\([\w.]+\)\s*)?"
+                    + re.escape(local)
+                    + r"\)?\.name)\b",
+                    source,
+                ):
+                    type_name = str(handler.get("type", ""))
+                    simple = type_name.rsplit(".", 1)[-1].rsplit("+", 1)[-1]
+                    wanted.setdefault(simple, set()).add(field)
+    if not wanted:
+        return []
+    if not dump_dir or not Path(dump_dir).is_dir():
+        raise ValueError(
+            "A console command matches its argument against a "
+            "serialized prefab array, but no essentials dump was "
+            "exported; create values cannot be shown. Reimport Commands."
+        )
+    references = {}
+    if references_path and Path(references_path).is_file():
+        references = json.loads(
+            Path(references_path).read_text(encoding="utf-8-sig")
+        )
+    from bundle_index import bundle_index
+
+    index = bundle_index(bundle_dir) if bundle_dir else {}
+    sources_by_asset = {}
+    assets_xml = Path(dump_dir) / "assets.xml"
+    if assets_xml.is_file():
+        text = assets_xml.read_text(errors="replace", encoding="utf-8-sig")
+        for name, path_id, source in re.findall(
+            r"<Name>([^<]+)</Name>.*?<PathID>(-?\d+)</PathID>.*?"
+            r"<Source>([^<]+)</Source>",
+            text,
+            re.S,
+        ):
+            sources_by_asset[(name, path_id)] = Path(source).name
+    values = {}
+    for type_name, fields in sorted(wanted.items()):
+        dumps = sorted(Path(dump_dir).glob(f"{type_name} @*.txt"))
+        if not dumps:
+            raise ValueError(
+                f"Prefab-array component {type_name} was not in the "
+                "essentials dump; create values cannot be shown. "
+                "Reimport Commands."
+            )
+        for dump in dumps:
+            path_id = dump.stem.rsplit("@", 1)[-1].strip()
+            serialized = sources_by_asset.get((type_name, path_id))
+            if not serialized:
+                raise ValueError(
+                    f"Essentials asset list does not name the "
+                    f"serialized file for {type_name} @{path_id}; "
+                    "create values cannot be shown. Reimport Commands."
+                )
+            text = dump.read_text(errors="replace", encoding="utf-8-sig")
+            for field in sorted(fields):
+                pointers = prefab_array_pointers(text, field)
+                for name in resolve_prefab_names(
+                    pointers, serialized, references, index, scene_loader
+                ):
+                    values.setdefault(name.casefold(), name)
+    return sorted(values.values(), key=str.casefold)
+
+
+def key_domains(paths, language_dir=None, tours_dir=None, tech_types=None):
     """Accepted key values from the import's own serialized tables.
 
     PDAData carries the encyclopedia and PDA log key lists; the
@@ -1127,6 +2004,12 @@ def key_domains(paths, language_dir=None, tours_dir=None):
         domains["Language"] = sorted(
             file.stem for file in Path(language_dir).glob("*.json")
         )
+        english = Path(language_dir) / "English.json"
+        if english.is_file():
+            from dump_parse import jsonc
+
+            strings = jsonc(english)
+            domains.update(language_value_domains(strings, tech_types))
     if tours_dir and Path(tours_dir).is_dir():
         domains["PhotoTour"] = sorted(
             file.stem for file in Path(tours_dir).glob("*.tour")
@@ -1143,18 +2026,76 @@ def main():
     parser.add_argument("--language-dir", type=Path)
     parser.add_argument("--tours-dir", type=Path)
     parser.add_argument("--addressables-catalog", type=Path)
+    parser.add_argument("--techdata", type=Path)
+    parser.add_argument("--prefabs-db", type=Path)
+    parser.add_argument("--essentials-dump", type=Path)
+    parser.add_argument("--asset-references", type=Path)
+    parser.add_argument("--bundle-dir", type=Path)
+    parser.add_argument("--schemaprobe", type=Path)
+    parser.add_argument("--assetstudio-dll", type=Path)
+    parser.add_argument("--dotnet")
     args = parser.parse_args()
     scene_keys = None
     if args.addressables_catalog and args.addressables_catalog.is_file():
         from addressables_catalog import load, scene_keys as catalog_scene_keys
 
         scene_keys = set(catalog_scene_keys(load(args.addressables_catalog)))
+    tech_types = None
+    enum_values = {}
+    recorded = None
+    if args.evidence.is_file():
+        recorded = json.loads(args.evidence.read_text(encoding="utf-8-sig"))
+        tech_types = (recorded.get("enums") or {}).get("TechType")
+        enum_values = (recorded.get("enum_values") or {}).get("TechType") or {}
+    domains = key_domains(
+        args.key_data, args.language_dir, args.tours_dir, tech_types
+    )
+    recipes = recipe_tech_types(args.techdata, enum_values)
+    if recipes:
+        domains["TechTypeWithRecipe"] = recipes
+    prefab_files = prefab_file_values(args.prefabs_db)
+    if prefab_files:
+        domains["PrefabFile"] = prefab_files
+    if recorded is not None:
+        import subprocess
+        import tempfile
+
+        def scene_loader(bundle):
+            if not args.schemaprobe or not args.dotnet:
+                raise ValueError(
+                    "SchemaProbe is needed to name create prefabs; "
+                    "create values cannot be shown. Reimport Commands."
+                )
+            with tempfile.TemporaryDirectory() as temp:
+                output = Path(temp) / "scene.json"
+                subprocess.run(
+                    [
+                        args.dotnet,
+                        str(args.schemaprobe),
+                        "--scene-transforms",
+                        str(args.assetstudio_dll),
+                        str(output),
+                        str(bundle),
+                    ],
+                    check=True,
+                )
+                return json.loads(output.read_text(encoding="utf-8-sig"))
+
+        create_values = create_prefab_values(
+            recorded,
+            args.essentials_dump,
+            args.asset_references,
+            args.bundle_dir,
+            scene_loader,
+        )
+        if create_values:
+            domains["CreatePrefab"] = create_values
     extract(
         args.evidence,
         args.output,
         teleport_tables(args.teleport_data),
         scene_keys,
-        key_domains(args.key_data, args.language_dir, args.tours_dir),
+        domains,
     )
 
 

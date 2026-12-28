@@ -125,15 +125,56 @@ if(args.Length==3 && args[0]=="--console-commands") {
   return found;
  }
  var commandEvidence=handlers.Select(h=>CommandEvidenceMethods(h.Method)).ToList();
- var commandDecompiler=new CSharpDecompiler(args[1],new DecompilerSettings {ThrowOnAssemblyResolveErrors=false});
+ // Direct callees of the evidence methods, in the game assembly or
+ // its firstpass sibling: a handler often only forwards a parsed
+ // value (GraphicsUtil.SetFrameRate(frameRate), KnownTech.Add(result),
+ // CraftData.IsAllowed(result)), and the callee body is where a clamp,
+ // an excluded enum member or a blacklist check is proven. Bounded
+ // per handler; the extractor matches a call site to a callee by
+ // declaring type, method name and argument count, so an unrelated
+ // callee in this list proves nothing on its own.
+ var commandAssemblyFolder=Path.GetDirectoryName(Path.GetFullPath(args[1]))!;
+ bool CommandIsGameModule(ModuleDefinition module) =>
+  module==commandAssembly.MainModule ||
+  (module.FileName!=null && module.FileName.EndsWith("-firstpass.dll",StringComparison.OrdinalIgnoreCase));
+ List<MethodDefinition> CommandCalleeMethods(List<MethodDefinition> evidenceMethods) {
+  var found=new List<MethodDefinition>();
+  var seen=new HashSet<string>(evidenceMethods.Select(CommandMethodKey));
+  foreach(var current in evidenceMethods) {
+   if(!current.HasBody) continue;
+   foreach(var instruction in current.Body.Instructions) {
+    if(found.Count>=64) return found;
+    if(instruction.Operand is not MethodReference reference) continue;
+    if(instruction.OpCode.Code is not (Mono.Cecil.Cil.Code.Call or Mono.Cecil.Cil.Code.Callvirt)) continue;
+    MethodDefinition? callee=null;
+    try { callee=reference.Resolve(); } catch { callee=null; }
+    if(callee==null || !callee.HasBody || callee.IsConstructor) continue;
+    if(!CommandIsGameModule(callee.DeclaringType.Module)) continue;
+    if(seen.Add(CommandMethodKey(callee))) found.Add(callee);
+   }
+  }
+  return found;
+ }
+ var commandCallees=commandEvidence.Select(CommandCalleeMethods).ToList();
+ var commandDecompilers=new Dictionary<string,CSharpDecompiler>();
+ CSharpDecompiler CommandDecompilerFor(ModuleDefinition module) {
+  var path=module==commandAssembly.MainModule
+   ? Path.GetFullPath(args[1])
+   : Path.Combine(commandAssemblyFolder,module.FileName!);
+  if(!commandDecompilers.TryGetValue(path,out var found)) {
+   found=new CSharpDecompiler(path,new DecompilerSettings {ThrowOnAssemblyResolveErrors=false});
+   commandDecompilers[path]=found;
+  }
+  return found;
+ }
  var decompiled=new Dictionary<string,string>();
  var failures=new List<object>();
- foreach(var type in commandEvidence.SelectMany(e=>e).Select(m=>m.DeclaringType).DistinctBy(t=>t.FullName)) {
-  try { decompiled[type.FullName]=commandDecompiler.DecompileTypeAsString(new FullTypeName(type.FullName.Replace('/','+'))); }
+ foreach(var type in commandEvidence.Concat(commandCallees).SelectMany(e=>e).Select(m=>m.DeclaringType).DistinctBy(t=>t.Module.FileName+"|"+t.FullName)) {
+  try { decompiled[type.Module.FileName+"|"+type.FullName]=CommandDecompilerFor(type.Module).DecompileTypeAsString(new FullTypeName(type.FullName.Replace('/','+'))); }
   catch(Exception error) { failures.Add(new {type=type.FullName.Replace('/','+'),error=error.Message}); }
  }
  string MethodText(TypeDefinition type,MethodDefinition method) {
-  if(!decompiled.TryGetValue(type.FullName,out var text)) return "";
+  if(!decompiled.TryGetValue(type.Module.FileName+"|"+type.FullName,out var text)) return "";
   // The first "Name(" in a type is often a call site, not the
   // declaration: a handler calling its own ParseFloat helper looks
   // declaration-shaped to a naive scan. Declarations sit at the
@@ -184,7 +225,53 @@ if(args.Length==3 && args[0]=="--console-commands") {
    method=m.Name,
    source=MethodText(m.DeclaringType,m),
   }).ToArray(),
+  callees=commandCallees[index].Select(m=>new {
+   type=m.DeclaringType.FullName.Replace('/','+'),
+   method=m.Name,
+   parameters=m.Parameters.Select(p=>new {name=p.Name,type=p.ParameterType.FullName.Replace('/','+'),optional=p.IsOptional}).ToArray(),
+   source=MethodText(m.DeclaringType,m),
+  }).ToArray(),
  }).ToArray();
+ // Field initializers of every evidence/callee type: a static table a
+ // handler matches against (a platform-id dictionary), a blacklist a
+ // callee checks membership in, and numeric bounds a clamp reads from
+ // fields all live in initializers, not method bodies. Only
+ // declarations with an access modifier count, so locals never match;
+ // the extractor only reads a field a handler or callee actually
+ // references, and fails loudly when that field's initializer is
+ // absent or was too large to record.
+ var commandFieldInitializers=new List<object>();
+ var commandFieldSeen=new HashSet<string>();
+ foreach(var type in commandEvidence.Concat(commandCallees).SelectMany(e=>e).Select(m=>m.DeclaringType).DistinctBy(t=>t.Module.FileName+"|"+t.FullName)) {
+  if(!decompiled.TryGetValue(type.Module.FileName+"|"+type.FullName,out var typeText)) continue;
+  foreach(System.Text.RegularExpressions.Match match in System.Text.RegularExpressions.Regex.Matches(
+   typeText,
+   @"(?m)^[ \t]*(?:public|private|protected|internal)(?:[ \t]+(?:static|readonly|const|volatile|sealed|new|unsafe))*[ \t]+[\w<>\[\],.? ]+?[ \t]+(\w+)[ \t]*=[ \t]*")) {
+   var fieldName=match.Groups[1].Value;
+   if(!commandFieldSeen.Add(type.FullName+"|"+fieldName)) continue;
+   var start=match.Index;var depth=0;var inString=false;var inChar=false;var escaped=false;var end=-1;
+   for(int i=match.Index+match.Length;i<typeText.Length;i++) {
+    var c=typeText[i];
+    if(escaped){escaped=false;continue;}
+    if(c=='\\' && (inString||inChar)){escaped=true;continue;}
+    if(inString){if(c=='"')inString=false;continue;}
+    if(inChar){if(c=='\'')inChar=false;continue;}
+    if(c=='"')inString=true;else if(c=='\'')inChar=true;
+    else if(c is '{' or '(' or '[')depth++;
+    else if(c is '}' or ')' or ']')depth--;
+    else if(c==';' && depth==0){end=i+1;break;}
+   }
+   if(end<0) continue;
+   var declaration=typeText[start..end].Trim();
+   if(declaration.Length>32768) continue;
+   if(!declaration.Contains('"') && !System.Text.RegularExpressions.Regex.IsMatch(declaration,@"\b\d") && !declaration.Contains('.')) continue;
+   commandFieldInitializers.Add(new {
+    type=type.FullName.Replace('/','+'),
+    field=fieldName,
+    source=declaration,
+   });
+  }
+ }
  Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(args[2]))!);
  // Enum member lists let the extractor show a parameter's allowed
  // values when its handler converts through an enum type. Keyed by
@@ -193,6 +280,13 @@ if(args.Length==3 && args[0]=="--console-commands") {
  var enums=allTypes.Where(t=>t.IsEnum).ToDictionary(
   t=>t.FullName.Replace('/','+'),
   t=>t.Fields.Where(f=>f.HasConstant).Select(f=>f.Name).ToArray());
+ // Numeric enum values beside the names: a handler may accept an
+ // enum index (Enum.IsDefined) and a serialized table may key rows
+ // by the numeric value (TechData recipes), neither of which the
+ // declaration order alone proves.
+ var commandEnumValues=allTypes.Where(t=>t.IsEnum).ToDictionary(
+  t=>t.FullName.Replace('/','+'),
+  t=>t.Fields.Where(f=>f.HasConstant).ToDictionary(f=>f.Name,f=>Convert.ToInt64(f.Constant)));
  // Scene-name table: AddressablesUtility maps the bare names a
  // player types (sub aurora, scene cyclops) to scene asset paths.
  // It lives in the firstpass assembly beside the game assembly, so
@@ -214,7 +308,7 @@ if(args.Length==3 && args[0]=="--console-commands") {
    }
   } catch(Exception error) { failures.Add(new {type="AddressablesUtility",error=error.Message}); }
  }
- File.WriteAllText(args[2],JsonSerializer.Serialize(new {handlers=records,registrations,failures,enums,scenes}));
+ File.WriteAllText(args[2],JsonSerializer.Serialize(new {handlers=records,registrations,failures,enums,enum_values=commandEnumValues,field_initializers=commandFieldInitializers,scenes}));
  Console.WriteLine($"Found {records.Length} console command handlers and {registrations.Count} registrations.");
  return;
 }

@@ -726,6 +726,43 @@ def extract_commands(context, node):
     helper = importer.schema_probe_path()
     if not helper.is_file():
         raise RuntimeError("SchemaProbe.dll is missing")
+    # Handler evidence first: which essentials components to dump
+    # beyond the location tables is proved by the handlers
+    # themselves (a component whose serialized prefab array a
+    # handler matches names against), never hardcoded here.
+    evidence = importer.build / "evidence/console-commands.json"
+    importer.run(
+        [importer.args.dotnet, helper, "--console-commands",
+         importer.game / "Managed/Assembly-CSharp.dll", evidence],
+        label="Reading console commands",
+    )
+    import re
+
+    prefab_types = set()
+    recorded = json.loads(evidence.read_text(encoding="utf-8-sig"))
+    for handler in recorded.get("handlers") or []:
+        sources = [
+            entry.get("source") or ""
+            for entry in handler.get("sources") or []
+        ] or [handler.get("source") or ""]
+        for source in sources:
+            for local, _field in re.findall(
+                r"\bGameObject\s+(\w+)\s*=\s*(\w+)\s*\[\s*\w+\s*\]", source
+            ):
+                if re.search(
+                    r"string\.Equals\(\s*(?:"
+                    + r"(?:\(\([\w.]+\)\s*|\([\w.]+\)\s*)?"
+                    + re.escape(local)
+                    + r"\)?\.name\s*,\s*\w+|\w+\s*,\s*"
+                    + r"(?:\(\([\w.]+\)\s*|\([\w.]+\)\s*)?"
+                    + re.escape(local)
+                    + r"\)?\.name)\b",
+                    source,
+                ):
+                    type_name = str(handler.get("type", ""))
+                    prefab_types.add(
+                        type_name.rsplit(".", 1)[-1].rsplit("+", 1)[-1]
+                    )
     # The location tables are ScriptableObject assets named
     # *CommandData (BiomeCommandData, GotoCommandData) in the
     # essentials Addressables bundle, not resources.assets.
@@ -734,19 +771,35 @@ def extract_commands(context, node):
     # class name is not in the serialized bytes. The extractor
     # validates each dump's exact layout, so the loose name
     # filter cannot admit a non-location table, and a locations
-    # handler with no matching table fails loudly there.
+    # handler with no matching table fails loudly there. Prefab
+    # array components ride the same dump, with the asset list
+    # naming each component's serialized file for pointer
+    # resolution.
     teleport = importer.build / "work/commands-teleport"
     importer.asset(
         importer.bundle("essentials.unity_"), teleport,
         "-m", "dump", "-t", "monoBehaviour",
-        "--filter-by-name", "CommandData", "-g", "none",
-        "-f", "assetName_pathID", expect_nonempty=True,
+        "--filter-by-name",
+        ",".join(["CommandData", *sorted(prefab_types)]),
+        "-g", "none",
+        "-f", "assetName_pathID", "--export-asset-list", "xml",
+        expect_nonempty=True,
     )
-    evidence = importer.build / "evidence/console-commands.json"
+    references = importer.build / "work/commands-asset-references.json"
     importer.run(
-        [importer.args.dotnet, helper, "--console-commands",
-         importer.game / "Managed/Assembly-CSharp.dll", evidence],
-        label="Reading console commands",
+        [importer.args.dotnet, helper, "--asset-references",
+         importer.args.assetstudio.parent / "AssetStudio.dll",
+         references, importer.bundle("essentials.unity_")],
+        label="Resolving command prefab references",
+    )
+    # TechData alone, exported by this stage so Commands stays
+    # independently importable: recipe TechTypes are the values a
+    # TechData.GetIngredients handler accepts.
+    techdata = importer.build / "work/commands-techdata"
+    importer.asset(
+        importer.game / "resources.assets", techdata,
+        "-t", "textAsset", "--filter-by-name", "TechData",
+        "-g", "none",
     )
     staging = context.staging(node["id"])
     importer.tool(
@@ -766,6 +819,16 @@ def extract_commands(context, node):
               for name in ("catalog.json", "catalog.bin")
               if (importer.game / "StreamingAssets/aa" / name).is_file()),
              importer.game / "StreamingAssets/aa/catalog.json"),
+        "--techdata", techdata / "TechData.txt",
+        "--prefabs-db",
+        importer.game / "StreamingAssets/SNUnmanagedData/prefabs.db",
+        "--essentials-dump", teleport,
+        "--asset-references", references,
+        "--bundle-dir", importer.bundles,
+        "--schemaprobe", helper,
+        "--assetstudio-dll",
+        importer.args.assetstudio.parent / "AssetStudio.dll",
+        "--dotnet", importer.args.dotnet,
     )
     return staging
 

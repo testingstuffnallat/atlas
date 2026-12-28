@@ -9,6 +9,7 @@ appeared. These tests pin the export source and filter so that
 cannot regress unnoticed.
 """
 
+import json
 import sys
 import tempfile
 import unittest
@@ -31,15 +32,43 @@ class CommandsStageTests(unittest.TestCase):
         helper = root / "SchemaProbe.dll"
         helper.write_bytes(b"")
         calls = {"asset": [], "run": [], "tool": []}
+
+        def run(command, **kwargs):
+            calls["run"].append(((command,), kwargs))
+            if "--console-commands" in command:
+                evidence = Path(command[-1])
+                evidence.parent.mkdir(parents=True, exist_ok=True)
+                evidence.write_text(
+                    json.dumps(
+                        {
+                            "handlers": [
+                                {
+                                    "command": "create",
+                                    "type": "CreateConsoleCommand",
+                                    "source": (
+                                        "string text = (string)n.data[0]; "
+                                        "GameObject gameObject = prefabList[i]; "
+                                        "string.Equals(gameObject.name, text)"
+                                    ),
+                                }
+                            ]
+                        }
+                    )
+                )
+
         importer = SimpleNamespace(
             build=build,
             game=game,
+            bundles=game / "StreamingAssets/aa/StandaloneOSX",
             bundle=lambda prefix: game / f"{prefix}bundle",
             schema_probe_path=lambda: helper,
             asset=lambda *args, **kwargs: calls["asset"].append((args, kwargs)),
-            run=lambda *args, **kwargs: calls["run"].append((args, kwargs)),
+            run=run,
             tool=lambda *args, **kwargs: calls["tool"].append((args, kwargs)),
-            args=SimpleNamespace(dotnet="dotnet"),
+            args=SimpleNamespace(
+                dotnet="dotnet",
+                assetstudio=root / "assetstudio/AssetStudioModCLI.dll",
+            ),
         )
         context = SimpleNamespace(
             importer=importer,
@@ -53,15 +82,37 @@ class CommandsStageTests(unittest.TestCase):
     def test_teleport_export_filters_command_data_by_name(self):
         with tempfile.TemporaryDirectory() as temp:
             build, game, calls = self.run_stage(Path(temp))
-        self.assertEqual(len(calls["asset"]), 1)
+        self.assertEqual(len(calls["asset"]), 2)
         args, kwargs = calls["asset"][0]
         self.assertEqual(args[0], game / "essentials.unity_bundle")
         self.assertEqual(args[1], build / "work/commands-teleport")
         options = args[2:]
         self.assertIn("--filter-by-name", options)
-        self.assertEqual(options[options.index("--filter-by-name") + 1], "CommandData")
+        # Location tables plus the prefab-array component the
+        # handler evidence proves, with the asset list naming each
+        # component's serialized file.
+        self.assertEqual(
+            options[options.index("--filter-by-name") + 1],
+            "CommandData,CreateConsoleCommand",
+        )
+        self.assertEqual(
+            options[options.index("--export-asset-list") + 1], "xml"
+        )
         self.assertNotIn("--filter-by-text", options)
         self.assertTrue(kwargs.get("expect_nonempty"))
+        # TechData is exported by this stage alone, so Commands
+        # stays independently importable.
+        techdata_args, _ = calls["asset"][1]
+        self.assertEqual(techdata_args[0], game / "resources.assets")
+        self.assertEqual(
+            techdata_args[techdata_args.index("--filter-by-name") + 1],
+            "TechData",
+        )
+        # Asset references resolve the prefab pointers' externals.
+        run_commands = [call[0][0] for call in calls["run"]]
+        self.assertTrue(
+            any("--asset-references" in command for command in run_commands)
+        )
         # The extractor reads only the teleport export for tables;
         # planning dumps never contained them.
         tool_args = calls["tool"][0][0]
@@ -90,6 +141,18 @@ class CommandsStageTests(unittest.TestCase):
         self.assertEqual(
             tool_args[tool_args.index("--tours-dir") + 1],
             game / "StreamingAssets/SNUnmanagedData/phototours",
+        )
+        self.assertEqual(
+            tool_args[tool_args.index("--techdata") + 1],
+            build / "work/commands-techdata/TechData.txt",
+        )
+        self.assertEqual(
+            tool_args[tool_args.index("--prefabs-db") + 1],
+            game / "StreamingAssets/SNUnmanagedData/prefabs.db",
+        )
+        self.assertEqual(
+            tool_args[tool_args.index("--bundle-dir") + 1],
+            game / "StreamingAssets/aa/StandaloneOSX",
         )
 
 
