@@ -2979,53 +2979,53 @@ impl eframe::App for DistributionApp {
         }
         #[cfg(all(debug_assertions, feature = "game-data-tests"))]
         if let Some(path) = std::env::var_os("ATLAS_REVIEW_STATE") {
-            if let Ok(bytes) = std::fs::read(path) {
-                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                    if let Some(game) = value
-                        .get("game")
-                        .and_then(|v| serde_json::from_value(v.clone()).ok())
-                    {
-                        self.switch_game(ctx, game, frame.gl().map(|gl| gl.as_ref()));
+            if let Ok(bytes) = std::fs::read(&path)
+                && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            {
+                if let Some(game) = value
+                    .get("game")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                {
+                    self.switch_game(ctx, game, frame.gl().map(|gl| gl.as_ref()));
+                }
+                self.show_setup_screen = false;
+                let id = value["entry"].as_str().unwrap_or("");
+                match value["screen"].as_str().unwrap_or("tools") {
+                    "encyclopedia" => {
+                        self.screen = AppScreen::Encyclopedia;
+                        self.encyclopedia.select_entry(id);
                     }
-                    self.show_setup_screen = false;
-                    let id = value["entry"].as_str().unwrap_or("");
-                    match value["screen"].as_str().unwrap_or("tools") {
-                        "encyclopedia" => {
-                            self.screen = AppScreen::Encyclopedia;
-                            self.encyclopedia.select_entry(id);
+                    "events" => {
+                        self.screen = AppScreen::Events;
+                        self.events.select_entry(id);
+                    }
+                    "crafting" => {
+                        self.screen = AppScreen::Crafting;
+                        self.crafting.review_select(id);
+                    }
+                    "base" => {
+                        self.screen = AppScreen::BasePlanning;
+                    }
+                    "map" => {
+                        self.screen = AppScreen::Map;
+                        if let Some(atlas) = &mut self.atlas
+                            && atlas.pick.is_none()
+                        {
+                            atlas.pick = atlas
+                                .objects
+                                .iter()
+                                .position(|o| atlas.meta.types[o.entity].tech == id)
+                                .map(Pick::Object);
                         }
-                        "events" => {
-                            self.screen = AppScreen::Events;
-                            self.events.select_entry(id);
-                        }
-                        "crafting" => {
-                            self.screen = AppScreen::Crafting;
-                            self.crafting.review_select(id);
-                        }
-                        "base" => {
-                            self.screen = AppScreen::BasePlanning;
-                        }
-                        "map" => {
-                            self.screen = AppScreen::Map;
-                            if let Some(atlas) = &mut self.atlas {
-                                if atlas.pick.is_none() {
-                                    atlas.pick = atlas
-                                        .objects
-                                        .iter()
-                                        .position(|o| atlas.meta.types[o.entity].tech == id)
-                                        .map(Pick::Object);
-                                }
-                            }
-                        }
-                        _ => {
-                            self.screen = AppScreen::PlanningTools;
-                            self.companion.review_state(
-                                &value,
-                                ctx,
-                                self.atlas.as_ref(),
-                                self.saves.snapshot_for_active().as_deref(),
-                            );
-                        }
+                    }
+                    _ => {
+                        self.screen = AppScreen::PlanningTools;
+                        self.companion.review_state(
+                            &value,
+                            ctx,
+                            self.atlas.as_ref(),
+                            self.saves.snapshot_for_active().as_deref(),
+                        );
                     }
                 }
             }

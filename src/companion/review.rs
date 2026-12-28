@@ -45,18 +45,20 @@ impl Dashboard {
         {
             self.sites = sites;
         }
-        if self.view == View::Sites && self.comparison.is_none() && self.site_receiver.is_none() {
-            if let Some(atlas) = atlas {
-                let data = self.cache.get(&crate::storage::data_dir(), ctx);
-                let rules = crate::planning::load(&crate::storage::data_dir(), ctx);
-                self.begin_compare(ctx, atlas, &rules, &data, save);
-            }
+        if self.view == View::Sites
+            && self.comparison.is_none()
+            && self.site_receiver.is_none()
+            && let Some(atlas) = atlas
+        {
+            let data = self.cache.get(&crate::storage::data_dir(), ctx);
+            let rules = crate::planning::load(&crate::storage::data_dir(), ctx);
+            self.begin_compare(ctx, atlas, &rules, &data, save);
         }
-        if let Some(file) = value["share_file"].as_str() {
-            if self.shared.is_none() {
-                self.share_path = file.into();
-                self.read_shared();
-            }
+        if let Some(file) = value["share_file"].as_str()
+            && self.shared.is_none()
+        {
+            self.share_path = file.into();
+            self.read_shared();
         }
     }
 }
