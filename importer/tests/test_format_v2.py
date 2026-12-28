@@ -359,6 +359,16 @@ class DatasetTests(unittest.TestCase):
     def ready(self):
         dataset.ensure_root_manifest(self.root, "subnautica", "fp", "/game")
 
+    def test_manifest_fsync_uses_writable_handle(self):
+        # Windows FlushFileBuffers rejects read-only handles.
+        real_fsync = dataset.os.fsync
+        def checked_fsync(fd):
+            self.assertEqual(dataset.os.write(fd, b""), 0)
+            return real_fsync(fd)
+        with patch.object(dataset.os, "fsync", checked_fsync):
+            self.ready()
+            publish(self.root, self.registry, "recipes")
+
     def test_gate_states(self):
         self.assertEqual(dataset.gate(self.root, "subnautica"), "missing")
         (self.root / "recipes.json").write_text("[]")
@@ -1168,6 +1178,14 @@ class FailureFileContractTests(unittest.TestCase):
     def record(self, key, message):
         with redirect_stdout(io.StringIO()):
             orchestrator._record_failure(self.plan, self.root, key, message)
+
+    def test_failure_record_fsync_uses_writable_handle(self):
+        real_fsync = orchestrator.os.fsync
+        def checked_fsync(fd):
+            self.assertEqual(orchestrator.os.write(fd, b""), 0)
+            return real_fsync(fd)
+        with patch.object(orchestrator.os, "fsync", checked_fsync):
+            self.record("section:recipes", "failed")
 
     def test_canonical_keys_and_bounded_message(self):
         self.record("map-artifact:grids:full-1m", "x" * 5000)

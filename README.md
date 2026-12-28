@@ -126,7 +126,7 @@ If Atlas itself crashes, the panic message is written to `atlas-panic.log` in th
 
 ## Build from source
 
-You need [Rust](https://rustup.rs/) and Python 3.10–3.13. No game files are needed to compile, but a source build still needs a data import before it can show game content, Import never compiles helpers: before first import, publish them once with `python3 distribution/republish_helpers.py` (needs a C++17 compiler and the [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)), and rerun it after pulling helper source changes. Packaged releases include those prebuilt and bundle their own Python.
+You need [Rust](https://rustup.rs/) and 64-bit Python 3.10–3.13. On Windows, install Python from [python.org](https://www.python.org/downloads/windows/) with the `py` launcher and “Add python.exe to PATH”; the Microsoft Store Python alias cannot be used. Check it with `py -3 --version`. No game files are needed to compile, but a source build still needs a data import before it can show game content. Import never compiles helpers: before first import, publish them once with `python3 distribution/republish_helpers.py` on macOS/Linux or `py -3 distribution/republish_helpers.py` on Windows (needs a C++17 compiler and the [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)), and rerun it after pulling helper source changes. Packaged releases include those prebuilt and bundle their own Python, so packaged users do not need to install Python.
 
 ```sh
 cargo build --release --locked   # binary in target/release/
@@ -153,7 +153,7 @@ cargo build-fast
 <summary>Per-platform notes</summary>
 
 - **macOS:** install Xcode Command Line Tools (`xcode-select --install`).
-- **Windows:** MSVC toolchain with Visual Studio Build Tools (Desktop development with C++). Normal PowerShell is fine; without the Windows SDK the exe is built without an embedded icon.
+- **Windows:** MSVC toolchain with Visual Studio Build Tools (Desktop development with C++), plus 64-bit Python 3.10–3.13 and the `py` launcher as above. Normal PowerShell is fine; without the Windows SDK the exe is built without an embedded icon. If `python` opens the Microsoft Store, disable the `python.exe` and `python3.exe` app execution aliases in Windows Settings.
 - **Linux (Ubuntu/Debian):** `sudo apt-get install -y build-essential pkg-config libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev libasound2-dev`
 
 </details>
@@ -166,7 +166,7 @@ Full-terrain import uses TerrainProbe, a small helper built against the game's a
 You need the [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) and the game installed. The script finds the Subnautica and SubnauticaZero Steam installs (only those exact game folders, never other Unity games), builds both profiles, and checks the outputs:
 
 ```sh
-python3 distribution/republish_terrain_probe.py
+python3 distribution/republish_terrain_probe.py  # Windows: py -3 distribution/republish_terrain_probe.py
 ```
 
 If a game is installed somewhere unusual, pass `--subnautica-managed PATH` or `--below-zero-managed PATH` with its `Managed` folder. To do it by hand instead, `GameManaged` points at the game's `Managed` folder; on macOS with Steam that is:

@@ -5234,7 +5234,9 @@ mod tests {
 }
 
 pub fn local_python() -> String {
-    python_default(&resources())
+    let root = resources();
+    runner::python_preflight(&root, &python_default(&root))
+        .unwrap_or_else(|_| python_default(&root))
 }
 
 /// Friendly label for an extraction script in the step list.

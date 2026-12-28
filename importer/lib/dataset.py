@@ -53,8 +53,9 @@ def _read_json(path: Path) -> dict | None:
 def _write_json_atomic(path: Path, value: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + f".tmp-{uuid.uuid4().hex}")
-    temporary.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
-    with temporary.open("rb") as handle:
+    with temporary.open("w", encoding="utf-8") as handle:
+        handle.write(json.dumps(value, indent=2) + "\n")
+        handle.flush()
         os.fsync(handle.fileno())
     replace_with_retry(temporary, path)
 

@@ -962,6 +962,34 @@ def compiler_hint(system=None):
     )
 
 
+
+def check_python_base(python):
+    """Reject Store aliases and unsupported bases with a named error."""
+    if any(part.lower() == "windowsapps" for part in str(python).replace("\\", "/").split("/")):
+        raise SetupError(
+            "The selected Python is the Microsoft Store app-execution alias, "
+            "which cannot run Atlas imports. Install 64-bit Python 3.10-3.13 "
+            "from python.org with the py launcher, or set a real python.exe."
+        )
+    probe = (
+        "import platform,struct,sys;"
+        "print(sys.version_info[0],sys.version_info[1],"
+        "struct.calcsize('P')*8,platform.machine())"
+    )
+    try:
+        result = subprocess.run(
+            [str(python), "-c", probe], capture_output=True, text=True, timeout=30
+        )
+        major, minor, bits, machine = result.stdout.split()
+        major, minor, bits = int(major), int(minor), int(bits)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        raise SetupError(f"Python at {python} could not be started or identified.")
+    if result.returncode != 0 or major != 3 or not 10 <= minor <= 13 or bits != 64:
+        raise SetupError(
+            f"Atlas needs 64-bit Python 3.10-3.13; {python} is "
+            f"Python {major}.{minor} {bits}-bit ({machine})."
+        )
+
 def prepare_python(value, cache, permit_downloads, reporter):
     if value and Path(value).expanduser().is_file():
         base = str(Path(value).expanduser().absolute())
@@ -969,6 +997,7 @@ def prepare_python(value, cache, permit_downloads, reporter):
         base = shutil.which(value) if value else sys.executable
     if not base:
         raise SetupError("Python executable was not found.")
+    check_python_base(base)
     if value and python_ready(base):
         return base
     venv = cache / "python-env"
@@ -1094,7 +1123,7 @@ def ensure_schema_probe(resource_root, explicit=None):
         + "Atlas does not compile helpers during import. Packaged "
         "releases include SchemaProbe prebuilt, so reinstall Atlas; "
         "in a source checkout run: "
-        "python3 distribution/republish_helpers.py"
+        + ("py -3 distribution/republish_helpers.py" if os.name == "nt" else "python3 distribution/republish_helpers.py")
     )
 
 def ensure_terrain_probe(resource_root, cache, download_tools, reporter, explicit=None):
@@ -1465,7 +1494,7 @@ def _prepare_locked(args, reporter, cache):
             + ". Atlas does not compile helpers during import. Packaged "
             "releases include it prebuilt, so reinstall Atlas; in a "
             "source checkout run: "
-            "python3 distribution/republish_helpers.py"
+            + ("py -3 distribution/republish_helpers.py" if os.name == "nt" else "python3 distribution/republish_helpers.py")
         )
     schema = ensure_schema_probe(resource_root, args.schema_probe)
     terrain = ensure_terrain_probe(

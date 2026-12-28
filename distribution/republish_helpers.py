@@ -16,6 +16,7 @@ TerrainProbe has its own script: distribution/republish_terrain_probe.py.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -52,16 +53,76 @@ def find_dotnet_sdk() -> str | None:
     return None
 
 
-def find_mono_cecil(explicit: str | None) -> Path | None:
+def _absolute_env_path(env, name: str) -> Path | None:
+    value = env.get(name)
+    if not value:
+        return None
+    path = Path(value).expanduser()
+    return path if path.is_absolute() else None
+
+
+def _configured_atlas_root(env, home: Path) -> Path | None:
+    pointers = []
+    for name in ("APPDATA", "LOCALAPPDATA"):
+        base = _absolute_env_path(env, name)
+        if base:
+            pointers.append(base / "Atlas/data-directory.json")
+    pointers.extend([
+        home / "Library/Preferences/Atlas/data-directory.json",
+        (_absolute_env_path(env, "XDG_CONFIG_HOME") or home / ".config")
+        / "Atlas/data-directory.json",
+    ])
+    for pointer in pointers:
+        try:
+            value = json.loads(pointer.read_text(encoding="utf-8-sig"))
+            root = Path(value["data_directory"]).expanduser()
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if root.is_absolute():
+            return root
+    return None
+
+
+def mono_cecil_roots(extra_roots=(), env=None, home=None) -> list[Path]:
+    env = os.environ if env is None else env
+    home = Path.home() if home is None else Path(home)
+    roots = [REPO]
+    for root in extra_roots or ():
+        path = Path(root).expanduser()
+        roots.append(path if path.name == "tools" else path / "tools")
+    for name in ("ATLAS_HOME", "ATLAS_DISTRIBUTION_HOME"):
+        root = _absolute_env_path(env, name)
+        if root:
+            roots.append(root / "tools")
+    configured = _configured_atlas_root(env, home)
+    if configured:
+        roots.append(configured / "tools")
+    for name in ("LOCALAPPDATA", "APPDATA"):
+        base = _absolute_env_path(env, name)
+        if base:
+            roots.append(base / "Atlas/tools")
+    roots.extend([
+        home / "Desktop/atlas-data/tools",
+        home / "Library/Application Support/Atlas/tools",
+        (_absolute_env_path(env, "XDG_DATA_HOME") or home / ".local/share")
+        / "Atlas/tools",
+        home / ".local/share/atlas/tools",
+    ])
+    unique = []
+    seen = set()
+    for root in roots:
+        key = os.path.normcase(str(root))
+        if key not in seen:
+            seen.add(key)
+            unique.append(root)
+    return unique
+
+
+def find_mono_cecil(explicit: str | None, extra_roots=()) -> Path | None:
     if explicit:
         path = Path(explicit).expanduser()
         return path if path.is_file() else None
-    roots = [
-        REPO,
-        Path.home() / "Desktop/atlas-data/tools",
-        Path.home() / ".local/share/atlas/tools",
-    ]
-    for root in roots:
+    for root in mono_cecil_roots(extra_roots):
         if root.is_dir():
             found = next(root.rglob("Mono.Cecil.dll"), None)
             if found:
@@ -69,14 +130,14 @@ def find_mono_cecil(explicit: str | None) -> Path | None:
     return None
 
 
-def republish_schema_probe(mono_cecil: str | None) -> None:
+def republish_schema_probe(mono_cecil: str | None, atlas_roots=()) -> None:
     sdk = find_dotnet_sdk()
     if sdk is None:
         raise SystemExit(
             "SchemaProbe needs the .NET 8 SDK or newer: "
             "https://dotnet.microsoft.com/download/dotnet/8.0"
         )
-    cecil = find_mono_cecil(mono_cecil)
+    cecil = find_mono_cecil(mono_cecil, atlas_roots)
     if cecil is None:
         raise SystemExit(
             "Mono.Cecil.dll not found. Run an import once so Atlas downloads "
@@ -135,11 +196,15 @@ def republish_rasterizers() -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mono-cecil", help="Path to Mono.Cecil.dll")
+    parser.add_argument(
+        "--atlas-root", action="append", default=[],
+        help="Atlas data folder to search for downloaded tools (repeatable)",
+    )
     parser.add_argument("--schema-only", action="store_true")
     parser.add_argument("--rasterizers-only", action="store_true")
     args = parser.parse_args()
     if not args.rasterizers_only:
-        republish_schema_probe(args.mono_cecil)
+        republish_schema_probe(args.mono_cecil, args.atlas_root)
     if not args.schema_only:
         republish_rasterizers()
     print("Done. Imports will use the republished helpers; import never compiles.")

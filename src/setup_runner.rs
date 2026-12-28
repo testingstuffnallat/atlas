@@ -1897,6 +1897,192 @@ fn executable_regular_file(path: &Path) -> bool {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PythonCandidate {
+    program: String,
+    args: Vec<String>,
+    label: String,
+}
+
+fn is_windows_apps_stub(path: &Path) -> bool {
+    path.to_string_lossy()
+        .split(['\\', '/'])
+        .any(|component| component.eq_ignore_ascii_case("WindowsApps"))
+}
+
+fn python_probe_accepts(major: u32, minor: u32, bits: u32) -> bool {
+    major == 3 && (10..=13).contains(&minor) && bits == 64
+}
+
+fn parse_python_probe(output: &str) -> Option<(u32, u32, u32, String)> {
+    let mut fields = output.trim().split('\t');
+    let major = fields.next()?.parse().ok()?;
+    let minor = fields.next()?.parse().ok()?;
+    let bits = fields.next()?.parse().ok()?;
+    let executable = fields.next()?.trim().to_owned();
+    (!executable.is_empty()).then_some((major, minor, bits, executable))
+}
+
+fn path_candidates(name: &str) -> Vec<PathBuf> {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return Vec::new();
+    };
+    let names: Vec<String> =
+        if cfg!(target_os = "windows") && !name.to_ascii_lowercase().ends_with(".exe") {
+            vec![format!("{name}.exe"), name.to_owned()]
+        } else {
+            vec![name.to_owned()]
+        };
+    let mut found = Vec::new();
+    for directory in std::env::split_paths(&paths) {
+        for file_name in &names {
+            let path = directory.join(file_name);
+            if executable_regular_file(&path) && !found.contains(&path) {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+fn python_candidates(root: &Path, configured: &str) -> Vec<PythonCandidate> {
+    let mut candidates = Vec::new();
+    let mut push = |program: String, args: Vec<String>, label: String| {
+        let candidate = PythonCandidate {
+            program,
+            args,
+            label,
+        };
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    };
+    // Bundled runtime first: packaged Atlas must not depend on a
+    // system Python or the Microsoft Store alias.
+    for path in [
+        root.join("runtime/python/python.exe"),
+        root.join("runtime/python/bin/python3"),
+        root.join("runtime/python/python/bin/python3"),
+    ] {
+        if executable_regular_file(&path) {
+            push(
+                path.to_string_lossy().into(),
+                Vec::new(),
+                "bundled Python".into(),
+            );
+        }
+    }
+    let configured = configured.trim();
+    if !configured.is_empty() {
+        let mut parts = configured.split_whitespace();
+        if let (Some(first), Some(version), None) = (parts.next(), parts.next(), parts.next())
+            && matches!(first.to_ascii_lowercase().as_str(), "py" | "py.exe")
+            && version.starts_with("-3.")
+        {
+            for launcher in path_candidates("py") {
+                push(
+                    launcher.to_string_lossy().into(),
+                    vec![version.to_owned()],
+                    "configured py launcher".into(),
+                );
+            }
+        }
+        let path = Path::new(configured);
+        if path.components().count() > 1 || path.is_absolute() {
+            push(configured.into(), Vec::new(), "configured Python".into());
+        } else {
+            for found in path_candidates(configured) {
+                push(
+                    found.to_string_lossy().into(),
+                    Vec::new(),
+                    format!("configured {configured}"),
+                );
+            }
+        }
+    }
+    if cfg!(target_os = "windows") {
+        for launcher in path_candidates("py") {
+            for minor in (10..=13).rev() {
+                push(
+                    launcher.to_string_lossy().into(),
+                    vec![format!("-3.{minor}-64")],
+                    format!("py launcher 3.{minor}"),
+                );
+            }
+        }
+    }
+    for name in ["python", "python3"] {
+        for found in path_candidates(name) {
+            push(found.to_string_lossy().into(), Vec::new(), name.into());
+        }
+    }
+    candidates
+}
+
+fn probe_python(candidate: &PythonCandidate) -> Result<String, String> {
+    let path = Path::new(&candidate.program);
+    if is_windows_apps_stub(path) {
+        return Err("Microsoft Store alias".into());
+    }
+    if !executable_regular_file(path) {
+        return Err("not an executable file".into());
+    }
+    let mut command = crate::process::command(&candidate.program);
+    command
+        .args(&candidate.args)
+        .arg("-c")
+        .arg("import struct,sys;print(f'{sys.version_info[0]}\\t{sys.version_info[1]}\\t{struct.calcsize(chr(80))*8}\\t{sys.executable}')")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = command
+        .output()
+        .map_err(|error| format!("could not start ({error})"))?;
+    if !output.status.success() {
+        return Err(format!("probe exited with {}", output.status));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let (major, minor, bits, executable) =
+        parse_python_probe(&text).ok_or("probe returned unexpected output")?;
+    if !python_probe_accepts(major, minor, bits) {
+        return Err(format!("Python {major}.{minor} {bits}-bit is unsupported"));
+    }
+    if is_windows_apps_stub(Path::new(&executable)) {
+        return Err("Microsoft Store alias".into());
+    }
+    Ok(executable)
+}
+
+/// Resolve a usable interpreter before bootstrap/orchestrator run.
+/// This prevents Windows from executing the Microsoft Store
+/// `python.exe` alias, which only prompts to install Python.
+pub(super) fn python_preflight(root: &Path, configured: &str) -> Result<String, String> {
+    let candidates = python_candidates(root, configured);
+    let mut rejected = Vec::new();
+    for candidate in &candidates {
+        match probe_python(candidate) {
+            Ok(executable) => return Ok(executable),
+            Err(reason) => rejected.push(format!("{}: {reason}", candidate.label)),
+        }
+    }
+    let packaged = root.join("runtime").exists()
+        || Path::new(configured.trim()).starts_with(root.join("runtime"));
+    let detail = if rejected.is_empty() {
+        "No Python candidate was found.".to_owned()
+    } else {
+        format!("Checked {}.", rejected.join(", "))
+    };
+    if packaged {
+        Err(format!(
+            "Atlas's bundled Python runtime is missing or broken, and no usable system Python was found. Reinstall the complete Atlas package. {detail}"
+        ))
+    } else {
+        Err(format!(
+            "Atlas needs 64-bit Python 3.10–3.13 for a source build. Install it from python.org with the py launcher and 'Add python.exe to PATH', then reopen Atlas; the Microsoft Store Python alias cannot be used. You can also set Tool Locations → Python to a real python.exe. {detail}"
+        ))
+    }
+}
+
 /// The app-private environment bootstrap creates at
 /// `<tools>/python-env`. On Unix its `bin/python` is normally a
 /// symlink to the base system interpreter, so canonicalising the
@@ -2166,12 +2352,13 @@ fn run_import_inner(
             options.root.display()
         ));
     }
+    let selected_python = python_preflight(&options.root, &options.python)?;
     // Delete needs no tools: one orchestrator delete plan with
     // the configured Python, no bootstrap download.
     let (python, tool_config) = if deleting {
-        (options.python.clone(), None)
+        (selected_python.clone(), None)
     } else {
-        let mut command = crate::process::command(&options.python);
+        let mut command = crate::process::command(&selected_python);
         root_env(&mut command, &options.home, options.game_id);
         command
             .arg("-u")
@@ -2229,7 +2416,7 @@ fn run_import_inner(
             .find(|e| e.get("event").and_then(|v| v.as_str()) == Some("ready"))
             .ok_or("Tool setup did not return a ready configuration.")?;
         let (config, python) =
-            validate_bootstrap_ready(ready, &options.home, &options.root, &options.python)?;
+            validate_bootstrap_ready(ready, &options.home, &options.root, &selected_python)?;
         (python, Some(config))
     };
     // One plan file in scratch, one orchestrator invocation.
@@ -2372,6 +2559,22 @@ mod historical_log_tests {
         );
         assert_eq!(names.len(), 3, "{names:?}");
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn python_preflight_rejects_store_stub_and_unsupported_versions() {
+        assert!(is_windows_apps_stub(Path::new(
+            r"C:\Users\x\AppData\Local\Microsoft\WindowsApps\python.exe"
+        )));
+        assert!(python_probe_accepts(3, 10, 64));
+        assert!(python_probe_accepts(3, 13, 64));
+        assert!(!python_probe_accepts(3, 9, 64));
+        assert!(!python_probe_accepts(3, 14, 64));
+        assert!(!python_probe_accepts(3, 12, 32));
+        assert_eq!(
+            parse_python_probe("3\t12\t64\tC:\\Python312\\python.exe\n"),
+            Some((3, 12, 64, r"C:\Python312\python.exe".into()))
+        );
     }
 
     fn result_events(pairs: &[(&str, &str)]) -> Vec<serde_json::Value> {

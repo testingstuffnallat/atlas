@@ -48,6 +48,14 @@ class BootstrapTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.strip(), "repaired")
 
+    def test_store_python_alias_is_rejected_without_running_it(self):
+        with mock.patch.object(b.subprocess, "run") as run:
+            with self.assertRaisesRegex(b.SetupError, "Microsoft Store"):
+                b.check_python_base(
+                    r"C:\Users\x\AppData\Local\Microsoft\WindowsApps\python.exe"
+                )
+        run.assert_not_called()
+
     def test_corrupt_cached_archive_is_detected(self):
         with tempfile.TemporaryDirectory() as t:
             p = Path(t) / "tool.zip"

@@ -664,10 +664,9 @@ def _record_failure_locked(plan: dict, output: Path, key: str, message: str | No
                 "message": _bounded_failure_message(message),
             }
         temporary = path.with_name(path.name + f".tmp-{uuid.uuid4().hex}")
-        temporary.write_text(
-            json.dumps(failures, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-        )
-        with temporary.open("rb") as handle:
+        with temporary.open("w", encoding="utf-8") as handle:
+            handle.write(json.dumps(failures, indent=2, sort_keys=True) + "\n")
+            handle.flush()
             os.fsync(handle.fileno())
         dataset.replace_with_retry(temporary, path)
 
