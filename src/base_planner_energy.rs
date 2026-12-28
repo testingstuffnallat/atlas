@@ -13,6 +13,12 @@ pub struct Network {
     pub integrity: f32,
 }
 #[derive(Clone, Debug, Default)]
+pub struct Generator {
+    pub id: u64,
+    pub production: f32,
+    pub capacity: Option<f32>,
+}
+#[derive(Clone, Debug, Default)]
 pub struct Summary {
     pub integrity: f32,
     pub integrity_known: bool,
@@ -21,7 +27,31 @@ pub struct Summary {
     pub capacity: f32,
     pub unknown: Vec<String>,
     pub assumptions: Vec<String>,
+    pub generators: Vec<Generator>,
     pub networks: Vec<Network>,
+}
+/// Short badge label for one power assumption; the full text
+/// stays on hover and in MCP summaries.
+pub fn assumption_label(assumption: &str) -> &'static str {
+    if assumption.starts_with("Scanner Room") {
+        "Scanner Active"
+    } else if assumption.starts_with("Thermal output") {
+        "Assumed °C"
+    } else if assumption.starts_with("Solar output") {
+        "Assumed Sunlight"
+    } else if assumption.starts_with("Reactors") {
+        "Reactors Fuelled"
+    } else if assumption.starts_with("Enabled chargers") {
+        "Chargers Full"
+    } else if assumption.starts_with("Recharge platform") {
+        "Vehicle Capacity"
+    } else if assumption.contains("per craft") {
+        "Per-craft Energy"
+    } else if assumption.contains("Moonpool") || assumption.contains("vehicle") {
+        "Vehicle Capacity"
+    } else {
+        "Assumption"
+    }
 }
 fn number(value: &Value, field: &str) -> Option<f32> {
     value
@@ -238,6 +268,7 @@ fn kind(piece: &Piece) -> &str {
 #[allow(clippy::too_many_arguments)] // internal aggregation helper; grouping would obscure call sites
 fn power_piece(
     summary: &mut Summary,
+    id: u64,
     rules: &Value,
     piece: &Piece,
     depth: f32,
@@ -251,6 +282,19 @@ fn power_piece(
     }
     let kind = kind(piece);
     if kind.is_empty() {
+        // Imported power evidence with no recognised kind is an
+        // unknown consumer/generator, never a silent zero. Pieces
+        // with no power record at all genuinely draw nothing.
+        let has_power_evidence = piece
+            .power
+            .as_object()
+            .is_some_and(|power| !power.is_empty())
+            || (!piece.power.is_null() && !piece.power.is_object());
+        if has_power_evidence {
+            summary
+                .unknown
+                .push(format!("{} power rules are incomplete", piece.name));
+        }
         return;
     }
     let global = if matches!(kind, "battery_charger" | "power_cell_charger") {
@@ -266,28 +310,46 @@ fn power_piece(
         }
         number(&piece.power, field).or_else(|| number(global, field))
     };
-    if matches!(kind, "solar" | "thermal" | "bioreactor" | "nuclear") {
+    let generator_capacity = if matches!(kind, "solar" | "thermal" | "bioreactor" | "nuclear") {
         if let Some(value) = read("capacity") {
             summary.capacity += value;
+            Some(value)
         } else {
             summary
                 .unknown
                 .push(format!("{} storage capacity was not imported", piece.name));
+            None
         }
-    }
+    } else {
+        None
+    };
     let amount = match kind {
-        "solar" => read("rate")
-            .zip(read("max_depth"))
-            .and_then(|(rate, max_depth)| {
-                let keys = piece.power.get("curve").unwrap_or(&global["curve"]);
-                solar_rate(rate, max_depth, keys, depth, daylight).map(|(amount, _, _)| amount)
-            }),
-        "thermal" => read("rate")
-            .zip(read("min_temperature"))
-            .zip(read("max_temperature"))
-            .and_then(|((rate, min), max)| {
-                thermal_rate(rate, min, max, temperature).map(|(amount, _)| amount)
-            }),
+        "solar" => {
+            summary
+                .assumptions
+                .push("Solar output uses the chosen base depth and sunlight factor.".into());
+            read("rate")
+                .zip(read("max_depth"))
+                .and_then(|(rate, max_depth)| {
+                    let keys = piece.power.get("curve").unwrap_or(&global["curve"]);
+                    solar_rate(rate, max_depth, keys, depth, daylight).map(|(amount, _, _)| amount)
+                })
+        }
+        "thermal" => {
+            // No canonical default temperature exists: output is
+            // linear in placement heat, so the chosen temperature
+            // is an assumption, labelled rather than aligned.
+            summary.assumptions.push(format!(
+                "Thermal output uses the assumed {} °C at the plant; actual output depends on placement heat.",
+                temperature.round() as i32
+            ));
+            read("rate")
+                .zip(read("min_temperature"))
+                .zip(read("max_temperature"))
+                .and_then(|((rate, min), max)| {
+                    thermal_rate(rate, min, max, temperature).map(|(amount, _)| amount)
+                })
+        }
         "bioreactor" | "nuclear" => {
             summary.assumptions.push(
                 "Reactors are constructed, fuelled and have room to store generated power.".into(),
@@ -295,7 +357,13 @@ fn power_piece(
             read("rate")
         }
         "filtration" | "spotlight" | "floodlight" => read("rate"),
-        "scanner" => read("active_rate"),
+        "scanner" => {
+            // Active scanning rate, not the idle map drain.
+            summary
+                .assumptions
+                .push("Scanner Room load uses the active scanning rate, not idle.".into());
+            read("active_rate")
+        }
         "crafting" => {
             if let Some(cost) = read("energy_per_action") {
                 summary.assumptions.push(format!(
@@ -340,6 +408,11 @@ fn power_piece(
     if let Some(amount) = amount {
         if matches!(kind, "solar" | "thermal" | "bioreactor" | "nuclear") {
             summary.production += amount;
+            summary.generators.push(Generator {
+                id,
+                production: amount,
+                capacity: generator_capacity,
+            });
         } else {
             summary.consumption += amount;
         }
@@ -426,6 +499,7 @@ pub fn totals(
         }
         power_piece(
             &mut summary,
+            placement.id,
             rules,
             piece,
             effective_depth,
@@ -447,6 +521,11 @@ pub fn totals(
             continue;
         };
         let Some(placement) = placed.iter().find(|p| p.id == attachment.parent_id) else {
+            // Orphan attachment: surface it instead of silently
+            // dropping its hull and power contribution.
+            summary
+                .unknown
+                .push(format!("{} has no parent room in this plan", piece.name));
             continue;
         };
         let special_face = matches!(
@@ -494,6 +573,7 @@ pub fn totals(
         }
         power_piece(
             &mut summary,
+            attachment.id,
             rules,
             piece,
             effective_depth,
@@ -503,6 +583,10 @@ pub fn totals(
             None,
         );
     }
+    // Plan IDs increase in placement order. That is the only order
+    // Atlas can recover for a planned network, so generator drain
+    // follows it rather than the placement/attachment storage split.
+    summary.generators.sort_by_key(|generator| generator.id);
     summary.integrity = summary.networks.iter().map(|n| n.integrity).sum();
     let dedup = |values: &mut Vec<String>| {
         let unique: BTreeSet<_> = values.drain(..).collect();
@@ -697,6 +781,19 @@ mod tests {
         );
         close(result.production, 3.0);
         close(result.capacity, 12.0);
+        assert_eq!(
+            result.generators.iter().map(|g| g.id).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        assert!(result.generators.iter().all(|g| g.capacity == Some(4.0)));
+        assert!(
+            result
+                .assumptions
+                .iter()
+                .any(|a| assumption_label(a) == "Assumed °C"),
+            "{:?}",
+            result.assumptions
+        );
     }
     #[test]
     fn generator_estimates_clamp_at_imported_boundaries() {
@@ -871,10 +968,73 @@ mod tests {
                 .iter()
                 .any(|a| a.contains("7 energy per craft"))
         );
+        assert!(
+            idle.assumptions
+                .iter()
+                .any(|a| assumption_label(a) == "Scanner Active"),
+            "{:?}",
+            idle.assumptions
+        );
         placed[2].charging = true;
         close(
             totals(&r, &pieces, &placed, &[], 5.0, 1.0).consumption,
             12.0,
         );
+    }
+
+    #[test]
+    fn unknown_power_consumers_and_orphan_attachments_are_surfaced() {
+        let mut mystery = piece("MysteryDevice");
+        mystery.power = json!({"rate": 3.0});
+        let mut unrecognised = piece("FutureDevice");
+        unrecognised.power = json!({"kind": "future_kind", "rate": 3.0});
+        let plain = piece("Chair");
+        let orphan = Attachment {
+            id: 9,
+            parent_id: 999,
+            tech: "Chair".into(),
+            ..Default::default()
+        };
+        let result = totals(
+            &rules(),
+            &[mystery, unrecognised, plain],
+            &[
+                placed(1, "MysteryDevice"),
+                placed(2, "FutureDevice"),
+                placed(3, "Chair"),
+            ],
+            &[orphan],
+            5.0,
+            1.0,
+        );
+        close(result.consumption, 0.0);
+        assert!(
+            result.unknown.iter().any(|u| u.contains("MysteryDevice")),
+            "{:?}",
+            result.unknown
+        );
+        assert!(
+            result.unknown.iter().any(|u| u.contains("FutureDevice")),
+            "{:?}",
+            result.unknown
+        );
+        assert!(
+            result
+                .unknown
+                .iter()
+                .any(|u| u.contains("Chair has no parent")),
+            "{:?}",
+            result.unknown
+        );
+        // A piece with no power record draws nothing and stays silent.
+        let quiet = totals(
+            &rules(),
+            &[piece("Chair")],
+            &[placed(1, "Chair")],
+            &[],
+            5.0,
+            1.0,
+        );
+        assert!(quiet.unknown.is_empty(), "{:?}", quiet.unknown);
     }
 }

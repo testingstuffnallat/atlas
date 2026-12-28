@@ -11,21 +11,27 @@
 //! dataset folder adopted as the root keeps the file inside that
 //! folder, never in its parent.
 //!
-//! A corrupt file is never silently reset: it is backed up beside
-//! the original and reported, and until that backup succeeds every
-//! option reads as failed (fail closed) and updates refuse to
-//! overwrite it. Concurrent updates (two game lanes, a delete beside
+//! A corrupt file is never silently reset: read-only getters are
+//! side-effect free (no backup, no notice, no rewrite) and fail
+//! closed, so a per-frame check cannot spam notices or move files.
+//! The next update backs the corrupt file up beside the original
+//! and reports it; until that backup succeeds updates refuse to
+//! overwrite it. Getter results are cached by file stamp. Concurrent updates (two game lanes, a delete beside
 //! an import, a second Atlas process) serialise on a lock file so a
 //! mark and a clear cannot lose each other's change.
 
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     io::Write,
     path::{Path, PathBuf},
     sync::Mutex,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
+
+/// Sentinel key carried by [`failures_for_data`] when the record is
+/// corrupt: aggregate and per-feature checks must fail closed.
+pub const CORRUPT_KEY: &str = "corrupt-import-failures";
 
 /// In-memory failure record. On disk it is the orchestrator's
 /// flat `{key: {message, failed_at_unix}}` map, shared with
@@ -170,8 +176,90 @@ fn preserve_corrupt(path: &Path, error: &str) -> Result<PathBuf, String> {
     }
 }
 
-/// Read the failures, repairing a corrupt file by backing it up.
-/// `Err` means corrupt and unpreservable: fail closed.
+/// Identity of the file a cached parse came from. A replaced file
+/// with the same length and timestamps but a different inode (unix)
+/// still misses the cache; updates also invalidate explicitly.
+#[derive(Clone, PartialEq, Eq)]
+enum Stamp {
+    Missing,
+    Present {
+        len: u64,
+        modified: Option<SystemTime>,
+        created: Option<SystemTime>,
+        inode: u64,
+        device: u64,
+    },
+    Unreadable(String),
+}
+
+fn stamp(path: &Path) -> Stamp {
+    match std::fs::metadata(path) {
+        Ok(metadata) => {
+            #[cfg(unix)]
+            let (inode, device) = {
+                use std::os::unix::fs::MetadataExt;
+                (metadata.ino(), metadata.dev())
+            };
+            #[cfg(not(unix))]
+            let (inode, device) = (0, 0);
+            Stamp::Present {
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+                created: metadata.created().ok(),
+                inode,
+                device,
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Stamp::Missing,
+        Err(error) => Stamp::Unreadable(error.to_string()),
+    }
+}
+
+type DocumentCache = HashMap<PathBuf, (Stamp, Result<Document, String>)>;
+
+static CACHE: Mutex<Option<DocumentCache>> = Mutex::new(None);
+
+fn invalidate_cache(path: &Path) {
+    if let Some(cache) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        cache.remove(path);
+    }
+}
+
+/// Side-effect-free read for getters: parse (cached by stamp) and
+/// fail closed on corruption, without backing up, reporting or
+/// rewriting anything. Repair happens on the update path only.
+fn read_document_cached(path: &Path) -> Result<Document, String> {
+    let stamp = stamp(path);
+    {
+        let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_stamp, result)) = cache.as_ref().and_then(|cache| cache.get(path))
+            && *cached_stamp == stamp
+        {
+            return result.clone();
+        }
+    }
+    let result = match load(path) {
+        Load::Missing => Ok(Document::default()),
+        Load::Document(doc) => Ok(doc),
+        Load::Corrupt(error) => Err(format!(
+            "The failed-import record {} could not be read ({error}). Every section is treated as a failed import until it is repaired by a later import.",
+            path.display()
+        )),
+    };
+    // Only cache when the file did not change under the parse.
+    if self::stamp(path) == stamp {
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = cache.get_or_insert_with(HashMap::new);
+        if cache.len() >= 16 && !cache.contains_key(path) {
+            cache.clear();
+        }
+        cache.insert(path.to_path_buf(), (stamp, result.clone()));
+    }
+    result
+}
+
+/// Read the failures for an update, repairing a corrupt file by
+/// backing it up. `Err` means corrupt and unpreservable: fail closed.
 fn read_document(path: &Path) -> Result<Document, String> {
     match load(path) {
         Load::Missing => Ok(Document::default()),
@@ -184,14 +272,14 @@ fn read_document(path: &Path) -> Result<Document, String> {
 }
 
 pub fn failures_for_data(root: &Path) -> BTreeMap<String, Failure> {
-    match read_document(&path_for_data(root)) {
+    match read_document_cached(&path_for_data(root)) {
         Ok(doc) => doc.failures,
         // Fail closed: an unpreservable corrupt record must not
         // present any section as proven. Callers checking a key use
         // failed_for_data; this map carries a sentinel so aggregate
         // "any failure" checks also trip.
         Err(error) => BTreeMap::from([(
-            "corrupt-import-failures".to_owned(),
+            CORRUPT_KEY.to_owned(),
             Failure {
                 message: error,
                 failed_at_unix: 0,
@@ -201,14 +289,14 @@ pub fn failures_for_data(root: &Path) -> BTreeMap<String, Failure> {
 }
 
 pub fn failed_for_data(root: &Path, key: &str) -> bool {
-    match read_document(&path_for_data(root)) {
+    match read_document_cached(&path_for_data(root)) {
         Ok(doc) => doc.failures.contains_key(&normalize_key(key)),
         Err(_) => true,
     }
 }
 
 pub fn failed_in_state(state_dir: &Path, key: &str) -> bool {
-    match read_document(&state_dir.join("import-failures.json")) {
+    match read_document_cached(&state_dir.join("import-failures.json")) {
         Ok(doc) => doc.failures.contains_key(&normalize_key(key)),
         Err(_) => true,
     }
@@ -216,7 +304,7 @@ pub fn failed_in_state(state_dir: &Path, key: &str) -> bool {
 
 /// Any of `keys` failed for this dataset (fail-closed on corrupt).
 pub fn any_failed_for_data(root: &Path, keys: &[&str]) -> bool {
-    match read_document(&path_for_data(root)) {
+    match read_document_cached(&path_for_data(root)) {
         Ok(doc) => keys
             .iter()
             .any(|key| doc.failures.contains_key(&normalize_key(key))),
@@ -225,59 +313,150 @@ pub fn any_failed_for_data(root: &Path, keys: &[&str]) -> bool {
 }
 
 /// Serialise updates in-process and across processes. The lock file
-/// is created exclusively and removed on drop; a stale lock from a
-/// crashed process is broken after a bounded wait, loudly.
+/// is created exclusively with a unique token and removed on drop
+/// only if it still carries that token, so a holder can never
+/// delete another process's lock. A stale lock from a crashed
+/// process is broken only when its contents and timestamp stayed
+/// unchanged for the whole wait, claimed by renaming it aside and
+/// verifying the token before deleting it.
 struct UpdateLock {
     path: PathBuf,
+    token: String,
+}
+
+fn lock_token() -> String {
+    let random = crate::common::random_hex(16).unwrap_or_else(|_| {
+        format!(
+            "{}",
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        )
+    });
+    format!("{}-{random}", std::process::id())
+}
+
+fn create_lock(path: &Path) -> std::io::Result<UpdateLock> {
+    let token = lock_token();
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    writeln!(file, "{token}")?;
+    file.sync_all()?;
+    Ok(UpdateLock {
+        path: path.to_path_buf(),
+        token,
+    })
+}
+
+fn read_lock(path: &Path) -> Option<(String, Option<SystemTime>)> {
+    use std::io::Read;
+    let modified = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(4096)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    Some((String::from_utf8_lossy(&bytes).trim().to_owned(), modified))
+}
+
+/// Atomically claim the lock file by renaming it aside, then delete
+/// it only if it carries `expected`. A different token is renamed
+/// back untouched. Returns whether the expected lock was removed.
+fn claim_lock_file(path: &Path, expected: &str) -> bool {
+    let claimed = path.with_file_name(format!(".import-failures.lock.claim-{}", lock_token()));
+    if std::fs::rename(path, &claimed).is_err() {
+        return false;
+    }
+    let owned = read_lock(&claimed).is_some_and(|(token, _)| token == expected);
+    if owned {
+        let _ = std::fs::remove_file(&claimed);
+        true
+    } else {
+        // Not ours: put it back if the slot is still free.
+        if std::fs::symlink_metadata(path).is_err() && std::fs::rename(&claimed, path).is_err() {
+            crate::persistence::notice(format!(
+                "A failed-import lock was left at {} after an ownership check; it may need removing manually if imports report locking errors.",
+                claimed.display()
+            ));
+        }
+        false
+    }
 }
 
 impl Drop for UpdateLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        claim_lock_file(&self.path, &self.token);
     }
+}
+
+/// A lock may be broken only when it demonstrably did not change
+/// during the wait and its timestamp is at least as old as the wait.
+fn stale_breakable(
+    first: &(String, Option<SystemTime>),
+    current: &(String, Option<SystemTime>),
+    waited: Duration,
+    now: SystemTime,
+) -> bool {
+    first == current
+        && waited >= Duration::from_secs(10)
+        && current
+            .1
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= Duration::from_secs(10))
 }
 
 fn acquire_lock(state_dir: &Path) -> Result<UpdateLock, String> {
     std::fs::create_dir_all(state_dir).map_err(|e| e.to_string())?;
     let path = state_dir.join(".import-failures.lock");
     let started = Instant::now();
+    let mut observed: Option<((String, Option<SystemTime>), Instant)> = None;
     loop {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(mut file) => {
-                let _ = writeln!(file, "{}", std::process::id());
-                return Ok(UpdateLock { path });
-            }
+        match create_lock(&path) {
+            Ok(lock) => return Ok(lock),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                if started.elapsed() > Duration::from_secs(10) {
-                    // A crashed holder must not wedge failure state
-                    // forever. Break the stale lock once, loudly.
-                    crate::persistence::notice(format!(
-                        "Breaking a stale failed-import lock at {} after waiting 10 seconds.",
+                let current = read_lock(&path);
+                match (&observed, &current) {
+                    (Some((first, since)), Some(current))
+                        if stale_breakable(first, current, since.elapsed(), SystemTime::now()) =>
+                    {
+                        // Crashed holder: claim by rename and verify
+                        // the token before deleting, loudly. One
+                        // retry; if another process grabbed it
+                        // first, report instead of spinning.
+                        if claim_lock_file(&path, &current.0) {
+                            crate::persistence::notice(format!(
+                                "Broke a stale failed-import lock at {} after it stayed unchanged for 10 seconds.",
+                                path.display()
+                            ));
+                            return create_lock(&path).map_err(|error| {
+                                format!(
+                                    "Could not lock the failed-import record in {}: {error}",
+                                    state_dir.display()
+                                )
+                            });
+                        }
+                        observed = None;
+                    }
+                    (Some((first, _)), Some(current)) if first != current => {
+                        // A live holder replaced it: restart the
+                        // stale observation, never break theirs.
+                        observed = Some((current.clone(), Instant::now()));
+                    }
+                    (None, Some(current)) => {
+                        observed = Some((current.clone(), Instant::now()));
+                    }
+                    _ => {}
+                }
+                if started.elapsed() > Duration::from_secs(30) {
+                    return Err(format!(
+                        "Could not lock the failed-import record in {}: another Atlas process is holding {}",
+                        state_dir.display(),
                         path.display()
                     ));
-                    let _ = std::fs::remove_file(&path);
-                    // One retry after breaking; if another process
-                    // grabbed it first, report instead of spinning.
-                    match std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&path)
-                    {
-                        Ok(mut file) => {
-                            let _ = writeln!(file, "{}", std::process::id());
-                            return Ok(UpdateLock { path });
-                        }
-                        Err(error) => {
-                            return Err(format!(
-                                "Could not lock the failed-import record in {}: {error}",
-                                state_dir.display()
-                            ));
-                        }
-                    }
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
@@ -303,12 +482,16 @@ fn update(
     let mut doc = read_document(&path)?;
     change(&mut doc.failures);
     // Flat orchestrator form, never the wrapped legacy form.
-    crate::persistence::write_json(&path, &doc.failures).map_err(|error| {
+    let result = crate::persistence::write_json(&path, &doc.failures).map_err(|error| {
         format!(
             "Could not save the failed-import record {}: {error}",
             path.display()
         )
-    })
+    });
+    // The stamp may not distinguish a same-size rewrite within one
+    // timestamp tick; never serve the pre-update parse afterwards.
+    invalidate_cache(&path);
+    result
 }
 
 pub fn mark(state_dir: &Path, key: &str, message: &str) -> Result<(), String> {
@@ -316,7 +499,13 @@ pub fn mark(state_dir: &Path, key: &str, message: &str) -> Result<(), String> {
     if !valid_key(&key) {
         return Err(format!("Invalid failed-import option key: {key}"));
     }
-    let message = message.chars().take(4096).collect::<String>();
+    // Bounded to 4096 UTF-8 bytes, matching the load check and
+    // the Python orchestrator; 4096 chars could exceed it.
+    let mut end = message.len().min(4096);
+    while end > 0 && !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    let message = message[..end].to_owned();
     let failure = Failure {
         message,
         failed_at_unix: std::time::SystemTime::now()
@@ -350,6 +539,17 @@ pub fn clear(state_dir: &Path, keys: impl IntoIterator<Item = String>) -> Result
             }
         }
     })
+}
+
+/// Whether `feature` is gated by a failures map from
+/// [`failures_for_data`]. A corrupt record (the sentinel key) gates
+/// every feature explicitly, including map overlays that check the
+/// map directly instead of calling [`any_failed_for_data`].
+pub fn feature_failed(failures: &BTreeMap<String, Failure>, feature: &str) -> bool {
+    failures.contains_key(CORRUPT_KEY)
+        || gate_keys(feature)
+            .iter()
+            .any(|key| failures.contains_key(*key))
 }
 
 /// Exact section/artifact keys whose failure gates a
@@ -451,19 +651,40 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_record_is_backed_up_loudly_not_silently_reset() {
+    fn corrupt_record_getters_fail_closed_without_side_effects() {
         let root = temp_root("corrupt");
         let path = root.join("import-failures.json");
         std::fs::write(&path, b"{not json").unwrap();
-        // First read preserves the corrupt bytes beside the original
-        // and reports through persistence notices.
-        assert!(!failed_in_state(&root, "crafting"));
-        assert!(!path.exists(), "corrupt original moved aside");
+        let _ = crate::persistence::take_notices();
+        // Per-frame getters: fail closed for every feature (map
+        // overlays included), but never move the file or spam
+        // notices, however often they run.
+        for _ in 0..10 {
+            assert!(failed_in_state(&root, "crafting"));
+            assert!(any_failed_for_data(&root, gate_keys("map")));
+            let failures = failures_for_data(&root);
+            assert!(feature_failed(&failures, "map"));
+            assert!(feature_failed(&failures, "aurora-models"));
+            assert!(feature_failed(&failures, "map-textures"));
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"{not json");
+        assert!(
+            crate::persistence::take_notices()
+                .iter()
+                .all(|n| !n.contains("import-failures.json")),
+            "getters must not report per frame"
+        );
+        // The next update preserves the corrupt bytes beside the
+        // original and reports through persistence notices.
+        mark(&root, "crafting", "boom").unwrap();
         let backups: Vec<_> = std::fs::read_dir(&root)
             .unwrap()
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.to_string_lossy().contains("corrupt-"))
+            .filter(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().contains(".corrupt-"))
+            })
             .collect();
         assert_eq!(backups.len(), 1, "{backups:?}");
         assert_eq!(std::fs::read(&backups[0]).unwrap(), b"{not json");
@@ -473,9 +694,8 @@ mod tests {
                 .any(|n| n.contains("import-failures.json") && n.contains("corrupt-")),
             "corrupt record must be reported, not silent"
         );
-        // Updates work again after preservation.
-        mark(&root, "crafting", "boom").unwrap();
         assert!(failed_in_state(&root, "crafting"));
+        assert!(!failed_in_state(&root, "audio"));
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -488,8 +708,13 @@ mod tests {
             br#"{"version":99,"failures":{"crafting":{"message":"x","failed_at_unix":1}}}"#,
         )
         .unwrap();
+        // Getter fails closed and leaves the newer file in place.
+        assert!(failed_in_state(&root, "crafting"));
+        assert!(path.exists());
+        // Update backs it up instead of overwriting it.
+        mark(&root, "audio", "boom").unwrap();
+        assert!(failed_in_state(&root, "audio"));
         assert!(!failed_in_state(&root, "crafting"));
-        assert!(!path.exists());
         let _ = crate::persistence::take_notices();
         let _ = std::fs::remove_dir_all(root);
     }
@@ -538,6 +763,38 @@ mod tests {
         // Written back flat, never wrapped.
         let written = std::fs::read_to_string(root.join("import-failures.json")).unwrap();
         assert!(!written.contains("\"failures\""), "{written}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn lock_drop_removes_only_its_own_token() {
+        let root = temp_root("lock-token");
+        let lock = acquire_lock(&root).unwrap();
+        let path = root.join(".import-failures.lock");
+        assert!(path.exists());
+        // Another holder's lock replaces ours: drop must not delete it.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "other-holder\n").unwrap();
+        drop(lock);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "other-holder\n");
+        // Stale decision needs unchanged contents and an old stamp.
+        let now = SystemTime::now();
+        let old = ("tok".to_owned(), Some(now - Duration::from_secs(20)));
+        assert!(stale_breakable(&old, &old, Duration::from_secs(10), now));
+        let changed = ("other".to_owned(), old.1);
+        assert!(!stale_breakable(
+            &old,
+            &changed,
+            Duration::from_secs(10),
+            now
+        ));
+        let fresh = ("tok".to_owned(), Some(now));
+        assert!(!stale_breakable(
+            &fresh,
+            &fresh,
+            Duration::from_secs(10),
+            now
+        ));
         let _ = std::fs::remove_dir_all(root);
     }
 

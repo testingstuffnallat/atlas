@@ -89,14 +89,29 @@ def root_manifest(root: Path) -> dict:
     return _read_json(Path(root) / "manifest.json") or {}
 
 
-def ensure_root_manifest(root: Path, game_id: str, source_fingerprint: str, source_game: str | None = None) -> dict:
+def ensure_root_manifest(
+    root: Path,
+    game_id: str,
+    source_fingerprint: str,
+    source_game: str | None = None,
+    *,
+    update_source: bool = True,
+) -> dict:
     root = Path(root)
     existing = root_manifest(root)
     manifest = {
         "format_version": FORMAT_VERSION,
         "game_id": game_id,
         "dataset_id": existing.get("dataset_id") or uuid.uuid4().hex,
-        "source_fingerprint": source_fingerprint,
+        # Before a publish succeeds, preserve the existing source:
+        # a failed reimport from another install must not make every
+        # untouched section look stale. New datasets take the given
+        # fingerprint because there is no previous source to keep.
+        "source_fingerprint": (
+            source_fingerprint
+            if update_source or not existing.get("source_fingerprint")
+            else existing["source_fingerprint"]
+        ),
         "created_unix": existing.get("created_unix") or int(time.time()),
         # Prefills Basic Setup and resolves the game icon.
         "source_game": source_game or existing.get("source_game"),
@@ -231,14 +246,62 @@ def delete_sections(root: Path, keys: list[str], registry) -> None:
 
 def _link_or_copy(source: Path, destination: Path) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
-    if destination.is_dir() and not destination.is_symlink():
-        shutil.rmtree(destination)
-    elif destination.exists() or destination.is_symlink():
-        destination.unlink()
     try:
         os.link(source, destination)
     except OSError:
         shutil.copy2(source, destination)
+
+
+def _valid_section_manifest(root: Path, section: dict, manifest: dict | None) -> bool:
+    """Whether a section folder may contribute to the flat view.
+
+    The manifest is the commit record, so identity, game, exact
+    owned-file list, sizes, file counts and hashes must all agree
+    with the folder. Anything else contributes nothing rather than
+    presenting partial or mismatched data as imported.
+    """
+    if manifest is None:
+        return False
+    root_game = root_manifest(root).get("game_id")
+    if (
+        manifest.get("format_version") != FORMAT_VERSION
+        or manifest.get("section") != section["key"]
+        or not root_game
+        or manifest.get("game_id") != root_game
+    ):
+        return False
+    facts = manifest.get("files")
+    if not isinstance(facts, list) or len(facts) != len(section["files"]):
+        return False
+    recorded = {}
+    for fact in facts:
+        if not isinstance(fact, dict) or fact.get("path") in recorded:
+            return False
+        recorded[fact.get("path")] = fact
+    if set(recorded) != set(section["files"]):
+        return False
+    if manifest.get("bytes") != sum(
+        fact.get("bytes", -1) for fact in facts if isinstance(fact, dict)
+    ):
+        return False
+    folder = section_dir(root, section["key"])
+    try:
+        current = {fact["path"]: fact for fact in _file_facts(folder, section["files"])}
+    except (OSError, ValueError):
+        return False
+    return all(
+        current[name]["bytes"] == recorded[name].get("bytes")
+        and current[name]["files"] == recorded[name].get("files")
+        and current[name]["sha256"] == recorded[name].get("sha256")
+        for name in section["files"]
+    )
+
+
+def _remove_path(path: Path) -> None:
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    elif path.exists() or path.is_symlink():
+        path.unlink()
 
 
 def compose_view(root: Path, registry) -> None:
@@ -248,27 +311,66 @@ def compose_view(root: Path, registry) -> None:
     and personal state are left alone.  A section without a valid
     manifest contributes nothing, so stale or partial data is never
     presented as available through the flat view.
+
+    Replacement is transactional at the flat-view level: every
+    existing owned destination is first renamed into a backup
+    folder, new destinations are linked in, and any failure removes
+    the new destinations and restores the backups. File/directory
+    type changes therefore cannot leave a half-composed view.
     """
     root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    plan: list[tuple[Path, Path | None]] = []
+    seen: set[str] = set()
     for section in registry.data["sections"]:
-        manifest = section_manifest(root, section["key"])
         folder = section_dir(root, section["key"])
+        valid = _valid_section_manifest(
+            root, section, section_manifest(root, section["key"])
+        )
         for name in section["files"]:
-            destination = root / name
-            source = folder / name
-            if manifest is None or not source.exists():
-                if destination.is_dir() and not destination.is_symlink():
-                    shutil.rmtree(destination, ignore_errors=True)
-                elif destination.exists() or destination.is_symlink():
-                    destination.unlink()
+            if name in seen:
+                raise ValueError(f"Import sections both own {name}")
+            seen.add(name)
+            plan.append((root / name, folder / name if valid else None))
+
+    backup_root = root / f".compose-backup-{uuid.uuid4().hex}"
+    backups: list[tuple[Path, Path]] = []
+    created: list[Path] = []
+    try:
+        for destination, _source in plan:
+            if destination.exists() or destination.is_symlink():
+                backup = backup_root / destination.name
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                replace_with_retry(destination, backup)
+                backups.append((destination, backup))
+        for destination, source in plan:
+            if source is None:
                 continue
-            if source.is_dir():
-                if destination.exists():
-                    shutil.rmtree(destination, ignore_errors=True)
+            created.append(destination)
+            if source.is_dir() and not source.is_symlink():
+                destination.mkdir(parents=True)
                 for child in sorted(p for p in source.rglob("*") if p.is_file()):
                     _link_or_copy(child, destination / child.relative_to(source))
             else:
                 _link_or_copy(source, destination)
+    except BaseException:
+        for destination in reversed(created):
+            try:
+                _remove_path(destination)
+            except OSError:
+                pass
+        for destination, backup in reversed(backups):
+            try:
+                if destination.exists() or destination.is_symlink():
+                    _remove_path(destination)
+                if backup.exists() or backup.is_symlink():
+                    replace_with_retry(backup, destination)
+            except OSError:
+                pass
+        raise
+    finally:
+        if backup_root.exists():
+            shutil.rmtree(backup_root, ignore_errors=True)
 
 
 def section_status(

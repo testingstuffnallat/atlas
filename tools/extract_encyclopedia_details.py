@@ -220,7 +220,7 @@ DETAILS_PARTS = ("statistics", "acquisition", "game-reference")
 
 
 def split_document(document, only):
-    """Exactly the importer/section_splits.py partition shape."""
+    """Partition one details document into its format-v2 section shape."""
     entries = document.get("entries", {})
     provenance = document.get("provenance", {})
     if only == "statistics":

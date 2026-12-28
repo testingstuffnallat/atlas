@@ -565,6 +565,10 @@ def sample_mapping(context, node):
 def build_mesh_depth(context, node):
     """Mesh Depth sidecar for one mesh/grid pair via the Atlas binary."""
     entry = node["artifact"]
+    import map_artifacts
+
+    # A missing grid is a clear plan error, never a "none" folder.
+    map_artifacts.validate_artifact_entry(entry, context.game_id)
     mesh_id, grid_id = entry["id"], entry["grid_id"]
     tools = context.plan.get("tools") or {}
     executable = tools.get("atlas_executable") or context.plan.get("atlas_executable")
@@ -578,6 +582,15 @@ def build_mesh_depth(context, node):
     view.mkdir(parents=True)
     grid = root / "grids" / grid_id
     mesh = root / "meshes" / mesh_id
+    if not grid.is_dir():
+        raise ValueError(
+            f"Mesh Depth {mesh_id} requires Terrain Grid {grid_id}, "
+            "which is not imported"
+        )
+    if not (mesh / "mesh3d").is_dir():
+        raise ValueError(
+            f"Mesh Depth requires Terrain Mesh {mesh_id}, which is not imported"
+        )
     for path in sorted(grid.iterdir()):
         if path.is_file() and path.name != "artifact.json":
             try:
@@ -597,14 +610,57 @@ def build_mesh_depth(context, node):
             "Mesh Depth generation failed: " + (result.stderr or result.stdout)[-4000:]
         )
     cache = output / "mesh-depth-cache"
-    if not (cache / "manifest.json").is_file():
-        raise ValueError("Mesh Depth generation produced no sidecar manifest")
+    # Staging validates the sidecar manifest and its strips
+    # before the orchestrator describes or publishes anything.
+    map_artifacts.validate_mesh_depth_manifest(cache)
     staging = context.staging(node["id"])
     for path in sorted(cache.iterdir()):
         if path.name == "bin":
             continue
         _copy(path, staging / path.name)
+    map_artifacts.validate_mesh_depth_manifest(staging)
     return staging
+
+def _prune_unreferenced(context, folder_name: str, index_name: str) -> None:
+    """Remove seeded files the new index no longer references.
+
+    Icon/audio extraction writes into build/data seeded from the
+    published flat view. Without pruning, hash-named files from a
+    previous game version would be staged and published forever
+    even though the replacement index does not reference them.
+    """
+    data = _data(context)
+    index = json.loads((data / index_name).read_text(encoding="utf-8-sig"))
+    prefix = folder_name + "/"
+    referenced: set[str] = set()
+
+    def collect(value) -> None:
+        if isinstance(value, str):
+            if value.startswith(prefix):
+                referenced.add(value[len(prefix):])
+        elif isinstance(value, dict):
+            for child in value.values():
+                collect(child)
+        elif isinstance(value, list):
+            for child in value:
+                collect(child)
+
+    collect(index)
+    folder = data / folder_name
+    if not folder.is_dir():
+        raise ValueError(f"Import output is missing: {folder}")
+    missing = sorted(name for name in referenced if not (folder / name).is_file())
+    if missing:
+        raise ValueError(f"{index_name} references missing files: {missing}")
+    for path in sorted(folder.rglob("*"), reverse=True):
+        if path.is_file() or path.is_symlink():
+            if path.relative_to(folder).as_posix() not in referenced:
+                path.unlink()
+        elif path.is_dir():
+            try:
+                path.rmdir()
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------- crafting/events
@@ -619,6 +675,7 @@ def extract_icons(context, node):
     importer = _imp(context)
     _ensure_recipes_evidence(context)
     importer.icons()
+    _prune_unreferenced(context, "crafting-icons", "crafting-icons.json")
     return _stage_files(context, node, ["crafting-icons", "crafting-icons.json"])
 
 
@@ -632,6 +689,7 @@ def extract_event_audio(context, node):
     importer = _imp(context)
     _ensure_events_evidence(context)
     importer.event_audio()
+    _prune_unreferenced(context, "event-audio", "event-audio.json")
     return _stage_files(context, node, ["event-audio", "event-audio.json"])
 
 

@@ -123,6 +123,46 @@ pub(crate) fn active_jobs() -> usize {
     ACTIVE_JOBS.load(Ordering::Acquire)
 }
 
+/// Decrements [`ACTIVE_JOBS`] on drop, including while unwinding a
+/// panicking import, so the CPU/memory budget never leaks a job.
+struct ActiveJobGuard;
+
+impl ActiveJobGuard {
+    fn new() -> Self {
+        ACTIVE_JOBS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for ActiveJobGuard {
+    fn drop(&mut self) {
+        ACTIVE_JOBS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Run one lane job, converting a panic into a `Finished(Err)` so
+/// the lane thread survives and the UI never waits forever for a
+/// result that will not arrive.
+fn run_queued_import(job: QueuedImport) {
+    let sender = job.sender.clone();
+    let context = job.context.clone();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_queued_import_inner(job)
+    }))
+    .unwrap_or_else(|payload| {
+        let detail = payload
+            .downcast_ref::<&str>()
+            .map(|message| (*message).to_owned())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown panic".into());
+        Err(format!(
+            "Import stopped unexpectedly ({detail}). Existing data was retained; try the import again."
+        ))
+    });
+    let _ = sender.send(Message::Finished(result));
+    context.request_repaint();
+}
+
 /// Per-job CPU budget: all cores for a lone import, split across
 /// concurrent game lanes (at most two).
 pub(crate) fn cpu_budget() -> usize {
@@ -197,11 +237,41 @@ fn log_label(value: &str) -> String {
     }
 }
 
+/// A log archive base is one safe filename component. The legacy
+/// migration reads it from log text, so `../../x`, separators and
+/// leading dots must never reach a path join.
+fn sanitize_archive_base(base: &str) -> String {
+    let mut sanitized: String = base
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .take(120)
+        .collect();
+    while sanitized.starts_with(['.', '-']) {
+        sanitized.remove(0);
+    }
+    while sanitized.ends_with(['.', '-']) {
+        sanitized.pop();
+    }
+    if sanitized.is_empty() || sanitized == ".." {
+        "legacy-import".into()
+    } else {
+        sanitized
+    }
+}
+
 fn unique_archive_file(
     dir: &Path,
     base: &str,
     status: &str,
 ) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let base = sanitize_archive_base(base);
+    let status = log_label(status);
     std::fs::create_dir_all(dir)?;
     for suffix in 0..10_000 {
         let stem = if suffix == 0 {
@@ -227,6 +297,7 @@ fn unique_archive_file(
 }
 
 fn archive_base_exists(dir: &Path, base: &str) -> bool {
+    let base = sanitize_archive_base(base);
     std::fs::read_dir(dir).is_ok_and(|entries| {
         entries.flatten().any(|entry| {
             entry
@@ -237,15 +308,45 @@ fn archive_base_exists(dir: &Path, base: &str) -> bool {
     })
 }
 
+/// Streaming, capped equality: never load either log into memory,
+/// and never claim equality past the cap (the caller then preserves
+/// another copy rather than discarding the legacy log).
 fn same_file_bytes(left: &Path, right: &Path) -> bool {
-    let Ok(left_meta) = std::fs::metadata(left) else {
+    let regular_len = |path: &Path| {
+        std::fs::symlink_metadata(path).ok().and_then(|metadata| {
+            (metadata.is_file() && !metadata.file_type().is_symlink()).then_some(metadata.len())
+        })
+    };
+    let (Some(left_len), Some(right_len)) = (regular_len(left), regular_len(right)) else {
         return false;
     };
-    let Ok(right_meta) = std::fs::metadata(right) else {
+    if left_len != right_len || left_len > MAX_LOG_FILE_BYTES {
+        return false;
+    }
+    let (Ok(mut left_file), Ok(mut right_file)) =
+        (std::fs::File::open(left), std::fs::File::open(right))
+    else {
         return false;
     };
-    left_meta.len() == right_meta.len()
-        && std::fs::read(left).is_ok_and(|a| std::fs::read(right).is_ok_and(|b| a == b))
+    let mut left_buffer = [0u8; 64 * 1024];
+    let mut right_buffer = [0u8; 64 * 1024];
+    loop {
+        match (
+            left_file.read(&mut left_buffer),
+            right_file.read(&mut right_buffer),
+        ) {
+            (Ok(0), Ok(0)) => return true,
+            (Ok(left_read), Ok(right_read))
+                if left_read == right_read
+                    && left_buffer[..left_read] == right_buffer[..right_read] => {}
+            _ => return false,
+        }
+    }
+}
+
+fn copy_streaming(source: &Path, destination: &mut std::fs::File) -> std::io::Result<u64> {
+    let mut file = std::fs::File::open(source)?;
+    std::io::copy(&mut file, destination)
 }
 
 fn legacy_log_identity(text: &str) -> (String, String, String) {
@@ -297,7 +398,16 @@ fn migrate_legacy_import_log(home: &Path) -> Result<Option<PathBuf>, String> {
     }) {
         return Ok(None);
     }
-    let text = std::fs::read_to_string(&latest).unwrap_or_default();
+    // Identity/base search reads a capped prefix only; preservation
+    // itself streams the whole file, byte for byte.
+    let text = std::fs::File::open(&latest)
+        .and_then(|file| {
+            let mut bytes = Vec::new();
+            file.take(MAX_LOG_FILE_BYTES)
+                .read_to_end(&mut bytes)
+                .map(|_| String::from_utf8_lossy(&bytes).into_owned())
+        })
+        .unwrap_or_default();
     if let Some(base) = text.lines().find_map(|line| {
         line.split("ATLAS_IMPORT_LOG_ARCHIVE base=")
             .nth(1)
@@ -310,7 +420,7 @@ fn migrate_legacy_import_log(home: &Path) -> Result<Option<PathBuf>, String> {
         let status = legacy_log_identity(&text).2;
         let (path, mut file) = unique_archive_file(&dir, &base, &status)
             .map_err(|e| format!("Could not preserve the previous import log: {e}"))?;
-        file.write_all(text.as_bytes())
+        copy_streaming(&latest, &mut file)
             .map_err(|e| format!("Could not preserve the previous import log: {e}"))?;
         return Ok(Some(path));
     }
@@ -323,9 +433,7 @@ fn migrate_legacy_import_log(home: &Path) -> Result<Option<PathBuf>, String> {
     let base = format!("{}_{}_{}", stamp.format("%Y-%m-%d_%H-%M-%S"), game, mode);
     let (path, mut file) = unique_archive_file(&dir, &base, &status)
         .map_err(|e| format!("Could not preserve the previous import log: {e}"))?;
-    let bytes = std::fs::read(&latest)
-        .map_err(|e| format!("Could not preserve the previous import log: {e}"))?;
-    file.write_all(&bytes)
+    copy_streaming(&latest, &mut file)
         .map_err(|e| format!("Could not preserve the previous import log: {e}"))?;
     Ok(Some(path))
 }
@@ -346,7 +454,7 @@ const MAX_LOG_FILE_BYTES: u64 = 32 * 1024 * 1024;
 /// the pruning is reported in the new run's log, never silent.
 const MAX_HISTORY_FILES: usize = 50;
 const MAX_HISTORY_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_RESULT_LINES: usize = 512;
+const MAX_RESULT_EVENTS: usize = 512;
 const MAX_RETAINED_EVENTS: usize = 200;
 const MAX_RETAINED_ERRORS: usize = 200;
 
@@ -412,12 +520,13 @@ pub(super) struct LogFile {
     capped: bool,
     archive_path: Option<PathBuf>,
     archive_base: Option<String>,
-    /// Per-option result lines from this run, retained in memory.
-    /// Failure marking reads these, not a log file: the latest-copy
-    /// file may belong to the other game's concurrent import, the
-    /// archive may have failed to open, and the file cap may have
-    /// dropped later lines.
-    result_lines: Vec<String>,
+    /// Structured per-option terminal results from this run
+    /// (orchestrator section-result events), retained in memory.
+    /// Failure marking reads these, never Imported/Failed log
+    /// prose and never a log file: the latest-copy file may belong
+    /// to the other game's concurrent import, the archive may have
+    /// failed to open, and the file cap may have dropped lines.
+    result_events: Vec<serde_json::Value>,
     /// First file write error, surfaced once instead of swallowed.
     write_error: Option<String>,
     /// This run owns the shared latest-copy log. Concurrent imports
@@ -453,7 +562,7 @@ impl LogFile {
                     capped: false,
                     archive_path: None,
                     archive_base: None,
-                    result_lines: Vec::new(),
+                    result_events: Vec::new(),
                     write_error: None,
                     latest_claim: false,
                 },
@@ -466,7 +575,7 @@ impl LogFile {
                     capped: false,
                     archive_path: None,
                     archive_base: None,
-                    result_lines: Vec::new(),
+                    result_events: Vec::new(),
                     write_error: None,
                     latest_claim: false,
                 },
@@ -559,7 +668,7 @@ impl LogFile {
                 capped: false,
                 archive_path,
                 archive_base,
-                result_lines: Vec::new(),
+                result_events: Vec::new(),
                 write_error: None,
                 latest_claim,
             },
@@ -646,22 +755,17 @@ impl LogFile {
             archive_path: None,
             archive_base: None,
             latest_claim: false,
-            result_lines: Vec::new(),
+            result_events: Vec::new(),
             write_error: None,
         }
     }
-    fn write_line(&mut self, line: &str) {
-        // Retain per-option evidence regardless of file state.
-        if (line.contains("Failed Import: ")
-            || line.contains("Imported ")
-            || line.contains("Mesh Depth generation failed for ")
-            || line.contains("Mesh Depth generation cancelled for ")
-            || line.contains("sidecar ready")
-            || line.contains("sidecar already current"))
-            && self.result_lines.len() < MAX_RESULT_LINES
-        {
-            self.result_lines.push(line.to_owned());
+    fn record_result_event(&mut self, event: &serde_json::Value) {
+        if self.result_events.len() < MAX_RESULT_EVENTS {
+            self.result_events.push(event.clone());
         }
+    }
+
+    fn write_line(&mut self, line: &str) {
         if self.capped {
             return;
         }
@@ -705,8 +809,8 @@ impl LogFile {
         }
     }
 
-    pub(super) fn result_text(&self) -> String {
-        self.result_lines.join("\n")
+    pub(super) fn result_events(&self) -> &[serde_json::Value] {
+        &self.result_events
     }
 
     pub(super) fn take_write_error(&mut self) -> Option<String> {
@@ -787,8 +891,34 @@ pub(super) fn import_queue() -> &'static mpsc::SyncSender<QueuedImport> {
     })
 }
 
-fn run_queued_import(job: QueuedImport) {
-    let result = if job.cancelled.load(Ordering::Acquire) {
+/// Per-game dataset lock: queued imports hold it for the whole
+/// job, and Data Manager deletes take the same lock, so a delete
+/// can never run against a dataset/scratch an import is using
+/// (the UI busy check alone is check-then-act). In-process only:
+/// a second Atlas process is not serialised by this.
+pub(crate) fn dataset_lock(game_id: &'static str) -> std::sync::MutexGuard<'static, ()> {
+    type DatasetLocks =
+        std::sync::Mutex<std::collections::HashMap<&'static str, Arc<std::sync::Mutex<()>>>>;
+    static LOCKS: OnceLock<DatasetLocks> = OnceLock::new();
+    let lock = {
+        let mut locks = LOCKS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        locks
+            .entry(game_id)
+            .or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(())))
+            .clone()
+    };
+    // Leak one Arc per game (at most two) so the guard can be
+    // 'static without a self-referential struct.
+    let lock: &'static std::sync::Mutex<()> = Box::leak(Box::new(lock));
+    lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn run_queued_import_inner(job: QueuedImport) -> Result<(), String> {
+    let _dataset_guard = dataset_lock(job.options.game_id);
+    if job.cancelled.load(Ordering::Acquire) {
         // Still leave a log file for this attempt at the
         // advertised path instead of a stale previous import.
         let (mut log, warnings) =
@@ -835,13 +965,9 @@ fn run_queued_import(job: QueuedImport) {
     } else {
         let _ = job.sender.send(Message::Started);
         job.context.request_repaint();
-        ACTIVE_JOBS.fetch_add(1, Ordering::AcqRel);
-        let result = run_import(job.options, &job.sender, &job.cancelled);
-        ACTIVE_JOBS.fetch_sub(1, Ordering::AcqRel);
-        result
-    };
-    let _ = job.sender.send(Message::Finished(result));
-    job.context.request_repaint();
+        let _active = ActiveJobGuard::new();
+        run_import(job.options, &job.sender, &job.cancelled)
+    }
 }
 // Forward worker progress and cancellation without blocking the UI thread.
 /// Route script telemetry separately: it must never become user-facing log text.
@@ -916,6 +1042,36 @@ pub(super) fn read_lines_lossy<R: Read + Send + 'static>(reader: R) -> mpsc::Rec
     rx
 }
 
+/// Bound retained events at [`MAX_RETAINED_EVENTS`] in all cases:
+/// the first `ready` event is kept (bootstrap validation reads it),
+/// later `ready` events are not retained, and other events evict
+/// the oldest non-ready event. A helper flooding `ready` events
+/// cannot grow retention without limit.
+fn retain_event(events: &mut VecDeque<serde_json::Value>, event: serde_json::Value) {
+    let is_ready = event.get("event").and_then(|v| v.as_str()) == Some("ready");
+    if is_ready
+        && events
+            .iter()
+            .any(|retained| retained.get("event").and_then(|v| v.as_str()) == Some("ready"))
+    {
+        return;
+    }
+    if events.len() >= MAX_RETAINED_EVENTS {
+        match events
+            .iter()
+            .position(|retained| retained.get("event").and_then(|v| v.as_str()) != Some("ready"))
+        {
+            Some(index) => {
+                events.remove(index);
+            }
+            None => {
+                events.pop_front();
+            }
+        }
+    }
+    events.push_back(event);
+}
+
 fn forward_line(
     line: String,
     tx: &mpsc::SyncSender<Message>,
@@ -927,10 +1083,15 @@ fn forward_line(
         if send_script_progress(&event, tx) {
             return;
         }
-        // Typed orchestrator events: job-plan, section-complete,
-        // section-failed, error, complete. The message is the
-        // log line; error detail follows it in the log.
+        // Typed orchestrator events: job-plan, section-result,
+        // section-complete, section-failed, job-result, error,
+        // complete. The message is the log line; error detail
+        // follows it in the log. Structured terminal results are
+        // retained for failure marking, prose never is.
         let kind = event.get("event").and_then(|v| v.as_str()).unwrap_or("");
+        if kind == "section-result" {
+            log.record_result_event(&event);
+        }
         let message = match kind {
             "job-plan" => {
                 let sections = event["sections"].as_array().map_or(0, Vec::len);
@@ -981,13 +1142,9 @@ fn forward_line(
         {
             let _ = tx.try_send(Message::ProgressUnknown);
         }
-        // Bound retention: keep the ready event and recent events.
-        if events.len() >= MAX_RETAINED_EVENTS
-            && event.get("event").and_then(|v| v.as_str()) != Some("ready")
-        {
-            events.pop_front();
+        if kind != "job-result" {
+            retain_event(events, event);
         }
-        events.push_back(event);
     } else {
         send_log(
             tx,
@@ -995,6 +1152,13 @@ fn forward_line(
             format!("{} {line}", crate::format::elapsed_clock(started.elapsed())),
         );
     }
+}
+
+const MAX_FORCE_ATTEMPTS: usize = 5;
+
+fn force_due(attempts: usize, last_force: Option<std::time::Instant>) -> bool {
+    attempts < MAX_FORCE_ATTEMPTS
+        && last_force.is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(2))
 }
 
 pub(super) fn run_command(
@@ -1018,9 +1182,11 @@ pub(super) fn run_command(
         .map_err(|e| {
             format!("Could not start extraction tool: {e}. Check the Python/tool locations.")
         })?;
-    let stderr = child.stderr.take().ok_or("Missing stderr pipe")?;
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        crate::process::terminate_and_reap(&mut child, std::time::Duration::from_secs(2));
+        return Err("Missing helper output pipe".into());
+    };
     let errors_rx = read_lines_lossy(stderr);
-    let stdout = child.stdout.take().ok_or("Missing stdout pipe")?;
     let lines_rx = read_lines_lossy(stdout);
     let mut events: VecDeque<serde_json::Value> = VecDeque::new();
     let mut errors: VecDeque<String> = VecDeque::new();
@@ -1030,6 +1196,9 @@ pub(super) fn run_command(
     let mut stderr_open = true;
     let mut cancel_since: Option<std::time::Instant> = None;
     let mut terminate_sent = false;
+    let mut force_attempts = 0usize;
+    let mut last_force: Option<std::time::Instant> = None;
+    let mut force_exhausted_logged = false;
     let status = loop {
         let mut progressed = false;
         while let Ok(line) = lines_rx.try_recv() {
@@ -1059,8 +1228,12 @@ pub(super) fn run_command(
                 errors.push_back(line);
             }
         }
-        match child.try_wait().map_err(|e| e.to_string())? {
-            Some(status) => {
+        match child.try_wait() {
+            Err(error) => {
+                crate::process::terminate_and_reap(&mut child, std::time::Duration::from_secs(2));
+                return Err(error.to_string());
+            }
+            Ok(Some(status)) => {
                 // Drain whatever the pipes still hold, without blocking on a
                 // grandchild that inherited them.
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -1091,7 +1264,7 @@ pub(super) fn run_command(
                 }
                 break status;
             }
-            None => {
+            Ok(None) => {
                 if cancelled.load(Ordering::Acquire) {
                     let since = *cancel_since.get_or_insert_with(std::time::Instant::now);
                     // The cancel file gives tools a grace period to stop
@@ -1099,7 +1272,26 @@ pub(super) fn run_command(
                     // tree, then force it, so the queue cannot hang and
                     // grandchildren cannot keep writing staging files.
                     if since.elapsed() > std::time::Duration::from_secs(20) {
-                        crate::process::terminate_tree(&mut child, true);
+                        // Bounded force retries: at most five,
+                        // spaced out, instead of spawning a kill
+                        // every poll for an unkillable helper. The
+                        // wait itself continues; abandoning a live
+                        // helper writing staging files is worse.
+                        if force_due(force_attempts, last_force) {
+                            force_attempts += 1;
+                            last_force = Some(std::time::Instant::now());
+                            crate::process::terminate_tree(&mut child, true);
+                        } else if force_attempts >= MAX_FORCE_ATTEMPTS && !force_exhausted_logged {
+                            force_exhausted_logged = true;
+                            send_log(
+                                tx,
+                                log,
+                                format!(
+                                    "{} [Atlas: helper did not stop after {MAX_FORCE_ATTEMPTS} force attempts; still waiting for it to exit]",
+                                    crate::format::elapsed_clock(started.elapsed())
+                                ),
+                            );
+                        }
                     } else if since.elapsed() > std::time::Duration::from_secs(15)
                         && !terminate_sent
                     {
@@ -1214,15 +1406,14 @@ pub(super) fn run_import(
     let deleting =
         matches!(&options.mode, ImportMode::Profile(request) if request.action == "delete");
     let result = run_import_inner(options, tx, cancelled, started, &mut log);
-    // Failure marking reads this job's own retained result lines:
-    // never the latest-copy log (which may belong to the other
-    // game's concurrent import) and never an archive that may have
-    // failed to open or hit the file cap.
-    let result_text = log.result_text();
+    // Failure marking reads this job's own structured terminal
+    // results: never log prose, never the latest-copy log (which
+    // may belong to the other game's concurrent import) and never
+    // an archive that may have failed to open or hit the file cap.
     update_import_failures(
         &state_dir,
         &attempted,
-        &result_text,
+        log.result_events(),
         &result,
         deleting,
         cancelled.load(Ordering::Acquire),
@@ -1271,15 +1462,16 @@ struct PlanSelection {
     checkboxes: Vec<String>,
     basic: Option<(String, std::collections::BTreeMap<String, bool>)>,
     artifacts: Vec<atlas_core::map_artifacts::ArtifactRef>,
+    exact_artifacts: bool,
 }
 
 fn plan_selection(options: &ImportOptions) -> PlanSelection {
     use atlas_core::map_artifacts::ArtifactKind;
     let game = crate::game_profile::Game::from_id(options.game_id).unwrap_or_default();
     let statuses = atlas_core::map_artifacts::statuses_for(game, &options.data);
-    // Profile jobs plan prerequisites and dependent regeneration
-    // from verified statuses; the orchestrator then expands
-    // mapping/Mesh Depth prerequisites itself.
+    // Profile/Section jobs plan prerequisites and dependent
+    // regeneration from verified statuses and pass that exact
+    // artifact set to the orchestrator.
     let planned_artifacts =
         |requested: &[atlas_core::map_artifacts::ArtifactRef], action: &str, regenerate: bool| {
             if action == "delete" {
@@ -1306,6 +1498,7 @@ fn plan_selection(options: &ImportOptions) -> PlanSelection {
                     checkboxes: Vec::new(),
                     basic: Some(basic.clone()),
                     artifacts: Vec::new(),
+                    exact_artifacts: false,
                 };
             }
             let mut artifacts = options.selection.artifacts();
@@ -1319,6 +1512,7 @@ fn plan_selection(options: &ImportOptions) -> PlanSelection {
                 checkboxes: Vec::new(),
                 basic: None,
                 artifacts,
+                exact_artifacts: false,
             }
         }
         ImportMode::Encyclopedia => PlanSelection {
@@ -1327,6 +1521,7 @@ fn plan_selection(options: &ImportOptions) -> PlanSelection {
             checkboxes: vec!["encyclopedia".into()],
             basic: None,
             artifacts: Vec::new(),
+            exact_artifacts: false,
         },
         ImportMode::Crafting => PlanSelection {
             action: "reimport",
@@ -1334,6 +1529,7 @@ fn plan_selection(options: &ImportOptions) -> PlanSelection {
             checkboxes: vec!["crafting".into()],
             basic: None,
             artifacts: Vec::new(),
+            exact_artifacts: false,
         },
         ImportMode::Events => PlanSelection {
             action: "reimport",
@@ -1341,6 +1537,7 @@ fn plan_selection(options: &ImportOptions) -> PlanSelection {
             checkboxes: vec!["events".into()],
             basic: None,
             artifacts: Vec::new(),
+            exact_artifacts: false,
         },
         ImportMode::Sections(sections) => PlanSelection {
             action: "reimport",
@@ -1348,6 +1545,7 @@ fn plan_selection(options: &ImportOptions) -> PlanSelection {
             checkboxes: Vec::new(),
             basic: None,
             artifacts: Vec::new(),
+            exact_artifacts: false,
         },
         ImportMode::Section(key) => {
             let (sections, checkboxes, artifacts) = match key.as_str() {
@@ -1375,6 +1573,8 @@ fn plan_selection(options: &ImportOptions) -> PlanSelection {
                     Vec::new(),
                     crate::map_imports::section_artifacts(
                         key,
+                        game,
+                        &statuses,
                         options.terrain_full,
                         options.terrain_resolution,
                     ),
@@ -1384,6 +1584,8 @@ fn plan_selection(options: &ImportOptions) -> PlanSelection {
                     Vec::new(),
                     crate::map_imports::section_artifacts(
                         key,
+                        game,
+                        &statuses,
                         options.terrain_full,
                         options.terrain_resolution,
                     ),
@@ -1407,6 +1609,7 @@ fn plan_selection(options: &ImportOptions) -> PlanSelection {
                 checkboxes,
                 basic: None,
                 artifacts,
+                exact_artifacts: true,
             }
         }
         ImportMode::Profile(request) => {
@@ -1427,6 +1630,7 @@ fn plan_selection(options: &ImportOptions) -> PlanSelection {
                     &request.action,
                     request.regenerate_dependents,
                 ),
+                exact_artifacts: true,
             }
         }
     }
@@ -1442,10 +1646,14 @@ fn artifact_selection(
         ArtifactKind::Mesh => ArtifactSelection::new("mesh", &artifact.id),
         ArtifactKind::Palette => ArtifactSelection::new("palette", "palette"),
         ArtifactKind::Mapping => ArtifactSelection::new("mapping", &artifact.id),
-        ArtifactKind::MeshDepth => ArtifactSelection::mesh_depth(
-            &artifact.id,
-            artifact.grid_id.as_deref().unwrap_or("none"),
-        ),
+        // A missing grid stays missing so selection expansion
+        // fails with a clear "requires a Terrain Grid" error,
+        // never a "none" grid id reaching a path or failure key.
+        ArtifactKind::MeshDepth => crate::import_registry::ArtifactSelection {
+            kind: "mesh-depth".into(),
+            id: artifact.id.clone(),
+            grid_id: artifact.grid_id.clone(),
+        },
     }
 }
 
@@ -1485,6 +1693,7 @@ fn plan_json(
             .iter()
             .map(artifact_selection)
             .collect::<Vec<_>>(),
+        "exact_artifacts": selection.exact_artifacts,
     });
     if let Some((preset, cards)) = &selection.basic {
         plan["basic_preset"] = serde_json::json!(preset);
@@ -1514,6 +1723,7 @@ fn attempted_option_keys(options: &ImportOptions) -> Vec<String> {
         preset,
         &cards,
         &artifacts,
+        selection.exact_artifacts,
     );
     let mut keys: Vec<String> =
         match expanded {
@@ -1522,10 +1732,6 @@ fn attempted_option_keys(options: &ImportOptions) -> Vec<String> {
                 keys.extend(artifacts.iter().map(|artifact| {
                     crate::import_failures::normalize_key(&artifact.failure_key())
                 }));
-                // Mesh Depth failure keys carry the grid in Rust form.
-                for artifact in &selection.artifacts {
-                    keys.push(artifact.failure_key());
-                }
                 keys
             }
             Err(_) => selection.sections.clone(),
@@ -1538,42 +1744,48 @@ fn attempted_option_keys(options: &ImportOptions) -> Vec<String> {
     keys
 }
 
-/// Exact per-option result lines from this job, in order. The
-/// orchestrator emits `Imported <key>` / `Failed Import: <key>`
-/// for exact sections and `map-artifact:<kind>:<id>` artifacts;
-/// artifact keys are normalised to the Rust failure-key form,
-/// and a Mesh Depth result names its mesh, matching every
-/// attempted pair for that mesh. Only attempted keys count, so
-/// prose like "Imported data is ready." is not a result.
-fn option_results(log: &str, attempted: &[String]) -> Vec<(String, bool)> {
-    let mut results: Vec<(String, bool)> = Vec::new();
-    for line in log.lines() {
-        let (marker, succeeded) = if line.contains("Failed Import: ") {
-            ("Failed Import: ", false)
-        } else if line.contains("Imported ") {
-            ("Imported ", true)
-        } else {
+/// One structured terminal result for an attempted option.
+/// Only `published` is success evidence: `staged` work that was
+/// later `discarded`, and `cancelled` work, neither clear nor
+/// create a failure record. `failed`, `dependency-failed` and
+/// `unschedulable` are failures with their structured message.
+#[derive(Debug, PartialEq)]
+enum OptionOutcome {
+    Published,
+    Failed(String),
+    Neutral,
+}
+
+fn option_results(
+    events: &[serde_json::Value],
+    attempted: &[String],
+) -> Vec<(String, OptionOutcome)> {
+    let mut results = Vec::new();
+    for event in events {
+        if event.get("event").and_then(|v| v.as_str()) != Some("section-result") {
             continue;
-        };
-        let Some(rest) = line.split(marker).nth(1) else {
-            continue;
-        };
-        let Some(token) = rest.split_whitespace().next() else {
-            continue;
-        };
-        let token = crate::import_failures::normalize_key(token);
-        if attempted.iter().any(|key| key == &token) {
-            results.push((token, succeeded));
-        } else if let Some(mesh) = token.strip_prefix("map-artifact:mesh-depth:") {
-            for key in attempted {
-                if key
-                    .strip_prefix("map-artifact:mesh-depth:")
-                    .is_some_and(|pair| pair.split(':').next() == Some(mesh))
-                {
-                    results.push((key.clone(), succeeded));
-                }
-            }
         }
+        let Some(key) = event.get("key").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let key = crate::import_failures::normalize_key(key);
+        if !attempted.iter().any(|attempted_key| attempted_key == &key) {
+            continue;
+        }
+        let message = event
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Failed Import")
+            .to_owned();
+        let outcome = match event.get("status").and_then(|v| v.as_str()) {
+            Some("published") => OptionOutcome::Published,
+            Some("failed" | "dependency-failed" | "unschedulable") => {
+                OptionOutcome::Failed(message)
+            }
+            Some("staged" | "discarded" | "cancelled") => OptionOutcome::Neutral,
+            _ => continue,
+        };
+        results.push((key, outcome));
     }
     results
 }
@@ -1581,7 +1793,7 @@ fn option_results(log: &str, attempted: &[String]) -> Vec<(String, bool)> {
 fn update_import_failures(
     state_dir: &Path,
     attempted: &[String],
-    log: &str,
+    events: &[serde_json::Value],
     result: &Result<(), String>,
     deleting: bool,
     cancelled: bool,
@@ -1594,51 +1806,53 @@ fn update_import_failures(
         }
         return;
     }
-    // Last result per option wins. Clearing requires per-option
-    // success evidence from this job: an overall success with no
-    // result line for an option (skipped, never reached, or a
-    // helper that emitted nothing) keeps its previous state instead
-    // of presenting it as proven. A partial import publishes some
-    // sections and fails others; only genuinely failed options are
-    // marked, and published sections clear even when the overall
-    // import failed.
-    let mut last: std::collections::BTreeMap<String, bool> = Default::default();
-    for (key, succeeded) in option_results(log, attempted) {
-        last.insert(key, succeeded);
+    // Last structured result per option wins, so a staged result
+    // superseded by published clears, and one superseded by
+    // discarded does neither. Clearing requires published
+    // evidence from this job: an overall success with no result
+    // for an option (skipped, never reached, or a helper that
+    // emitted nothing) keeps its previous state instead of
+    // presenting it as proven. A partial import publishes some
+    // sections and fails others; only genuinely failed options
+    // are marked, and published sections clear even when the
+    // overall import failed. Cancelled options are never marked.
+    let mut last: std::collections::BTreeMap<String, OptionOutcome> = Default::default();
+    for (key, outcome) in option_results(events, attempted) {
+        last.insert(key, outcome);
     }
-    let mut failed: Vec<String> = last
+    let mut failed: Vec<(String, String)> = last
         .iter()
-        .filter(|(_, succeeded)| !**succeeded)
-        .map(|(key, _)| key.clone())
+        .filter_map(|(key, outcome)| match outcome {
+            OptionOutcome::Failed(message) => Some((key.clone(), message.clone())),
+            _ => None,
+        })
         .collect();
     let succeeded: Vec<String> = last
         .iter()
-        .filter(|(_, succeeded)| **succeeded)
+        .filter(|(_, outcome)| **outcome == OptionOutcome::Published)
         .map(|(key, _)| key.clone())
         .collect();
     if result.is_err()
         && !cancelled
         && failed.is_empty()
         && attempted.len() == 1
-        && !succeeded.contains(&attempted[0])
+        && !last.contains_key(&attempted[0])
     {
-        // Single-option job that failed before the importer could
-        // emit a result line (bootstrap, missing resources).
-        failed = attempted.to_vec();
+        // Single-option job that failed before the orchestrator
+        // could emit a structured result (bootstrap, missing
+        // resources).
+        failed = vec![(
+            attempted[0].clone(),
+            result
+                .as_ref()
+                .err()
+                .cloned()
+                .unwrap_or_else(|| "Failed Import".to_owned()),
+        )];
     }
-    if !cancelled {
-        for key in &failed {
-            if let Err(error) = crate::import_failures::mark(
-                state_dir,
-                key,
-                result
-                    .as_ref()
-                    .err()
-                    .map(String::as_str)
-                    .unwrap_or("Failed Import"),
-            ) {
-                crate::persistence::notice(error);
-            }
+    for (key, message) in &failed {
+        if let Err(error) = crate::import_failures::mark(state_dir, key, message) {
+            crate::persistence::notice(error);
         }
     }
     if let Err(error) = crate::import_failures::clear(state_dir, succeeded) {
@@ -2151,6 +2365,21 @@ mod historical_log_tests {
         let _ = std::fs::remove_dir_all(home);
     }
 
+    fn result_events(pairs: &[(&str, &str)]) -> Vec<serde_json::Value> {
+        pairs
+            .iter()
+            .map(|(key, status)| {
+                serde_json::json!({
+                    "event": "section-result",
+                    "key": key,
+                    "status": status,
+                    "published": *status == "published",
+                    "message": format!("{status} {key}"),
+                })
+            })
+            .collect()
+    }
+
     #[test]
     fn mesh_depth_results_use_pair_failure_keys() {
         let attempted = vec![
@@ -2158,12 +2387,23 @@ mod historical_log_tests {
             "map-artifact:mesh-depth:mini2-2m:mini2-2m".to_owned(),
         ];
         let results = option_results(
-            "Imported map-artifact:mesh-depth:full-1m\n\
-             Failed Import: map-artifact:mesh-depth:mini2-2m",
+            &result_events(&[
+                ("map-artifact:mesh-depth:full-1m:full-1m", "published"),
+                (
+                    "map-artifact:mesh-depth:mini2-2m:mini2-2m",
+                    "dependency-failed",
+                ),
+                // Staged then discarded is neutral, never a clear.
+                ("map-artifact:mesh-depth:full-1m:full-1m", "staged"),
+            ]),
             &attempted,
         );
-        assert!(results.contains(&("map-artifact:mesh-depth:full-1m:full-1m".into(), true)));
-        assert!(results.contains(&("map-artifact:mesh-depth:mini2-2m:mini2-2m".into(), false)));
+        assert!(results.contains(&(
+            "map-artifact:mesh-depth:full-1m:full-1m".into(),
+            OptionOutcome::Published
+        )));
+        assert!(matches!(results[1].1, OptionOutcome::Failed(_)));
+        assert_eq!(results[2].1, OptionOutcome::Neutral);
     }
 
     #[test]
@@ -2178,20 +2418,17 @@ mod historical_log_tests {
         for key in ["crafting", "event-entries", "base-planning"] {
             crate::import_failures::mark(&state, key, "previous failure").unwrap();
         }
-        let log_path = home.join("import.log");
-        std::fs::write(
-            &log_path,
-            "[00:00:09] Imported crafting\n\
-             [00:02:14] Failed Import: map\n\
-             [00:02:14] Failed Import: map-artifact:mesh:full-1m\n\
-             [00:02:14] Failed Import: map-artifact:mapping:full-1m\n\
-             [00:02:21] Imported events\n\
-             [00:02:21] Imported event-entries\n\
-             [00:02:21] Imported audio\n\
-             [00:03:39] Imported builder-catalogue\n\
-             [00:03:39] Failed Import: blueprint-rules\n",
-        )
-        .unwrap();
+        let events = result_events(&[
+            ("crafting", "published"),
+            ("map", "failed"),
+            ("map-artifact:mesh:full-1m", "failed"),
+            ("map-artifact:mapping:full-1m", "dependency-failed"),
+            ("events", "published"),
+            ("event-entries", "published"),
+            ("audio", "published"),
+            ("builder-catalogue", "published"),
+            ("blueprint-rules", "failed"),
+        ]);
         let attempted: Vec<String> = [
             "crafting",
             "event-entries",
@@ -2208,7 +2445,7 @@ mod historical_log_tests {
         update_import_failures(
             &state,
             &attempted,
-            &std::fs::read_to_string(&log_path).unwrap(),
+            &events,
             &Err("terrain failed".to_owned()),
             false,
             false,
@@ -2244,14 +2481,11 @@ mod historical_log_tests {
         let state = home.join("state");
         std::fs::create_dir_all(&state).unwrap();
         crate::import_failures::mark(&state, "map-artifact:mesh:full-1m", "previous").unwrap();
-        let log_path = home.join("import.log");
-        std::fs::write(
-            &log_path,
-            "[00:01:00] Failed Import: map\n\
-             [00:01:00] Failed Import: map-artifact:mapping:full-1m\n\
-             [00:01:00] Imported map-artifact:mesh:full-1m\n",
-        )
-        .unwrap();
+        let events = result_events(&[
+            ("map", "failed"),
+            ("map-artifact:mapping:full-1m", "failed"),
+            ("map-artifact:mesh:full-1m", "published"),
+        ]);
         let attempted: Vec<String> = ["map-artifact:mesh:full-1m", "map-artifact:mapping:full-1m"]
             .iter()
             .map(|key| key.to_string())
@@ -2259,7 +2493,7 @@ mod historical_log_tests {
         update_import_failures(
             &state,
             &attempted,
-            &std::fs::read_to_string(&log_path).unwrap(),
+            &events,
             &Err("sampling failed".to_owned()),
             false,
             false,
@@ -2288,7 +2522,7 @@ mod historical_log_tests {
         update_import_failures(
             &state,
             &["crafting".into(), "event-entries".into(), "audio".into()],
-            "[00:01:00] Imported crafting\n[00:01:01] Imported events\n",
+            &result_events(&[("crafting", "published"), ("events", "published")]),
             &Ok(()),
             false,
             false,
@@ -2300,7 +2534,11 @@ mod historical_log_tests {
         update_import_failures(
             &state,
             &["events".into(), "event-entries".into(), "audio".into()],
-            "[00:02:00] Failed Import: events\n[00:02:00] Failed Import: audio\n[00:02:00] Imported event-entries\n",
+            &result_events(&[
+                ("events", "failed"),
+                ("audio", "failed"),
+                ("event-entries", "published"),
+            ]),
             &Err("audio failed".into()),
             false,
             false,
@@ -2315,7 +2553,7 @@ mod historical_log_tests {
         update_import_failures(
             &state,
             &["blueprint-rules".into()],
-            "",
+            &result_events(&[("blueprint-rules", "cancelled")]),
             &Err("Import cancelled.".into()),
             false,
             true,
@@ -2340,10 +2578,12 @@ mod historical_log_tests {
         update_import_failures(
             &state,
             &attempted,
-            "[00:01:00] Imported tools\n\
-             [00:01:00] Imported blueprint-rules\n\
-             [00:01:00] Imported fragment-models\n\
-             [00:01:00] Imported food-rules\n",
+            &result_events(&[
+                ("tools", "published"),
+                ("blueprint-rules", "published"),
+                ("fragment-models", "published"),
+                ("food-rules", "published"),
+            ]),
             &Ok(()),
             false,
             false,
@@ -2387,6 +2627,73 @@ mod historical_log_tests {
         let remaining = std::fs::read_dir(&dir).unwrap().count();
         assert_eq!(remaining, MAX_HISTORY_FILES + 1);
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn active_job_guard_decrements_on_panic() {
+        let before = active_jobs();
+        let result = std::panic::catch_unwind(|| {
+            let _guard = ActiveJobGuard::new();
+            assert_eq!(active_jobs(), before + 1);
+            panic!("lane boom");
+        });
+        assert!(result.is_err());
+        assert_eq!(active_jobs(), before);
+    }
+
+    #[test]
+    fn archive_base_is_sanitized_to_one_component() {
+        assert_eq!(
+            sanitize_archive_base("2026-01-01_00-00-00_subnautica_full"),
+            "2026-01-01_00-00-00_subnautica_full"
+        );
+        for hostile in [
+            "../../etc/passwd",
+            "..\\..\\evil",
+            "/absolute",
+            "..",
+            "...",
+            "",
+        ] {
+            let sanitized = sanitize_archive_base(hostile);
+            assert!(
+                !sanitized.contains(['/', '\\']) && !sanitized.starts_with('.'),
+                "{hostile} -> {sanitized}"
+            );
+            assert_eq!(Path::new(&sanitized).components().count(), 1);
+        }
+    }
+
+    #[test]
+    fn force_cancel_retries_are_bounded_and_spaced() {
+        assert!(force_due(0, None));
+        assert!(!force_due(1, Some(std::time::Instant::now())));
+        assert!(force_due(
+            1,
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(3))
+        ));
+        assert!(!force_due(MAX_FORCE_ATTEMPTS, None));
+    }
+
+    #[test]
+    fn retained_ready_events_are_capped() {
+        let mut events = VecDeque::new();
+        for index in 0..(MAX_RETAINED_EVENTS * 3) {
+            retain_event(
+                &mut events,
+                serde_json::json!({"event": "ready", "index": index}),
+            );
+        }
+        assert_eq!(events.len(), 1, "only the first ready event is retained");
+        assert_eq!(events[0]["index"], 0);
+        for index in 0..(MAX_RETAINED_EVENTS * 3) {
+            retain_event(
+                &mut events,
+                serde_json::json!({"event": "progress", "index": index}),
+            );
+        }
+        assert_eq!(events.len(), MAX_RETAINED_EVENTS);
+        assert_eq!(events[0]["event"], "ready", "ready survives eviction");
     }
 
     #[test]

@@ -105,9 +105,10 @@ fn main() -> eframe::Result {
     let mut debug_options = debug::Options::load(&app_dir);
     if let Some(path) = runtime_log::launch_request() {
         debug_options.runtime_log = true;
-        if path.is_some() {
-            debug_options.runtime_log_path = path;
-        }
+        // Plain --log (including a rejected empty --log=) means the
+        // default location, clearing any explicit path; an explicit
+        // path replaces it. An empty path is never persisted.
+        debug_options.runtime_log_path = path.filter(|path| !path.as_os_str().is_empty());
         debug_options.save(&app_dir);
     }
     crate::maps::set_depth_params(debug_options.depth);

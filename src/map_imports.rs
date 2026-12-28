@@ -62,25 +62,41 @@ pub fn options_for(game: crate::game_profile::Game) -> Vec<OptionRecord> {
     map_artifacts::mesh_options(game)
 }
 
-/// Artifacts the Map and All rows route to: the default set for
-/// the chosen source/detail; `all` is the fresh defaults.
-pub fn section_artifacts(key: &str, full: bool, resolution: u32) -> Vec<ArtifactRef> {
+/// Artifacts the Map and All rows route to. Reimport replaces the
+/// artifacts actually present; setup defaults are only a fresh
+/// fallback when none exist. Mesh Depth belongs to All, not Map.
+pub fn section_artifacts(
+    key: &str,
+    game: crate::game_profile::Game,
+    statuses: &Statuses,
+    full: bool,
+    resolution: u32,
+) -> Vec<ArtifactRef> {
+    let present: Vec<ArtifactRef> = statuses
+        .all()
+        .into_iter()
+        .filter(|status| status.present)
+        .filter(|status| key == "all" || status.artifact.kind != ArtifactKind::MeshDepth)
+        .map(|status| status.artifact.clone())
+        .collect();
+    if !present.is_empty() {
+        return present;
+    }
+    if key == "all" {
+        return map_artifacts::fresh_default_artifacts(game);
+    }
     let detail = match resolution {
         1024 => "4m",
         4096 => "1m",
         _ => "2m",
     };
     let id = format!("{}-{detail}", if full { "full" } else { "mini2" });
-    match key {
-        "map" => vec![
-            ArtifactRef::grid(&id),
-            ArtifactRef::mesh(&id),
-            ArtifactRef::palette(),
-            ArtifactRef::mapping(&id),
-        ],
-        "all" => map_artifacts::fresh_default_artifacts(crate::game_profile::Game::Subnautica),
-        _ => Vec::new(),
-    }
+    vec![
+        ArtifactRef::grid(&id),
+        ArtifactRef::mesh(&id),
+        ArtifactRef::palette(),
+        ArtifactRef::mapping(&id),
+    ]
 }
 
 /// Verified statuses from the metadata-stamped cache in
@@ -122,7 +138,7 @@ pub fn plan_estimate(
     plan: &map_artifacts::ImportPlan,
     statuses: &Statuses,
     action: &str,
-    _mesh_depth_resolution: usize,
+    mesh_depth_resolution: usize,
 ) -> (f64, f64, bool) {
     if action == "delete" {
         return (0.0, 0.0, false);
@@ -144,7 +160,13 @@ pub fn plan_estimate(
     }
     let selections: Vec<crate::import_registry::ArtifactSelection> =
         artifacts.iter().map(artifact_selection).collect();
-    crate::estimates::aggregate_for(game, &[], &selections, &Default::default())
+    crate::estimates::aggregate_for_with_resolution(
+        game,
+        &[],
+        &selections,
+        &Default::default(),
+        mesh_depth_resolution,
+    )
 }
 
 pub(crate) fn artifact_selection(
@@ -156,10 +178,14 @@ pub(crate) fn artifact_selection(
         ArtifactKind::Mesh => ArtifactSelection::new("mesh", &artifact.id),
         ArtifactKind::Palette => ArtifactSelection::new("palette", "palette"),
         ArtifactKind::Mapping => ArtifactSelection::new("mapping", &artifact.id),
-        ArtifactKind::MeshDepth => ArtifactSelection::mesh_depth(
-            &artifact.id,
-            artifact.grid_id.as_deref().unwrap_or("none"),
-        ),
+        // A missing grid stays missing so selection expansion
+        // fails with a clear "requires a Terrain Grid" error,
+        // never a "none" grid id reaching a path or failure key.
+        ArtifactKind::MeshDepth => crate::import_registry::ArtifactSelection {
+            kind: "mesh-depth".into(),
+            id: artifact.id.clone(),
+            grid_id: artifact.grid_id.clone(),
+        },
     }
 }
 
@@ -354,7 +380,7 @@ pub fn artifact_info(
     game: crate::game_profile::Game,
     artifact: &ArtifactRef,
     statuses: Option<&Statuses>,
-    _mesh_depth_resolution: usize,
+    mesh_depth_resolution: usize,
 ) -> crate::data_manager::RowInfo {
     let status = statuses.and_then(|statuses| statuses.get(artifact));
     let state = status.and_then(|status| {
@@ -377,11 +403,12 @@ pub fn artifact_info(
             None
         }
     });
-    let estimate = crate::estimates::aggregate_for(
+    let estimate = crate::estimates::aggregate_for_with_resolution(
         game,
         &[],
         &[artifact_selection(artifact)],
         &Default::default(),
+        mesh_depth_resolution,
     );
     crate::data_manager::RowInfo::from_state(state, estimate, false)
 }
@@ -394,7 +421,7 @@ pub fn artifacts_info(
     game: crate::game_profile::Game,
     artifacts: &[ArtifactRef],
     statuses: Option<&Statuses>,
-    _mesh_depth_resolution: usize,
+    mesh_depth_resolution: usize,
 ) -> crate::data_manager::RowInfo {
     let mut bytes = 0u64;
     let mut estimate_bytes = 0.0;
@@ -415,11 +442,12 @@ pub fn artifacts_info(
                 ready += 1;
             }
         }
-        let (part_bytes, part_seconds, _) = crate::estimates::aggregate_for(
+        let (part_bytes, part_seconds, _) = crate::estimates::aggregate_for_with_resolution(
             game,
             &[],
             &[artifact_selection(artifact)],
             &Default::default(),
+            mesh_depth_resolution,
         );
         estimate_bytes += part_bytes;
         estimate_seconds = estimate_seconds.max(part_seconds);
@@ -1073,6 +1101,104 @@ mod tests {
     }
 
     #[test]
+    fn section_reimport_replaces_present_artifacts_not_defaults() {
+        let status = |artifact: ArtifactRef, present: bool| map_artifacts::Status {
+            artifact,
+            ready: present,
+            usable: present,
+            present,
+            bytes: 0,
+            failed: false,
+            failure_key: String::new(),
+            detail: None,
+            mesh_depth_resolution: None,
+        };
+        let statuses = |present: Vec<ArtifactRef>| Statuses {
+            grids: present
+                .iter()
+                .filter(|a| a.kind == ArtifactKind::Grid)
+                .map(|a| status(a.clone(), true))
+                .collect(),
+            meshes: present
+                .iter()
+                .filter(|a| a.kind == ArtifactKind::Mesh)
+                .map(|a| status(a.clone(), true))
+                .collect(),
+            palette: status(
+                ArtifactRef::palette(),
+                present.contains(&ArtifactRef::palette()),
+            ),
+            mappings: present
+                .iter()
+                .filter(|a| a.kind == ArtifactKind::Mapping)
+                .map(|a| status(a.clone(), true))
+                .collect(),
+            mesh_depth: present
+                .iter()
+                .filter(|a| a.kind == ArtifactKind::MeshDepth)
+                .map(|a| status(a.clone(), true))
+                .collect(),
+        };
+        for (game, present) in [
+            (
+                crate::game_profile::Game::Subnautica,
+                vec![
+                    ArtifactRef::grid("full-1m"),
+                    ArtifactRef::mesh("full-1m"),
+                    ArtifactRef::palette(),
+                    ArtifactRef::mapping("full-1m"),
+                ],
+            ),
+            (
+                crate::game_profile::Game::Subnautica,
+                vec![ArtifactRef::grid("mini2-4m"), ArtifactRef::mesh("mini2-4m")],
+            ),
+            (
+                crate::game_profile::Game::BelowZero,
+                vec![ArtifactRef::grid("full-1m"), ArtifactRef::mesh("full-1m")],
+            ),
+        ] {
+            assert_eq!(
+                section_artifacts("map", game, &statuses(present.clone()), false, 2048),
+                present
+            );
+        }
+        // Mesh Depth is All-only, and fresh All uses the game's defaults.
+        let mut present = vec![ArtifactRef::grid("full-1m")];
+        present.push(ArtifactRef::mesh_depth("full-1m", "full-1m"));
+        assert_eq!(
+            section_artifacts(
+                "map",
+                crate::game_profile::Game::Subnautica,
+                &statuses(present.clone()),
+                true,
+                4096,
+            ),
+            vec![ArtifactRef::grid("full-1m")]
+        );
+        assert_eq!(
+            section_artifacts(
+                "all",
+                crate::game_profile::Game::Subnautica,
+                &statuses(present.clone()),
+                true,
+                4096,
+            ),
+            present
+        );
+        assert_eq!(
+            section_artifacts(
+                "all",
+                crate::game_profile::Game::BelowZero,
+                &statuses(Vec::new()),
+                false,
+                2048,
+            ),
+            map_artifacts::fresh_default_artifacts(crate::game_profile::Game::BelowZero)
+        );
+    }
+
+    #[test]
     fn detail_rows_align_same_size_across_columns() {
         let columns = map_columns();
         let sources = source_rows(crate::game_profile::Game::Subnautica);
@@ -1122,10 +1248,8 @@ mod tests {
         assert_eq!(rows[3][2].as_deref(), Some("full-half"));
         assert_eq!(map_columns().len(), 3);
         // Mini2 mapping is disabled entirely; Full mapping is not.
-        assert!(!mapping_enabled(
-            &map_artifacts::option("mini2-1m").unwrap()
-        ));
-        assert!(mapping_enabled(&map_artifacts::option("full-1m").unwrap()));
+        assert!(!mapping_enabled(map_artifacts::option("mini2-1m").unwrap()));
+        assert!(mapping_enabled(map_artifacts::option("full-1m").unwrap()));
 
         let bz_sources = source_rows(crate::game_profile::Game::BelowZero);
         assert_eq!(bz_sources.len(), 1);

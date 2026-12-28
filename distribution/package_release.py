@@ -338,8 +338,40 @@ NATIVE_ALLOWLIST = {
             "planning_context.py", "script_main.py", "stages.py",
         )
     } | {
-        "scripts/" + path.name
-        for path in (ROOT / "importer/scripts").glob("*.py")
+        # Exact enumeration, not a glob: a new script does not
+        # ship until it is listed here (the classification test
+        # fails until then), like every other allowlisted folder.
+        "scripts/" + name
+        for name in (
+            "__init__.py", "assemble_map_objects.py", "build_grid.py",
+            "build_mesh.py", "build_mesh_depth.py", "build_small_caves.py",
+            "decode_world.py", "extract_acquisition.py",
+            "extract_alien_arch_links.py", "extract_aurora_hazards.py",
+            "extract_aurora_models.py", "extract_aurora_shape.py",
+            "extract_base_models.py", "extract_blueprint_rules.py",
+            "extract_brine_pools.py", "extract_builder_catalogue.py",
+            "extract_builder_models.py", "extract_commands.py",
+            "extract_encyclopedia_entries.py",
+            "extract_encyclopedia_images.py", "extract_event_audio.py",
+            "extract_events.py", "extract_food_rules.py",
+            "extract_fragment_models.py", "extract_fuel_power_rules.py",
+            "extract_game_reference.py", "extract_garden_rules.py",
+            "extract_icons.py", "extract_item_data.py",
+            "extract_lifepod_mask.py", "extract_object_models.py",
+            "extract_palette.py", "extract_placement_rules.py",
+            "extract_prefab_data.py", "extract_recipes.py",
+            "extract_renewable_rules.py", "extract_scanner_rules.py",
+            "extract_sea_treader_paths.py", "extract_sites.py",
+            "extract_statistics.py", "extract_temperature_rules.py",
+            "extract_vehicle_bay.py", "prepare_asset_exports.py",
+            "prepare_builder_census.py", "prepare_details_context.py",
+            "prepare_main_scene_dump.py", "prepare_model_cache.py",
+            "prepare_pda_entries.py", "prepare_pda_textures.py",
+            "prepare_planning_context.py", "prepare_prefab_dumps.py",
+            "prepare_schema_evidence.py", "prepare_techdata.py",
+            "prepare_terrain_stream.py", "prepare_world_feature_census.py",
+            "sample_mapping.py",
+        )
     },
     "distribution": {
         "bootstrap_tools.py",
@@ -779,7 +811,14 @@ def prepare_terrain(
 # come from here. Screenshots are not copied into packages (the audit
 # rejects stray PNGs), so the packaged README points at them in the repo.
 REPO_URL = "https://github.com/testingstuffnallat/atlas"
-REPO_RAW_URL = "https://raw.githubusercontent.com/testingstuffnallat/atlas/main"
+# Screenshots are pinned to this version's release tag (the release
+# workflow runs from that tag), so a packaged README keeps showing
+# the screenshots that shipped with it instead of whatever main has
+# moved on to. Maintainer-doc links below stay on main: some linked
+# docs postdate the current version's tag.
+REPO_RAW_URL = (
+    "https://raw.githubusercontent.com/testingstuffnallat/atlas/v" + VERSION
+)
 
 
 def packaged_readme(native=False):
@@ -798,7 +837,12 @@ def packaged_readme(native=False):
         "docs/screenshots/", REPO_RAW_URL + "/docs/screenshots/"
     )
     if native:
-        for doc in ("docs/RELEASING.md", "docs/TARGETED_RULES.md"):
+        for doc in (
+            "docs/RELEASING.md",
+            "docs/TARGETED_RULES.md",
+            "docs/BIOME_MESH.md",
+            "docs/MCP.md",
+        ):
             text = text.replace(
                 "](" + doc + ")", "](" + REPO_URL + "/blob/main/" + doc + ")"
             )

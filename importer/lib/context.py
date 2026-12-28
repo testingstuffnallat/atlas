@@ -19,6 +19,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 
+class ImportCancelled(RuntimeError):
+    """User cancellation: a distinct terminal outcome, never a
+    Failed Import and never a failure record."""
+
+
 class ImportContext:
     def __init__(self, plan: dict):
         self.plan = plan
@@ -134,7 +139,7 @@ class ImportContext:
 
     def check_cancel(self) -> None:
         if self.cancel_file and self.cancel_file.exists():
-            raise RuntimeError("Import cancelled")
+            raise ImportCancelled("Import cancelled")
 
     def staging(self, node_id: str) -> Path:
         safe = node_id.replace(":", "-").replace("/", "-")

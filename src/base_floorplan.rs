@@ -114,8 +114,7 @@ struct Composed {
     levels: Vec<i32>,
     needs_reimport: bool,
     /// Placements/attachments omitted by the safety cap or missing
-    /// parents; counted rather than silently dropped.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// parents; counted and shown as a badge, never silently dropped.
     omitted: usize,
 }
 
@@ -496,7 +495,9 @@ fn opening_width(
     crossings.sort_by(f32::total_cmp);
     crossings.dedup_by(|a, b| (*a - *b).abs() < 0.001);
     crossings
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| (pair[0], pair[1]))
         .filter(|(start, end)| end - start > 0.01)
         .min_by(|a, b| {
@@ -1945,6 +1946,7 @@ struct ControlLayout {
     height: f32,
     checkbox_row: usize,
     badge_row: Option<usize>,
+    omitted_row: Option<usize>,
 }
 
 fn measured_text(ui: &egui::Ui, text: &str, style: egui::TextStyle, strong: bool) -> egui::Vec2 {
@@ -1964,7 +1966,13 @@ fn measured_text(ui: &egui::Ui, text: &str, style: egui::TextStyle, strong: bool
 /// Level, its slider, Show Interior and the optional exterior badge.
 /// The slider is measured at its preferred compact rail width: in a
 /// wrapped row it does not shrink merely to pull the checkbox up.
-fn control_layout(ui: &egui::Ui, width: f32, level_count: usize, has_badge: bool) -> ControlLayout {
+fn control_layout(
+    ui: &egui::Ui,
+    width: f32,
+    level_count: usize,
+    has_badge: bool,
+    omitted: usize,
+) -> ControlLayout {
     let spacing = ui.spacing().item_spacing;
     let width = width.max(1.0);
     let level_label = measured_text(ui, "Level", egui::TextStyle::Small, false);
@@ -1981,10 +1989,19 @@ fn control_layout(ui: &egui::Ui, width: f32, level_count: usize, has_badge: bool
         measured_text(ui, "Exterior Components", egui::TextStyle::Small, true).x
             + crate::ui_polish::BADGE_HORIZONTAL_PADDING
     });
+    let omitted_width = (omitted > 0).then(|| {
+        measured_text(
+            ui,
+            &format!("{omitted} Omitted"),
+            egui::TextStyle::Small,
+            true,
+        )
+        .x + crate::ui_polish::BADGE_HORIZONTAL_PADDING
+    });
 
     let mut rows: Vec<Vec<f32>> = Vec::new();
-    let checkbox_row;
     let mut badge_row = None;
+    let mut omitted_row = None;
     let place = |rows: &mut Vec<Vec<f32>>, item_width: f32| -> usize {
         if let Some(row) = rows.last_mut() {
             let used: f32 = row.iter().sum::<f32>() + spacing.x * row.len() as f32;
@@ -1997,9 +2014,12 @@ fn control_layout(ui: &egui::Ui, width: f32, level_count: usize, has_badge: bool
         rows.len() - 1
     };
     place(&mut rows, level_group);
-    checkbox_row = place(&mut rows, checkbox_width);
+    let checkbox_row = place(&mut rows, checkbox_width);
     if let Some(badge_width) = badge_width {
         badge_row = Some(place(&mut rows, badge_width));
+    }
+    if let Some(omitted_width) = omitted_width {
+        omitted_row = Some(place(&mut rows, omitted_width));
     }
 
     let body_height = measured_text(ui, "Overall", egui::TextStyle::Body, true).y;
@@ -2028,6 +2048,7 @@ fn control_layout(ui: &egui::Ui, width: f32, level_count: usize, has_badge: bool
         height: row_height * row_count as f32 + spacing.y * row_count.saturating_sub(1) as f32,
         checkbox_row,
         badge_row,
+        omitted_row,
     }
 }
 
@@ -2036,7 +2057,7 @@ fn control_layout(ui: &egui::Ui, width: f32, level_count: usize, has_badge: bool
 pub fn total_height(ui: &egui::Ui, plan_height: f32) -> f32 {
     plan_height
         + ui.spacing().item_spacing.y
-        + control_layout(ui, ui.available_width(), 99, true).height
+        + control_layout(ui, ui.available_width(), 99, true, 9999).height
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2064,6 +2085,7 @@ impl Default for ShowLayout {
 /// the selection state so Saved Bases, Base Sharing and the planner
 /// floating preview each keep their own. `height` is the total
 /// allocated height, including the controls below the plan.
+#[allow(clippy::too_many_arguments)] // preview inputs mirror compose plus caller omissions
 pub fn show(
     ui: &mut egui::Ui,
     pieces: &(impl PieceLookup + ?Sized),
@@ -2072,6 +2094,9 @@ pub fn show(
     state: &mut FloorplanState,
     height: f32,
     floorplan_version: u64,
+    // Pieces the caller excluded before composing (suspended
+    // partitions), counted in the same omitted badge.
+    extra_omitted: usize,
 ) {
     show_with_layout(
         ui,
@@ -2081,9 +2106,11 @@ pub fn show(
         state,
         height,
         floorplan_version,
+        extra_omitted,
     );
 }
 
+#[allow(clippy::too_many_arguments)] // see show
 fn show_with_layout(
     ui: &mut egui::Ui,
     pieces: &(impl PieceLookup + ?Sized),
@@ -2092,6 +2119,7 @@ fn show_with_layout(
     state: &mut FloorplanState,
     height: f32,
     floorplan_version: u64,
+    extra_omitted: usize,
 ) -> ShowLayout {
     let composed = compose(
         pieces,
@@ -2116,7 +2144,8 @@ fn show_with_layout(
             && selected_level.is_none_or(|level| entry.levels.contains(&level))
     });
     let width = ui.available_width().max(1.0);
-    let controls = control_layout(ui, width, composed.levels.len(), has_badge);
+    let omitted = composed.omitted + extra_omitted;
+    let controls = control_layout(ui, width, composed.levels.len(), has_badge, omitted);
     let gap = ui.spacing().item_spacing.y;
     let total_height = height.max(controls.height + gap + 1.0);
     let plan_height = (total_height - controls.height - gap).max(1.0);
@@ -2253,6 +2282,17 @@ fn show_with_layout(
                 badge_rect = Some(
                     crate::ui_polish::badge(ui, "Exterior Components", crate::ui_polish::GOLD())
                         .rect,
+                );
+            }
+            if omitted > 0 {
+                if let Some(omitted_row) = controls.omitted_row {
+                    start_row(ui, omitted_row);
+                }
+                crate::ui_polish::badge_hover(
+                    ui,
+                    &format!("{omitted} Omitted"),
+                    crate::ui_polish::GOLD(),
+                    "Pieces omitted from this preview: no modelled position, missing parent, over the preview limit, or suspended partitions.",
                 );
             }
         });
@@ -2784,6 +2824,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires an imported builder catalogue in ATLAS_FLOORPLAN_CATALOGUE"]
     fn real_catalogue_triangulation_area_when_supplied() {
         let Ok(path) = std::env::var("ATLAS_FLOORPLAN_CATALOGUE") else {
             return;
@@ -2933,6 +2974,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires an imported builder catalogue in ATLAS_FLOORPLAN_CATALOGUE"]
     fn real_catalogue_floorplan_mesh_stays_inside_card_and_silhouettes() {
         let Ok(path) = std::env::var("ATLAS_FLOORPLAN_CATALOGUE") else {
             return;
@@ -3070,6 +3112,7 @@ mod tests {
                                         &mut state,
                                         height,
                                         FLOORPLAN_VERSION,
+                                        0,
                                     );
                                 },
                             );
@@ -3395,7 +3438,7 @@ mod tests {
                 .0;
         let ladder_hidden = compose_current(
             &prepared.pieces,
-            &[room_placement.clone()],
+            std::slice::from_ref(&room_placement),
             &[Attachment {
                 id: 1,
                 parent_id: 1,
@@ -3807,6 +3850,7 @@ mod tests {
                             &mut state,
                             260.0,
                             FLOORPLAN_VERSION,
+                            0,
                         );
                     });
             },

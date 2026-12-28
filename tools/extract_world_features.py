@@ -194,7 +194,7 @@ def load_template(folder, cid, only=None):
 
 
 def split_document(result, only):
-    """Exactly the section_splits.py partition shape for one part."""
+    """Partition world features into one format-v2 section shape."""
     provenance = (
         {"provenance": result["provenance"]}
         if isinstance(result.get("provenance"), dict)

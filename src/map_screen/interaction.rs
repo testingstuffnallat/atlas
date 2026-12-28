@@ -543,6 +543,55 @@ impl Atlas {
                                     if self.meta.capabilities().floating_island { ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut self.render_floating_island, "Render Floating Island")); }
                                     if ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut self.only_current_layer, "Only Display Objects in Current Layer")).changed() { self.reset_map_selection(); }
                                 });
+                                crate::ui_polish::collapsing_header(ui, "Overlays").show(ui, |ui| {
+                                    let mut biome_highlights = self.biome_highlights;
+                                    if ui
+                                        .add_enabled(
+                                            self.grids_available,
+                                            egui::Checkbox::new(
+                                                &mut biome_highlights,
+                                                "Biome Highlights",
+                                            ),
+                                        )
+                                        .hover_text_once("Highlight the biome under the pointer and the selected biome. Turning this off keeps biome information and selection.")
+                                        .changed()
+                                    {
+                                        self.set_biome_highlights(ctx, biome_highlights);
+                                    }
+                                    ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut self.biome_borders, "Biome Borders"));
+                                    ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut self.crater_outline, self.meta.capabilities().world_edge_label));
+                                    self.overlays.hazard_controls(ui);
+                                    self.overlays.treader_controls(ui);
+                                    if self.meta.capabilities().lifepod_start {
+                                        ui.checkbox(&mut self.start_area, "Lifepod 5 Start Area");
+                                    }
+                                    self.overlays.vehicle_controls(ui);
+                                    if self.brine_pools_enabled {self.overlays.brine_controls(ui);}
+                                    if self.alien_arches_enabled {self.overlays.arch_controls(ui);}
+                                    if self.meta.capabilities().aurora {
+                                    ui.checkbox(&mut self.aurora_visible, "Aurora");
+                                    if self.aurora_visible
+                                        && !self.aurora_shape.intact_polygons.is_empty()
+                                    {
+                                        crate::ui_polish::button_group(ui, |ui| {
+                                            for (value, label) in [
+                                                (false, "Before Explosion"),
+                                                (true, "After Explosion"),
+                                            ] {
+                                                if ui
+                                                    .selectable_label(
+                                                        self.aurora_exploded == value,
+                                                        label,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.aurora_exploded = value;
+                                                }
+                                            }
+                                        });
+                                    }
+                                    }
+                                });
                                 crate::ui_polish::collapsing_header(ui, "Grids").show(ui, |ui| {
                                     ui.checkbox(&mut self.grids.grid, "Grid")
                                         .hover_text_once("Adaptive 500 m, 100 m or 50 m lines as you zoom.");
@@ -672,55 +721,6 @@ impl Atlas {
                                         ui.weak("No Terrain Grids");
                                     }
                                 });
-                                crate::ui_polish::collapsing_header(ui, "Overlays").show(ui, |ui| {
-                                    let mut biome_highlights = self.biome_highlights;
-                                    if ui
-                                        .add_enabled(
-                                            self.grids_available,
-                                            egui::Checkbox::new(
-                                                &mut biome_highlights,
-                                                "Biome Highlights",
-                                            ),
-                                        )
-                                        .hover_text_once("Highlight the biome under the pointer and the selected biome. Turning this off keeps biome information and selection.")
-                                        .changed()
-                                    {
-                                        self.set_biome_highlights(ctx, biome_highlights);
-                                    }
-                                    ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut self.biome_borders, "Biome Borders"));
-                                    ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut self.crater_outline, self.meta.capabilities().world_edge_label));
-                                    self.overlays.hazard_controls(ui);
-                                    self.overlays.treader_controls(ui);
-                                    if self.meta.capabilities().lifepod_start {
-                                        ui.checkbox(&mut self.start_area, "Lifepod 5 Start Area");
-                                    }
-                                    self.overlays.vehicle_controls(ui);
-                                    if self.brine_pools_enabled {self.overlays.brine_controls(ui);}
-                                    if self.alien_arches_enabled {self.overlays.arch_controls(ui);}
-                                    if self.meta.capabilities().aurora {
-                                    ui.checkbox(&mut self.aurora_visible, "Aurora");
-                                    if self.aurora_visible
-                                        && !self.aurora_shape.intact_polygons.is_empty()
-                                    {
-                                        crate::ui_polish::button_group(ui, |ui| {
-                                            for (value, label) in [
-                                                (false, "Before Explosion"),
-                                                (true, "After Explosion"),
-                                            ] {
-                                                if ui
-                                                    .selectable_label(
-                                                        self.aurora_exploded == value,
-                                                        label,
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    self.aurora_exploded = value;
-                                                }
-                                            }
-                                        });
-                                    }
-                                    }
-                                });
                                 if self.object_renders_enabled {
                                   crate::ui_polish::collapsing_header(ui, "Object Renders").show(ui, |ui| {
                                     ui.checkbox(&mut self.alien_bases,"Alien Bases");
@@ -756,7 +756,7 @@ impl Atlas {
                                     .changed();
                                 ui.add_enabled_ui(self.spawn, |ui| {
                                     let all_slots =
-                                        ui.checkbox(&mut self.all_slots, "Show All Object Slots");
+                                        ui.checkbox(&mut self.all_slots, "All Object Slots");
                                     if !self.spawn {
                                         all_slots.clone().disabled_hover_text_once(
                                             "Enable Display Object Slots first.",
@@ -843,9 +843,24 @@ impl Atlas {
                                 ui.checkbox(&mut self.save_vehicles, "Vehicles");
                                 ui.checkbox(&mut self.save_bases, "Base Parts");
                                 ui.checkbox(&mut self.save_storage, "Storage");
-                                ui.checkbox(&mut self.locators_across_layers, "Player and Vehicles Across Layers");
+                                ui.checkbox(&mut self.locators_across_layers, "Across Layers")
+                                    .hover_text_once(
+                                        "Show player and vehicles across layers.",
+                                    );
                                 ui.checkbox(&mut self.save_radiation, "Current Radiation Radius");
-                                ui.add_enabled_ui(self.save.is_some(), |ui| { let slots = ui.checkbox(&mut self.save_slots, "Show Saved Slot Locations"); if self.save.is_none() { slots.disabled_hover_text_once("Load a save in Saves first."); } });
+                                ui.add_enabled_ui(self.save.is_some(), |ui| {
+                                    let slots =
+                                        ui.checkbox(&mut self.save_slots, "Saved Slots");
+                                    if self.save.is_none() {
+                                        slots.disabled_hover_text_once(
+                                            "Load a save in Saves first.",
+                                        );
+                                    } else {
+                                        slots.hover_text_once(
+                                            "Show saved slot locations.",
+                                        );
+                                    }
+                                });
                                 crate::ui_polish::collapsing_header(ui, "Loaded Slots").show(ui, |ui| {
                                     crate::ui_polish::search_field_secondary(ui, &mut self.loaded_search, "Search loaded objects…");
                                     let query = crate::ui_polish::normalised_query(&self.loaded_search);

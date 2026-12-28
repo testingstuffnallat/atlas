@@ -23,7 +23,7 @@ BASE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BASE))
 
 import orchestrator
-from lib import dataset
+from lib import dataset, stages
 from lib.registry import Registry
 
 TOOLS = [
@@ -61,6 +61,28 @@ class RegistryExpansionTests(unittest.TestCase):
         for split in ("aurora-shape", "aurora-hazards", "builder-catalogue",
                       "placement-rules", "builder-models"):
             self.assertIn(split, keys)
+
+    def test_gitignore_covers_every_registry_generated_name(self):
+        # .gitignore is hand-maintained; derive the expected names
+        # from the registry so a new section's files cannot become
+        # committable by accident. Format-v2 structure names too.
+        gitignore = (BASE.parent / ".gitignore").read_text(encoding="utf-8")
+        patterns = {
+            line.strip()
+            for line in gitignore.splitlines()
+            if line.strip() and not line.startswith("#")
+        }
+        generated = {
+            name
+            for section in self.registry.data["sections"]
+            for name in section["files"]
+        } | {"sections", "section.json", "map-artifacts", "artifact.json"}
+        missing = sorted(
+            name
+            for name in generated
+            if f"**/{name}" not in patterns and f"**/{name}/" not in patterns
+        )
+        self.assertEqual(missing, [])
 
     def test_tools_checkbox_is_exactly_eight_sections(self):
         expanded = self.registry.expand_selection(
@@ -199,6 +221,21 @@ class RegistryExpansionTests(unittest.TestCase):
         self.assertIn("artifact:mesh:full-quarter", depth["depends_on"])
         self.assertIn("artifact:grids:full-1m", depth["depends_on"])
 
+    def test_exact_artifacts_do_not_reimport_ready_prerequisites(self):
+        for artifacts in (
+            [{"kind": "mapping", "id": "full-1m"}],
+            [{"kind": "mesh-depth", "id": "full-1m", "grid_id": "full-1m"}],
+        ):
+            expanded = self.registry.expand_selection(
+                {"artifacts": artifacts}, "subnautica", exact_artifacts=True
+            )
+            self.assertEqual(expanded["artifacts"], artifacts)
+            nodes = {n["id"]: n for n in self.registry.script_plan(expanded)}
+            for node in nodes.values():
+                self.assertTrue(
+                    all(dep in nodes for dep in node["depends_on"]), node
+                )
+
     def test_grid_and_mesh_share_one_terrain_stream(self):
         expanded = self.registry.expand_selection(
             {"artifacts": [{"kind": "grids", "id": "full-1m"},
@@ -270,6 +307,45 @@ def publish(root, registry, key, payloads=None, fingerprint="fp"):
         source_fingerprint=fingerprint, script_id=section["script"],
         fingerprint="script-" + key,
     )
+
+
+class EstimateTests(unittest.TestCase):
+    def setUp(self):
+        self.registry = Registry()
+
+    def test_terrain_stream_and_small_caves_estimates_included(self):
+        expanded = self.registry.expand_selection(
+            {"artifacts": [{"kind": "grids", "id": "full-1m"}]},
+            "subnautica",
+        )
+        nodes = {node["id"]: node for node in self.registry.script_plan(expanded)}
+        stream = nodes["intermediate:terrain-stream:full"]["estimate"]
+        self.assertGreater(stream["seconds"], 0)
+        caves = nodes["artifact:small-caves:full-1m"]["estimate"]
+        self.assertGreater(caves["bytes"], 0)
+        self.assertGreater(caves["seconds"], 0)
+        estimate = self.registry.estimate(expanded)
+        self.assertFalse(estimate["unknown"])
+        # Critical path runs through terrain stream then caves/grid.
+        self.assertGreaterEqual(
+            estimate["seconds"], stream["seconds"] + caves["seconds"]
+        )
+        self.assertGreaterEqual(estimate["bytes"], caves["bytes"])
+
+    def test_mesh_depth_estimate_scales_by_resolution(self):
+        expanded = self.registry.expand_selection(
+            {"artifacts": [
+                {"kind": "mesh-depth", "id": "full-1m", "grid_id": "full-1m"}
+            ]},
+            "subnautica",
+        )
+        low = self.registry.estimate(expanded, mesh_depth_resolution=4096)
+        base = self.registry.estimate(expanded, mesh_depth_resolution=8192)
+        high = self.registry.estimate(expanded, mesh_depth_resolution=12288)
+        self.assertLess(low["bytes"], base["bytes"])
+        self.assertLess(base["bytes"], high["bytes"])
+        self.assertLess(low["seconds"], base["seconds"])
+        self.assertLess(base["seconds"], high["seconds"])
 
 
 class DatasetTests(unittest.TestCase):
@@ -398,6 +474,89 @@ class DatasetTests(unittest.TestCase):
         )
         self.assertEqual(status["status"], "partial")
 
+    def test_compose_rejects_mismatched_manifest(self):
+        self.ready()
+        publish(self.root, self.registry, "recipes")
+        manifest_path = self.root / "sections/recipes/section.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["game_id"] = "below-zero"
+        manifest_path.write_text(json.dumps(manifest))
+        dataset.compose_view(self.root, self.registry)
+        self.assertFalse((self.root / "recipes.json").exists())
+
+    def test_compose_failure_restores_previous_flat_view(self):
+        self.ready()
+        publish(self.root, self.registry, "recipes", {"recipes.json": b"old"})
+        dataset.compose_view(self.root, self.registry)
+        publish(self.root, self.registry, "recipes", {"recipes.json": b"new!"})
+        real_link = dataset._link_or_copy
+
+        def fail_link(source, destination):
+            if destination.name == "recipes.json":
+                raise OSError("compose boom")
+            return real_link(source, destination)
+
+        with patch.object(dataset, "_link_or_copy", fail_link):
+            with self.assertRaisesRegex(OSError, "compose boom"):
+                dataset.compose_view(self.root, self.registry)
+        self.assertEqual((self.root / "recipes.json").read_bytes(), b"old")
+        self.assertFalse(any(self.root.glob(".compose-backup-*")))
+
+    def test_root_source_preserved_until_publish_succeeds(self):
+        self.ready()
+        dataset.ensure_root_manifest(
+            self.root, "subnautica", "other-install", "/elsewhere",
+            update_source=False,
+        )
+        self.assertEqual(dataset.root_manifest(self.root)["source_fingerprint"], "fp")
+        dataset.ensure_root_manifest(
+            self.root, "subnautica", "other-install", "/elsewhere"
+        )
+        self.assertEqual(
+            dataset.root_manifest(self.root)["source_fingerprint"],
+            "other-install",
+        )
+
+    def test_prune_unreferenced_icon_and_audio_files(self):
+        data = Path(self.tmp.name) / "build-data"
+        for folder, index_name, index in (
+            (
+                "crafting-icons",
+                "crafting-icons.json",
+                {"kept": "crafting-icons/kept.png"},
+            ),
+            (
+                "event-audio",
+                "event-audio.json",
+                {"tracks": {"x": {"audio": [{"path": "event-audio/kept.wav"}]}}},
+            ),
+        ):
+            (data / folder).mkdir(parents=True)
+            kept = "kept.png" if folder == "crafting-icons" else "kept.wav"
+            orphan = "orphan.png" if folder == "crafting-icons" else "orphan.wav"
+            (data / folder / kept).write_bytes(b"kept")
+            (data / folder / orphan).write_bytes(b"orphan")
+            (data / index_name).write_text(json.dumps(index))
+        context = SimpleNamespace(
+            importer=SimpleNamespace(build=Path(self.tmp.name) / "build")
+        )
+        # _data() is build/data; point the fixture there.
+        (Path(self.tmp.name) / "build").mkdir(exist_ok=True)
+        if data.exists():
+            import shutil
+
+            shutil.move(str(data), str(Path(self.tmp.name) / "build/data"))
+        with patch.object(stages, "_imp", return_value=context.importer):
+            stages._prune_unreferenced(
+                context, "crafting-icons", "crafting-icons.json"
+            )
+            stages._prune_unreferenced(context, "event-audio", "event-audio.json")
+        build_data = Path(self.tmp.name) / "build/data"
+        self.assertTrue((build_data / "crafting-icons/kept.png").exists())
+        self.assertFalse((build_data / "crafting-icons/orphan.png").exists())
+        self.assertTrue((build_data / "event-audio/kept.wav").exists())
+        self.assertFalse((build_data / "event-audio/orphan.wav").exists())
+
     def test_all_statuses_exclude_subnautica_only_for_below_zero(self):
         statuses = dataset.all_statuses(self.root, self.registry, "below-zero")
         self.assertNotIn("lifepod", statuses)
@@ -429,7 +588,7 @@ class OrchestratorTests(unittest.TestCase):
         (folder / "artifact.json").write_text("{}")
         return folder
 
-    def test_delete_mesh_cascades_to_mapping_and_depth_only(self):
+    def test_delete_mesh_deletes_exactly_the_confirmed_set(self):
         publish(self.root, self.registry, "recipes")
         dataset.compose_view(self.root, self.registry)
         mesh = self.artifact("meshes", "full-1m")
@@ -446,12 +605,45 @@ class OrchestratorTests(unittest.TestCase):
                 self.registry,
             )
         self.assertFalse(mesh.exists())
-        self.assertFalse(mapping.exists())
-        self.assertFalse(depth.exists())
+        # Dependents are kept unless named in the plan.
+        self.assertTrue(mapping.exists())
+        self.assertTrue(depth.exists())
         self.assertTrue(grid.exists())
         self.assertTrue(palette.exists())
         self.assertTrue((self.root / "recipes.json").exists())
         self.assertEqual(json.loads(failures.read_text()), {})
+
+    def test_delete_grid_keeps_mesh_depth(self):
+        grid = self.artifact("grids", "full-1m")
+        depth = self.artifact("mesh-depth", "full-1m--full-1m")
+        with redirect_stdout(io.StringIO()):
+            orchestrator.run_delete(
+                self.plan(artifacts=[{"kind": "grids", "id": "full-1m"}]),
+                self.registry,
+            )
+        self.assertFalse(grid.exists())
+        self.assertTrue(depth.exists())
+
+    def test_delete_composed_views_only_when_named(self):
+        views = self.artifact("views", "full-1m")
+        mesh = self.artifact("meshes", "full-1m")
+        with redirect_stdout(io.StringIO()):
+            orchestrator.run_delete(
+                self.plan(artifacts=[{"kind": "mesh", "id": "full-1m"}]),
+                self.registry,
+            )
+        self.assertFalse(mesh.exists())
+        self.assertTrue(views.exists())
+        with redirect_stdout(io.StringIO()):
+            orchestrator.run_delete(
+                self.plan(delete_composed_views=True), self.registry
+            )
+        self.assertFalse((self.root / "map-artifacts/views").exists())
+
+    def test_delete_empty_selection_is_rejected(self):
+        with redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(ValueError, "at least one"):
+                orchestrator.run_delete(self.plan(), self.registry)
 
     def test_delete_icons_keeps_recipes(self):
         publish(self.root, self.registry, "recipes")
@@ -542,6 +734,155 @@ class OrchestratorTests(unittest.TestCase):
                       lambda self, staging, names: None), \
                 redirect_stdout(io.StringIO()):
             return orchestrator.run_import(plan, self.registry)
+
+    def run_import_events(self, plan, failing=()):
+        out = io.StringIO()
+        with patch.object(orchestrator, "_script_module",
+                          self.fake_scripts(failing)), \
+                patch("lib.context.ImportContext.copy_to_build_data",
+                      lambda self, staging, names: None), \
+                redirect_stdout(out):
+            result = orchestrator.run_import(plan, self.registry)
+        events = []
+        for line in out.getvalue().splitlines():
+            try:
+                events.append(json.loads(line))
+            except ValueError:
+                pass
+        return result, events
+
+    def test_dependency_failed_records_failure_and_structured_result(self):
+        result, events = self.run_import_events(
+            self.plan(sections=["icons"]), failing={"section:recipes"}
+        )
+        failures = json.loads(
+            (Path(self.tmp.name) / "import-failures.json").read_text()
+        )
+        self.assertIn("Dependency failed", failures["icons"]["message"])
+        self.assertIn("boom", failures["recipes"]["message"])
+        by_key = {
+            event["key"]: event["status"]
+            for event in events
+            if event.get("event") == "section-result" and event.get("key")
+        }
+        self.assertEqual(by_key["icons"], "dependency-failed")
+        self.assertEqual(by_key["recipes"], "failed")
+        self.assertTrue(any(
+            event.get("event") == "job-result" for event in events
+        ))
+
+    def test_unschedulable_records_failure_and_structured_result(self):
+        cyclic = [{
+            "id": "section:recipes",
+            "kind": "section",
+            "section": "recipes",
+            "script": "recipes",
+            "label": "Recipes",
+            "resource": "cpu",
+            "depends_on": ["section:recipes"],
+            "estimate": None,
+        }]
+        out = io.StringIO()
+        with patch.object(self.registry, "script_plan",
+                          lambda expanded, resolution=None: cyclic), \
+                patch.object(self.registry, "estimate",
+                             lambda expanded, **kwargs: {"bytes": 0, "seconds": 0}), \
+                redirect_stdout(out):
+            result = orchestrator.run_import(
+                self.plan(sections=["recipes"]), self.registry
+            )
+        self.assertEqual(result["failed_sections"], ["recipes"])
+        failures = json.loads(
+            (Path(self.tmp.name) / "import-failures.json").read_text()
+        )
+        self.assertIn("Unschedulable", failures["recipes"]["message"])
+        statuses = [
+            json.loads(line)["status"]
+            for line in out.getvalue().splitlines()
+            if line.startswith("{")
+            and json.loads(line).get("event") == "section-result"
+        ]
+        self.assertEqual(statuses, ["unschedulable"])
+
+    def test_empty_selection_is_rejected(self):
+        with redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(ValueError, "at least one"):
+                orchestrator.run_import(self.plan(), self.registry)
+
+    def test_cancelled_is_not_failed_and_records_no_failure(self):
+        cancel = Path(self.tmp.name) / "cancel"
+        cancel.write_text("cancel")
+        result, events = self.run_import_events(
+            self.plan(sections=["recipes"], cancel_file=str(cancel))
+        )
+        self.assertTrue(result["cancelled"])
+        self.assertEqual(result["failed_sections"], [])
+        self.assertFalse((Path(self.tmp.name) / "import-failures.json").exists())
+        statuses = [
+            event["status"]
+            for event in events
+            if event.get("event") == "section-result"
+        ]
+        self.assertIn("cancelled", statuses)
+        self.assertNotIn("failed", statuses)
+        self.assertFalse(any(
+            event.get("event") == "section-failed" for event in events
+        ))
+
+    def test_staged_success_discarded_after_sibling_failure_keeps_failure(self):
+        legacy = Path(self.tmp.name) / "legacy"
+        legacy.mkdir()
+        (legacy / "manifest.json").write_text(
+            json.dumps({"format_version": 1}))
+        failures_path = Path(self.tmp.name) / "import-failures.json"
+        failures_path.write_text(json.dumps(
+            {"recipes": {"message": "previous failure", "failed_at_unix": 1}}))
+        result, events = self.run_import_events(
+            self.plan(
+                output=str(legacy),
+                sections=["recipes", "blueprint-rules"],
+            ),
+            failing={"section:blueprint-rules"},
+        )
+        self.assertEqual(result["failed_sections"], ["blueprint-rules"])
+        failures = json.loads(failures_path.read_text())
+        # Staged-then-discarded recipes neither clears its previous
+        # failure nor is newly marked; the genuine failure is.
+        self.assertEqual(failures["recipes"]["message"], "previous failure")
+        self.assertIn("boom", failures["blueprint-rules"]["message"])
+        recipe_statuses = [
+            event["status"]
+            for event in events
+            if event.get("event") == "section-result"
+            and event.get("key") == "recipes"
+        ]
+        self.assertEqual(recipe_statuses, ["staged", "discarded"])
+        self.assertFalse(any(
+            event.get("event") == "section-complete"
+            and event.get("key") == "recipes"
+            for event in events
+        ))
+
+    def test_staged_success_clears_failure_only_after_swap(self):
+        legacy = Path(self.tmp.name) / "legacy"
+        legacy.mkdir()
+        (legacy / "manifest.json").write_text(
+            json.dumps({"format_version": 1}))
+        failures_path = Path(self.tmp.name) / "import-failures.json"
+        failures_path.write_text(json.dumps(
+            {"recipes": {"message": "previous failure", "failed_at_unix": 1}}))
+        result, events = self.run_import_events(
+            self.plan(output=str(legacy), sections=["recipes"])
+        )
+        self.assertEqual(result["failed_sections"], [])
+        self.assertEqual(json.loads(failures_path.read_text()), {})
+        recipe_statuses = [
+            event["status"]
+            for event in events
+            if event.get("event") == "section-result"
+            and event.get("key") == "recipes"
+        ]
+        self.assertEqual(recipe_statuses, ["staged", "published"])
 
     def test_import_publishes_independent_sections_despite_failure(self):
         result = self.run_import(
@@ -656,6 +997,82 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(steps["a"]["state"], "done")
         self.assertEqual(steps["b"]["state"], "pending")
         self.assertIsNone(steps["b"]["fraction"])
+
+
+class FailureFileContractTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "data"
+        self.root.mkdir()
+        self.failures = Path(self.tmp.name) / "import-failures.json"
+        self.plan = {"failure_file": str(self.failures)}
+
+    def record(self, key, message):
+        with redirect_stdout(io.StringIO()):
+            orchestrator._record_failure(self.plan, self.root, key, message)
+
+    def test_canonical_keys_and_bounded_message(self):
+        self.record("map-artifact:grids:full-1m", "x" * 5000)
+        self.record("map-artifact:palette:palette", "é" * 3000)
+        self.record(
+            orchestrator.artifact_failure_key(
+                {"kind": "mesh-depth", "id": "full-1m", "grid_id": "full-1m"}
+            ),
+            "depth",
+        )
+        doc = json.loads(self.failures.read_text())
+        self.assertEqual(
+            set(doc),
+            {
+                "map-artifact:grid:full-1m",
+                "map-artifact:palette",
+                "map-artifact:mesh-depth:full-1m:full-1m",
+            },
+        )
+        for failure in doc.values():
+            self.assertLessEqual(len(failure["message"].encode()), 4096)
+        self.assertFalse((Path(self.tmp.name) / ".import-failures.lock").exists())
+        # Clearing by a legacy spelling removes the canonical key.
+        self.record("map-artifact:grids:full-1m", None)
+        self.assertNotIn(
+            "map-artifact:grid:full-1m", json.loads(self.failures.read_text())
+        )
+
+    def test_corrupt_file_is_preserved_not_overwritten(self):
+        self.failures.write_bytes(b"{not json")
+        self.record("recipes", "boom")
+        backups = list(Path(self.tmp.name).glob("import-failures.json.corrupt-*"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), b"{not json")
+        self.assertIn("recipes", json.loads(self.failures.read_text()))
+
+    def test_oversized_existing_message_is_corrupt_and_preserved(self):
+        self.failures.write_text(json.dumps(
+            {"recipes": {"message": "x" * 4097, "failed_at_unix": 1}}
+        ))
+        self.assertIn(
+            "corrupt-import-failures", orchestrator._read_failures(self.failures)
+        )
+        self.record("audio", "boom")
+        self.assertEqual(
+            len(list(Path(self.tmp.name).glob("import-failures.json.corrupt-*"))), 1
+        )
+
+    def test_live_lock_is_respected(self):
+        lock = Path(self.tmp.name) / ".import-failures.lock"
+        lock.write_text("other-holder\n")
+        with patch.object(orchestrator.time, "sleep", side_effect=RuntimeError("waited")):
+            with self.assertRaisesRegex(RuntimeError, "waited"):
+                self.record("recipes", "boom")
+        self.assertEqual(lock.read_text(), "other-holder\n")
+        self.assertFalse(self.failures.exists())
+
+    def test_missing_mesh_depth_grid_is_a_clear_error(self):
+        with self.assertRaisesRegex(ValueError, "requires a Terrain Grid"):
+            orchestrator.artifact_failure_key(
+                {"kind": "mesh-depth", "id": "full-1m"}
+            )
 
 
 class PlacementIdTests(unittest.TestCase):

@@ -25,6 +25,10 @@ name = "atlas"
 path = "src/main.rs"
 
 [features]
+# Opt-in imported-game-data integration tests (ATLAS_TEST_DATA), and
+# in debug builds also the ATLAS_REVIEW_STATE review harness. Never
+# enable for releases: the harness is debug-only, but the feature
+# also makes missing test data a failure instead of a skip.
 game-data-tests = []
 
 [profile.release]

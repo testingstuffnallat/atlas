@@ -49,9 +49,8 @@ struct EntryDetails {
 }
 #[derive(Deserialize)]
 struct DetailsDocument {
-    #[serde(default = "details_version")]
-    #[allow(dead_code)]
-    schema_version: u32,
+    // schema_version is checked per part in read_details_value
+    // before merging; the merged document does not carry it.
     #[serde(default)]
     provenance: DetailsProvenance,
     #[serde(default)]
@@ -1511,9 +1510,6 @@ fn load_document(root: &Path) -> Result<Document, String> {
         }
     }
     Ok(doc)
-}
-fn details_version() -> u32 {
-    1
 }
 struct LoadedDetails {
     doc: Option<DetailsDocument>,

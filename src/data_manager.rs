@@ -67,7 +67,7 @@ pub const TOOLS_KEYS: [&str; 8] = [
 
 /// Registry sections for an explicit key list, in list order,
 /// filtered to the game's supported sections.
-pub fn parts_for_keys<'a>(game: atlas_core::Game, keys: &[&str]) -> Vec<&'static Part> {
+pub fn parts_for_keys(game: atlas_core::Game, keys: &[&str]) -> Vec<&'static Part> {
     let parts = parts_for(game);
     keys.iter()
         .filter_map(|key| parts.iter().find(|part| part.key == *key).copied())
@@ -220,7 +220,8 @@ pub fn section_statuses_cached(
         }
     }
     let mut stamp: Stamp = Vec::new();
-    for name in ["manifest.json"] {
+    {
+        let name = "manifest.json";
         let (len, modified) = file_stamp(&root.join(name));
         stamp.push((name.into(), len, modified));
     }
@@ -688,33 +689,16 @@ pub fn triangle_toggle(ui: &mut egui::Ui, open: bool) -> bool {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(18.0, height), egui::Sense::click());
     if ui.is_rect_visible(rect) {
         let color = ui.style().interact(&response).text_color();
-        let centre = rect.center();
-        let points = if open {
-            vec![
-                egui::pos2(centre.x - 4.0, centre.y - 2.5),
-                egui::pos2(centre.x + 4.0, centre.y - 2.5),
-                egui::pos2(centre.x, centre.y + 3.5),
-            ]
-        } else {
-            vec![
-                egui::pos2(centre.x - 2.5, centre.y - 4.0),
-                egui::pos2(centre.x - 2.5, centre.y + 4.0),
-                egui::pos2(centre.x + 3.5, centre.y),
-            ]
-        };
-        ui.painter().add(egui::Shape::convex_polygon(
-            points,
-            color,
-            egui::Stroke::NONE,
-        ));
+        crate::ui_polish::paint_collapsing_triangle(ui, rect, if open { 1.0 } else { 0.0 }, color);
     }
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()
 }
 /// Artifacts a delete row owns, enumerated from the dataset so
-/// All/Map/Unfinished delete exactly what is present. Dependent
-/// mapping/Mesh Depth expansion is the orchestrator's.
+/// All/Map/Unfinished delete exactly what is present. Nothing
+/// expands to dependents: Map keeps Mesh Depth, mesh/grid rows
+/// keep their mapping/Mesh Depth unless named.
 fn delete_artifacts(root: &Path, key: &str) -> Vec<crate::import_registry::ArtifactSelection> {
     use crate::import_registry::ArtifactSelection;
     let base = atlas_core::map_artifacts::artifacts_root(root);
@@ -767,6 +751,13 @@ pub enum Action {
     Delete(String),
     Profile(crate::map_imports::Request),
 }
+/// Parsed failure record with its source path and file stamp.
+type FailuresCache = (
+    PathBuf,
+    (u64, u128),
+    Arc<BTreeMap<String, crate::import_failures::Failure>>,
+);
+
 #[derive(Default)]
 pub struct Manager {
     confirm: Option<(String, String)>,
@@ -777,11 +768,7 @@ pub struct Manager {
     /// Failure record parsed once per metadata change, shared by
     /// every row in a frame instead of re-reading and re-parsing
     /// import-failures.json per row per frame.
-    failures_cache: Option<(
-        PathBuf,
-        (u64, u128),
-        Arc<BTreeMap<String, crate::import_failures::Failure>>,
-    )>,
+    failures_cache: Option<FailuresCache>,
     worker: Option<mpsc::Receiver<(String, Result<(), String>)>>,
     worker_key: String,
     pub message: Option<String>,
@@ -880,10 +867,13 @@ impl Manager {
         self.worker = Some(rx);
         self.message = Some("Deleting imported data…".into());
         thread::spawn(move || {
+            // Serialise against queued/running imports for this
+            // game (same lock the import queue holds), including
+            // artifact enumeration, so the confirmed set is the
+            // set that exists when the delete actually runs.
+            let _dataset_guard = crate::setup::dataset_lock(game.id());
             // One orchestrator delete plan for the whole row:
             // exact sections plus the artifacts the row owns.
-            // The orchestrator expands mesh/grid deletion to
-            // dependent mapping/Mesh Depth itself.
             let sections: Vec<String> = if key == "all" {
                 parts_for(game)
                     .into_iter()
@@ -903,6 +893,10 @@ impl Manager {
                 "failure_file": crate::import_failures::path_for_data(&root),
                 "sections": sections,
                 "artifacts": artifacts,
+                // All/Map free the composed views too: they
+                // hardlink artifact files, so keeping them would
+                // keep the disk space. Other rows keep views.
+                "delete_composed_views": matches!(key.as_str(), "all" | "map"),
             });
             let result = (|| -> Result<(), String> {
                 std::fs::create_dir_all(&scratch).map_err(|e| e.to_string())?;
@@ -1086,6 +1080,7 @@ impl Manager {
     }
 
     /// One section row: label, Status, Time, Size, actions.
+    #[allow(clippy::too_many_arguments)] // row inputs mirror the section catalogue entry
     fn row(
         &mut self,
         ui: &mut egui::Ui,
@@ -1130,6 +1125,7 @@ impl Manager {
     /// Group card with a collapsing header row carrying the
     /// group's Status, Time, Size and actions, then its rows.
     /// `body` returns an action from a child row, if any.
+    #[allow(clippy::too_many_arguments)] // card inputs mirror the group catalogue entry
     fn group_card(
         &mut self,
         ui: &mut egui::Ui,
@@ -1178,10 +1174,8 @@ impl Manager {
             if toggle || header_row_clicked(ui, header.rect, &excluded) {
                 open = !open;
             }
-            if open {
-                if let Some(child) = body(self, ui) {
-                    action = Some(child);
-                }
+            if open && let Some(child) = body(self, ui) {
+                action = Some(child);
             }
         });
         *self.group_open(group_key_name, default_open) = open;

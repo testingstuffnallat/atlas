@@ -6,6 +6,7 @@ use eframe::egui;
 /// Pin a child process's home/config/temp/cache locations inside
 /// the Atlas root (see runner::root_env). Save reading and data
 /// deletion use the same environment as imports.
+pub(crate) use runner::dataset_lock;
 pub(crate) use runner::root_env as pin_root_env;
 #[cfg(all(test, unix))]
 use runner::run_command;
@@ -128,16 +129,77 @@ pub fn app_dir() -> PathBuf {
     }
 }
 
+/// Canonical form of a folder path for comparison: resolves
+/// symlinks, trailing slashes and `.`/`..` when the folder
+/// exists; otherwise normalises lexically against the working
+/// directory. Two spellings of one folder compare equal.
+fn canonical_folder(path: &Path) -> PathBuf {
+    if let Ok(canonical) = path.canonicalize() {
+        return canonical;
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut normalised = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalised.pop();
+            }
+            other => normalised.push(other.as_os_str()),
+        }
+    }
+    normalised
+}
+
+fn same_folder(left: &Path, right: &Path) -> bool {
+    canonical_folder(left) == canonical_folder(right)
+}
+
 /// Rename only an unambiguous previous home. Never merge or overwrite an Atlas
 /// folder; if migration fails, retain access to the old data instead of losing it.
 fn migrate_home(base: &Path) -> PathBuf {
     let current = base.join("Atlas");
     let legacy = base.join("Subnautica Atlas Distribution");
-    if !current.exists()
-        && legacy.is_dir()
-        && !legacy.is_symlink()
-        && std::fs::rename(&legacy, &current).is_err()
-    {
+    // symlink_metadata, not exists(): a broken symlink at either
+    // name is present, not missing, and must never be renamed over
+    // or treated as an empty slot.
+    if let Ok(metadata) = std::fs::symlink_metadata(&current) {
+        if metadata.file_type().is_symlink() && !current.exists() {
+            crate::persistence::notice(format!(
+                "The Atlas folder {} is a broken symbolic link, so the previous Atlas folder was not moved over it. Fix or remove the link to use that location.",
+                current.display()
+            ));
+        }
+        return current;
+    }
+    match std::fs::symlink_metadata(&legacy) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            crate::persistence::notice(format!(
+                "The previous Atlas folder {} is a symbolic link, so it was not moved automatically. Its target was left untouched.",
+                legacy.display()
+            ));
+            return current;
+        }
+        Ok(metadata) if metadata.is_dir() => {}
+        _ => return current,
+    }
+    // Recheck immediately before the rename, and again after a
+    // failure: another Atlas process may have created (or migrated
+    // to) Atlas in between, in which case that folder is the home,
+    // not the legacy one.
+    if std::fs::symlink_metadata(&current).is_ok() {
+        return current;
+    }
+    if std::fs::rename(&legacy, &current).is_err() {
+        if std::fs::symlink_metadata(&current).is_ok() {
+            return current;
+        }
         return legacy;
     }
     current
@@ -488,6 +550,9 @@ pub struct Setup {
     receiver: mpsc::Receiver<Message>,
     sender: mpsc::SyncSender<Message>,
     pub ready: bool,
+    /// A job finished, successfully or not. Consumed by the app to
+    /// invalidate data even after partial publication/failure.
+    pub finished: bool,
     pub back_requested: bool,
     started: Option<std::time::Instant>,
     progress: f32,
@@ -809,6 +874,7 @@ impl Setup {
             receiver,
             sender,
             ready: false,
+            finished: false,
             back_requested: false,
             started: None,
             progress: 0.,
@@ -1026,11 +1092,13 @@ impl Setup {
             ImportMode::Section(key) if matches!(key.as_str(), "map" | "all") => {
                 let requested = crate::map_imports::section_artifacts(
                     key,
+                    self.profile,
+                    &statuses,
                     self.terrain_full,
                     self.terrain_resolution,
                 );
                 Some((
-                    "import".into(),
+                    "reimport".into(),
                     atlas_core::map_artifacts::plan_import(
                         &requested,
                         &statuses,
@@ -1053,8 +1121,12 @@ impl Setup {
         serde_json::json!({"label":label,"progress":progress,"info":info,"remaining":remaining,"running":self.running,"queued":self.queued,"ready":self.ready,"cancelled":self.cancelled.load(Ordering::Acquire),"cancelling":self.cancelling,"error":self.error,"log_file":self.log_file.display().to_string(),"logs":self.logs.iter().rev().take(20).collect::<Vec<_>>()})
     }
     fn save_selection(&self) {
+        self.save_selection_to(&self.state_dir());
+    }
+
+    fn save_selection_to(&self, state_dir: &Path) {
         crate::persistence::save(
-            &self.state_dir().join("setup-selection.json"),
+            &state_dir.join("setup-selection.json"),
             &serde_json::json!({
                 "version": 5,
                 "sections": self.setup_sections,
@@ -1108,15 +1180,40 @@ impl Setup {
         // silently regenerates Mesh Depth.
         self.mesh_depth_explicit() || !self.selection.mesh_depth.is_empty()
     }
-    fn mesh_depth_snapshot(&self) -> Option<crate::mesh_depth::GenerateOptions> {
-        (self.mesh_depth_feature && self.mesh_depth_applies() && self.mesh_depth_opted_in()).then(
-            || {
-                crate::mesh_depth::GenerateOptions {
-                    resolution: self.mesh_depth_resolution,
-                    memory_mb: self.mesh_depth_memory_mb,
-                }
-                .sanitized()
-            },
+    fn mesh_depth_snapshot(&mut self) -> Option<crate::mesh_depth::GenerateOptions> {
+        let statuses = if matches!(&self.mode, ImportMode::Section(key) if key == "all") {
+            Some(self.statuses())
+        } else {
+            None
+        };
+        self.mesh_depth_snapshot_from(statuses.as_ref())
+    }
+    fn mesh_depth_snapshot_from(
+        &self,
+        statuses: Option<&atlas_core::map_artifacts::Statuses>,
+    ) -> Option<crate::mesh_depth::GenerateOptions> {
+        if !self.mesh_depth_feature || !self.mesh_depth_applies() {
+            return None;
+        }
+        // All reimports a present Mesh Depth even when it was
+        // generated explicitly without a saved selection. Preserve
+        // that artifact's resolution instead of the Python default.
+        let present_resolution = statuses.and_then(|statuses| {
+            statuses
+                .mesh_depth
+                .iter()
+                .find(|status| status.present)
+                .and_then(|status| status.mesh_depth_resolution)
+        });
+        if !self.mesh_depth_opted_in() && present_resolution.is_none() {
+            return None;
+        }
+        Some(
+            crate::mesh_depth::GenerateOptions {
+                resolution: present_resolution.unwrap_or(self.mesh_depth_resolution),
+                memory_mb: self.mesh_depth_memory_mb,
+            }
+            .sanitized(),
         )
     }
     fn group_open(&mut self, key: &str, default_open: bool) -> bool {
@@ -1146,10 +1243,37 @@ impl Setup {
         crate::data_manager::RowInfo::from_state(state, estimate, false)
     }
 
-    /// Group info combining section keys and map artifacts (Map
-    /// and Unfinished with Mesh Depth): worst status wins, size
-    /// is actual when present else the summed estimate, time is
-    /// the slowest estimate.
+    /// Group-header info: status covers every supported key in
+    /// the group (a Failed/Stale member stays visible), but the
+    /// time/size estimate covers only the currently selected
+    /// keys, so the header matches what Start would import.
+    fn selected_keys_info(
+        &self,
+        keys: &[&str],
+        statuses: &std::collections::BTreeMap<String, crate::data_manager::SectionState>,
+    ) -> crate::data_manager::RowInfo {
+        let supported: Vec<String> = crate::data_manager::parts_for_keys(self.profile, keys)
+            .into_iter()
+            .map(|part| part.key.clone())
+            .collect();
+        let supported_refs: Vec<&str> = supported.iter().map(String::as_str).collect();
+        let state = crate::data_manager::aggregate_state(statuses, &supported_refs);
+        let selected: Vec<String> = supported
+            .iter()
+            .filter(|key| self.setup_sections.contains(*key))
+            .cloned()
+            .collect();
+        let estimate =
+            crate::estimates::aggregate_for(self.profile, &selected, &[], &Default::default());
+        crate::data_manager::RowInfo::from_state(state, estimate, false)
+    }
+
+    /// Group-header info combining section keys and map
+    /// artifacts (Map, Terrain and Unfinished with Mesh Depth):
+    /// worst status wins over the whole group, while time/size
+    /// estimate only the currently selected keys/artifacts.
+    /// Size is actual when present else the summed estimate,
+    /// time is the slowest estimate.
     fn combined_info(
         &self,
         keys: &[&str],
@@ -1157,7 +1281,7 @@ impl Setup {
         statuses: &std::collections::BTreeMap<String, crate::data_manager::SectionState>,
         artifact_statuses: &atlas_core::map_artifacts::Statuses,
     ) -> crate::data_manager::RowInfo {
-        let section_info = self.keys_info(keys, statuses);
+        let section_info = self.selected_keys_info(keys, statuses);
         if artifacts.is_empty() {
             return section_info;
         }
@@ -1196,7 +1320,11 @@ impl Setup {
             .filter(|status| status.present)
             .map(|status| status.bytes)
             .sum();
-        let supported_owned: Vec<String> = supported.iter().map(|key| key.to_string()).collect();
+        let supported_owned: Vec<String> = supported
+            .iter()
+            .filter(|key| self.setup_sections.contains(**key))
+            .map(|key| key.to_string())
+            .collect();
         let (estimate_bytes, estimate_seconds, unknown) = crate::estimates::aggregate_for(
             self.profile,
             &supported_owned,
@@ -1361,7 +1489,7 @@ impl Setup {
         default_open: bool,
         statuses: &std::collections::BTreeMap<String, crate::data_manager::SectionState>,
     ) {
-        let info = self.keys_info(keys, statuses);
+        let info = self.selected_keys_info(keys, statuses);
         crate::ui_polish::card_compact(ui, |ui| {
             let (open, _) = self.group_header(ui, key, title, default_open, &info, None);
             if open {
@@ -1380,7 +1508,7 @@ impl Setup {
         statuses: &std::collections::BTreeMap<String, crate::data_manager::SectionState>,
     ) {
         let keys = &crate::data_manager::CRAFTING_KEYS;
-        let info = self.keys_info(keys, statuses);
+        let info = self.selected_keys_info(keys, statuses);
         let selected = keys.iter().all(|key| self.setup_sections.contains(*key));
         crate::ui_polish::card_compact(ui, |ui| {
             let (open, toggled) =
@@ -1412,7 +1540,7 @@ impl Setup {
         ui: &mut egui::Ui,
         statuses: &std::collections::BTreeMap<String, crate::data_manager::SectionState>,
     ) {
-        let info = self.keys_info(&crate::data_manager::BASE_KEYS, statuses);
+        let info = self.selected_keys_info(&crate::data_manager::BASE_KEYS, statuses);
         let selected = crate::data_manager::BASE_KEYS
             .iter()
             .all(|key| self.setup_sections.contains(*key));
@@ -1600,7 +1728,12 @@ impl Setup {
         if changed {
             self.save_selection();
         }
-        ui.weak("~1min, ~1MB per Mesh");
+        let (mesh_depth_bytes, mesh_depth_seconds) =
+            crate::estimates::mesh_depth(self.mesh_depth_resolution);
+        ui.weak(format!(
+            "{} per Mesh",
+            crate::estimates::option_estimate(mesh_depth_bytes, mesh_depth_seconds)
+        ));
     }
     pub fn start_saved(&mut self, ctx: &egui::Context) -> bool {
         self.start(ctx);
@@ -1856,6 +1989,7 @@ impl Setup {
                     self.scripts = None;
                     let _ = std::fs::remove_file(&self.cancel_file);
                     self.cancelling = false;
+                    self.finished = true;
                     match result {
                         Ok(()) => self.ready = true,
                         Err(error) => self.error = Some(error),
@@ -2006,6 +2140,7 @@ impl Setup {
         self.log_lines_total = 0;
         self.error = None;
         self.ready = false;
+        self.finished = false;
         self.scripts = None;
         self.basic_show_log = false;
     }
@@ -2470,8 +2605,7 @@ impl Setup {
             egui::CentralPanel::default().show(ctx, |ui| {
                 if ui.button("Back").clicked() {
                     if self.basic_available && matches!(self.mode, ImportMode::Full) {
-                        self.basic_view = true;
-                        self.basic_show_log = false;
+                        self.return_to_basic();
                         self.show_options = false;
                     } else {
                         self.back_requested = true;
@@ -2511,12 +2645,7 @@ impl Setup {
                     && !self.running
                     && ui.button("Reset Defaults").clicked()
                 {
-                    self.selection = atlas_core::map_artifacts::Selection::fresh(self.profile);
-                    self.setup_sections = crate::data_manager::default_setup_sections(self.profile);
-                    self.basic_preset = BasicPreset::Standard;
-                    self.basic_cards = [true; 5];
-                    self.open_groups.clear();
-                    self.save_selection();
+                    self.reset_defaults();
                 }
                 let imported_folder = format!(
                     "Imported data folder: {}",
@@ -2541,16 +2670,10 @@ impl Setup {
                         basic_clicked = ui.button("Basic Setup").clicked();
                     });
                     if basic_clicked {
-                        // Basic Setup keeps Advanced edits: compare
-                        // with the Basic snapshot instead of
-                        // reapplying the preset over them.
-                        if let Some((sections, selection)) = &self.basic_snapshot
-                            && (sections != &self.setup_sections || selection != &self.selection)
-                        {
-                            self.advanced_edited = true;
-                        }
-                        self.basic_view = true;
-                        self.basic_show_log = false;
+                        // Returning to Basic reapplies the
+                        // displayed preset/cards exactly; Advanced
+                        // edits never ride along invisibly.
+                        self.return_to_basic();
                     }
                 } else {
                     crate::ui_polish::path_label(ui, &imported_folder);
@@ -2641,15 +2764,17 @@ impl Setup {
                         |ui| {
                             ui.set_width(width);
                             ui.horizontal_wrapped(|ui| {
-                                ui.checkbox(
-                                    &mut self.download,
-                                    "Download missing extraction tools and prepare a private Python environment",
-                                );
+                                ui.checkbox(&mut self.download, "Download Extraction Tools")
+                                    .hover_text_once(
+                                        "Download missing extraction tools and prepare a private Python environment.",
+                                    );
                             });
                             crate::ui_polish::collapsing_header(ui, "Tool Locations").show(
                                 ui,
                                 |ui| {
-                                    ui.label("Leave AssetStudio and .NET blank to use the private tools cache or an installed runtime.");
+                                    ui.weak("Blank Uses Cache").hover_text_once(
+                                        "Leave AssetStudio and .NET blank to use the private tools cache or an installed runtime.",
+                                    );
                                     let label_width =
                                         ["Python", "AssetStudio CLI DLL", ".NET executable"]
                                             .iter()
@@ -2706,7 +2831,10 @@ impl Setup {
                                     ui.label(line);
                                 }
                             }
-                            ui.colored_label(crate::ui_polish::RED(), "Only The Selected Artifacts Are Deleted. Dependents Are Kept And Become Unavailable.");
+                            ui.colored_label(crate::ui_polish::RED(), "Selected Artifacts Only")
+                                .hover_text_once(
+                                    "Only the selected artifacts are deleted. Dependents are kept and become unavailable.",
+                                );
                             crate::ui_polish::button_group(ui, |ui| {
                                 if ui.button("Cancel").clicked() {
                                     cancelled = true;
@@ -2812,7 +2940,13 @@ impl Setup {
                                     }
                                 }
                                 if deleting {
-                                    ui.colored_label(crate::ui_polish::RED(), "Only The Selected Artifacts Are Deleted. Dependents Are Kept.");
+                                    ui.colored_label(
+                                        crate::ui_polish::RED(),
+                                        "Selected Artifacts Only",
+                                    )
+                                    .hover_text_once(
+                                        "Only the selected artifacts are deleted. Dependents are kept.",
+                                    );
                                 }
                             },
                         );
@@ -2823,6 +2957,30 @@ impl Setup {
                 }
             });
         });
+    }
+
+    /// Return to Basic Setup: the displayed preset/cards are
+    /// reapplied exactly, discarding Advanced edits, so what
+    /// Basic shows is always what Start imports.
+    fn return_to_basic(&mut self) {
+        self.advanced_edited = false;
+        self.basic_snapshot = None;
+        self.apply_basic_selection();
+        self.basic_view = true;
+        self.basic_show_log = false;
+    }
+
+    /// Reset Defaults: fresh Advanced selection and Standard/all
+    /// Basic cards, with no Advanced snapshot left to diverge.
+    fn reset_defaults(&mut self) {
+        self.selection = atlas_core::map_artifacts::Selection::fresh(self.profile);
+        self.setup_sections = crate::data_manager::default_setup_sections(self.profile);
+        self.basic_preset = BasicPreset::Standard;
+        self.basic_cards = [true; 5];
+        self.advanced_edited = false;
+        self.basic_snapshot = None;
+        self.open_groups.clear();
+        self.save_selection();
     }
 
     /// Apply the Basic preset and data cards exactly: Map
@@ -3428,20 +3586,30 @@ impl Setup {
     /// because every cache resolves under the root per process.
     fn basic_start(&mut self, ctx: &egui::Context) {
         self.basic_attempted_preset = Some(self.basic_preset);
-        if !self.advanced_edited {
-            self.apply_basic_selection();
-        }
+        // Basic always imports exactly the displayed preset/cards.
+        self.advanced_edited = false;
+        self.basic_snapshot = None;
+        self.apply_basic_selection();
         self.error = None;
-        let chosen = Path::new(self.data_folder.trim());
-        if chosen != app_dir() {
+        let chosen = Path::new(&self.data_folder);
+        if !same_folder(chosen, &app_dir()) {
             match crate::storage::save_location(
                 &crate::storage::pointer_path(),
                 &default_app_dir(),
                 chosen,
             ) {
                 Ok(()) => {
+                    // Preserve the choices into the new root, not
+                    // only the old one: after restart every state
+                    // lookup resolves under the chosen folder.
+                    let new_root = chosen
+                        .canonicalize()
+                        .unwrap_or_else(|_| chosen.to_path_buf());
+                    let new_state = self.profile.state_at(&new_root);
+                    self.save_selection_to(&new_state);
                     self.save_selection();
                     if normalize_game_for(self.profile, Path::new(&self.game)).is_ok() {
+                        crate::persistence::save(&new_state.join("import-path.json"), &self.game);
                         crate::persistence::save(
                             &self.state_dir().join("import-path.json"),
                             &self.game,
@@ -3513,11 +3681,17 @@ impl Setup {
             .into_iter()
             .map(|part| part.key.as_str()),
         );
-        // Group status, time and size cover the seamless default
-        // set: Objects, Overlays, Textures and Full Terrain 1 m
-        // grid, mesh and mapping.
-        let default_artifacts = atlas_core::map_artifacts::fresh_default_artifacts(self.profile);
-        let info = self.combined_info(&map_keys, &default_artifacts, statuses, artifact_statuses);
+        // Header status covers the Map card; time/size estimate
+        // the current selection: selected Objects/Overlays
+        // sections plus Map Textures when selected. Terrain
+        // artifacts are estimated in the Terrain header below,
+        // never double-counted here.
+        let map_artifacts: Vec<_> = if self.selection.palette {
+            vec![atlas_core::map_artifacts::ArtifactRef::palette()]
+        } else {
+            Vec::new()
+        };
+        let info = self.combined_info(&map_keys, &map_artifacts, statuses, artifact_statuses);
         crate::ui_polish::card_compact(ui, |ui| {
             let (open, _) = self.group_header(ui, "map", "Map", true, &info, None);
             if !open {
@@ -3671,10 +3845,11 @@ impl Setup {
             }
         });
         // Terrain settings in their own card, below Map options.
-        let terrain_artifacts: Vec<_> = default_artifacts
-            .iter()
+        let terrain_artifacts: Vec<_> = self
+            .selection
+            .artifacts()
+            .into_iter()
             .filter(|artifact| artifact.kind != atlas_core::map_artifacts::ArtifactKind::Palette)
-            .cloned()
             .collect();
         let terrain_info = self.combined_info(&[], &terrain_artifacts, statuses, artifact_statuses);
         crate::ui_polish::card_compact(ui, |ui| {
@@ -3703,6 +3878,76 @@ impl Setup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn returning_to_basic_reapplies_displayed_preset_and_cards() {
+        let mut setup = Setup::first_import_for(crate::game_profile::Game::Subnautica, None);
+        setup.basic_preset = BasicPreset::Low;
+        setup.basic_cards = [true, false, true, false, true];
+        setup.apply_basic_selection();
+        let displayed_sections = setup.setup_sections.clone();
+        let displayed_selection = setup.selection.clone();
+        // Advanced edits diverge from the displayed Basic choices.
+        setup.basic_snapshot = Some((displayed_sections.clone(), displayed_selection.clone()));
+        setup.setup_sections.clear();
+        setup.selection.grids.clear();
+        setup.advanced_edited = true;
+        setup.basic_view = false;
+        setup.return_to_basic();
+        assert!(setup.basic_view);
+        assert!(!setup.advanced_edited);
+        assert!(setup.basic_snapshot.is_none());
+        assert_eq!(setup.setup_sections, displayed_sections);
+        assert_eq!(setup.selection, displayed_selection);
+    }
+
+    #[test]
+    fn reset_defaults_clears_advanced_snapshot() {
+        let mut setup = Setup::first_import_for(crate::game_profile::Game::Subnautica, None);
+        setup.basic_snapshot = Some((setup.setup_sections.clone(), setup.selection.clone()));
+        setup.advanced_edited = true;
+        setup.reset_defaults();
+        assert!(!setup.advanced_edited);
+        assert!(setup.basic_snapshot.is_none());
+        assert_eq!(setup.basic_preset, BasicPreset::Standard);
+        assert_eq!(setup.basic_cards, [true; 5]);
+    }
+
+    #[test]
+    fn same_folder_compares_canonically() {
+        let root = std::env::temp_dir().join(format!("atlas-same-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("child")).unwrap();
+        assert!(same_folder(&root, &root.join("child/..")));
+        assert!(same_folder(
+            &root,
+            &PathBuf::from(format!("{}/", root.display()))
+        ));
+        assert!(!same_folder(&root, &root.join("child")));
+        #[cfg(unix)]
+        {
+            let link = root.join("link");
+            std::os::unix::fs::symlink(&root, &link).unwrap();
+            assert!(same_folder(&root, &link));
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn selection_saves_into_a_new_root_state_dir() {
+        let setup = Setup::first_import_for(crate::game_profile::Game::Subnautica, None);
+        let root = std::env::temp_dir().join(format!("atlas-new-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = setup.profile.state_at(&root);
+        setup.save_selection_to(&state);
+        let saved: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(state.join("setup-selection.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved["basic_preset"], "standard");
+        assert!(saved["sections"].as_array().is_some_and(|s| !s.is_empty()));
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn windows_install_candidates_cover_steam_epic_and_desktop() {
@@ -4350,6 +4595,41 @@ mod tests {
         let (bytes, seconds, _) = explicit.estimate();
         let (sidecar_bytes, sidecar_seconds) = crate::estimates::mesh_depth(4096);
         assert!(bytes >= sidecar_bytes && seconds >= sidecar_seconds);
+    }
+    #[test]
+    fn all_reimport_preserves_present_mesh_depth_resolution() {
+        let mut setup = Setup::section_import("all".into());
+        setup.mesh_depth_feature = true;
+        setup.selection.mesh_depth.clear();
+        setup.mesh_depth_resolution = 8192;
+        let status = |artifact, present, resolution| atlas_core::map_artifacts::Status {
+            artifact,
+            ready: present,
+            usable: present,
+            present,
+            bytes: 0,
+            failed: false,
+            failure_key: String::new(),
+            detail: None,
+            mesh_depth_resolution: resolution,
+        };
+        let statuses = atlas_core::map_artifacts::Statuses {
+            grids: Vec::new(),
+            meshes: Vec::new(),
+            palette: status(
+                atlas_core::map_artifacts::ArtifactRef::palette(),
+                false,
+                None,
+            ),
+            mappings: Vec::new(),
+            mesh_depth: vec![status(
+                atlas_core::map_artifacts::ArtifactRef::mesh_depth("full-1m", "full-1m"),
+                true,
+                Some(4096),
+            )],
+        };
+        let snapshot = setup.mesh_depth_snapshot_from(Some(&statuses)).unwrap();
+        assert_eq!(snapshot.resolution, 4096);
     }
     #[test]
     fn map_import_delete_waits_for_explicit_confirmation() {
@@ -5413,6 +5693,35 @@ mod home_migration_tests {
         std::fs::write(legacy.join("untouched"), b"legacy").unwrap();
         assert_eq!(migrate_home(&base), home);
         assert!(legacy.join("untouched").exists());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_home_broken_symlinks_are_explicit_not_missing() {
+        let base = std::env::temp_dir().join(format!(
+            "atlas-home-migration-link-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let legacy = base.join("Subnautica Atlas Distribution");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("retained"), b"original").unwrap();
+        // Broken symlink at Atlas: not an empty slot to rename over.
+        std::os::unix::fs::symlink(base.join("missing"), base.join("Atlas")).unwrap();
+        let _ = crate::persistence::take_notices();
+        assert_eq!(migrate_home(&base), base.join("Atlas"));
+        assert!(base.join("Atlas").is_symlink(), "broken link left in place");
+        assert_eq!(std::fs::read(legacy.join("retained")).unwrap(), b"original");
+        assert!(
+            crate::persistence::take_notices()
+                .iter()
+                .any(|n| n.contains("broken symbolic link")),
+            "broken symlink must be reported explicitly"
+        );
         std::fs::remove_dir_all(base).unwrap();
     }
 }

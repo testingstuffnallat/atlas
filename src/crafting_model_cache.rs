@@ -89,6 +89,21 @@ impl ChecklistCache {
 /// height from the two panes.
 pub(crate) const SPARE_ITEMS_MAX_BODY_HEIGHT: f32 = 180.0;
 
+/// Stable, scope-independent collapsing identity for Crafting's
+/// spare-items section, shared by Hierarchy, Materials by Step
+/// and Both. Both reads its openness outside the footer scroll
+/// area that renders the heading, so a scope-derived ID would
+/// read a different (closed) state and clip the rows.
+pub(crate) fn crafting_spare_items_id() -> eframe::egui::Id {
+    eframe::egui::Id::new("atlas-crafting-spare-items")
+}
+
+/// Base Planner's spare-items section keeps its own open state,
+/// independent of Crafting's.
+pub(crate) fn base_planner_spare_items_id() -> eframe::egui::Id {
+    eframe::egui::Id::new("atlas-base-planner-spare-items")
+}
+
 fn spare_item_rows(catalog: &Catalog, calculation: &Calculation) -> Vec<(String, u64)> {
     let mut rows: BTreeMap<String, u64> = BTreeMap::new();
     for (id, count) in &calculation.spare_breakdown {
@@ -108,7 +123,7 @@ fn spare_item_rows(catalog: &Catalog, calculation: &Calculation) -> Vec<(String,
         *rows.entry(name).or_default() += count;
     }
     let mut sorted: Vec<(String, u64)> = rows.into_iter().collect();
-    sorted.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    sorted.sort_by_key(|a| a.0.to_lowercase());
     sorted
 }
 
@@ -179,7 +194,7 @@ pub(crate) fn spare_items_ui(
     ui: &mut eframe::egui::Ui,
     catalog: &Catalog,
     calculation: &Calculation,
-    id_salt: &str,
+    id: eframe::egui::Id,
 ) -> bool {
     use eframe::egui;
     let sorted = spare_item_rows(catalog, calculation);
@@ -188,7 +203,7 @@ pub(crate) fn spare_items_ui(
         &spare_items_title(calculation),
         crate::ui_polish::MUTED(),
     )
-    .id_salt(id_salt)
+    .id_override(id)
     .show(ui, |ui| {
         for (name, count) in &sorted {
             ui.add(
@@ -200,5 +215,5 @@ pub(crate) fn spare_items_ui(
             );
         }
     });
-    crate::ui_polish::collapsing_is_open(ui, id_salt, false)
+    crate::ui_polish::collapsing_is_open_id(ui.ctx(), id, false)
 }

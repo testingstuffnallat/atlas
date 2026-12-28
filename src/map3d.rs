@@ -50,6 +50,9 @@ use gpu::*;
 mod scene;
 pub(crate) use scene::*;
 
+/// Cached terrain choices: grid options first, mesh options second.
+type TerrainChoices = (Vec<String>, Vec<String>);
+
 pub struct Viewer {
     export: Option<export::ExportState>,
     export_worker: bool,
@@ -62,7 +65,7 @@ pub struct Viewer {
     export_pair_cache: Option<(Option<String>, Option<String>, bool, Option<usize>)>,
     /// Cached export dialog terrain choices for one core root;
     /// verifying artifacts is not per-frame dialog work.
-    export_choices_cache: Option<(PathBuf, (Vec<String>, Vec<String>))>,
+    export_choices_cache: Option<(PathBuf, TerrainChoices)>,
     export_queue: export::Queue,
     #[allow(clippy::type_complexity)] // channel payload mirrors producer result
     aurora_receiver: Option<mpsc::Receiver<(bool, Result<(Mesh, Option<ModelSurface>), String>)>>,

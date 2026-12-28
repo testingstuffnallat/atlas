@@ -118,3 +118,71 @@ class PaletteFingerprint(unittest.TestCase):
         doc = artifacts.describe(palette, "palette", fingerprint="fp")
         self.assertEqual(doc["material_type_ids"], [1])
         self.assertTrue(doc["palette_fingerprint"])
+
+
+class ArtifactValidationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_artifact_ids_fail_closed(self):
+        for entry in (
+            {"kind": "mesh", "id": "../../escape"},
+            {"kind": "grids", "id": "full-quarter"},
+            {"kind": "palette", "id": "full-1m"},
+            {"kind": "mesh-depth", "id": "full-1m"},
+            {"kind": "mesh-depth", "id": "full-1m", "grid_id": "none"},
+            {"kind": "mesh", "id": "mini2-1m"},
+        ):
+            with self.subTest(entry=entry):
+                with self.assertRaises(ValueError):
+                    artifacts.validate_artifact_entry(
+                        entry,
+                        "below-zero" if entry["id"] == "mini2-1m" else "subnautica",
+                    )
+
+    def test_describe_and_validate_mesh_depth_hashes(self):
+        folder = self.root / "depth"
+        folder.mkdir()
+        (folder / "strip-0.bin").write_bytes(b"strip")
+        (folder / "manifest.json").write_text(json.dumps({
+            "version": 1, "resolution": 16, "strip_rows": 16,
+            "strips": [{"file": "strip-0.bin", "rows": 16, "bytes": 5}],
+            "compressed_bytes": 5, "mesh_signature": "abc",
+        }))
+        with self.assertRaisesRegex(ValueError, "mesh_terrain_sha256"):
+            artifacts.describe(
+                folder, "mesh-depth", "full-1m", "full-1m",
+                fingerprint="fp", game_id="subnautica",
+            )
+        doc = artifacts.describe(
+            folder, "mesh-depth", "full-1m", "full-1m",
+            fingerprint="fp", game_id="subnautica",
+            extra={
+                "mesh_terrain_sha256": "a" * 64,
+                "grid_depth_sha256": "b" * 64,
+            },
+        )
+        self.assertEqual(doc["mesh_terrain_sha256"], "a" * 64)
+        self.assertEqual(doc["grid_depth_sha256"], "b" * 64)
+        artifacts.validate_artifact_manifest(
+            folder, "mesh-depth", "full-1m", "full-1m",
+            game_id="subnautica", fingerprint="fp",
+        )
+        with self.assertRaisesRegex(ValueError, "identity"):
+            artifacts.validate_artifact_manifest(
+                folder, "mesh-depth", "full-1m", "full-1m",
+                game_id="below-zero", fingerprint="fp",
+            )
+
+    def test_empty_staging_is_rejected(self):
+        folder = self.root / "empty"
+        folder.mkdir()
+        with self.assertRaisesRegex(ValueError, "empty"):
+            artifacts.describe(
+                folder, "mesh", "full-1m", fingerprint="fp",
+                game_id="subnautica",
+            )

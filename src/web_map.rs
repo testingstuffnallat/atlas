@@ -421,8 +421,10 @@ fn overlays_payload(
     let surface_heights = get("depth-surface.bin").and_then(|bytes| {
         (bytes.len() % 4 == 0).then(|| {
             bytes
-                .chunks_exact(4)
-                .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| f32::from_le_bytes(*chunk))
                 .collect::<Vec<_>>()
         })
     });
@@ -931,8 +933,10 @@ impl Data {
             )?;
             let depth: &[u8] = &depth_owned;
             let heights: Vec<f32> = depth
-                .chunks_exact(4)
-                .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| f32::from_le_bytes(*chunk))
                 .collect();
             let region_names = &layer_region_names[layer.index()];
             let regions = layer_regions(&meta, &batches, layer, region_names, biomes, &heights);
@@ -1116,8 +1120,10 @@ impl Data {
             } else {
                 let parse = |bytes: &[u8]| -> Vec<f32> {
                     bytes
-                        .chunks_exact(4)
-                        .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|chunk| f32::from_le_bytes(*chunk))
                         .collect()
                 };
                 alternate = crate::maps::heights_without_floating_island(

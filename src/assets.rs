@@ -82,10 +82,7 @@ pub fn load_directory(directory: &Path) -> Result<(), String> {
         return if store.root == root {
             Ok(())
         } else {
-            Err(
-                "Another data cache is already open. Restart the distribution app to change it."
-                    .into(),
-            )
+            Err("Another data cache is already open. Restart Atlas to change it.".into())
         };
     }
     let candidate = read_directory(&root)?;
@@ -113,9 +110,13 @@ pub fn bytes(name: &str) -> &'static [u8] {
 pub fn optional_bytes(name: &str) -> Option<&'static [u8]> {
     store().get()?.files.get(name).map(|b| b.as_ref())
 }
+/// Stable placement ids parallel to objects.bin/slots.bin records:
+/// object ids first, slot ids second.
+pub type PlacementIdPair = (Vec<String>, Vec<String>);
+
 /// Stable placement ids parallel to objects.bin/slots.bin
 /// records, when the world section published them.
-pub fn placement_ids() -> Option<&'static (Vec<String>, Vec<String>)> {
+pub fn placement_ids() -> Option<&'static PlacementIdPair> {
     #[derive(Deserialize)]
     struct PlacementIds {
         #[serde(default)]
@@ -123,8 +124,7 @@ pub fn placement_ids() -> Option<&'static (Vec<String>, Vec<String>)> {
         #[serde(default)]
         slots: Vec<String>,
     }
-    static CACHE: [OnceLock<Option<(Vec<String>, Vec<String>)>>; 2] =
-        [OnceLock::new(), OnceLock::new()];
+    static CACHE: [OnceLock<Option<PlacementIdPair>>; 2] = [OnceLock::new(), OnceLock::new()];
     let index = ACTIVE.load(std::sync::atomic::Ordering::Acquire);
     CACHE[index]
         .get_or_init(|| {
@@ -928,6 +928,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a local manifest in ATLAS_TEST_MANIFEST"]
     fn explicit_local_manifest_is_read_without_loading_or_mutating_cache() {
         if let Some(path) = std::env::var_os("ATLAS_TEST_MANIFEST") {
             validate_manifest(Path::new(&path)).unwrap();

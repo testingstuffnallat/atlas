@@ -157,7 +157,7 @@ FIELD_GUIDE_PARTS = ("food-rules", "garden-rules", "renewable-rules")
 
 
 def split_document(result, only):
-    """Exactly the importer/section_splits.py partition shape."""
+    """Partition the field guide into its format-v2 section shape."""
     foods = result.get("foods", [])
     resources = result.get("resources", [])
     coverage = result.get("coverage", {})

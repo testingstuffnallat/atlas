@@ -783,7 +783,7 @@ mod tests {
         not(feature = "game-data-tests"),
         ignore = "requires ATLAS_TEST_DATA game data"
     )]
-    fn bundled_data_integrity() {
+    fn imported_data_integrity() {
         if !assets::test_ready() {
             return;
         }

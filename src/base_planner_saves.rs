@@ -321,6 +321,12 @@ pub(super) fn suspend_partitions(plan: &mut Plan) -> usize {
     count
 }
 
+/// Every component that counts against the plan limit, disabled
+/// partitions included, so merge/load checks cannot disagree.
+pub(super) fn component_count(plan: &Plan) -> usize {
+    plan.placements.len() + plan.attachments.len() + plan.disabled_partitions.len()
+}
+
 pub(super) fn validate(plan: &Plan) -> Result<(), String> {
     if !plan.depth.is_finite()
         || plan.depth.abs() > 100000.
@@ -329,11 +335,7 @@ pub(super) fn validate(plan: &Plan) -> Result<(), String> {
     {
         return Err("Invalid base depth or sunlight value.".into());
     }
-    if plan.placements.len() > MAX_PLAN_COMPONENTS
-        || plan.attachments.len() + plan.disabled_partitions.len() > MAX_PLAN_COMPONENTS
-        || plan.placements.len() + plan.attachments.len() + plan.disabled_partitions.len()
-            > MAX_PLAN_COMPONENTS
-    {
+    if component_count(plan) > MAX_PLAN_COMPONENTS {
         return Err("This plan contains too many components.".into());
     }
     if plan.base_names.len() > MAX_PLAN_COMPONENTS
@@ -563,6 +565,14 @@ impl Planner {
         replace: bool,
     ) -> Result<(), String> {
         validate(&incoming)?;
+        // Merge limit first, before suspending partitions, remapping
+        // IDs or touching the current plan (base names included):
+        // a rejected merge must leave the plan exactly as it was.
+        if !replace
+            && component_count(&self.plan) + component_count(&incoming) > MAX_PLAN_COMPONENTS
+        {
+            return Err("Merging this plan would exceed the component limit.".into());
+        }
         let mut suspended = Vec::new();
         incoming.attachments.retain(|a| {
             if matches!(a.tech.as_str(), "BasePartition" | "BasePartitionDoor") {
@@ -577,7 +587,22 @@ impl Planner {
             self.plan = incoming;
         } else {
             let mut remap = BTreeMap::new();
-            let mut next = self.next_id;
+            let mut next = self.next_id.max(
+                self.plan
+                    .placements
+                    .iter()
+                    .map(|p| p.id.max(p.base_id))
+                    .chain(
+                        self.plan
+                            .attachments
+                            .iter()
+                            .chain(&self.plan.disabled_partitions)
+                            .map(|a| a.id),
+                    )
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1),
+            );
             for id in incoming
                 .placements
                 .iter()
@@ -647,38 +672,29 @@ impl Planner {
                     self.plan.base_names.insert(new, name);
                 }
             }
-            if self.plan.placements.len()
-                + self.plan.attachments.len()
-                + self.plan.disabled_partitions.len()
-                + incoming.placements.len()
-                + incoming.attachments.len()
-                + incoming.disabled_partitions.len()
-                > MAX_PLAN_COMPONENTS
-            {
-                return Err("Merging this plan would exceed the component limit.".into());
-            }
             self.plan.placements.extend(incoming.placements);
             self.plan.attachments.extend(incoming.attachments);
             self.plan
                 .disabled_partitions
                 .extend(incoming.disabled_partitions);
         }
-        self.next_id = self
-            .plan
-            .placements
-            .iter()
-            .map(|p| p.id)
-            .chain(
-                self.plan
-                    .attachments
-                    .iter()
-                    .chain(&self.plan.disabled_partitions)
-                    .map(|a| a.id),
-            )
-            .chain(self.plan.placements.iter().map(|p| p.base_id))
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
+        self.next_id = self.next_id.max(
+            self.plan
+                .placements
+                .iter()
+                .map(|p| p.id.max(p.base_id))
+                .chain(
+                    self.plan
+                        .attachments
+                        .iter()
+                        .chain(&self.plan.disabled_partitions)
+                        .map(|a| a.id),
+                )
+                .chain(self.plan.base_names.keys().copied())
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1),
+        );
         self.floorplan_state = Default::default();
         self.selected = None;
         self.selected_ids.clear();
@@ -843,8 +859,6 @@ impl Planner {
                             ui.selectable_value(&mut draft.base, Some(*id), name);
                         }
                     });
-                    ui.weak("Adding places the loaded bases beside the current plan.");
-                    ui.weak("Replacing discards unsaved changes to the current plan.");
                     if draft.confirm_replace {
                         ui.colored_label(
                             crate::ui_polish::RED(),
@@ -864,7 +878,11 @@ impl Planner {
                     } else {
                         crate::ui_polish::button_group(ui, |ui| {
                             cancel = ui.button("Cancel").clicked();
-                            if ui.button("Add to current plan").clicked() {
+                            if ui
+                                .button("Add to Plan")
+                                .hover_text_once("Places the loaded bases beside the current plan.")
+                                .clicked()
+                            {
                                 action = Some(false);
                             }
                             if ui.button("Export 3D").clicked() {
@@ -872,6 +890,7 @@ impl Planner {
                             }
                             if ui
                                 .add(crate::ui_polish::danger_button("Replace Plan\u{2026}"))
+                                .hover_text_once("Discards unsaved changes to the current plan.")
                                 .clicked()
                             {
                                 draft.confirm_replace = true;
@@ -1040,6 +1059,43 @@ mod tests {
         let mut plan = plan_with(vec![placement(1, 10)]);
         plan.daylight = 1.5;
         assert!(validate(&plan).is_err());
+    }
+
+    #[test]
+    fn rejected_merge_counts_disabled_partitions_and_mutates_nothing() {
+        let root = std::env::temp_dir().join(format!(
+            "atlas-merge-limit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut planner = Planner::new(root.join("data"), root.join("state"));
+        // Disabled partitions count toward the limit.
+        planner.plan.disabled_partitions = (0..MAX_PLAN_COMPONENTS - 1)
+            .map(|index| Attachment {
+                id: index as u64 + 100,
+                parent_id: 1,
+                tech: "BasePartition".into(),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>()
+            .into();
+        planner.plan.base_names = BTreeMap::from([(1, "Keep".to_owned())]).into();
+        let mut incoming = plan_with(vec![placement(1, 1), placement(2, 1)]);
+        incoming.base_names = BTreeMap::from([(1, "Incoming".to_owned())]).into();
+        assert!(planner.apply_saved_plan(incoming, false).is_err());
+        assert!(
+            planner.plan.placements.is_empty(),
+            "merge mutated placements"
+        );
+        assert_eq!(
+            planner.plan.base_names.get(&1).map(String::as_str),
+            Some("Keep"),
+            "rejected merge must not insert incoming base names"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

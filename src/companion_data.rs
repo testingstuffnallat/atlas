@@ -813,6 +813,7 @@ mod tests {
         assert!(!data.defensive_fauna_techs.contains("Stalker"));
     }
     #[test]
+    #[ignore = "requires a local field guide in ATLAS_FIELD_GUIDE_TEST"]
     fn selected_local_reference_deserializes() {
         if let Some(path) = std::env::var_os("ATLAS_FIELD_GUIDE_TEST") {
             let guide: Guide = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();

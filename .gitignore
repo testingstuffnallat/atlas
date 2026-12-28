@@ -30,11 +30,34 @@
 **/cave-batches.json
 **/metadata.json
 **/manifest.json
+**/alien-arch-links.json
+**/blueprint-rules.json
+**/brine-pools.json
+**/builder-catalogue.json
+**/encyclopedia-acquisition.json
+**/encyclopedia-game-reference.json
+**/encyclopedia-statistics.json
+**/food-rules.json
+**/fuel-power-rules.json
+**/garden-rules.json
+**/placement-ids.json
+**/placement-rules.json
+**/renewable-rules.json
+**/scanner-rules.json
+**/temperature-rules.json
 **/aurora-hazards.json
 **/aurora-shape.json
 **/mvb-placement.json
 **/sea-treader-paths.json
-/encyclopedia-images/
+**/encyclopedia-images/
+# Format-v2 dataset structure: per-section folders with their
+# section.json commit records, and modular map artifacts with
+# their artifact.json manifests, at any depth.
+**/sections/
+**/section.json
+**/map-artifacts/
+**/artifact.json
+**/import-failures.json
 # Generated map binaries and extracted model folders, at any depth:
 # an import or export nested in the checkout must not be committable.
 **/depth-*.bin
@@ -85,8 +108,8 @@ Thumbs.db
 *.log
 
 # Locally imported game media
-/crafting-icons/
-/event-audio/
+**/crafting-icons/
+**/event-audio/
 *.bank
 *.wav
 *.ogg

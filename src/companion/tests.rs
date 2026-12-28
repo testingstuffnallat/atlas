@@ -1,4 +1,13 @@
 use super::*;
+#[test]
+fn saved_bases_view_is_capability_filtered() {
+    let sn = crate::game_profile::Game::Subnautica.capabilities();
+    let bz = crate::game_profile::Game::BelowZero.capabilities();
+    assert!(View::SaveBases.available(sn));
+    assert!(!View::SaveBases.available(bz));
+    // Sharing works from plan files in both games.
+    assert!(View::Sharing.available(bz));
+}
 fn fixture() -> PathBuf {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -255,7 +264,19 @@ fn completion_marks_and_single_file_preview_do_not_apply_the_plan() {
     assert!(click(&mut d, &ctx, &root, p).is_none());
     assert_eq!(d.shared.as_ref().unwrap().name, "Shared test");
     let (out, _) = frame(&mut d, &ctx, &root, vec![]);
-    let p = position(&out, "Add to current base plan");
+    // Two "Add to Plan" labels: the mode selectable, then the
+    // button below it. Click the button (lowest).
+    let p = out
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text == "Add to Plan" => {
+                Some(t.pos + t.galley.size() * 0.5)
+            }
+            _ => None,
+        })
+        .max_by(|a, b| a.y.total_cmp(&b.y))
+        .expect("Missing Add to Plan button");
     assert!(matches!(
         click(&mut d, &ctx, &root, p),
         Some(Action::Base { replace: false, .. })

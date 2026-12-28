@@ -198,6 +198,15 @@ impl Options {
     pub(crate) fn load(app_dir: &Path) -> Self {
         let mut options = crate::persistence::load_state(&options_path(app_dir), Self::default());
         options.test_area.sanitise();
+        // A persisted empty log path (older broken --log=) is the
+        // default location, never a file named "".
+        if options
+            .runtime_log_path
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty())
+        {
+            options.runtime_log_path = None;
+        }
         options
     }
     pub(crate) fn save(&self, app_dir: &Path) {
@@ -207,6 +216,7 @@ impl Options {
     pub(crate) fn log_path(&self, app_dir: &Path) -> PathBuf {
         self.runtime_log_path
             .clone()
+            .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or_else(|| app_dir.join("atlas-runtime.log"))
     }
 }

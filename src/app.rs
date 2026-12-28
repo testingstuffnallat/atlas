@@ -509,6 +509,9 @@ fn prune_finished_imports(jobs: Vec<setup::Setup>) -> Vec<setup::Setup> {
     retained.reverse();
     retained
 }
+/// Terrain choices for one game: grid options first, mesh options second.
+pub(crate) type MapChoices = (Vec<String>, Vec<String>);
+
 pub(crate) struct DistributionApp {
     pub(crate) ai_control: crate::mcp::Config,
     pub(crate) ai_control_status: String,
@@ -571,9 +574,8 @@ pub(crate) struct DistributionApp {
     pub(crate) terrain_selection_explicit: bool,
     pub(crate) terrain_selection_failed: bool,
     pub(crate) terrain_selection_attempted: TerrainPair,
-    pub(crate) map_choices: Option<(Vec<String>, Vec<String>)>,
-    pub(crate) map_choices_job:
-        Option<std::sync::mpsc::Receiver<(u64, (Vec<String>, Vec<String>))>>,
+    pub(crate) map_choices: Option<MapChoices>,
+    pub(crate) map_choices_job: Option<std::sync::mpsc::Receiver<(u64, MapChoices)>>,
     pub(crate) map_choices_generation: u64,
     pub(crate) map_error: Option<String>,
     pub(crate) saves: saves::Saves,
@@ -1220,9 +1222,11 @@ impl DistributionApp {
             .enumerate()
         {
             setup.poll();
-            if setup.ready {
+            if setup.finished {
+                setup.finished = false;
+                let succeeded = setup.ready;
                 setup.ready = false;
-                if index == 0 && setup.profile() == game_profile::active() {
+                if succeeded && index == 0 && setup.profile() == game_profile::active() {
                     completed_current = true;
                     completed_current_map = setup.changes_map();
                 }
@@ -2080,11 +2084,17 @@ impl DistributionApp {
                     false,
                     sections_open,
                     |ui| {
-                        for (group, binds) in [
+                        let mut groups = vec![
                             ("General", &[("Ctrl/Cmd+F", "Focus search"), ("Escape", "Clear search, cancel dialog or tool"), ("Ctrl/Cmd+1 to 9", "Switch tab"), ("Ctrl/Cmd+Tab", "Next tab"), ("Ctrl/Cmd+Shift+Tab", "Previous tab")][..]),
                             ("Base Planning", &[("Ctrl/Cmd+Z", "Undo"), ("Ctrl/Cmd+Y", "Redo"), ("Ctrl/Cmd+Shift+Z", "Redo"), ("Ctrl/Cmd+C / X / V", "Copy, cut, paste"), ("Delete / Backspace", "Remove selected"), ("Up / Down", "Change base level"), ("R", "Rotate placement")][..]),
-                            ("3D Map", &[("W A S D", "Move camera"), ("Space / C", "Move up / down")][..]),
-                        ] {
+                        ];
+                        if self.unfinished.map_3d {
+                            groups.push((
+                                "3D Map",
+                                &[("W A S D", "Move camera"), ("Space / C", "Move up / down")][..],
+                            ));
+                        }
+                        for (group, binds) in groups {
                             ui.strong(group);
                             crate::ui_polish::stat_grid(ui, ("keybinds", group), |ui| {
                                 for (keys, action) in binds {
@@ -2161,7 +2171,6 @@ impl DistributionApp {
                             self.ai_control.allow_changes = false;
                             self.ai_control.save();
                         }
-                        ui.label("Base Planning: large-room partitions are currently disabled.");
                     },
                 );
                 // MCP settings sit in one stable place, directly
@@ -2184,13 +2193,17 @@ impl DistributionApp {
                             self.ai_control.enabled,
                             egui::Checkbox::new(
                                 &mut self.ai_control.allow_changes,
-                                "Allow Changes to Plans, Markers, Settings and Imports",
+                                "Allow Changes",
                             ),
                         );
                         if !self.ai_control.enabled {
                             allow
                                 .clone()
                                 .disabled_hover_text_once("Enable local AI control first.");
+                        } else {
+                            allow.clone().hover_text_once(
+                                "Allow changes to plans, markers, settings and imports.",
+                            );
                         }
                         changed |= allow.changed();
                         if changed {
@@ -2348,44 +2361,48 @@ impl DistributionApp {
                                     .changed();
                             }
                         });
-                        crate::ui_polish::button_group(ui, |ui| {
-                            crate::ui_polish::field_label(ui, "Centre X");
-                            changed |= ui
-                                .add(
-                                    egui::DragValue::new(
-                                        &mut self.debug.test_area.centre_x,
-                                    )
-                                    .range(-10_000.0..=10_000.0)
-                                    .speed(1.0)
-                                    .max_decimals(1),
-                                )
-                                .changed();
-                            crate::ui_polish::field_label(ui, "Centre Z");
-                            changed |= ui
-                                .add(
-                                    egui::DragValue::new(
-                                        &mut self.debug.test_area.centre_z,
-                                    )
-                                    .range(-10_000.0..=10_000.0)
-                                    .speed(1.0)
-                                    .max_decimals(1),
-                                )
-                                .changed();
-                            crate::ui_polish::field_label(ui, "Radius");
-                            changed |= ui
-                                .add(
-                                    egui::DragValue::new(&mut self.debug.test_area.radius)
-                                        .range(15.0..=5_000.0)
+                        // Test Area framing controls only matter
+                        // while its map button is shown.
+                        if self.debug.test_area.show_button {
+                            crate::ui_polish::button_group(ui, |ui| {
+                                crate::ui_polish::field_label(ui, "Centre X");
+                                changed |= ui
+                                    .add(
+                                        egui::DragValue::new(
+                                            &mut self.debug.test_area.centre_x,
+                                        )
+                                        .range(-10_000.0..=10_000.0)
                                         .speed(1.0)
-                                        .max_decimals(1)
-                                        .suffix(" m"),
-                                )
-                                .changed();
-                            if ui.button("Reset Test Area").clicked() {
-                                self.debug.test_area.reset_values();
-                                changed = true;
-                            }
-                        });
+                                        .max_decimals(1),
+                                    )
+                                    .changed();
+                                crate::ui_polish::field_label(ui, "Centre Z");
+                                changed |= ui
+                                    .add(
+                                        egui::DragValue::new(
+                                            &mut self.debug.test_area.centre_z,
+                                        )
+                                        .range(-10_000.0..=10_000.0)
+                                        .speed(1.0)
+                                        .max_decimals(1),
+                                    )
+                                    .changed();
+                                crate::ui_polish::field_label(ui, "Radius");
+                                changed |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut self.debug.test_area.radius)
+                                            .range(15.0..=5_000.0)
+                                            .speed(1.0)
+                                            .max_decimals(1)
+                                            .suffix(" m"),
+                                    )
+                                    .changed();
+                                if ui.button("Reset Test Area").clicked() {
+                                    self.debug.test_area.reset_values();
+                                    changed = true;
+                                }
+                            });
+                        }
                         if changed {
                             self.debug.test_area.sanitise();
                         }
@@ -3020,11 +3037,9 @@ impl eframe::App for DistributionApp {
                 // One failure-record read per frame, not one per
                 // feature check.
                 let failures = crate::import_failures::failures_for_data(&data);
-                let failed = |feature: &str| {
-                    crate::import_failures::gate_keys(feature)
-                        .iter()
-                        .any(|key| failures.contains_key(*key))
-                };
+                // Corrupt record fails closed for every map feature.
+                let failed =
+                    |feature: &str| crate::import_failures::feature_failed(&failures, feature);
                 if failed("aurora-models") {
                     atlas.aurora_texture = false;
                 }
@@ -3052,6 +3067,7 @@ impl eframe::App for DistributionApp {
                     atlas.planning.disable_temperature();
                 }
                 if failed("map-textures")
+                    || failures.contains_key(crate::import_failures::CORRUPT_KEY)
                     || failures
                         .contains_key(&crate::map_artifacts::ArtifactRef::palette().failure_key())
                     || self.selected_terrain_mesh.as_ref().is_some_and(|mesh| {
@@ -4084,6 +4100,7 @@ mod in_window_switch_tests {
     // Explicit local integration run: ATLAS_HOME must point to disposable state
     // with independently imported storage.json and storage-below-zero.json.
     #[test]
+    #[ignore = "requires ATLAS_TEST_PROFILE_SWITCH and ATLAS_HOME with imported game data"]
     fn round_trip_preserves_root_viewport_and_separates_loaded_game_data() {
         if std::env::var_os("ATLAS_TEST_PROFILE_SWITCH").is_none() {
             return;

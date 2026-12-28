@@ -690,11 +690,11 @@ pub fn hideable_side_panel<R>(
             state.width = raw.clamp(*range.start(), *range.end());
         }
     }
-    if handle.drag_stopped() {
-        if let Some(raw) = state.drag_raw_width.take() {
-            state.width = raw.clamp(*range.start(), *range.end());
-            state.restore_width = state.width;
-        }
+    if handle.drag_stopped()
+        && let Some(raw) = state.drag_raw_width.take()
+    {
+        state.width = raw.clamp(*range.start(), *range.end());
+        state.restore_width = state.width;
     }
     Some(response.inner)
 }
@@ -2763,6 +2763,27 @@ pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
     response.hover_text_once(text)
 }
 
+/// Badge whose hover carries the full short assumption/omission
+/// text, instead of repeating the badge label.
+pub fn badge_hover(ui: &mut egui::Ui, text: &str, color: Color32, hover: &str) -> egui::Response {
+    let response = egui::Frame::new()
+        .fill(color.gamma_multiply(0.12))
+        .inner_margin(egui::Margin::symmetric(
+            (BADGE_HORIZONTAL_PADDING / 2.0) as i8,
+            3,
+        ))
+        .corner_radius(BADGE_RADIUS)
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(RichText::new(text).small().strong().color(color))
+                    .wrap_mode(egui::TextWrapMode::Truncate)
+                    .selectable(false),
+            );
+        })
+        .response;
+    response.hover_text_once(hover.to_owned())
+}
+
 /// Compact Legacy/Unused tag: the one classification badge style
 /// shared by Crafting, Encyclopedia, Events and Blueprints rows.
 pub fn classification_badge(ui: &mut egui::Ui, text: &str) -> egui::Response {
@@ -2964,7 +2985,6 @@ pub fn selectable_frame_response<R>(
 /// The frame height is only known after layout, so the click rect
 /// uses the height measured last frame (the caller's estimate on
 /// the first frame).
-#[allow(clippy::too_many_arguments)]
 pub fn selectable_frame_clickable<R>(
     ui: &mut egui::Ui,
     id: impl std::hash::Hash,
@@ -3014,7 +3034,7 @@ pub fn stat(ui: &mut egui::Ui, label: &str, value: impl Into<String>, color: Col
     let gap = ROW_GAP;
     // Value is measured and shown in full; the label takes whatever is
     // left and only truncates when genuinely out of room. (A fixed 45/55
-    // split truncated "Total integrity" beside a short number.)
+    // split truncated "Total Integrity" beside a short number.)
     let value_width = (text_width(ui, &value) + 2.).min((width - gap - 40.).max(0.));
     let label_width = (width - value_width - gap).max(0.);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
@@ -4080,6 +4100,7 @@ pub fn collapsing_header_height(ui: &egui::Ui, title: &str, width: f32) -> f32 {
 pub struct CollapsingHeader {
     title: egui::WidgetText,
     id_salt: egui::Id,
+    id_override: Option<egui::Id>,
     default_open: bool,
     open: Option<bool>,
 }
@@ -4098,6 +4119,7 @@ impl CollapsingHeader {
         Self {
             title,
             id_salt,
+            id_override: None,
             default_open: false,
             open: None,
         }
@@ -4118,6 +4140,14 @@ impl CollapsingHeader {
         self
     }
 
+    /// Use this exact persistent ID, independent of the surrounding
+    /// Ui scope. For headers rendered inside a scroll area whose
+    /// openness must also be read outside that scroll area.
+    pub fn id_override(mut self, id: egui::Id) -> Self {
+        self.id_override = Some(id);
+        self
+    }
+
     pub fn show<R>(
         self,
         ui: &mut egui::Ui,
@@ -4126,7 +4156,9 @@ impl CollapsingHeader {
         ui.scope_builder(
             egui::UiBuilder::new().layout(egui::Layout::top_down(egui::Align::Min)),
             |ui| {
-                let id = ui.make_persistent_id(self.id_salt);
+                let id = self
+                    .id_override
+                    .unwrap_or_else(|| ui.make_persistent_id(self.id_salt));
                 let width = ui.available_width().max(0.0);
                 let job = collapsing_title_job(ui, self.title.clone(), width);
                 let galley = ui.painter().layout_job(job);
@@ -4208,19 +4240,16 @@ pub fn collapsing_is_open(
     .is_open()
 }
 
-/// Animated openness for a custom collapsing header, for callers
-/// reserving exactly the space its body currently occupies.
-pub fn collapsing_openness(
-    ui: &egui::Ui,
-    id_salt: impl std::hash::Hash,
-    default_open: bool,
-) -> f32 {
-    egui::collapsing_header::CollapsingState::load_with_default_open(
-        ui.ctx(),
-        ui.make_persistent_id(id_salt),
-        default_open,
-    )
-    .openness(ui.ctx())
+/// Stored open state for a header using [`CollapsingHeader::id_override`].
+pub fn collapsing_is_open_id(ctx: &egui::Context, id: egui::Id, default_open: bool) -> bool {
+    egui::collapsing_header::CollapsingState::load_with_default_open(ctx, id, default_open)
+        .is_open()
+}
+
+/// Animated openness for a header using [`CollapsingHeader::id_override`].
+pub fn collapsing_openness_id(ctx: &egui::Context, id: egui::Id, default_open: bool) -> f32 {
+    egui::collapsing_header::CollapsingState::load_with_default_open(ctx, id, default_open)
+        .openness(ctx)
 }
 
 /// Collapsing header for tree rows whose header content is itself
@@ -5331,7 +5360,7 @@ mod tests {
                                 ui.label("Base 1");
                             });
                             widths.push(response.response.rect.width());
-                            ui.weak("Adding places the loaded bases beside the current plan.");
+                            ui.weak("Beside Current Plan");
                         });
                 },
             );
@@ -5539,7 +5568,7 @@ mod tests {
                                 "2000 m",
                             );
                             card(ui, |ui| {
-                                stat(ui, "Total integrity", "12.34", GREEN());
+                                stat(ui, "Total Integrity", "12.34", GREEN());
                                 stat(ui, "Production", "1234.56 /s", GREEN());
                                 stat(ui, "Consumption", "9876.54 /s", GOLD());
                                 stat(ui, "Capacity", "100000 power", ACCENT());
@@ -5565,7 +5594,7 @@ mod tests {
         assert!(
             output.shapes.iter().any(|shape| matches!(
                 &shape.shape,
-                egui::Shape::Text(text) if text.galley.text() == "Total integrity"
+                egui::Shape::Text(text) if text.galley.text() == "Total Integrity"
             )),
             "label truncated despite room"
         );
@@ -5623,7 +5652,7 @@ mod tests {
                                     "A long list entry name",
                                     "A long list entry name",
                                 );
-                                ui.checkbox(&mut true, "Player and Vehicles Across Layers");
+                                ui.checkbox(&mut true, "Across Layers");
                             });
                         });
                     egui::CentralPanel::default().show(ctx, |ui| {
@@ -7328,7 +7357,7 @@ mod tests {
                                     "A very long encyclopedia entry name that must not wrap",
                                     "A very long encyclopedia entry name that must not wrap",
                                 );
-                                stat(ui, "Total integrity", "12.34", GREEN());
+                                stat(ui, "Total Integrity", "12.34", GREEN());
                             });
                         });
                 },

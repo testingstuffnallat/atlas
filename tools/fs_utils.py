@@ -8,9 +8,9 @@ with ``exist_ok=True`` and even for names that do not exist, so
 directory creation resolves the existing ancestor to its real path
 first and creates below that instead.
 
-This is the single implementation: ``importer/data_sections.py``
-loads it by path (importer and tools are sibling folders in both
-source and packaged layouts).
+This is the single implementation: ``importer/fs_ops.py`` loads it
+by path (importer and tools are sibling folders in both source and
+packaged layouts).
 """
 
 import contextlib

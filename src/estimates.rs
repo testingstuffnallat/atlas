@@ -92,7 +92,7 @@ pub fn remaining(start: Instant, progress: f32) -> String {
         )
     )
 }
-/// Map mesh/textures estimate for one map option.
+// Map mesh/textures estimate for one map option.
 
 /// Registry estimate for exact sections plus artifacts.
 /// `imported_current` sections estimate zero.
@@ -103,6 +103,23 @@ pub fn aggregate_for(
     imported_current: &std::collections::BTreeSet<String>,
 ) -> (f64, f64, bool) {
     crate::import_registry::estimate(game, sections, artifacts, imported_current)
+}
+
+/// As `aggregate_for`, with Mesh Depth scaled by resolution.
+pub fn aggregate_for_with_resolution(
+    game: atlas_core::Game,
+    sections: &[String],
+    artifacts: &[crate::import_registry::ArtifactSelection],
+    imported_current: &std::collections::BTreeSet<String>,
+    mesh_depth_resolution: usize,
+) -> (f64, f64, bool) {
+    crate::import_registry::estimate_with_resolution(
+        game,
+        sections,
+        artifacts,
+        imported_current,
+        Some(mesh_depth_resolution),
+    )
 }
 
 /// Registry estimate for exact section keys (no imported-zero
@@ -141,10 +158,10 @@ pub fn section_known(key: &str, below_zero: bool) -> Option<(f64, f64)> {
     (!unknown).then_some((bytes, seconds))
 }
 
-/// Mesh Depth registry estimate placeholder for tests.
-#[cfg(test)]
-pub fn mesh_depth(_resolution: usize) -> (f64, f64) {
-    (0.0, 0.0)
+/// Per-mesh Mesh Depth estimate at the selected resolution:
+/// registry estimate scaled by raster area from the 8192 basis.
+pub fn mesh_depth(resolution: usize) -> (f64, f64) {
+    crate::import_registry::mesh_depth_estimate(resolution)
 }
 
 /// Tool bootstrap estimate: counted only when a download is
@@ -189,6 +206,15 @@ mod tests {
             &imported,
         );
         assert_eq!((bytes, seconds, unknown), (0.0, 0.0, false));
+    }
+
+    #[test]
+    fn mesh_depth_estimate_scales_by_resolution() {
+        let (low_bytes, low_seconds) = mesh_depth(4096);
+        let (base_bytes, base_seconds) = mesh_depth(8192);
+        let (high_bytes, high_seconds) = mesh_depth(12288);
+        assert!(low_bytes > 0.0 && low_bytes < base_bytes && base_bytes < high_bytes);
+        assert!(low_seconds > 0.0 && low_seconds < base_seconds && base_seconds < high_seconds);
     }
 
     #[test]

@@ -5,14 +5,25 @@ use std::ffi::OsStr;
 
 /// Reveal a folder or URL with the OS opener; best effort, no error
 /// surface.
-pub(crate) fn open_external(target: impl AsRef<OsStr>) {
+fn open_external_command(target: impl AsRef<OsStr>) -> std::process::Command {
     #[cfg(target_os = "macos")]
     let program = "open";
     #[cfg(target_os = "windows")]
     let program = "explorer";
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let program = "xdg-open";
-    let _ = crate::process::command(program).arg(target).spawn();
+    let mut command = crate::process::command(program);
+    // End-of-options where the opener supports it, so a target
+    // starting with '-' is a path/URL, never a flag. Only macOS
+    // `open` accepts `--`; xdg-open and Windows explorer reject it.
+    #[cfg(target_os = "macos")]
+    command.arg("--");
+    command.arg(target);
+    command
+}
+
+pub(crate) fn open_external(target: impl AsRef<OsStr>) {
+    let _ = open_external_command(target).spawn();
 }
 
 /// Lowercase hex token from `bytes` of OS randomness.
@@ -146,6 +157,17 @@ mod tests {
         assert!(single_component(Path::new("..")));
         assert!(!single_component(Path::new("a/b")));
         assert!(!single_component(Path::new("")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn open_external_ends_options_before_target() {
+        let command = open_external_command("-leading-dash");
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, ["--", "-leading-dash"]);
     }
 
     #[test]

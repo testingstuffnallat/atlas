@@ -270,21 +270,52 @@ fn migrate_flat_dataset(root: &Path) -> Result<bool, String> {
     let mut moved: Vec<String> = Vec::new();
     for entry in &entries {
         let from = root.join(entry);
-        if from.exists() {
+        if std::fs::symlink_metadata(&from).is_ok() {
             if let Err(error) = std::fs::rename(&from, destination.join(entry)) {
-                // Roll back what already moved, best effort.
-                for done in &moved {
-                    let _ = std::fs::rename(destination.join(done), root.join(done));
-                }
-                return Err(format!(
-                    "Could not reorganise the existing dataset in {}: {error}. Nothing was moved.",
-                    root.display()
-                ));
+                // Roll back what already moved, then report what
+                // actually remains in the destination instead of
+                // claiming nothing moved when rollback also failed.
+                let remaining = rollback_moved(root, &destination, &moved, |from, to| {
+                    std::fs::rename(from, to)
+                });
+                return Err(if remaining.is_empty() {
+                    format!(
+                        "Could not reorganise the existing dataset in {}: {error}. Everything already moved was put back.",
+                        root.display()
+                    )
+                } else {
+                    format!(
+                        "Could not reorganise the existing dataset in {}: {error}. Rollback was incomplete: {} remain{} in {} and may need moving back manually.",
+                        root.display(),
+                        remaining.join(", "),
+                        if remaining.len() == 1 { "s" } else { "" },
+                        destination.display()
+                    )
+                });
             }
             moved.push(entry.clone());
         }
     }
     Ok(true)
+}
+
+/// Move `moved` entries back from `destination` to `root`,
+/// returning the entries that actually remain in `destination`
+/// afterwards (checked on disk, not assumed from rename results).
+fn rollback_moved(
+    root: &Path,
+    destination: &Path,
+    moved: &[String],
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Vec<String> {
+    for done in moved {
+        let _ = rename(&destination.join(done), &root.join(done));
+    }
+    moved
+        .iter()
+        .filter(|done| std::fs::symlink_metadata(destination.join(done)).is_ok())
+        .cloned()
+        .collect()
 }
 
 fn validate_manifest_at(directory: &Path) -> Result<(), String> {
@@ -420,11 +451,8 @@ impl Settings {
                 self.path = crate::setup::default_app_dir().display().to_string();
             }
         });
-        ui.label(
-            egui::RichText::new("Files are not moved from the previous folder.")
-                .small()
-                .weak(),
-        );
+        ui.label(egui::RichText::new("Previous Files Kept").small().weak())
+            .hover_text_once("Files are not moved from the previous folder.");
         if busy {
             ui.label(
                 egui::RichText::new(
@@ -437,7 +465,7 @@ impl Settings {
         let changed = Path::new(&self.path) != crate::setup::app_dir();
         let use_folder = ui.add_enabled(
             !busy && changed && self.picker.is_none(),
-            egui::Button::new("Use folder and restart"),
+            egui::Button::new("Use Folder and Restart"),
         );
         if busy {
             use_folder
@@ -546,6 +574,29 @@ mod tests {
         save_location(&pointer, &default, &target).unwrap();
         assert!(pointer.is_file());
         assert!(!default.join(Game::Subnautica.storage_file()).exists());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn rollback_reports_entries_actually_remaining() {
+        let (temp, _default, _pointer) = fixture("rollback");
+        let destination = temp.join("data");
+        std::fs::create_dir_all(&destination).unwrap();
+        for name in ["manifest.json", "world.json"] {
+            std::fs::write(destination.join(name), b"x").unwrap();
+        }
+        let moved = vec!["manifest.json".to_owned(), "world.json".to_owned()];
+        // world.json rollback fails; manifest.json succeeds.
+        let remaining = rollback_moved(&temp, &destination, &moved, |from, to| {
+            if from.file_name().is_some_and(|name| name == "world.json") {
+                Err(std::io::Error::other("blocked"))
+            } else {
+                std::fs::rename(from, to)
+            }
+        });
+        assert_eq!(remaining, ["world.json"]);
+        assert!(temp.join("manifest.json").exists());
+        assert!(destination.join("world.json").exists());
         std::fs::remove_dir_all(temp).unwrap();
     }
 

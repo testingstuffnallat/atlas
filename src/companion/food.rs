@@ -872,7 +872,8 @@ impl Dashboard {
                     ui.add_space(crate::ui_polish::SPACE_XS);
                 }
             }
-            ui.weak("Spoilage included; meals spaced evenly through the trip.");
+            ui.weak("Spoilage Included")
+                .hover_text_once("Spoilage included; meals spaced evenly through the trip.");
             for (incomplete, message) in [
                 (
                     food_incomplete,
@@ -1017,12 +1018,14 @@ impl Dashboard {
                     }
                 }
                 if crop.fruit_interval.is_none() {
-                    ui.weak("One harvest counted; regrowth is not assumed.");
+                    ui.weak("One Harvest")
+                        .hover_text_once("One harvest counted; regrowth is not assumed.");
                 } else {
                     // FruitPlant regrows one fruit per interval up
                     // to its capacity; the projection only holds
                     // if ripe fruit is picked promptly.
-                    ui.weak("Heuristic – Prompt Harvest");
+                    ui.weak("Prompt Harvest")
+                        .hover_text_once("Projection assumes ripe fruit is picked promptly.");
                 }
                 if effective.is_empty() || product.is_none() {
                     incomplete = true;

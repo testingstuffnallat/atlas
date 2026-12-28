@@ -403,11 +403,11 @@ pub fn normalize_piece(piece: &mut Piece) {
         .and_then(serde_json::Value::as_array_mut)
     {
         for part in parts {
-            if let Some(record) = part.get_mut("connection_floorplan") {
-                if let Ok(mut floorplan) = serde_json::from_value::<Floorplan>(record.clone()) {
-                    sanitize_floorplan(&mut floorplan);
-                    *record = serde_json::to_value(floorplan).unwrap_or(serde_json::Value::Null);
-                }
+            if let Some(record) = part.get_mut("connection_floorplan")
+                && let Ok(mut floorplan) = serde_json::from_value::<Floorplan>(record.clone())
+            {
+                sanitize_floorplan(&mut floorplan);
+                *record = serde_json::to_value(floorplan).unwrap_or(serde_json::Value::Null);
             }
         }
     }

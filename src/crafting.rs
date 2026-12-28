@@ -10,40 +10,10 @@ struct CategoryNode {
     children: std::collections::BTreeMap<String, CategoryNode>,
     items: Vec<Arc<Item>>,
 }
-// Preserve the imported game menu hierarchy rather than deriving categories from item names.
+// Imported CraftTree hierarchy first, category fallback for older
+// imports. Shared with Blueprints grouping.
 fn category_path(item: &Item, legacy_group: bool) -> Vec<&str> {
-    if legacy_group {
-        return vec!["Legacy Recipes", &item.category];
-    }
-    match item.category.as_str() {
-        "Raw materials" => vec!["Raw Materials"],
-        "Cooked Food" => vec!["Fabricator", "Food", "Cooked Food"],
-        "Cured Food" => vec!["Fabricator", "Food", "Cured Food"],
-        "Water" => vec!["Fabricator", "Water"],
-        "Basic Materials" | "Advanced Materials" | "Electronics" => {
-            vec!["Fabricator", "Resources", &item.category]
-        }
-        "Equipment" | "Tools" => vec!["Fabricator", "Personal", &item.category],
-        "Machines" => vec!["Fabricator", "Deployables"],
-        "Interior Module" => vec!["Builder Tool", "Interior Modules"],
-        "Interior Piece" | "Interior Room" => vec!["Builder Tool", "Interior Pieces"],
-        "Exterior Module" | "Exterior Other" | "Exterior Light" => {
-            vec!["Builder Tool", "Exterior Modules"]
-        }
-        "Base Piece" | "Base Room" | "Base Wall" => {
-            vec!["Builder Tool", "Base Pieces"]
-        }
-        "Misc" => vec!["Builder Tool", "Miscellaneous"],
-        "Workbench" => vec!["Modification Station"],
-        "Vehicle Upgrades" => vec!["Vehicle Upgrade Console"],
-        "Map Room Upgrades" => vec!["Scanner Room"],
-        "Cyclops Upgrades" => vec!["Cyclops Fabricator"],
-        "Constructor" if item.id.starts_with("rocket_") && item.id != "rocket_base" => {
-            vec!["Neptune Launch Platform"]
-        }
-        "Constructor" | "Cyclops" => vec!["Mobile Vehicle Bay"],
-        _ => vec!["Other", &item.category],
-    }
+    crate::crafting_model::item_category_path(item, legacy_group)
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -107,7 +77,6 @@ pub struct Crafting {
     show_only_unused: bool,
     show_icons: bool,
     view_mode: ViewMode,
-    both_spare_open: bool,
     categories: bool,
     icons: crate::icon_cache::Cache,
     loaded: bool,
@@ -197,7 +166,6 @@ impl Crafting {
             show_only_unused: false,
             show_icons: true,
             view_mode,
-            both_spare_open: false,
             categories: true,
             icons: Default::default(),
             loaded: false,
@@ -867,6 +835,7 @@ impl Crafting {
         }
     }
 
+    #[allow(clippy::too_many_arguments)] // pane inputs mirror the split-view caller state
     fn both_pane(
         &mut self,
         ui: &mut egui::Ui,
@@ -942,8 +911,11 @@ impl Crafting {
             - crate::game_profile::switcher_width()
             - crate::ui_polish::SCROLLBAR_INSET)
             .max(24.0);
-        let spare_openness =
-            crate::ui_polish::collapsing_openness(ui, "crafting-spare-items", false);
+        let spare_openness = crate::ui_polish::collapsing_openness_id(
+            ui.ctx(),
+            crate::crafting_model_cache::crafting_spare_items_id(),
+            false,
+        );
         let (footer_height, spare_body_height) = crate::crafting_model_cache::spare_items_height(
             ui,
             &self.catalog,
@@ -1000,7 +972,7 @@ impl Crafting {
         // as tall as the section currently is. Expanding keeps a
         // stable collapsing identity; only a list past the body
         // cap scrolls there instead of pushing the split away.
-        self.both_spare_open = crate::ui_polish::vertical_scroll_area()
+        crate::ui_polish::vertical_scroll_area()
             .id_salt("crafting-both-spare-scroll")
             .auto_shrink([false, false])
             .max_width(ui.available_width())
@@ -1008,11 +980,11 @@ impl Crafting {
             .show(ui, |ui| {
                 ui.set_width(footer_width);
                 ui.set_max_width(footer_width);
-                let open = crate::crafting_model_cache::spare_items_ui(
+                crate::crafting_model_cache::spare_items_ui(
                     ui,
                     &self.catalog,
                     calculation,
-                    "crafting-spare-items",
+                    crate::crafting_model_cache::crafting_spare_items_id(),
                 );
                 if spare_body_height > crate::crafting_model_cache::SPARE_ITEMS_MAX_BODY_HEIGHT {
                     // Scrollable trailing clearance only: the last
@@ -1020,9 +992,7 @@ impl Crafting {
                     // switcher without reserving visible height.
                     ui.add_space(crate::game_profile::switcher_clearance());
                 }
-                open
-            })
-            .inner;
+            });
     }
 
     pub fn ui(&mut self, ctx: &egui::Context, show_only_unused_enabled: bool) -> bool {
@@ -1063,37 +1033,47 @@ impl Crafting {
                         true,
                         None,
                         |ui| {
-                            let available = self
-                                .snapshot
-                                .as_ref()
-                                .is_some_and(|s| s["inventory_items"].is_array());
-                            let inventory = ui.add_enabled(
-                                available,
-                                egui::Checkbox::new(
-                                    &mut self.use_inventory,
-                                    "Use Save Inventory",
-                                ),
-                            );
-                            if !available {
-                                inventory.disabled_hover_text_once(
-                                    "Load a save with inventory data in Saves first.",
+                            // No save support (Below Zero): hide the
+                            // inventory controls instead of a disabled
+                            // dead end pointing at a missing Saves tab.
+                            if crate::game_profile::capabilities().save_files {
+                                let available = self
+                                    .snapshot
+                                    .as_ref()
+                                    .is_some_and(|s| s["inventory_items"].is_array());
+                                let inventory = ui.add_enabled(
+                                    available,
+                                    egui::Checkbox::new(
+                                        &mut self.use_inventory,
+                                        "Use Save Inventory",
+                                    ),
                                 );
-                            }
-                            if self.use_inventory && available {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.checkbox(&mut self.player_stock, "Player");
-                                    ui.checkbox(&mut self.storage_stock, "Storage and Vehicles");
-                                });
-                            }
-                            if self.snapshot.is_some() && !available {
-                                ui.weak("Refresh the selected save to read crafting stock.");
-                            }
-                            if self
-                                .snapshot
-                                .as_ref()
-                                .is_some_and(|s| s["coverage"]["partial"] == true)
-                            {
-                                ui.weak("Save coverage is partial; some supplies may be missing.");
+                                if !available {
+                                    inventory.disabled_hover_text_once(
+                                        "Load a save with inventory data in Saves first.",
+                                    );
+                                }
+                                if self.use_inventory && available {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.checkbox(&mut self.player_stock, "Player");
+                                        ui.checkbox(
+                                            &mut self.storage_stock,
+                                            "Storage and Vehicles",
+                                        );
+                                    });
+                                }
+                                if self.snapshot.is_some() && !available {
+                                    ui.weak("Refresh the selected save to read crafting stock.");
+                                }
+                                if self
+                                    .snapshot
+                                    .as_ref()
+                                    .is_some_and(|s| s["coverage"]["partial"] == true)
+                                {
+                                    ui.weak(
+                                        "Save coverage is partial; some supplies may be missing.",
+                                    );
+                                }
                             }
                             if !self.catalog.items.values().any(|item| item.icon.is_some()) {
                                 import_icons = ui.button("Import Icons").clicked();
@@ -1202,7 +1182,8 @@ impl Crafting {
             });
         egui::CentralPanel::default().show(ctx, |ui| {
             crate::ui_polish::page_header(ui, "Crafting");
-            let use_stock = self.use_inventory
+            let use_stock = crate::game_profile::capabilities().save_files
+                && self.use_inventory
                 && self
                     .snapshot
                     .as_ref()
@@ -1289,7 +1270,7 @@ impl Crafting {
                             ui,
                             &self.catalog,
                             &calculation,
-                            "crafting-spare-items",
+                            crate::crafting_model_cache::crafting_spare_items_id(),
                         );
                     }
                 });
@@ -1740,12 +1721,180 @@ mod tests {
         assert_eq!(zero, heading);
     }
     #[test]
+    fn spare_items_open_inside_both_footer_grows_reservation() {
+        // Regression: Both reserves footer height outside the scroll
+        // area that renders the heading. With a scope-derived ID the
+        // reservation read a different, closed state, so clicking the
+        // heading rotated the triangle but clipped the rows.
+        let catalog = Catalog {
+            items: Default::default(),
+        };
+        let calculation = cache::Calculation {
+            nodes: Vec::new(),
+            levels: Default::default(),
+            spare_items: 2,
+            spare_breakdown: [("item-00".to_string(), 1), ("item-01".to_string(), 1)]
+                .into_iter()
+                .collect(),
+        };
+        let ctx = egui::Context::default();
+        let footer_height = std::cell::Cell::new(0.0);
+        let heading_height = std::cell::Cell::new(0.0);
+        let frame = |events: Vec<egui::Event>, time: f64| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    events,
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            let openness = crate::ui_polish::collapsing_openness_id(
+                                ui.ctx(),
+                                crate::crafting_model_cache::crafting_spare_items_id(),
+                                false,
+                            );
+                            let (height, _) = crate::crafting_model_cache::spare_items_height(
+                                ui,
+                                &catalog,
+                                &calculation,
+                                openness,
+                                600.0,
+                            );
+                            footer_height.set(height);
+                            heading_height.set(crate::ui_polish::row_height(ui));
+                            crate::ui_polish::vertical_scroll_area()
+                                .id_salt("crafting-both-spare-scroll")
+                                .auto_shrink([false, false])
+                                .max_width(600.0)
+                                .max_height(height)
+                                .show(ui, |ui| {
+                                    ui.set_width(600.0);
+                                    crate::crafting_model_cache::spare_items_ui(
+                                        ui,
+                                        &catalog,
+                                        &calculation,
+                                        crate::crafting_model_cache::crafting_spare_items_id(),
+                                    );
+                                });
+                        });
+                },
+            )
+        };
+        frame(vec![], 0.0);
+        assert_eq!(footer_height.get(), heading_height.get());
+        let pos = egui::pos2(100.0, heading_height.get() / 2.0);
+        frame(vec![egui::Event::PointerMoved(pos)], 0.01);
+        frame(
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            }],
+            0.02,
+        );
+        frame(
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+            0.03,
+        );
+        let mut output = frame(vec![], 0.2);
+        for time in [0.4, 0.6, 0.8, 1.0, 1.5] {
+            output = frame(vec![], time);
+        }
+        // The state read outside the footer scroll area is the one
+        // the heading toggled, fully open after the animation.
+        assert_eq!(
+            crate::ui_polish::collapsing_openness_id(
+                &ctx,
+                crate::crafting_model_cache::crafting_spare_items_id(),
+                false,
+            ),
+            1.0
+        );
+        assert!(
+            footer_height.get() > heading_height.get(),
+            "footer {} should exceed heading {}",
+            footer_height.get(),
+            heading_height.get()
+        );
+        for row in ["1x item-00", "1x item-01"] {
+            let (text_pos, clip) = output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.text() == row => {
+                        Some((text.pos, clipped.clip_rect))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{row} should render"));
+            assert!(
+                text_pos.y < footer_height.get() && text_pos.y < clip.bottom(),
+                "{row} at y={} clipped by footer {} / clip {}",
+                text_pos.y,
+                footer_height.get(),
+                clip.bottom()
+            );
+        }
+        // Switching to a single-pane mode (different scroll scope)
+        // keeps the same open state.
+        let mut single_open = false;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                time: Some(2.0),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    crate::ui_polish::vertical_scroll_area()
+                        .id_salt("crafting-plan")
+                        .show(ui, |ui| {
+                            single_open = crate::crafting_model_cache::spare_items_ui(
+                                ui,
+                                &catalog,
+                                &calculation,
+                                crate::crafting_model_cache::crafting_spare_items_id(),
+                            );
+                        });
+                });
+            },
+        );
+        assert!(single_open);
+        // Base Planner keeps an independent, still-closed state.
+        assert_ne!(
+            crate::crafting_model_cache::crafting_spare_items_id(),
+            crate::crafting_model_cache::base_planner_spare_items_id()
+        );
+        assert!(!crate::ui_polish::collapsing_is_open_id(
+            &ctx,
+            crate::crafting_model_cache::base_planner_spare_items_id(),
+            false,
+        ));
+    }
+    #[test]
     fn game_categories_group_builder_modules_and_launch_parts() {
         let item = |category: &str, id: &str| Item {
             id: id.into(),
             name: "Synthetic item".into(),
             tech_type: String::new(),
             category: category.into(),
+            menu_paths: vec![],
             icon: None,
             output: 1,
             ingredients: vec![],

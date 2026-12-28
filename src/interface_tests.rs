@@ -58,11 +58,11 @@ fn saved_slot_locations_checkbox_sits_above_loaded_slots_in_save_data() {
     // game-data interface tests; this keeps the single control in
     // the right section without needing imported data.
     let source = include_str!("map_screen/interaction.rs");
-    assert_eq!(source.matches("Show Saved Slot Locations").count(), 1);
+    assert_eq!(source.matches("Saved Slots").count(), 1);
     assert!(!source.contains("Unfilled Possible Slots"));
     let matching = source.find("matching object types").unwrap();
     let save_data = source.find("\"Save Data\"").unwrap();
-    let checkbox = source.find("Show Saved Slot Locations").unwrap();
+    let checkbox = source.find("Saved Slots").unwrap();
     let loaded = source.find("\"Loaded Slots\"").unwrap();
     assert!(matching < save_data, "Save Data follows Objects");
     assert!(save_data < checkbox, "checkbox is inside Save Data");
@@ -247,10 +247,7 @@ fn settings_menus_group_checkboxes_before_buttons_and_selectors() {
         ),
         (
             "\"settings-mcp\"",
-            &[
-                "\"Enable Local AI Control\"",
-                "\"Allow Changes to Plans, Markers, Settings and Imports\"",
-            ][..],
+            &["\"Enable Local AI Control\"", "\"Allow Changes\""][..],
             &["\"Copy MCP Configuration\""][..],
         ),
     ] {
@@ -273,6 +270,11 @@ fn settings_menus_group_checkboxes_before_buttons_and_selectors() {
             );
         }
     }
+    // Test Area framing controls hide while its map button is off.
+    let debug = settings.split("\"settings-debug\"").nth(1).unwrap();
+    let guard = debug.find("if self.debug.test_area.show_button {").unwrap();
+    let centre = debug.find("\"Centre X\"").unwrap();
+    assert!(guard < centre, "Test Area controls guarded by show_button");
     // Unfinished and Object Information are checkbox-only menus;
     // no button or selector may appear inside them.
     for section in ["\"settings-unfinished\"", "\"settings-object-info\""] {
@@ -1242,6 +1244,7 @@ fn object_rows_do_not_fill_the_panel_height() {
 
 /// Opt-in real Below Zero cache coverage; game content is never compiled in.
 #[test]
+#[ignore = "requires an imported Below Zero dataset in ATLAS_TEST_BELOW_ZERO_DATA"]
 fn below_zero_import_renders_each_major_2d_layer() {
     let Some(root) = std::env::var_os("ATLAS_TEST_BELOW_ZERO_DATA") else {
         return;
@@ -1496,7 +1499,7 @@ fn run_panel_frame(
                                 "AntidisestablishmentarianismSupercalifragilistic",
                                 "AntidisestablishmentarianismSupercalifragilistic",
                             );
-                            ui.checkbox(&mut checked, "Player and Vehicles Across Layers");
+                            ui.checkbox(&mut checked, "Across Layers");
                         }
                     });
                 });

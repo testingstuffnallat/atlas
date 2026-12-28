@@ -1,6 +1,6 @@
 # Maintainer guide
 
-This guide describes how Atlas is divided up and the contracts that keep imported game data, personal state, and the map working together. Start with the relevant module before tracing a feature across the whole application. Specific name, field and heuristic rules that general logic cannot derive are listed in [TARGETED_RULES.md](TARGETED_RULES.md); a targeted rule that is not listed there should not be in the code.
+This guide describes how Atlas is divided up and the contracts that keep imported game data, personal state, and the map working together. Start with the relevant module before tracing a feature across the whole application. Specific name, field and targeted rules that general logic cannot derive are listed in [TARGETED_RULES.md](TARGETED_RULES.md); a targeted rule that is not listed there should not be in the code.
 
 [ARCHITECTURE.md](ARCHITECTURE.md) covers the structural contracts that cut across features: background jobs and dialogs, persistence, validation and performance caches. This guide covers the feature and data contracts. The two overlap in the application-structure summary below; merging them is a separate decision, not done here, so keep a fact in one place and link to it from the other.
 

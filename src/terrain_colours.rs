@@ -291,23 +291,18 @@ pub fn available(root: &Path) -> bool {
         stamp(&dir),
         stamp(&root.join("profile.json")),
     );
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<
-            Option<(
-                (
-                    std::path::PathBuf,
-                    (u64, u128),
-                    (u64, u128),
-                    (u64, u128),
-                    (u64, u128),
-                    (u64, u128),
-                    (u64, u128),
-                    (u64, u128),
-                ),
-                bool,
-            )>,
-        >,
-    > = std::sync::OnceLock::new();
+    type AvailabilityKey = (
+        std::path::PathBuf,
+        (u64, u128),
+        (u64, u128),
+        (u64, u128),
+        (u64, u128),
+        (u64, u128),
+        (u64, u128),
+        (u64, u128),
+    );
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(AvailabilityKey, bool)>>> =
+        std::sync::OnceLock::new();
     let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
     if let Ok(cache) = cache.lock()
         && let Some((cached_key, value)) = &*cache

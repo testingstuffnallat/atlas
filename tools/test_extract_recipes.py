@@ -91,6 +91,33 @@ public class CraftTree {
         self.assertEqual(items["CutUpgrade"]["menus"], [])
         self.assertEqual(items["Other"]["menus"], [])
 
+    def test_instantiated_scheme_records_nested_menu_paths(self):
+        items = run(CATEGORIES, craft_tree="""
+public class CraftTree {
+    private static CraftNode FabricatorScheme() {
+        return new CraftNode("Root").AddNode(
+            new CraftNode("Food", TreeAction.Expand).AddNode(
+                new CraftNode("CookedFood", TreeAction.Expand).AddNode(
+                    new CraftNode("Upgrade", TreeAction.Craft, TechType.Upgrade))),
+            new CraftNode("Water", TreeAction.Expand).AddNode(
+                new CraftNode("Other", TreeAction.Craft, TechType.Other)));
+    }
+    private static CraftNode DeadScheme() {
+        return new CraftNode("Root").AddNode(
+            new CraftNode("CutUpgrade", TreeAction.Craft, TechType.CutUpgrade));
+    }
+    public static void Initialize() {
+        fabricator = new CraftTree("Fabricator", FabricatorScheme());
+    }
+}
+""")
+        self.assertEqual(
+            items["Upgrade"]["menu_paths"],
+            [["Fabricator", "Food", "Cooked Food"]],
+        )
+        self.assertEqual(items["Other"]["menu_paths"], [["Fabricator", "Water"]])
+        self.assertEqual(items["CutUpgrade"]["menu_paths"], [])
+
     def test_no_trees_omits_menus_field(self):
         items = run(CATEGORIES)
         self.assertNotIn("menus", items["Upgrade"])

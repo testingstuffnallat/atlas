@@ -97,6 +97,45 @@ def validate(registry: dict) -> None:
         visit(node)
 
 
+# Registry artifact estimates are the measured Full Terrain 1 m
+# values (Mesh Depth at the default 8192 resolution); other
+# details/sources scale by expected data volume. Mirrors
+# scaled_artifact_estimate in src/import_registry.rs so Python
+# progress weighting and Rust header estimates agree.
+MESH_DEPTH_BASE_RESOLUTION = 8192
+
+
+def scaled_artifact_estimate(kind, artifact_id, estimate, mesh_depth_resolution=None):
+    if not estimate:
+        return estimate
+    detail = str(artifact_id).rsplit("-", 1)[-1]
+    factor = {
+        ("grids", "4m"): 0.08,
+        ("grids", "2m"): 0.3,
+    }.get((kind, detail))
+    if factor is None and kind in ("mesh", "mapping", "mesh-depth"):
+        factor = {
+            "4m": 0.07,
+            "2m": 0.28,
+            "1m": 1.0,
+            "half": 3.2,
+            "third": 6.0,
+            "quarter": 10.0,
+        }.get(detail, 1.0)
+    if factor is None:
+        factor = 1.0
+    if str(artifact_id).startswith("mini2"):
+        factor *= 0.05
+    if kind == "mesh-depth" and mesh_depth_resolution:
+        factor *= (mesh_depth_resolution / MESH_DEPTH_BASE_RESOLUTION) ** 2
+    scaled = dict(estimate)
+    if scaled.get("bytes") is not None:
+        scaled["bytes"] = round(scaled["bytes"] * factor)
+    if scaled.get("seconds") is not None:
+        scaled["seconds"] = scaled["seconds"] * max(factor, 0.1)
+    return scaled
+
+
 class Registry:
     def __init__(self, data: dict | None = None):
         self.data = data if data is not None else load()
@@ -113,7 +152,13 @@ class Registry:
             if not row["games"] or game_id in row["games"]
         ]
 
-    def expand_selection(self, selection: dict, game_id: str, include_requires: bool = True) -> dict:
+    def expand_selection(
+        self,
+        selection: dict,
+        game_id: str,
+        include_requires: bool = True,
+        exact_artifacts: bool = False,
+    ) -> dict:
         """Resolve checkboxes/presets/cards to exact sections+artifacts.
 
         Unknown ids fail closed.  Sections unsupported by the game are
@@ -136,15 +181,17 @@ class Registry:
                 sections.append(key)
 
         def add_artifact(entry: dict) -> None:
-            kind = entry.get("kind")
-            identity = entry.get("id")
-            if kind not in ("grids", "mesh", "palette", "mapping", "mesh-depth"):
-                raise ValueError(f"Unknown map artifact kind: {kind}")
-            if kind == "mapping" and str(identity).startswith("mini2"):
-                raise ValueError("Mini2 Texture Mapping is disabled")
-            if game_id == "below-zero" and str(identity).startswith("mini2"):
-                raise ValueError("Mini2 Scanner is not available for Below Zero")
-            normalised = {"kind": kind, "id": identity}
+            # Catalogue validation fails closed on traversal ids,
+            # non-grid grids, wrong palette ids and Mesh Depth
+            # without a named Terrain Grid. A retained Mini2
+            # mapping may still be named by a delete plan
+            # (include_requires=False), never by an import.
+            import map_artifacts
+
+            map_artifacts.validate_artifact_entry(
+                entry, game_id, allow_mini2_mapping=not include_requires
+            )
+            normalised = {"kind": entry["kind"], "id": entry["id"]}
             if entry.get("grid_id"):
                 normalised["grid_id"] = entry["grid_id"]
             if normalised not in artifacts:
@@ -195,7 +242,10 @@ class Registry:
                 if dependency not in sections:
                     add_section(dependency, explicit=False)
                     queue.append(dependency)
-        for entry in list(artifacts) if include_requires else []:
+        # Rust Import Data plans already include only missing
+        # prerequisites; exact_artifacts prevents ready mesh,
+        # palette or grid prerequisites being reimported silently.
+        for entry in list(artifacts) if include_requires and not exact_artifacts else []:
             if entry["kind"] == "mapping":
                 add_artifact({"kind": "mesh", "id": entry["id"]})
                 add_artifact({"kind": "palette", "id": "palette"})
@@ -206,7 +256,7 @@ class Registry:
                 add_artifact({"kind": "grids", "id": entry["grid_id"]})
         return {"sections": sections, "artifacts": artifacts}
 
-    def script_plan(self, expanded: dict) -> list[dict]:
+    def script_plan(self, expanded: dict, mesh_depth_resolution=None) -> list[dict]:
         """Ordered script nodes for an expanded selection.
 
         Nodes carry their dependencies (intermediate ids and section
@@ -276,7 +326,7 @@ class Registry:
                     "label": "Terrain stream",
                     "depends_on": [add_intermediate("world-decode")],
                     "resource": "terrain",
-                    "estimate": None,
+                    "estimate": self._terrain_stream_estimate(source),
                 }
             if entry not in nodes[node_id]["artifacts"]:
                 nodes[node_id]["artifacts"].append(entry)
@@ -305,7 +355,11 @@ class Registry:
                     "label": "Small Caves",
                     "depends_on": [terrain_stream(entry)],
                     "resource": "terrain",
-                    "estimate": None,
+                    "estimate": scaled_artifact_estimate(
+                        "grids",
+                        entry["id"],
+                        self.scripts["build_small_caves"].get("estimate"),
+                    ),
                 }
                 dependencies.append(cave_id)
             if entry["kind"] == "mapping":
@@ -326,14 +380,39 @@ class Registry:
                 "label": self.scripts[script]["purpose"],
                 "depends_on": dependencies,
                 "resource": self.scripts[script]["resource"],
-                "estimate": self.scripts[script].get("estimate"),
+                "estimate": scaled_artifact_estimate(
+                    entry["kind"],
+                    entry["id"],
+                    self.scripts[script].get("estimate"),
+                    mesh_depth_resolution,
+                ),
                 "fingerprint_files": self.scripts[script].get(
                     "fingerprint_files", []
                 ),
             }
+        for node in nodes.values():
+            node["depends_on"] = [
+                dependency
+                for dependency in node["depends_on"]
+                if dependency in nodes
+            ]
         return list(nodes.values())
 
-    def estimate(self, expanded: dict, imported: set[str] | None = None) -> dict:
+    def _terrain_stream_estimate(self, source: str):
+        estimate = self.scripts["prepare_terrain_stream"].get("estimate")
+        if not estimate:
+            return estimate
+        scaled = dict(estimate)
+        if source == "mini2" and scaled.get("seconds") is not None:
+            scaled["seconds"] = scaled["seconds"] * 0.08
+        return scaled
+
+    def estimate(
+        self,
+        expanded: dict,
+        imported: set[str] | None = None,
+        mesh_depth_resolution=None,
+    ) -> dict:
         """Checkbox estimate: scripts plus uncached intermediates.
 
         Bytes sum; time is the critical path through the DAG.
@@ -341,7 +420,7 @@ class Registry:
         invented.  Already-imported current sections estimate zero.
         """
         imported = imported or set()
-        nodes = self.script_plan(expanded)
+        nodes = self.script_plan(expanded, mesh_depth_resolution)
         by_id = {node["id"]: node for node in nodes}
         total_bytes = 0
         unknown = False

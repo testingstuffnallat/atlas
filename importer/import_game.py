@@ -1559,37 +1559,31 @@ class Importer:
                 progress=None,
             )
 
-    def compile(self, name):
-        # Multi-output generation asks for the same helper per output.
+    def native_helper(self, name):
+        """A prebuilt native helper, never compiled during import.
+
+        Packaged Atlas ships the helpers and bootstrap passes their
+        folder; source builds publish them with
+        `python3 distribution/republish_helpers.py`. A missing
+        helper fails closed naming that step instead of invoking
+        a compiler on the user's machine.
+        """
         cached = getattr(self, "rasterizers", {}).get(name)
         if cached is not None and Path(cached).is_file():
             return Path(cached)
         suffix = ".exe" if os.name == "nt" else ""
-        if self.args.rasterizers:
-            p = self.args.rasterizers / (name + suffix)
-            if p.is_file():
-                self.rasterizers[name] = p.resolve()
-                return p.resolve()
-        compiler = shutil.which("clang++") or shutil.which("g++") or shutil.which("c++")
-        if not compiler:
-            raise RuntimeError(
-                "No packaged terrain rasterizers or C++17 compiler found. Install the platform C++ build tools or choose a rasterizer directory."
-            )
-        binary = self.build / "work" / (name + suffix)
-        self.run(
-            [
-                compiler,
-                "-O3",
-                "-std=c++17",
-                *([] if os.name == "nt" else ["-pthread"]),
-                self.build / "tools" / (name + ".cpp"),
-                "-o",
-                binary,
-            ],
-            label="Preparing terrain processor " + name,
+        folder = getattr(self.args, "rasterizers", None)
+        if folder:
+            candidate = Path(folder) / (name + suffix)
+            if candidate.is_file():
+                self.rasterizers[name] = candidate.resolve()
+                return candidate.resolve()
+        raise RuntimeError(
+            f"Native helper {name} is missing. Atlas does not compile "
+            "helpers during import: use a complete Atlas package, or "
+            "from a source build run "
+            "`python3 distribution/republish_helpers.py` and try again."
         )
-        self.rasterizers[name] = binary
-        return binary
 
     def copy_named(self, folder, name, target):
         candidates = list(folder.rglob(name))
@@ -1834,10 +1828,10 @@ class Importer:
                     name: cache_key.file_digest(Path(folder) / (name + suffix))
                     for name in sorted(_NATIVE_HELPERS)
                 }
-            # Compiled from the .cpp/.h sources already in the code
-            # closure; the compiler identity is the remaining input.
-            compiler = shutil.which("clang++") or shutil.which("g++") or shutil.which("c++")
-            return {"compiler": cache_key.stat_identity(compiler) if compiler else None}
+            # No helper folder configured: helpers are never
+            # compiled during import, so this is a missing-helper
+            # fingerprint state, not a compiler identity.
+            return {name: None for name in sorted(_NATIVE_HELPERS)}
         if kind == "fmod":
             try:
                 from extract_event_audio import library
@@ -2111,7 +2105,7 @@ class Importer:
 
     def name_small_caves(self, folder, stage_root, identity):
         folder, stage_root = Path(folder), Path(stage_root)
-        self.compile("build_small_caves")
+        self.native_helper("build_small_caves")
         self._set_env("ATLAS_SMALL_CAVES_BINARY", str(self.rasterizers["build_small_caves"]))
         fake = stage_root / ("small-caves-" + identity)
         if fake.exists():
@@ -2201,9 +2195,9 @@ class Importer:
             ]
             if grid_ids:
                 arguments += [
-                    "--depth-rasterizer", self.compile("raster_mesh_depth"),
+                    "--depth-rasterizer", self.native_helper("raster_mesh_depth"),
                     "--cave-rasterizer",
-                    self.compile("raster_cave_intervals"),
+                    self.native_helper("raster_cave_intervals"),
                 ]
                 for identity in grid_ids:
                     option = map_artifacts.BY_ID[identity]
@@ -2213,7 +2207,7 @@ class Importer:
                         f"{staged[('grids', identity)]}",
                     ]
             if mesh_ids:
-                arguments += ["--view-builder", self.compile("build_view_mesh")]
+                arguments += ["--view-builder", self.native_helper("build_view_mesh")]
                 for identity in mesh_ids:
                     option = map_artifacts.BY_ID[identity]
                     arguments += [
@@ -2252,7 +2246,7 @@ class Importer:
                 target = staged[("mesh", identity)]
                 commands.append((
                     [
-                        self.compile("build_view_mesh"),
+                        self.native_helper("build_view_mesh"),
                         manifest,
                         target / "mesh3d",
                         "8",
@@ -2266,7 +2260,7 @@ class Importer:
                 for name in ("raster_mesh_depth", "raster_cave_intervals"):
                     commands.append((
                         [
-                            self.compile(name),
+                            self.native_helper(name),
                             manifest,
                             tags,
                             staged[("grids", identity)],
@@ -3150,18 +3144,16 @@ class Importer:
             and warning.startswith("Addressables catalog unavailable")
             for warning in warnings
         )
-        emit(
-            event="import-option-result",
-            stage="fragment-models",
-            option="fragment-models",
-            status="failed" if catalog_failed else "succeeded",
-            message=(
-                "Failed Import: fragment-models"
-                if catalog_failed
-                else "Imported fragment-models"
-            ),
-            detail="; ".join(warnings)[:4096] if catalog_failed else "",
-        )
+        # No Imported/Failed log semantics here: this stage has
+        # only written build data, nothing is staged or published
+        # yet. The orchestrator owns the terminal result; a
+        # catalog failure is a real section failure, raised so it
+        # is recorded once, after staging would have happened.
+        if catalog_failed:
+            raise RuntimeError(
+                "Fragment Models Addressables catalog unavailable: "
+                + "; ".join(warnings)[:4096]
+            )
 
     def aurora_models(self):
         self.step("Importing intact and exploded Aurora models and textures")

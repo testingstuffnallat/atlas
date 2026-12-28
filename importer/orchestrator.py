@@ -21,6 +21,7 @@ Plan shape::
 from __future__ import annotations
 
 import argparse
+import contextlib
 import concurrent.futures
 import hashlib
 import importlib
@@ -39,7 +40,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 from lib import dataset  # noqa: E402
-from lib.context import ImportContext  # noqa: E402
+from lib.context import ImportCancelled, ImportContext  # noqa: E402
 from lib.registry import Registry  # noqa: E402
 
 RESOURCE_CAPS = {"cpu": 4, "assetstudio": 2, "terrain": 1, "io": 1}
@@ -194,12 +195,217 @@ def _failure_file(plan: dict, output: Path) -> Path:
     return Path(plan.get("failure_file") or (output.parent / "import-failures.json"))
 
 
+# Failure-file contract, identical to src/import_failures.rs: a flat
+# {key: {message, failed_at_unix}} map, canonical keys
+# (map-artifact:grid:<id>, map-artifact:palette,
+# map-artifact:mesh-depth:<mesh>:<grid>), messages bounded to 4096
+# UTF-8 bytes, updates serialised on .import-failures.lock beside
+# the file, and a corrupt file preserved beside the original
+# (never silently overwritten) before state starts empty.
+MAX_FAILURE_MESSAGE_BYTES = 4096
+MAX_FAILURE_FILE_BYTES = 1024 * 1024
+
+
+def normalize_failure_key(key: str) -> str:
+    if key == "map-artifact:palette:palette":
+        return "map-artifact:palette"
+    if key.startswith("map-artifact:grids:"):
+        return "map-artifact:grid:" + key.removeprefix("map-artifact:grids:")
+    return key
+
+
+def artifact_failure_key(entry: dict) -> str:
+    kind, identity = entry.get("kind"), entry.get("id")
+    if kind == "palette":
+        return "map-artifact:palette"
+    if kind == "grids":
+        return f"map-artifact:grid:{identity}"
+    if kind == "mesh-depth":
+        grid_id = entry.get("grid_id")
+        if not grid_id:
+            raise ValueError(
+                f"Mesh Depth {identity} requires a Terrain Grid; "
+                "no grid was named in the import plan"
+            )
+        return f"map-artifact:mesh-depth:{identity}:{grid_id}"
+    return f"map-artifact:{kind}:{identity}"
+
+
+def _bounded_failure_message(message: str) -> str:
+    encoded = str(message).encode("utf-8", "replace")
+    if len(encoded) <= MAX_FAILURE_MESSAGE_BYTES:
+        return encoded.decode("utf-8")
+    return encoded[:MAX_FAILURE_MESSAGE_BYTES].decode("utf-8", "ignore")
+
+
+def _valid_failure_key(key) -> bool:
+    return (
+        isinstance(key, str)
+        and 0 < len(key) <= 128
+        and all(ch.isascii() and (ch.isalnum() or ch in "-_:.") for ch in key)
+    )
+
+
+def _parse_failures(raw: bytes) -> dict:
+    """Parse the failure file or raise ValueError (corrupt)."""
+    if len(raw) > MAX_FAILURE_FILE_BYTES:
+        raise ValueError(f"unexpectedly large ({len(raw)} bytes)")
+    value = json.loads(raw.decode("utf-8-sig"))
+    if not isinstance(value, dict):
+        raise ValueError("not a JSON object")
+    if "failures" in value or "version" in value:
+        version = value.get("version")
+        if isinstance(version, int) and not isinstance(version, bool) and version > 1:
+            raise ValueError("written by a newer Atlas")
+        failures = value.get("failures") or {}
+    else:
+        failures = value
+    if not isinstance(failures, dict):
+        raise ValueError("failures is not a JSON object")
+    parsed = {}
+    for key, failure in failures.items():
+        canonical = normalize_failure_key(key) if isinstance(key, str) else key
+        if not _valid_failure_key(canonical) or not isinstance(failure, dict):
+            raise ValueError("contains invalid failure entries")
+        message = failure.get("message")
+        failed_at = failure.get("failed_at_unix")
+        if (
+            not isinstance(message, str)
+            or len(message.encode("utf-8")) > MAX_FAILURE_MESSAGE_BYTES
+            or not isinstance(failed_at, int)
+            or isinstance(failed_at, bool)
+            or failed_at < 0
+        ):
+            raise ValueError("contains invalid failure entries")
+        record = {"message": message, "failed_at_unix": failed_at}
+        previous = parsed.get(canonical)
+        if previous is None or failed_at >= previous["failed_at_unix"]:
+            parsed[canonical] = record
+    return parsed
+
+
 def _read_failures(path: Path) -> dict:
+    """Read-only parse; a corrupt file fails closed with the same
+    sentinel key Rust uses, without moving or rewriting anything."""
     try:
-        value = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
+        raw = path.read_bytes()
+    except FileNotFoundError:
         return {}
-    return value if isinstance(value, dict) else {}
+    except OSError as error:
+        return {"corrupt-import-failures": {"message": str(error), "failed_at_unix": 0}}
+    try:
+        return _parse_failures(raw)
+    except (ValueError, UnicodeDecodeError) as error:
+        return {
+            "corrupt-import-failures": {
+                "message": f"The failed-import record {path} could not be read ({error}).",
+                "failed_at_unix": 0,
+            }
+        }
+
+
+def _preserve_corrupt_failures(path: Path, error: Exception) -> Path:
+    stamp = int(time.time())
+    for suffix in range(100):
+        backup = path.with_name(
+            path.name + f".corrupt-{stamp}" + (f"-{suffix}" if suffix else "")
+        )
+        if backup.exists():
+            continue
+        try:
+            os.rename(path, backup)
+        except OSError:
+            shutil.copyfile(path, backup)
+            path.unlink()
+        emit(
+            "warning",
+            message=(
+                f"The failed-import record {path} could not be read ({error}). "
+                f"It was kept as {backup} and failed-import state starts empty, "
+                "so sections that had failed may need reimporting to prove they work."
+            ),
+        )
+        return backup
+    raise RuntimeError(f"Could not preserve the corrupt failed-import record {path}")
+
+
+def _claim_failure_lock(lock_path: Path, expected: str) -> bool:
+    claimed = lock_path.with_name(
+        lock_path.name + f".claim-{os.getpid()}-{uuid.uuid4().hex}"
+    )
+    try:
+        os.rename(lock_path, claimed)
+    except OSError:
+        return False
+    try:
+        owned = claimed.read_text(encoding="utf-8", errors="replace").strip() == expected
+    except OSError:
+        owned = False
+    if owned:
+        claimed.unlink(missing_ok=True)
+        return True
+    if not lock_path.exists():
+        try:
+            os.rename(claimed, lock_path)
+        except OSError:
+            pass
+    return False
+
+
+@contextlib.contextmanager
+def _failure_file_lock(path: Path):
+    """The Rust .import-failures.lock protocol: exclusive create
+    with a unique token, removed only by its owner; a lock that
+    stayed unchanged for the whole 10s wait may be claimed."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.parent / ".import-failures.lock"
+    token = f"{os.getpid()}-{uuid.uuid4().hex}"
+    started = time.monotonic()
+    observed = None
+    while True:
+        try:
+            fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            try:
+                current = (
+                    lock_path.read_text(encoding="utf-8", errors="replace").strip(),
+                    lock_path.stat().st_mtime,
+                )
+            except OSError:
+                current = None
+            now = time.monotonic()
+            if current is not None:
+                if observed is None or observed[0] != current:
+                    observed = (current, now)
+                elif (
+                    now - observed[1] >= 10
+                    and time.time() - current[1] >= 10
+                    and _claim_failure_lock(lock_path, current[0])
+                ):
+                    emit(
+                        "warning",
+                        message=(
+                            "Broke a stale failed-import lock at "
+                            f"{lock_path} after it stayed unchanged for 10 seconds."
+                        ),
+                    )
+                    continue
+            if now - started > 30:
+                raise RuntimeError(
+                    "Could not lock the failed-import record in "
+                    f"{path.parent}: another Atlas process is holding {lock_path}"
+                )
+            time.sleep(0.025)
+            continue
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(token + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        break
+    try:
+        yield
+    finally:
+        _claim_failure_lock(lock_path, token)
 
 
 _failure_lock = threading.Lock()
@@ -212,19 +418,66 @@ def _record_failure(plan: dict, output: Path, key: str, message: str | None) -> 
 
 def _record_failure_locked(plan: dict, output: Path, key: str, message: str | None) -> None:
     path = _failure_file(plan, output)
-    failures = _read_failures(path)
-    if message is None:
-        failures.pop(key, None)
-    else:
-        failures[key] = {"failed_at_unix": int(time.time()), "message": message}
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + f".tmp-{uuid.uuid4().hex}")
-    temporary.write_text(json.dumps(failures, indent=2) + "\n", encoding="utf-8")
-    dataset.replace_with_retry(temporary, path)
+    key = normalize_failure_key(key)
+    if not _valid_failure_key(key):
+        raise ValueError(f"Invalid failed-import option key: {key}")
+    with _failure_file_lock(path):
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            failures = {}
+        else:
+            try:
+                failures = _parse_failures(raw)
+            except (ValueError, UnicodeDecodeError) as error:
+                # Preserve first; if that fails the original stays
+                # put and this update refuses to overwrite it.
+                _preserve_corrupt_failures(path, error)
+                failures = {}
+        if message is None:
+            failures.pop(key, None)
+            # Also drop the legacy un-normalised spellings.
+            if key == "map-artifact:palette":
+                failures.pop("map-artifact:palette:palette", None)
+            if key.startswith("map-artifact:grid:"):
+                failures.pop(
+                    "map-artifact:grids:" + key.removeprefix("map-artifact:grid:"),
+                    None,
+                )
+        else:
+            failures[key] = {
+                "failed_at_unix": int(time.time()),
+                "message": _bounded_failure_message(message),
+            }
+        temporary = path.with_name(path.name + f".tmp-{uuid.uuid4().hex}")
+        temporary.write_text(
+            json.dumps(failures, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        with temporary.open("rb") as handle:
+            os.fsync(handle.fileno())
+        dataset.replace_with_retry(temporary, path)
+
+
+def _artifact_file_sha(folder: Path, relative: str, label: str) -> str:
+    doc = None
+    try:
+        doc = json.loads((folder / "artifact.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        doc = None
+    for item in (doc or {}).get("files") or []:
+        if item.get("path") == relative and isinstance(item.get("sha256"), str):
+            return item["sha256"]
+    raise ValueError(
+        f"Mesh Depth requires the published {label} artifact manifest "
+        f"hash for {relative}; reimport the {label} first"
+    )
 
 
 def _publish_artifact(context: ImportContext, node: dict, staging: Path) -> None:
+    import map_artifacts
+
     entry = node["artifact"]
+    map_artifacts.validate_artifact_entry(entry, context.game_id)
     kind, identity = entry["kind"], entry["id"]
     base = context.output / "map-artifacts"
     if kind == "palette":
@@ -236,19 +489,43 @@ def _publish_artifact(context: ImportContext, node: dict, staging: Path) -> None
     elif kind == "mapping":
         destination = base / "mappings" / identity
     elif kind == "mesh-depth":
-        destination = base / "mesh-depth" / f"{identity}--{entry.get('grid_id')}"
-    else:
+        destination = base / "mesh-depth" / f"{identity}--{entry['grid_id']}"
+    else:  # pragma: no cover - validated above
         raise ValueError(f"Unknown artifact kind {kind}")
     destination.parent.mkdir(parents=True, exist_ok=True)
     if staging.resolve() == destination.resolve():
-        return
-    import map_artifacts
-
+        raise ValueError(f"Artifact {kind}:{identity} staging is its destination")
+    if not context.source_fingerprint:
+        # Mesh Depth alone may not have created the importer yet;
+        # the manifest must still carry the real source identity.
+        _ = context.importer
+    extra = None
+    if kind == "mesh-depth":
+        extra = {
+            "mesh_terrain_sha256": _artifact_file_sha(
+                base / "meshes" / identity, "mesh3d/terrain.bin", "Terrain Mesh"
+            ),
+            "grid_depth_sha256": _artifact_file_sha(
+                base / "grids" / entry["grid_id"], "depth-surface.bin", "Terrain Grid"
+            ),
+        }
     map_artifacts.describe(
         staging,
         kind,
         identity,
         entry.get("grid_id"),
+        fingerprint=context.source_fingerprint,
+        game_id=context.game_id,
+        extra=extra,
+    )
+    # Staging is validated as a whole (manifest identity, file
+    # list, required content) before anything is swapped in.
+    map_artifacts.validate_artifact_manifest(
+        staging,
+        kind,
+        identity,
+        entry.get("grid_id"),
+        game_id=context.game_id,
         fingerprint=context.source_fingerprint,
     )
     backup = destination.with_name(destination.name + f".old-{uuid.uuid4().hex}")
@@ -312,11 +589,37 @@ def _add_optional_context_dependencies(nodes: list[dict], selected_sections: set
             node["depends_on"].append(dependency)
 
 
+def _node_failure_key(node: dict) -> str | None:
+    if node["kind"] == "section":
+        return node["section"]
+    if node["kind"] == "artifact":
+        return artifact_failure_key(node["artifact"])
+    return None
+
+
+def _is_cancelled(error: BaseException, context: ImportContext) -> bool:
+    if isinstance(error, ImportCancelled):
+        return True
+    # import_game.ImportCancelled is a distinct class (the
+    # extractor library must not import the orchestrator context).
+    if type(error).__name__ == "ImportCancelled":
+        return True
+    return bool(context.cancel_file and context.cancel_file.exists())
+
+
 def run_import(plan: dict, registry: Registry) -> dict:
     game_id = plan["game_id"]
     output = Path(plan["output"]).expanduser().resolve()
-    expanded = registry.expand_selection(plan, game_id)
-    nodes = registry.script_plan(expanded)
+    expanded = registry.expand_selection(
+        plan, game_id, exact_artifacts=bool(plan.get("exact_artifacts"))
+    )
+    if not expanded["sections"] and not expanded["artifacts"]:
+        raise ValueError(
+            "Select at least one map artifact or data section to import."
+        )
+    nodes = registry.script_plan(
+        expanded, (plan.get("mesh_depth") or {}).get("resolution")
+    )
     _add_optional_context_dependencies(nodes, set(expanded["sections"]))
     progress = Progress(nodes)
     emit(
@@ -324,13 +627,19 @@ def run_import(plan: dict, registry: Registry) -> dict:
         sections=expanded["sections"],
         artifacts=expanded["artifacts"],
         scripts=[node["id"] for node in nodes],
-        estimate=registry.estimate(expanded),
+        estimate=registry.estimate(
+            expanded,
+            mesh_depth_resolution=(plan.get("mesh_depth") or {}).get("resolution"),
+        ),
     )
     progress.update(nodes[0]["id"], "pending", reset=True) if nodes else None
 
     # Old data is untouched until a v2 import succeeds: when the
     # dataset is not already v2, build into a sibling staging dataset
     # and swap only after every selected script has published.
+    # Results staged into that dataset are "staged", not
+    # "published": no Imported semantics and no failure clearing
+    # until the swap (and composed view) actually lands.
     gate = dataset.gate(output, game_id)
     if gate in ("repair", "future"):
         raise ValueError(f"Imported data is {gate}; choose another imported-data folder or update Atlas")
@@ -348,19 +657,79 @@ def run_import(plan: dict, registry: Registry) -> dict:
     by_id = {node["id"]: node for node in nodes}
     results: dict[str, str] = {}
     errors: dict[str, str] = {}
+    # Structured terminal result per node, emitted as
+    # section-result events and returned in the job result. Rust
+    # consumes these, never Imported/Failed log prose. A staged
+    # result is superseded by a published/discarded result at
+    # finalisation; only published clears a failure record.
+    terminal: dict[str, dict] = {}
+    terminal_lock = threading.Lock()
+
+    def record_terminal(node, status, message, detail=None, *, emit_event=True):
+        key = _node_failure_key(node)
+        result = {
+            "node": node["id"],
+            "kind": node["kind"],
+            "key": key,
+            "status": status,
+            "published": status == "published",
+            "message": message,
+        }
+        if detail:
+            result["detail"] = detail
+        with terminal_lock:
+            terminal[node["id"]] = result
+        if emit_event:
+            emit("section-result", **result)
+        return result
+
+    def fail_node(node, status, message, detail=None):
+        """Dependency-failed / unschedulable / failed terminal:
+        a failure record for section/artifact nodes, structured
+        result for every node."""
+        results[node["id"]] = "failed"
+        errors[node["id"]] = message
+        key = _node_failure_key(node)
+        if key:
+            _record_failure(plan, output, key, message)
+        record_terminal(node, status, message, detail)
+        if key:
+            emit(
+                "section-failed",
+                key=key,
+                message=f"Failed Import: {key}: {message}",
+                detail=detail or message,
+            )
+        progress.update(node["id"], "failed")
+
+    def cancel_node(node, message="Import cancelled"):
+        results[node["id"]] = "cancelled"
+        errors[node["id"]] = message
+        record_terminal(node, "cancelled", message)
+        progress.update(node["id"], "failed")
 
     def execute(node: dict) -> None:
         node_id = node["id"]
+        cancelled_dependencies = [
+            dep for dep in node["depends_on"] if results.get(dep) == "cancelled"
+        ]
+        if cancelled_dependencies or (
+            context.cancel_file and context.cancel_file.exists()
+        ):
+            cancel_node(node)
+            return
         failed_dependencies = [
             dep for dep in node["depends_on"] if results.get(dep) == "failed"
         ]
         if failed_dependencies:
-            results[node_id] = "failed"
-            errors[node_id] = "Dependency failed: " + "; ".join(
-                f"{dep}: {errors.get(dep, 'failed')}"
-                for dep in failed_dependencies
+            fail_node(
+                node,
+                "dependency-failed",
+                "Dependency failed: " + "; ".join(
+                    f"{dep}: {errors.get(dep, 'failed')}"
+                    for dep in failed_dependencies
+                ),
             )
-            progress.update(node_id, "failed")
             return
         progress.update(node_id, "running", reset=True)
         semaphore = semaphores.get(node["resource"], semaphores["cpu"])
@@ -371,57 +740,64 @@ def run_import(plan: dict, registry: Registry) -> dict:
                 module = _script_module(node["script"])
                 staging = module.run(context, node)
                 context.check_cancel()
-                if node["kind"] == "section":
-                    section = registry.sections[node["section"]]
-                    context.copy_to_build_data(Path(staging), section["files"])
-                    with context.locks["publish"]:
-                        dataset.ensure_root_manifest(work_output, game_id, context.source_fingerprint, plan.get("game"))
-                        dataset.publish_section(
-                            work_output, section, Path(staging), game_id=game_id,
-                            source_fingerprint=context.source_fingerprint,
-                            script_id=node["script"], fingerprint=_fingerprint(context, node),
+                if node["kind"] in ("section", "artifact"):
+                    if node["kind"] == "section":
+                        section = registry.sections[node["section"]]
+                        context.copy_to_build_data(Path(staging), section["files"])
+                        with context.locks["publish"]:
+                            dataset.ensure_root_manifest(
+                                work_output, game_id, context.source_fingerprint,
+                                plan.get("game"), update_source=False,
+                            )
+                            dataset.publish_section(
+                                work_output, section, Path(staging), game_id=game_id,
+                                source_fingerprint=context.source_fingerprint,
+                                script_id=node["script"], fingerprint=_fingerprint(context, node),
+                            )
+                            dataset.ensure_root_manifest(
+                                work_output, game_id, context.source_fingerprint,
+                                plan.get("game"),
+                            )
+                    else:
+                        with context.locks["publish"]:
+                            dataset.ensure_root_manifest(
+                                work_output, game_id, context.source_fingerprint,
+                                plan.get("game"), update_source=False,
+                            )
+                            _publish_artifact(context, node, Path(staging))
+                            dataset.ensure_root_manifest(
+                                work_output, game_id, context.source_fingerprint,
+                                plan.get("game"),
+                            )
+                    key = _node_failure_key(node)
+                    if staging_dataset is not None:
+                        record_terminal(
+                            node, "staged", f"Staged {key} for publication"
                         )
-                    _record_failure(plan, output, node["section"], None)
-                    emit(
-                        "section-complete",
-                        key=node["section"],
-                        message=f"Imported {node['section']}",
+                    else:
+                        record_terminal(node, "published", f"Imported {key}")
+                        emit(
+                            "section-complete",
+                            key=key,
+                            message=f"Imported {key}",
+                        )
+                elif node["kind"] in ("artifact-part", "intermediate"):
+                    record_terminal(
+                        node, "published", f"Completed {node_id}"
                     )
-                elif node["kind"] == "artifact":
-                    with context.locks["publish"]:
-                        dataset.ensure_root_manifest(work_output, game_id, context.source_fingerprint, plan.get("game"))
-                        _publish_artifact(context, node, Path(staging))
-                    _record_failure(plan, output, f"map-artifact:{node['artifact']['kind']}:{node['artifact']['id']}", None)
-                    emit(
-                        "section-complete",
-                        key=f"map-artifact:{node['artifact']['kind']}:{node['artifact']['id']}",
-                        message=f"Imported map-artifact:{node['artifact']['kind']}:{node['artifact']['id']}",
-                    )
-                elif node["kind"] == "artifact-part":
-                    pass  # Small caves were written into the grid staging folder.
-                elif node["kind"] == "intermediate":
-                    pass
                 results[node_id] = "done"
                 progress.update(node_id, "done", 1.0)
             except BaseException as error:  # noqa: BLE001 - reported per node
-                results[node_id] = "failed"
+                if _is_cancelled(error, context):
+                    cancel_node(node, str(error) or "Import cancelled")
+                    return
                 detail = "".join(
                     traceback.format_exception(type(error), error, error.__traceback__)
                 ).strip()
                 message = str(error) or type(error).__name__
-                errors[node_id] = message
-                progress.update(node_id, "failed")
                 print(f"Failed Import: {node_id}: {message}", flush=True)
                 print(detail, flush=True)
-                if node["kind"] == "section":
-                    _record_failure(plan, output, node["section"], message)
-                    emit("section-failed", key=node["section"], message=f"Failed Import: {node['section']}: {message}", detail=detail)
-                elif node["kind"] == "artifact":
-                    key = f"map-artifact:{node['artifact']['kind']}:{node['artifact']['id']}"
-                    _record_failure(plan, output, key, message)
-                    emit("section-failed", key=key, message=f"Failed Import: {key}: {message}", detail=detail)
-                else:
-                    emit("section-failed", key=node_id, message=f"Failed Import: {node_id}: {message}", detail=detail)
+                fail_node(node, "failed", message, detail)
             finally:
                 context.clear_progress_sink()
 
@@ -443,18 +819,19 @@ def run_import(plan: dict, registry: Registry) -> dict:
                     pending.discard(node["id"])
                     futures[pool.submit(execute, node)] = node["id"]
                 if not futures:
-                    for node_id in pending:
+                    for node_id in sorted(pending):
+                        node = by_id[node_id]
                         blockers = [
                             dep
-                            for dep in by_id[node_id]["depends_on"]
+                            for dep in node["depends_on"]
                             if dep not in results
                         ]
-                        results[node_id] = "failed"
-                        errors[node_id] = (
+                        fail_node(
+                            node,
+                            "unschedulable",
                             "Unschedulable import plan: waiting on "
-                            + ", ".join(blockers or ["unknown dependency"])
+                            + ", ".join(blockers or ["unknown dependency"]),
                         )
-                        progress.update(node_id, "failed")
                     break
                 done, _ = concurrent.futures.wait(
                     futures, return_when=concurrent.futures.FIRST_COMPLETED
@@ -472,9 +849,21 @@ def run_import(plan: dict, registry: Registry) -> dict:
             for node in nodes
             if node["kind"] == "artifact" and results.get(node["id"]) == "failed"
         ]
+        cancelled = any(value == "cancelled" for value in results.values())
+        published_keys: list[str] = []
         if staging_dataset is not None:
-            if failed_sections or failed_artifacts:
+            if failed_sections or failed_artifacts or cancelled:
                 shutil.rmtree(staging_dataset, ignore_errors=True)
+                # Staged work was discarded with the staging
+                # dataset: it neither clears nor creates a failure
+                # record, and its terminal result says so.
+                for node in nodes:
+                    if terminal.get(node["id"], {}).get("status") == "staged":
+                        record_terminal(
+                            node,
+                            "discarded",
+                            "Staged import was discarded; existing data retained",
+                        )
             else:
                 with context.locks["publish"]:
                     dataset.compose_view(staging_dataset, registry)
@@ -490,17 +879,45 @@ def run_import(plan: dict, registry: Registry) -> dict:
                     raise
                 if backup.exists():
                     shutil.rmtree(backup, ignore_errors=True)
+                # The swap landed: staged results are published
+                # only now, and only now may failures clear.
+                for node in nodes:
+                    if terminal.get(node["id"], {}).get("status") == "staged":
+                        key = _node_failure_key(node)
+                        record_terminal(node, "published", f"Imported {key}")
+                        emit(
+                            "section-complete",
+                            key=key,
+                            message=f"Imported {key}",
+                        )
+                        if key:
+                            published_keys.append(key)
         else:
             with context.locks["publish"]:
                 dataset.compose_view(output, registry)
-        context.succeeded = not failed_sections and not failed_artifacts
-        return {
+            published_keys = [
+                result["key"]
+                for result in terminal.values()
+                if result["status"] == "published" and result["key"]
+            ]
+        # Clearing happens once, after the staging swap / publish
+        # and composed view, never per staged section.
+        for key in published_keys:
+            _record_failure(plan, output, key, None)
+        context.succeeded = (
+            not failed_sections and not failed_artifacts and not cancelled
+        )
+        job_result = {
             "sections": expanded["sections"],
             "artifacts": expanded["artifacts"],
             "failed_sections": failed_sections,
             "failed_artifacts": failed_artifacts,
+            "cancelled": cancelled,
             "errors": errors,
+            "results": [terminal[node["id"]] for node in nodes if node["id"] in terminal],
         }
+        emit("job-result", message="Import results recorded", **job_result)
+        return job_result
     finally:
         context.close()
 
@@ -509,6 +926,9 @@ def run_delete(plan: dict, registry: Registry) -> dict:
     game_id = plan["game_id"]
     output = Path(plan["output"]).expanduser().resolve()
     expanded = registry.expand_selection(plan, game_id, include_requires=False)
+    delete_views = bool(plan.get("delete_composed_views"))
+    if not expanded["sections"] and not expanded["artifacts"] and not delete_views:
+        raise ValueError("Select at least one map artifact or data section to delete.")
     gate = dataset.gate(output, game_id)
     if gate in ("repair", "future"):
         raise ValueError(f"Imported data is {gate}; delete is unavailable")
@@ -516,24 +936,11 @@ def run_delete(plan: dict, registry: Registry) -> dict:
         dataset.delete_sections(output, expanded["sections"], registry)
         for key in expanded["sections"]:
             _record_failure(plan, output, key, None)
-    # Deleting a mesh/grid also deletes dependent mapping/mesh-depth;
-    # deleting palette keeps mappings (unusable until palette returns).
-    entries = list(expanded["artifacts"])
-    base = output / "map-artifacts"
-    for entry in list(entries):
-        if entry["kind"] == "mesh":
-            entries.append({"kind": "mapping", "id": entry["id"]})
-            depth = base / "mesh-depth"
-            if depth.is_dir():
-                for folder in depth.glob(entry["id"] + "--*"):
-                    entries.append({"kind": "mesh-depth", "id": entry["id"], "grid_id": folder.name.split("--", 1)[1]})
-        if entry["kind"] == "grids":
-            depth = base / "mesh-depth"
-            if depth.is_dir():
-                for folder in depth.glob("*--" + entry["id"]):
-                    entries.append({"kind": "mesh-depth", "id": folder.name.split("--", 1)[0], "grid_id": entry["id"]})
-    expanded["artifacts"] = entries
-    for entry in entries:
+    # Delete exactly the confirmed set. Dependent mapping/Mesh
+    # Depth artifacts are kept (and become unavailable) unless
+    # they were named in the plan themselves; nothing expands
+    # silently here.
+    for entry in expanded["artifacts"]:
         base = output / "map-artifacts"
         kind, identity = entry["kind"], entry["id"]
         folder = {
@@ -547,7 +954,17 @@ def run_delete(plan: dict, registry: Registry) -> dict:
             trash = folder.with_name(folder.name + f".delete-{uuid.uuid4().hex}")
             dataset.replace_with_retry(folder, trash)
             shutil.rmtree(trash, ignore_errors=True)
-        _record_failure(plan, output, f"map-artifact:{kind}:{identity}", None)
+        _record_failure(plan, output, artifact_failure_key(entry), None)
+    if delete_views:
+        # All/Map delete only: composed views hardlink artifact
+        # files, so leaving them would keep the disk space the
+        # delete was meant to free. Named explicitly in the plan,
+        # never inferred from the artifact set.
+        views = output / "map-artifacts" / "views"
+        if views.exists():
+            trash = views.with_name(views.name + f".delete-{uuid.uuid4().hex}")
+            dataset.replace_with_retry(views, trash)
+            shutil.rmtree(trash, ignore_errors=True)
     if gate == "ready":
         dataset.compose_view(output, registry)
     emit("complete", stage="Deleted", message="Deleted")
@@ -572,6 +989,16 @@ def main(argv=None) -> int:
     try:
         if action in ("import", "reimport"):
             result = run_import(plan, registry)
+            if result.get("cancelled") and not (
+                result["failed_sections"] or result["failed_artifacts"]
+            ):
+                emit(
+                    "error",
+                    stage="Import cancelled",
+                    message="Import cancelled. Existing data was retained.",
+                    detail=json.dumps(result["errors"], indent=2),
+                )
+                return 2
             if result["failed_sections"] or result["failed_artifacts"]:
                 emit(
                     "error",

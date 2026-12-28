@@ -1201,6 +1201,7 @@ fn scene_uses_shared_selection_and_cave_occupancy() {
     assert!(!atlas.cave_intervals.encloses(&atlas.meta, [0., 1000., 0.]));
 }
 #[test]
+#[ignore = "requires an extracted terrain mesh in ATLAS_TEST_MESH3D"]
 fn extracted_game_mesh_loads_without_height_map_reconstruction() {
     let Some(path) = std::env::var_os("ATLAS_TEST_MESH3D") else {
         return;

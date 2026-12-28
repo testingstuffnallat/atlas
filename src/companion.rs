@@ -67,6 +67,12 @@ impl View {
             Self::Commands => "Commands",
         }
     }
+    /// Capability filter: a view whose only data source the active
+    /// game cannot provide is hidden, not a dead end. Saved Bases
+    /// reads save files, which Below Zero does not support yet.
+    fn available(self, capabilities: crate::game_profile::Capabilities) -> bool {
+        self != Self::SaveBases || capabilities.save_files
+    }
 }
 pub enum Action {
     Import(&'static str),
@@ -109,6 +115,15 @@ type PlacementCounts = (
     PathBuf,
     usize,
     std::sync::Arc<std::collections::BTreeMap<String, usize>>,
+);
+/// Floorplan catalogue path with the modification time and length
+/// of each of its two source files.
+type FloorplanStamp = (
+    PathBuf,
+    Option<std::time::SystemTime>,
+    u64,
+    Option<std::time::SystemTime>,
+    u64,
 );
 
 pub struct Dashboard {
@@ -186,13 +201,7 @@ pub struct Dashboard {
     /// registers (or registers with no handler). Hidden by default.
     floorplan_catalog: crate::base_planner_rules::PieceCatalog,
     floorplan_version: u64,
-    floorplan_stamp: Option<(
-        PathBuf,
-        Option<std::time::SystemTime>,
-        u64,
-        Option<std::time::SystemTime>,
-        u64,
-    )>,
+    floorplan_stamp: Option<FloorplanStamp>,
     saved_floorplan: crate::base_floorplan::FloorplanState,
     saved_floorplan_key: String,
     shared_floorplan: crate::base_floorplan::FloorplanState,
@@ -461,7 +470,9 @@ impl Dashboard {
                             .id_salt(("resizable-section", id))
                             .default_open(true)
                             .show(ui, |ui| {
-                                for &view in views {
+                                for &view in views.iter().filter(|view| {
+                                    view.available(crate::game_profile::capabilities())
+                                }) {
                                     if crate::ui_polish::selectable_row(
                                         ui,
                                         self.view == view,
@@ -528,20 +539,14 @@ impl Dashboard {
                 });
             }
             if let Some(error) = &self.cache.error {
-                crate::ui_polish::collapsing_header(ui, "Tools data could not be refreshed").show(
-                    ui,
-                    |ui| {
-                        ui.label(error);
-                    },
-                );
+                crate::ui_polish::collapsing_header(ui, "Data Refresh Failed").show(ui, |ui| {
+                    ui.label(error);
+                });
             }
             if let Some(error) = &rules_reference.error {
-                crate::ui_polish::collapsing_header(ui, "Tools rules could not be refreshed").show(
-                    ui,
-                    |ui| {
-                        ui.label(error);
-                    },
-                );
+                crate::ui_polish::collapsing_header(ui, "Rules Refresh Failed").show(ui, |ui| {
+                    ui.label(error);
+                });
             }
             if !self.cache.ready || !rules_reference.ready {
                 crate::ui_polish::loading_row(ui, "Loading tools data…");
@@ -1026,6 +1031,12 @@ impl Dashboard {
         save: Option<&Value>,
         action: &mut Option<Action>,
     ) {
+        // Reached only via a stale view selection after a game
+        // switch; the sidebar hides this view without save support.
+        if !crate::game_profile::capabilities().save_files {
+            badge(ui, "Subnautica Only", GOLD());
+            return;
+        }
         let Some(save) = save else {
             ui.weak("Load a save in Saves to bring your bases into the planner.");
             return;
@@ -1055,12 +1066,18 @@ impl Dashboard {
         let plan = &base["plan"];
         let rooms = plan["placements"].as_array().map(Vec::len);
         metrics(ui, &saved_base_metrics(base));
-        let floorplan_key = format!(
-            "{}:{}:{}",
-            self.base_index,
-            label(base, "id"),
-            floorplan_plan_key(plan)
-        );
+        // Validate counts/structure before hashing or drawing the
+        // preview; an invalid saved base cannot be added either.
+        let preview_error = crate::companion_model::validate_base_value(plan).err();
+        let floorplan_key = match &preview_error {
+            Some(error) => format!("invalid:{}:{error}", self.base_index),
+            None => format!(
+                "{}:{}:{}",
+                self.base_index,
+                label(base, "id"),
+                floorplan_plan_key(plan)
+            ),
+        };
         if self.saved_floorplan_key != floorplan_key {
             self.saved_floorplan_key = floorplan_key;
             self.saved_floorplan = Default::default();
@@ -1080,9 +1097,9 @@ impl Dashboard {
                 }
             }
         }
-        if rooms.is_none_or(|rooms| rooms == 0) {
-            ui.add_enabled(false, egui::Button::new("Add to current plan"))
-                .disabled_hover_text_once(if plan.is_object() {
+        if preview_error.is_some() || rooms.is_none_or(|rooms| rooms == 0) {
+            ui.add_enabled(false, egui::Button::new("Add to Plan"))
+                .disabled_hover_text_once(if preview_error.is_none() && plan.is_object() {
                     "This saved base has no rooms to import."
                 } else {
                     "Atlas could not read this saved base, so it cannot be added."
@@ -1109,7 +1126,7 @@ impl Dashboard {
             });
         } else {
             crate::ui_polish::button_group(ui, |ui| {
-                if ui.button("Add to current plan").clicked() {
+                if ui.button("Add to Plan").clicked() {
                     *action = Some(Action::Base {
                         plan: plan.clone(),
                         replace: false,

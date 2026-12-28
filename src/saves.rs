@@ -28,7 +28,7 @@ impl Saves {
     /// and the selected path is passed as an argument rather than interpolated as code.
     // Decode on a worker; a failed refresh must leave the previous usable snapshot in place.
     fn read(&mut self, ctx: &egui::Context) {
-        let folder = self.folder.trim().to_owned();
+        let folder = self.folder.clone();
         self.error = None;
         // Capture game and roots at read start: switching game
         // mid-read must not retag or re-root this snapshot.
@@ -178,7 +178,9 @@ impl Saves {
         egui::CentralPanel::default().show(ctx, |ui| {
           crate::ui_polish::reading_column(ui, |ui| {
             crate::ui_polish::page_header(ui, "Saves");
-            ui.label("Choose your save folder. Saves are read-only; refresh after saving in-game.");
+            ui.label("Read-Only Saves").hover_text_once(
+                "Choose your save folder. Saves are read-only; refresh after saving in-game.",
+            );
             ui.add_enabled_ui(self.receiver.is_none() && self.picker.is_none(), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let reserved = crate::ui_polish::button_width(ui, "Choose Save…")
@@ -192,7 +194,7 @@ impl Saves {
                             ctx.clone(),
                         ));
                     }
-                    let load = ui.add_enabled(!self.folder.trim().is_empty(), egui::Button::new("Load and Refresh")); if self.folder.trim().is_empty() { load.disabled_hover_text_once("Choose a save folder first."); } else if load.clicked() { self.read(ctx); }
+                    let load = ui.add_enabled(!self.folder.is_empty(), egui::Button::new("Load and Refresh")); if self.folder.is_empty() { load.disabled_hover_text_once("Choose a save folder first."); } else if load.clicked() { self.read(ctx); }
                     if ui.button("Unload").clicked() { self.snapshot = None; self.loaded = None; self.error = None; }
                 });
             });

@@ -31,9 +31,14 @@ fn decode_output(output: io::Result<Output>) -> Result<Option<String>, String> {
     if !output.status.success() {
         return Ok(None);
     }
-    let path = String::from_utf8(output.stdout)
-        .map_err(|e| format!("Cannot read selected path: {e}"))?
-        .trim()
+    // Strip only the dialog's trailing newline: leading/trailing
+    // spaces are part of a real selected path and must survive.
+    let text =
+        String::from_utf8(output.stdout).map_err(|e| format!("Cannot read selected path: {e}"))?;
+    let path = text
+        .strip_suffix('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .unwrap_or(&text)
         .to_owned();
     Ok((!path.is_empty()).then_some(path))
 }
@@ -56,7 +61,7 @@ fn pick_plan(save: bool, name: Option<&str>) -> Result<Option<String>, String> {
     #[cfg(target_os = "windows")]
     let output = {
         let escaped = filename.replace('\'', "''");
-        crate::process::command("powershell")
+        crate::process::command("powershell.exe")
             .args([
                 "-NoProfile",
                 "-STA",
@@ -136,7 +141,7 @@ fn pick_model(name: &str) -> Result<Option<String>, String> {
     #[cfg(target_os = "windows")]
     let output = {
         let escaped = filename.replace('\'', "''");
-        crate::process::command("powershell")
+        crate::process::command("powershell.exe")
             .args([
                 "-NoProfile",
                 "-STA",
@@ -236,9 +241,11 @@ mod tests {
             stdout: bytes.to_vec(),
             stderr: vec![],
         };
+        // Spaces in a selected path are preserved; only the
+        // trailing newline is stripped.
         assert_eq!(
-            decode_output(Ok(output(0, " /tmp/海.atlasplan\n".as_bytes()))).unwrap(),
-            Some("/tmp/海.atlasplan".into())
+            decode_output(Ok(output(0, " /tmp/海 .atlasplan \r\n".as_bytes()))).unwrap(),
+            Some(" /tmp/海 .atlasplan ".into())
         );
         assert_eq!(decode_output(Ok(output(256, b""))).unwrap(), None);
         assert!(decode_output(Err(io::Error::new(io::ErrorKind::NotFound, "missing"))).is_err());

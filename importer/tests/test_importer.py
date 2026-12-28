@@ -711,3 +711,43 @@ class ValidatorCapTests(unittest.TestCase):
                 module._sha256_capped(path, 1024),
                 hashlib.sha256(path.read_bytes()).hexdigest(),
             )
+
+
+class NativeHelperTests(unittest.TestCase):
+    def importer(self, rasterizers=None):
+        importer = module.Importer.__new__(module.Importer)
+        importer.rasterizers = {}
+        importer.args = argparse.Namespace(rasterizers=rasterizers)
+        return importer
+
+    def test_missing_helper_fails_closed_naming_republish(self):
+        with tempfile.TemporaryDirectory() as temp:
+            importer = self.importer(Path(temp))
+            with self.assertRaisesRegex(
+                RuntimeError, "republish_helpers"
+            ):
+                importer.native_helper("raster_mesh_depth")
+            with self.assertRaisesRegex(
+                RuntimeError, "does not compile"
+            ):
+                self.importer(None).native_helper("build_small_caves")
+
+    def test_configured_helper_is_returned(self):
+        with tempfile.TemporaryDirectory() as temp:
+            helper = Path(temp) / "build_view_mesh"
+            helper.write_bytes(b"helper")
+            importer = self.importer(Path(temp))
+            self.assertEqual(
+                importer.native_helper("build_view_mesh"),
+                helper.resolve(),
+            )
+
+    def test_small_caves_script_requires_supplied_binary(self):
+        script = (
+            Path(__file__).resolve().parents[2]
+            / "tools/build_small_caves.py"
+        )
+        source = script.read_text(encoding="utf-8")
+        self.assertNotIn("clang++", source)
+        self.assertIn("ATLAS_SMALL_CAVES_BINARY", source)
+        self.assertIn("republish_helpers", source)

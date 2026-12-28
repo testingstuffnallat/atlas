@@ -58,6 +58,108 @@ impl Default for Plan {
         }
     }
 }
+/// Load the planner workspace `(plan, next_id)`, validating the plan
+/// exactly like a saved plan and repairing the ID allocator. A
+/// semantically invalid workspace (duplicate IDs, missing parents,
+/// oversized counts) is backed up and reported like a corrupt one,
+/// never silently replaced and then checkpointed over. The third
+/// return value blocks checkpointing when the invalid original
+/// could not be backed up and must be left in place.
+fn load_workspace(path: &Path) -> (Plan, u64, bool) {
+    let invalid = |error: String| -> (Plan, u64, bool) {
+        match crate::persistence::backup_unreadable(path) {
+            Ok(backup) => {
+                crate::persistence::notice(format!(
+                    "The planner workspace {} is invalid ({error}). It was kept as {} and an empty workspace is being used, so nothing was overwritten.",
+                    path.display(),
+                    backup.display()
+                ));
+                (Plan::default(), 1, false)
+            }
+            Err(backup_error) => {
+                crate::persistence::notice(format!(
+                    "The planner workspace {} is invalid ({error}) and could not be backed up either ({backup_error}). It was left in place and workspace checkpointing is disabled for this session so it cannot be overwritten.",
+                    path.display()
+                ));
+                (Plan::default(), 1, true)
+            }
+        }
+    };
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return (Plan::default(), 1, false);
+        }
+        Err(error) => return invalid(error.to_string()),
+    };
+    if !metadata.is_file() || metadata.len() > 64 * 1024 * 1024 {
+        return invalid("not a regular file, or unexpectedly large".into());
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => return invalid(error.to_string()),
+    };
+    let value: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(error) => return invalid(error.to_string()),
+    };
+    // Reject crafted component counts before deserialising clones.
+    let Some(parts) = value.as_array().filter(|parts| parts.len() == 2) else {
+        return invalid("not a [plan, next_id] workspace".into());
+    };
+    let count = |key: &str| {
+        parts[0]
+            .get(key)
+            .and_then(|items| items.as_array())
+            .map_or(0, Vec::len)
+    };
+    if count("placements") + count("attachments") + count("disabled_partitions")
+        > saves::MAX_PLAN_COMPONENTS
+    {
+        return invalid("too many components".into());
+    }
+    let (plan, next_id): (Plan, u64) = match serde_json::from_value(value) {
+        Ok(workspace) => workspace,
+        Err(error) => return invalid(error.to_string()),
+    };
+    if let Err(error) = saves::validate(&plan) {
+        return invalid(error);
+    }
+    if plan
+        .base_names
+        .keys()
+        .any(|id| *id == 0 || *id > u64::MAX / 2)
+    {
+        return invalid("Invalid base name ID.".into());
+    }
+    // Repair the allocator: it must be past every live ID (and base
+    // ID) and must not saturate into duplicates.
+    let max_id = plan
+        .placements
+        .iter()
+        .map(|piece| piece.id.max(piece.base_id))
+        .chain(
+            plan.attachments
+                .iter()
+                .chain(&plan.disabled_partitions)
+                .map(|item| item.id),
+        )
+        .chain(plan.base_names.keys().copied())
+        .max()
+        .unwrap_or(0);
+    let repaired = if next_id == 0 || next_id <= max_id || next_id > u64::MAX / 2 {
+        max_id + 1
+    } else {
+        next_id
+    };
+    if repaired != next_id {
+        crate::persistence::notice(format!(
+            "The planner workspace ID allocator was repaired from {next_id} to {repaired} so new pieces cannot reuse an existing ID."
+        ));
+    }
+    (plan, repaired, false)
+}
+
 #[derive(Default)]
 struct Branch {
     children: Vec<(String, Branch)>,
@@ -139,6 +241,8 @@ pub struct Planner {
     view: View,
     next_id: u64,
     workspace_path: PathBuf,
+    /// Invalid workspace could not be backed up: never checkpoint over it.
+    workspace_blocked: bool,
     dirty: bool,
     invalidated: bool,
     renaming_base: Option<(u64, String)>,
@@ -150,6 +254,9 @@ pub struct Planner {
     share_picker: Option<std::sync::mpsc::Receiver<Result<Option<String>, String>>>,
     pending_shares: VecDeque<(String, Plan)>,
     model_export: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    /// Adjusted destination of the running export, reserved so a
+    /// queued export cannot silently overwrite its result.
+    active_model_destination: Option<PathBuf>,
     history: edit::History,
     derived: std::cell::RefCell<DerivedCache>,
     loaded: bool,
@@ -163,7 +270,6 @@ impl Planner {
     }
     fn with_loading(root: PathBuf, state_dir: PathBuf, load: bool) -> Self {
         // Plans remain in memory until the user explicitly saves one.
-        let plan = Plan::default();
         let workspace_path = state_dir.join("planner-workspace.json");
         let view_path = state_dir.join("planner-view.json");
         let show_floor_plan = std::fs::read(&view_path)
@@ -171,9 +277,10 @@ impl Planner {
             .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
             .and_then(|value| value["show_floor_plan"].as_bool())
             .unwrap_or(false);
-        // Corrupt workspace is backed up and reported, not silently
-        // replaced with an empty plan that checkpointing then saves over.
-        let (mut plan, next_id) = crate::persistence::load_state(&workspace_path, (plan, 1));
+        // Corrupt or invalid workspace is backed up and reported,
+        // not silently replaced with an empty plan that
+        // checkpointing then saves over.
+        let (mut plan, next_id, workspace_blocked) = load_workspace(&workspace_path);
         // A workspace saved before partition placement was disabled
         // must go through the same suspension (and notice) as every
         // other load path, not silently keep counting partitions.
@@ -214,6 +321,7 @@ impl Planner {
             icons: Default::default(),
             next_id,
             workspace_path,
+            workspace_blocked,
             dirty: false,
             invalidated: false,
             renaming_base: None,
@@ -225,6 +333,7 @@ impl Planner {
             share_picker: None,
             pending_shares: VecDeque::new(),
             model_export: None,
+            active_model_destination: None,
             history: edit::History::default(),
             derived: Default::default(),
             loaded: false,
@@ -235,10 +344,16 @@ impl Planner {
         app
     }
     pub fn checkpoint_workspace(&self) -> Result<(), String> {
+        if self.workspace_blocked {
+            return Err(format!(
+                "The invalid planner workspace {} was left in place and cannot be overwritten this session.",
+                self.workspace_path.display()
+            ));
+        }
         crate::persistence::write_json(&self.workspace_path, &(&self.plan, self.next_id))
     }
     pub fn checkpoint_if_resumed(&self) {
-        if self.workspace_path.is_file() {
+        if !self.workspace_blocked && self.workspace_path.is_file() {
             crate::persistence::save(&self.workspace_path, &(&self.plan, self.next_id));
         }
     }
@@ -722,7 +837,7 @@ impl Planner {
         let plan: Plan = serde_json::from_value(value.clone())
             .map_err(|e| format!("Invalid base design: {e}"))?;
         saves::validate(&plan)?;
-        if plan.placements.len() + plan.attachments.len() > 50000 {
+        if saves::component_count(&plan) > saves::MAX_PLAN_COMPONENTS {
             return Err("Base design contains too many pieces.".into());
         }
         for tech in plan
@@ -760,11 +875,14 @@ impl Planner {
         self.ensure_loaded();
         let checked = self.check_shared(&value)?;
         if !replace
-            && self.plan.placements.len()
-                + self.plan.attachments.len()
+            && saves::component_count(&self.plan)
                 + checked["placements"].as_array().map(Vec::len).unwrap_or(0)
                 + checked["attachments"].as_array().map(Vec::len).unwrap_or(0)
-                > 50000
+                + checked["disabled_partitions"]
+                    .as_array()
+                    .map(Vec::len)
+                    .unwrap_or(0)
+                > saves::MAX_PLAN_COMPONENTS
         {
             return Err("The combined base plan would exceed 50,000 pieces.".into());
         }
@@ -821,6 +939,35 @@ impl Planner {
             path,
         })
     }
+    /// Why `candidate` cannot be queued: its adjusted `.glb`
+    /// destination is already reserved by the running or a queued
+    /// export, or it adjusts onto an existing file that no save
+    /// dialog confirmed replacing.
+    fn model_destination_conflict(&self, candidate: &Path) -> Option<String> {
+        let destination = crate::map3d::base_export::glb_destination(candidate);
+        let reserved = self
+            .active_model_destination
+            .iter()
+            .chain(
+                self.pending_models
+                    .iter()
+                    .filter_map(|prepared| prepared.path.as_ref()),
+            )
+            .any(|path| crate::map3d::base_export::glb_destination(path) == destination);
+        if reserved {
+            return Some(format!(
+                "{} is already the destination of a queued or running export.",
+                destination.display()
+            ));
+        }
+        if destination != candidate && std::fs::symlink_metadata(&destination).is_ok() {
+            return Some(format!(
+                "{} already exists. Choose that .glb filename directly to confirm replacing it.",
+                destination.display()
+            ));
+        }
+        None
+    }
     /// Start the picker or writer for the head of the export queue
     /// when neither is active. Each queued snapshot keeps its own
     /// name, instances and destination, in click order.
@@ -849,6 +996,7 @@ impl Planner {
             path,
         } = prepared;
         let path = path.expect("queued export starts only with a destination");
+        self.active_model_destination = Some(crate::map3d::base_export::glb_destination(&path));
         let root = self.root.clone();
         self.message.set_persistent("Exporting 3D model…");
         self.model_export = Some(crate::worker::spawn(ctx.clone(), move || {
@@ -887,6 +1035,9 @@ impl Planner {
         value: serde_json::Value,
         path: PathBuf,
     ) -> Result<(), String> {
+        if let Some(conflict) = self.model_destination_conflict(&path) {
+            return Err(conflict);
+        }
         self.ensure_loaded();
         let checked = self.check_shared(&value)?;
         let plan: Plan =
@@ -950,8 +1101,15 @@ impl Planner {
         if let Some(result) = crate::worker::poll(&mut self.model_picker) {
             match result.map_err(str::to_owned).and_then(|r| r) {
                 Ok(Some(path)) => {
-                    if let Some(front) = self.pending_models.front_mut() {
-                        front.path = Some(PathBuf::from(path));
+                    let path = PathBuf::from(path);
+                    // The front export has no destination yet, so
+                    // any reservation found belongs to another
+                    // queued/running export.
+                    if let Some(conflict) = self.model_destination_conflict(&path) {
+                        self.pending_models.pop_front();
+                        self.message.set(conflict);
+                    } else if let Some(front) = self.pending_models.front_mut() {
+                        front.path = Some(path);
                     }
                 }
                 // Cancelling drops only this queued export; later
@@ -973,6 +1131,7 @@ impl Planner {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         let result = crate::worker::poll(&mut self.model_export)?;
+        self.active_model_destination = None;
         let message = match result.map_err(str::to_owned).and_then(|r| r) {
             Ok(message) => message,
             Err(error) => error,
@@ -1433,7 +1592,7 @@ impl Planner {
                 ui,
                 &self.catalog,
                 &calculation,
-                "base-planner-spare-items",
+                crate::crafting_model_cache::base_planner_spare_items_id(),
             );
         }
         if *self.plan.gathered != plan.gathered {
@@ -1564,7 +1723,8 @@ impl Planner {
                     label(self.slot)
                 },
                 |ui| {
-                    ui.selectable_value(&mut self.auto_slot, true, "Automatic – first available");
+                    ui.selectable_value(&mut self.auto_slot, true, "Automatic")
+                        .hover_text_once("Use the first available slot.");
                     for slot in 0..count {
                         let allowed = component.as_ref().map(|p| {
                             rules::interior_allowed(
@@ -1695,7 +1855,7 @@ impl Planner {
                 crate::ui_polish::card(ui, |ui| {
                     crate::ui_polish::stat(
                         ui,
-                        "Total integrity",
+                        "Total Integrity",
                         format!("{:.2}", summary.integrity + 0.),
                         if summary.integrity >= 0. {
                             crate::ui_polish::GREEN()
@@ -1747,50 +1907,45 @@ impl Planner {
                         .iter()
                         .any(|p| p.tech == "BaseControlRoom");
                     ui.add_enabled_ui(control_room, |ui| {
-                        crate::ui_polish::collapsing_header(ui, "Control Room power settings")
-                            .show(ui, |ui| {
-                                ui.weak("Turn room loads off for the power estimate.");
-                                for index in 0..self.plan.placements.len() {
-                                    let placement = &self.plan.placements[index];
-                                    let Some(piece) =
-                                        rules::find_piece(&self.data.pieces, &placement.tech)
-                                    else {
-                                        continue;
-                                    };
-                                    if !piece.is_cell()
-                                        || matches!(
-                                            piece.cell_type.as_str(),
-                                            "Foundation"
-                                                | "RechargePlatform"
-                                                | "ControlRoom"
-                                                | "ControlRoomRotated"
-                                        )
-                                    {
-                                        continue;
-                                    }
-                                    let mut powered = !placement.unpowered;
-                                    if ui
-                                        .push_id(placement.id, |ui| {
-                                            ui.checkbox(
-                                                &mut powered,
-                                                format!(
-                                                    "{}: {}",
-                                                    piece.display_label(),
-                                                    placement.id
-                                                ),
-                                            )
-                                        })
-                                        .inner
-                                        .changed()
-                                    {
-                                        self.plan.placements[index].unpowered = !powered;
-                                        self.dirty = true;
-                                    }
+                        crate::ui_polish::collapsing_header(ui, "Room Power").show(ui, |ui| {
+                            for index in 0..self.plan.placements.len() {
+                                let placement = &self.plan.placements[index];
+                                let Some(piece) =
+                                    rules::find_piece(&self.data.pieces, &placement.tech)
+                                else {
+                                    continue;
+                                };
+                                if !piece.is_cell()
+                                    || matches!(
+                                        piece.cell_type.as_str(),
+                                        "Foundation"
+                                            | "RechargePlatform"
+                                            | "ControlRoom"
+                                            | "ControlRoomRotated"
+                                    )
+                                {
+                                    continue;
                                 }
-                            });
+                                let mut powered = !placement.unpowered;
+                                if ui
+                                    .push_id(placement.id, |ui| {
+                                        ui.checkbox(
+                                            &mut powered,
+                                            format!("{}: {}", piece.display_label(), placement.id),
+                                        )
+                                    })
+                                    .inner
+                                    .changed()
+                                {
+                                    self.plan.placements[index].unpowered = !powered;
+                                    self.dirty = true;
+                                }
+                            }
+                        });
                     });
                     if !control_room {
-                        ui.weak("Add a Control Room to plan room power settings.");
+                        ui.weak("No Control Room")
+                            .hover_text_once("Add a Control Room to plan room power settings.");
                     }
                 }
                 // Thermal output still depends on the chosen environment;
@@ -1802,7 +1957,8 @@ impl Planner {
                         let changed = ui
                             .push_id((piece.id, "vehicle-capacity"), |ui| {
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.label("Charging vehicle battery capacity");
+                                    ui.label("Vehicle Battery")
+                                        .hover_text_once("Charging vehicle battery capacity.");
                                     ui.add(
                                         egui::DragValue::new(&mut capacity)
                                             .range(0.0..=10_000.0)
@@ -1830,7 +1986,15 @@ impl Planner {
                         let mut temperature = piece.temperature;
                         let changed = ui
                             .push_id(piece.id, |ui| {
-                                ui.label(&name);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(&name);
+                                    crate::ui_polish::badge_hover(
+                                        ui,
+                                        "Assumed °C",
+                                        crate::ui_polish::GOLD(),
+                                        "Assumed temperature; output depends on placement heat.",
+                                    );
+                                });
                                 crate::ui_polish::slider(
                                     ui,
                                     egui::Slider::new(&mut temperature, 0.0..=100.0)
@@ -1859,7 +2023,15 @@ impl Planner {
                         let mut temperature = piece.temperature;
                         let changed = ui
                             .push_id(piece.id, |ui| {
-                                ui.label(&name);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(&name);
+                                    crate::ui_polish::badge_hover(
+                                        ui,
+                                        "Assumed °C",
+                                        crate::ui_polish::GOLD(),
+                                        "Assumed temperature; output depends on placement heat.",
+                                    );
+                                });
                                 crate::ui_polish::slider(
                                     ui,
                                     egui::Slider::new(&mut temperature, 0.0..=100.0)
@@ -1909,6 +2081,18 @@ impl Planner {
                         },
                     );
                 });
+                if !summary.assumptions.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        for assumption in &summary.assumptions {
+                            crate::ui_polish::badge_hover(
+                                ui,
+                                crate::base_planner_energy::assumption_label(assumption),
+                                crate::ui_polish::MUTED(),
+                                assumption,
+                            );
+                        }
+                    });
+                }
                 let curves = self.power_curves();
                 self.power_simulation
                     .ui(ui, &crate::planning::load(&self.root, ui.ctx()), &curves);
@@ -3017,6 +3201,7 @@ impl Planner {
                         &mut self.floorplan_state,
                         inner.height(),
                         self.data.floorplan_version,
+                        self.plan.disabled_partitions.len(),
                     );
                 });
             }
@@ -3187,6 +3372,54 @@ mod tests {
         let other = Planner::new(root.join("data"), root.join("other-game"));
         assert_eq!(other.plan.daylight, 1.0);
         assert_eq!(other.next_id, 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn invalid_workspace_is_backed_up_and_next_id_repaired() {
+        let root = std::env::temp_dir().join(format!(
+            "atlas-workspace-invalid-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = root.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let workspace = state.join("planner-workspace.json");
+        // Duplicate placement IDs: parses, but semantically invalid.
+        std::fs::write(
+            &workspace,
+            r#"[{"placements":[{"id":7,"tech":"BaseRoom"},{"id":7,"tech":"BaseRoom"}],"attachments":[],"disabled_partitions":[],"depth":0,"daylight":1,"base_names":{},"gathered":[]},8]"#,
+        )
+        .unwrap();
+        let _ = crate::persistence::take_notices();
+        let planner = Planner::new(root.join("data"), state.clone());
+        assert!(planner.plan.placements.is_empty());
+        assert!(!workspace.exists(), "invalid original moved aside");
+        assert!(
+            std::fs::read_dir(&state)
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().contains(".corrupt-")),
+            "invalid workspace must be backed up"
+        );
+        assert!(
+            crate::persistence::take_notices()
+                .iter()
+                .any(|n| n.contains("planner-workspace.json")),
+            "invalid workspace must be reported"
+        );
+        // Allocator at/below a live ID (and zero) is repaired past it.
+        std::fs::write(
+            &workspace,
+            r#"[{"placements":[{"id":7,"base_id":9,"tech":"BaseRoom"}],"attachments":[{"id":12,"parent_id":7,"tech":"Fabricator"}],"disabled_partitions":[],"depth":0,"daylight":1,"base_names":{"9":"Home"},"gathered":[]},0]"#,
+        )
+        .unwrap();
+        let planner = Planner::new(root.join("data"), state.clone());
+        assert_eq!(planner.next_id, 13);
+        let _ = crate::persistence::take_notices();
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -4037,6 +4270,7 @@ mod tests {
         assert!(!scene.iter().any(|i| i.mesh == "east-collar"));
     }
     #[test]
+    #[ignore = "requires imported base planner data in ATLAS_TEST_BASE_PLANNER"]
     fn imported_planner_catalog_and_operating_rules_when_fixture_is_supplied() {
         let Some(root) = std::env::var_os("ATLAS_TEST_BASE_PLANNER") else {
             return;

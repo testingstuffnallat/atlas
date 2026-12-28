@@ -510,7 +510,7 @@ pub(super) struct Background {
 fn create_private_export_directory(directory: &Path) -> Result<(), String> {
     // Apply mode at creation, before any request or log is written. Windows
     // inherits the current user's TEMP directory access controls.
-    #[allow(unused_mut)]
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -1173,7 +1173,8 @@ impl Queue {
         }
         if debug == crate::debug::ExportPreviewDebug::Off {
             if self.active.is_some() {
-                ui.weak("Completed parts of the export so far.");
+                ui.weak("Completed Parts")
+                    .hover_text_once("Completed parts of the export so far.");
             }
             return;
         }

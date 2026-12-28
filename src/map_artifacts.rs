@@ -728,6 +728,17 @@ fn canonical_json(value: &serde_json::Value, out: &mut String) {
     }
 }
 
+/// Palette texture names are exactly one plain filename component
+/// (`name.png`), never a subpath, on every OS.
+fn valid_palette_texture_name(name: &str) -> bool {
+    !name.contains(['\\', '/', ':'])
+        && name.to_lowercase().ends_with(".png")
+        && matches!(
+            Path::new(name).components().collect::<Vec<_>>().as_slice(),
+            [Component::Normal(_)]
+        )
+}
+
 /// Palette fingerprint matching the importer: SHA-256 of the
 /// canonical material records with referenced PNG hashes folded in.
 pub fn palette_fingerprint(materials: &[serde_json::Value], folder: Option<&Path>) -> String {
@@ -751,7 +762,7 @@ pub fn palette_fingerprint(materials: &[serde_json::Value], folder: Option<&Path
                         .map(str::to_owned),
                     _ => None,
                 };
-                if let Some(name) = name {
+                if let Some(name) = name.filter(|name| valid_palette_texture_name(name)) {
                     let path = folder.join(&name);
                     let hash = hashes
                         .entry(path.clone())
@@ -830,11 +841,25 @@ fn collect_files(dir: &Path) -> Vec<(String, u64)> {
 }
 
 fn link_or_copy(source: &Path, destination: &Path) -> Result<bool, String> {
+    // symlink_metadata on both sides, consistently: a symlinked
+    // source is never followed, and a broken-symlink destination
+    // is present (exists() would miss it and copy would write
+    // through it to its target).
+    match std::fs::symlink_metadata(source) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => {
+            return Err(format!("{} is not a regular file", source.display()));
+        }
+        Err(error) => return Err(format!("{}: {error}", source.display())),
+    }
     if let Some(parent) = destination.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("{}: {error}", parent.display()))?;
     }
-    if destination.exists() {
+    if let Ok(metadata) = std::fs::symlink_metadata(destination) {
+        if metadata.is_dir() && !metadata.file_type().is_symlink() {
+            return Err(format!("{} is a directory", destination.display()));
+        }
         std::fs::remove_file(destination)
             .map_err(|error| format!("{}: {error}", destination.display()))?;
     }
@@ -862,14 +887,32 @@ fn unique_sibling(dir: &Path, prefix: &str) -> PathBuf {
     ))
 }
 
+/// Serialises compose/activate in-process: two threads composing
+/// (or publishing Mesh Depth) must not interleave staging,
+/// activation and backup cleanup for the same target.
+static COMPOSE_LOCK: Mutex<()> = Mutex::new(());
+
+fn remove_path(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+            std::fs::remove_dir_all(path)
+        }
+        Ok(_) => std::fs::remove_file(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Replace `target` with the staged directory, restoring the old
-/// tree if the swap fails.
+/// tree if the swap fails. Callers hold [`COMPOSE_LOCK`]. A failed
+/// restore or backup cleanup reports the backup path instead of
+/// silently leaving the only copy of the previous tree unnamed.
 fn activate_dir(stage: &Path, target: &Path) -> Result<(), String> {
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("{}: {error}", parent.display()))?;
     }
-    let backup = if target.exists() {
+    let backup = if std::fs::symlink_metadata(target).is_ok() {
         let backup = unique_sibling(
             target.parent().unwrap_or(Path::new(".")),
             &format!(
@@ -885,14 +928,26 @@ fn activate_dir(stage: &Path, target: &Path) -> Result<(), String> {
     };
     match std::fs::rename(stage, target) {
         Ok(()) => {
-            if let Some(backup) = backup {
-                let _ = std::fs::remove_dir_all(backup);
+            if let Some(backup) = backup
+                && let Err(error) = remove_path(&backup)
+            {
+                return Err(format!(
+                    "{} was updated, but the previous copy at {} could not be removed: {error}",
+                    target.display(),
+                    backup.display()
+                ));
             }
             Ok(())
         }
         Err(error) => {
-            if let Some(backup) = backup {
-                let _ = std::fs::rename(&backup, target);
+            if let Some(backup) = backup
+                && let Err(restore_error) = std::fs::rename(&backup, target)
+            {
+                return Err(format!(
+                    "{}: {error}. The previous copy could not be restored ({restore_error}) and remains at {}",
+                    target.display(),
+                    backup.display()
+                ));
             }
             Err(format!("{}: {error}", target.display()))
         }
@@ -937,6 +992,22 @@ struct Manifest {
     #[serde(default)]
     grid_id: Option<String>,
     #[serde(default)]
+    mesh_id: Option<String>,
+    #[serde(default)]
+    bytes: u64,
+    #[serde(default)]
+    game_id: Option<String>,
+    #[serde(default)]
+    source_fingerprint: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    detail_numerator: Option<u32>,
+    #[serde(default)]
+    detail_denominator: Option<u32>,
+    #[serde(default)]
+    raster_resolution: Option<u32>,
+    #[serde(default)]
     files: Vec<ManifestFile>,
     #[serde(default)]
     geometry_signature: Option<String>,
@@ -977,6 +1048,10 @@ pub fn refresh_artifact_manifest(
     artifact: &ArtifactRef,
     extra: &serde_json::Value,
 ) -> Result<u64, String> {
+    if !artifact.is_valid() {
+        return Err(format!("Unknown Map Artifact {}", artifact.key()));
+    }
+    let existing_identity = read_json_capped(&dir.join("artifact.json"), 1024 * 1024);
     let mut files = Vec::new();
     let mut total = 0u64;
     for (relative, size) in collect_files(dir) {
@@ -993,6 +1068,9 @@ pub fn refresh_artifact_manifest(
             "bytes": size,
             "sha256": sha256,
         }));
+    }
+    if files.is_empty() || total == 0 {
+        return Err(format!("{} Staging Is Empty", artifact.label()));
     }
     let option = option(&artifact.id);
     let kind = if artifact.kind == ArtifactKind::Grid {
@@ -1015,7 +1093,14 @@ pub fn refresh_artifact_manifest(
         "id": id,
         "bytes": total,
         "files": files,
-        "source_fingerprint": serde_json::Value::Null,
+        "game_id": existing_identity
+            .as_ref()
+            .map(|doc| doc["game_id"].clone())
+            .unwrap_or(serde_json::Value::Null),
+        "source_fingerprint": existing_identity
+            .as_ref()
+            .map(|doc| doc["source_fingerprint"].clone())
+            .unwrap_or(serde_json::Value::Null),
         "updated_at": now_unix() as f64,
     });
     if let Some(option) = option {
@@ -1127,12 +1212,26 @@ impl Verified {
 /// Manifest file list check: every listed file exists with exactly
 /// the recorded size, and the byte total is the sum of the list,
 /// never the manifest's own claim. Returns the verified total.
+fn is_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_digit() || ('a'..='f').contains(&ch))
+}
+
 fn verify_manifest_files(dir: &Path, manifest: &Manifest) -> Result<u64, String> {
+    if manifest.files.is_empty() {
+        return Err("Artifact Manifest Lists No Files".into());
+    }
     let mut total = 0u64;
     let mut seen = BTreeSet::new();
     for file in &manifest.files {
         let relative = Path::new(&file.path);
-        if !normal_relative(relative) || !seen.insert(file.path.clone()) {
+        if !normal_relative(relative)
+            || file.path == "artifact.json"
+            || !seen.insert(file.path.clone())
+            || !file.sha256.as_deref().is_some_and(is_sha256)
+        {
             return Err(format!("Invalid Artifact File {}", file.path));
         }
         match file_size(&dir.join(relative)) {
@@ -1140,6 +1239,9 @@ fn verify_manifest_files(dir: &Path, manifest: &Manifest) -> Result<u64, String>
             Some(_) => return Err(format!("{} Has The Wrong Size", file.path)),
             None => return Err(format!("{} Is Missing", file.path)),
         }
+    }
+    if total == 0 || manifest.bytes != total {
+        return Err("Artifact Manifest Size Does Not Match".into());
     }
     Ok(total)
 }
@@ -1335,11 +1437,10 @@ fn verify_palette(dir: &Path) -> Verified {
             if !seen.insert(name.to_owned()) {
                 continue;
             }
-            let relative = Path::new(&name);
-            if !normal_relative(relative) || !name.to_lowercase().ends_with(".png") {
+            if !valid_palette_texture_name(&name) {
                 return Verified::failed(true, "Texture Palette Image Is Invalid");
             }
-            match file_size(&dir.join(relative)) {
+            match file_size(&dir.join(&name)) {
                 Some(size) if size > 0 => bytes = bytes.saturating_add(size),
                 _ => return Verified::failed(true, "Texture Palette Image Is Missing"),
             }
@@ -1482,10 +1583,40 @@ fn verify_mesh_depth(dir: &Path) -> Verified {
     }
 }
 
+/// Dataset identity an artifact manifest must carry: the root
+/// manifest's game and source fingerprint. Checked against the
+/// dataset itself, not the requesting game, so composing a Below
+/// Zero view through the catalogue superset still verifies.
+#[derive(Clone, Debug)]
+struct RootIdentity {
+    game_id: String,
+    source_fingerprint: String,
+}
+
+fn root_identity(root: &Path) -> Option<RootIdentity> {
+    let manifest = read_json_capped(&root.join("manifest.json"), 1024 * 1024)?;
+    if manifest["format_version"].as_u64() != Some(2) {
+        return None;
+    }
+    let game_id = manifest["game_id"].as_str().filter(|id| !id.is_empty())?;
+    let source_fingerprint = manifest["source_fingerprint"]
+        .as_str()
+        .filter(|value| !value.is_empty())?;
+    Some(RootIdentity {
+        game_id: game_id.to_owned(),
+        source_fingerprint: source_fingerprint.to_owned(),
+    })
+}
+
 /// Verify one artifact folder: required files and geometry first,
-/// then the manifest file list when one exists. A manifest naming
-/// another artifact, or listing a missing/wrong-size file, fails.
-fn verify_artifact_dir(dir: &Path, artifact: &ArtifactRef) -> Verified {
+/// then its required artifact.json manifest. A missing, invalid or
+/// empty manifest, one naming another artifact/source/game, or
+/// listing a missing/wrong-size file, fails closed.
+fn verify_artifact_dir(
+    dir: &Path,
+    artifact: &ArtifactRef,
+    identity: Option<&RootIdentity>,
+) -> Verified {
     let mut verified = match artifact.kind {
         ArtifactKind::Grid => verify_grid(dir, artifact),
         ArtifactKind::Mesh => verify_mesh(dir),
@@ -1494,54 +1625,80 @@ fn verify_artifact_dir(dir: &Path, artifact: &ArtifactRef) -> Verified {
         ArtifactKind::MeshDepth => verify_mesh_depth(dir),
     };
     if !verified.present {
+        // A lone artifact.json is still present data with no
+        // required content; it must not read as absent-and-fine.
+        if dir.join("artifact.json").exists() {
+            verified.present = true;
+            verified.verified = false;
+            verified.detail = Some("Artifact Content Is Missing".to_owned());
+        }
         return verified;
     }
-    if let Some(manifest) = read_manifest(dir) {
-        let expected_kind = if artifact.kind == ArtifactKind::Grid {
-            "grids"
-        } else {
-            artifact.kind.as_str()
-        };
-        let expected_id = if artifact.kind == ArtifactKind::MeshDepth {
-            format!(
-                "{}--{}",
-                artifact.id,
-                artifact.grid_id.as_deref().unwrap_or_default()
-            )
-        } else {
-            artifact.id.clone()
-        };
-        let grid_matches = match artifact.kind {
-            ArtifactKind::Grid => manifest.grid_id.as_deref() == Some(artifact.id.as_str()),
-            ArtifactKind::Mapping => {
-                manifest.grid_id == grid_id_for(&artifact.id) || manifest.grid_id.is_none()
-            }
-            ArtifactKind::MeshDepth => manifest.grid_id == artifact.grid_id,
-            ArtifactKind::Mesh | ArtifactKind::Palette => true,
-        };
-        if manifest.version != 1
-            || manifest.kind != expected_kind
-            || manifest.id != expected_id
-            || !grid_matches
-        {
-            verified.verified = false;
-            verified.detail = Some("Artifact Manifest Does Not Match".to_owned());
-            verified.manifest = Some(manifest);
-            return verified;
+    let Some(manifest) = read_manifest(dir) else {
+        verified.verified = false;
+        verified.detail = Some("Artifact Manifest Is Missing Or Invalid".to_owned());
+        return verified;
+    };
+    let expected_kind = if artifact.kind == ArtifactKind::Grid {
+        "grids"
+    } else {
+        artifact.kind.as_str()
+    };
+    let expected_id = if artifact.kind == ArtifactKind::MeshDepth {
+        format!(
+            "{}--{}",
+            artifact.id,
+            artifact.grid_id.as_deref().unwrap_or_default()
+        )
+    } else {
+        artifact.id.clone()
+    };
+    let grid_matches = match artifact.kind {
+        ArtifactKind::Grid => manifest.grid_id.as_deref() == Some(artifact.id.as_str()),
+        ArtifactKind::Mapping => manifest.grid_id == grid_id_for(&artifact.id),
+        ArtifactKind::MeshDepth => {
+            manifest.grid_id == artifact.grid_id
+                && manifest.mesh_id.as_deref() == Some(artifact.id.as_str())
         }
-        match verify_manifest_files(dir, &manifest) {
-            Ok(total) => {
-                if verified.verified {
-                    verified.bytes = total;
-                }
-            }
-            Err(detail) => {
-                verified.verified = false;
-                verified.detail = Some(detail);
-            }
+        ArtifactKind::Mesh | ArtifactKind::Palette => manifest.grid_id.is_none(),
+    };
+    let source_matches = match option(&artifact.id) {
+        Some(option) => {
+            manifest.source.as_deref() == Some(option.source.as_str())
+                && manifest.detail_numerator == Some(option.detail_numerator)
+                && manifest.detail_denominator == Some(option.detail_denominator)
+                && manifest.raster_resolution == Some(option.raster_resolution)
         }
+        None => artifact.kind == ArtifactKind::Palette,
+    };
+    let identity_matches = identity.is_some_and(|identity| {
+        manifest.game_id.as_deref() == Some(identity.game_id.as_str())
+            && manifest.source_fingerprint.as_deref() == Some(identity.source_fingerprint.as_str())
+    });
+    if manifest.version != 1
+        || manifest.kind != expected_kind
+        || manifest.id != expected_id
+        || !grid_matches
+        || !source_matches
+        || !identity_matches
+    {
+        verified.verified = false;
+        verified.detail = Some("Artifact Manifest Does Not Match".to_owned());
         verified.manifest = Some(manifest);
+        return verified;
     }
+    match verify_manifest_files(dir, &manifest) {
+        Ok(total) => {
+            if verified.verified {
+                verified.bytes = total;
+            }
+        }
+        Err(detail) => {
+            verified.verified = false;
+            verified.detail = Some(detail);
+        }
+    }
+    verified.manifest = Some(manifest);
     verified
 }
 
@@ -1640,8 +1797,13 @@ fn failed_keys(root: &Path) -> Option<BTreeSet<String>> {
         failures
             .keys()
             .map(|key| {
-                key.replace("map-artifact:grids:", "map-artifact:grid:")
-                    .replace("map-artifact:palette:palette", "map-artifact:palette")
+                if key == "map-artifact:palette:palette" {
+                    "map-artifact:palette".to_owned()
+                } else if let Some(rest) = key.strip_prefix("map-artifact:grids:") {
+                    format!("map-artifact:grid:{rest}")
+                } else {
+                    key.clone()
+                }
             })
             .collect(),
     )
@@ -1690,6 +1852,7 @@ pub fn statuses_for(game: Game, root: &Path) -> Statuses {
     #[cfg(test)]
     STATUS_VERIFICATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let failures = failed_keys(root);
+    let identity = root_identity(root);
     // Keep the manifests verification already parsed; mapping and
     // Mesh Depth cross-checks reuse them instead of re-reading and
     // re-parsing every artifact.json a second time per refresh.
@@ -1698,7 +1861,7 @@ pub fn statuses_for(game: Game, root: &Path) -> Statuses {
         .iter()
         .map(|option| {
             let artifact = ArtifactRef::grid(&option.id);
-            let verified = verify_artifact_dir(&artifact.dir(root), &artifact);
+            let verified = verify_artifact_dir(&artifact.dir(root), &artifact, identity.as_ref());
             grid_manifests.insert(option.id.clone(), verified.manifest.clone());
             status_from(artifact, verified, &failures)
         })
@@ -1708,13 +1871,17 @@ pub fn statuses_for(game: Game, root: &Path) -> Statuses {
         .iter()
         .map(|option| {
             let artifact = ArtifactRef::mesh(&option.id);
-            let verified = verify_artifact_dir(&artifact.dir(root), &artifact);
+            let verified = verify_artifact_dir(&artifact.dir(root), &artifact, identity.as_ref());
             mesh_manifests.insert(option.id.clone(), verified.manifest.clone());
             status_from(artifact, verified, &failures)
         })
         .collect();
     let palette_artifact = ArtifactRef::palette();
-    let palette_verified = verify_artifact_dir(&palette_artifact.dir(root), &palette_artifact);
+    let palette_verified = verify_artifact_dir(
+        &palette_artifact.dir(root),
+        &palette_artifact,
+        identity.as_ref(),
+    );
     let palette_manifest = palette_verified.manifest.clone();
     let mut palette = status_from(palette_artifact, palette_verified, &failures);
     // The palette fingerprint is computed from its materials and
@@ -1728,9 +1895,10 @@ pub fn statuses_for(game: Game, root: &Path) -> Statuses {
         .as_ref()
         .map(|materials| palette_fingerprint(materials, Some(&palette_dir)));
     if palette.ready
-        && let Some(manifest) = &palette_manifest
-        && let Some(recorded) = &manifest.palette_fingerprint
-        && palette_fingerprint.as_deref() != Some(recorded.as_str())
+        && palette_manifest
+            .as_ref()
+            .and_then(|manifest| manifest.palette_fingerprint.as_deref())
+            != palette_fingerprint.as_deref()
     {
         palette.ready = false;
         palette.usable = false;
@@ -1741,7 +1909,7 @@ pub fn statuses_for(game: Game, root: &Path) -> Statuses {
         .map(|option| {
             let artifact = ArtifactRef::mapping(&option.id);
             let dir = artifact.dir(root);
-            let verified = verify_artifact_dir(&dir, &artifact);
+            let verified = verify_artifact_dir(&dir, &artifact, identity.as_ref());
             let manifest = verified.manifest.clone();
             let mut status = status_from(artifact, verified, &failures);
             if status.ready {
@@ -1772,14 +1940,14 @@ pub fn statuses_for(game: Game, root: &Path) -> Statuses {
                             .clone()
                             .or_else(|| manifest_file_sha(m, "mesh3d/terrain.bin"))
                     });
-                    let signature_mismatch = match (&mapping_signature, &mesh_signature) {
-                        (Some(mapping), Some(mesh)) => mapping != mesh,
-                        _ => false,
-                    };
-                    let sha_mismatch = match (&mapping_mesh_sha, &mesh_sha) {
-                        (Some(mapping), Some(mesh)) => mapping != mesh,
-                        _ => false,
-                    };
+                    let signature_mismatch = mapping_signature.is_none()
+                        || mesh_signature.is_none()
+                        || mapping_signature != mesh_signature;
+                    let sha_mismatch = mapping_mesh_sha
+                        .as_deref()
+                        .is_none_or(|sha| !is_sha256(sha))
+                        || mesh_sha.as_deref().is_none_or(|sha| !is_sha256(sha))
+                        || mapping_mesh_sha != mesh_sha;
                     if signature_mismatch || sha_mismatch {
                         status.ready = false;
                         status.detail = Some("Texture Mapping Does Not Match Its Mesh".to_owned());
@@ -1799,8 +1967,8 @@ pub fn statuses_for(game: Game, root: &Path) -> Statuses {
                         })
                     })
                     .unwrap_or_default();
-                let ids_mismatch = !recorded_ids.is_empty()
-                    && palette_ids.as_ref().is_some_and(|ids| {
+                let ids_mismatch = recorded_ids.is_empty()
+                    || palette_ids.as_ref().is_none_or(|ids| {
                         material_fingerprint(ids) != material_fingerprint(&recorded_ids)
                     });
                 let recorded_fingerprint = manifest
@@ -1812,10 +1980,8 @@ pub fn statuses_for(game: Game, root: &Path) -> Statuses {
                             .and_then(|index| index["palette_fingerprint"].as_str())
                             .map(str::to_owned)
                     });
-                let fingerprint_mismatch = recorded_ids.is_empty()
-                    && recorded_fingerprint.as_ref().is_some_and(|recorded| {
-                        palette_fingerprint.as_deref() != Some(recorded.as_str())
-                    });
+                let fingerprint_mismatch = recorded_fingerprint.is_none()
+                    || palette_fingerprint.as_deref() != recorded_fingerprint.as_deref();
                 if status.ready && palette.ready && (ids_mismatch || fingerprint_mismatch) {
                     status.ready = false;
                     status.detail = Some("Texture Mapping Does Not Match The Palette".to_owned());
@@ -1866,7 +2032,7 @@ pub fn statuses_for(game: Game, root: &Path) -> Statuses {
         .into_iter()
         .map(|(mesh_id, grid_id)| {
             let artifact = ArtifactRef::mesh_depth(&mesh_id, &grid_id);
-            let verified = verify_artifact_dir(&artifact.dir(root), &artifact);
+            let verified = verify_artifact_dir(&artifact.dir(root), &artifact, identity.as_ref());
             let manifest = verified.manifest.clone();
             let mut status = status_from(artifact, verified, &failures);
             if status.ready
@@ -1887,19 +2053,22 @@ pub fn statuses_for(game: Game, root: &Path) -> Statuses {
                     .cloned()
                     .flatten()
                     .and_then(|m| m.mesh_signature.clone().or(m.geometry_signature));
-                let signature_mismatch = match (&manifest.mesh_signature, &mesh_signature) {
-                    (Some(recorded), Some(current)) => recorded != current,
-                    _ => false,
-                };
+                let signature_mismatch = manifest.mesh_signature.is_none()
+                    || mesh_signature.is_none()
+                    || manifest.mesh_signature != mesh_signature;
                 let mesh_mismatch = signature_mismatch
-                    || match (&manifest.mesh_terrain_sha256, &mesh_sha) {
-                        (Some(recorded), Some(current)) => recorded != current,
-                        _ => false,
-                    };
-                let grid_mismatch = match (&manifest.grid_depth_sha256, &grid_sha) {
-                    (Some(recorded), Some(current)) => recorded != current,
-                    _ => false,
-                };
+                    || manifest
+                        .mesh_terrain_sha256
+                        .as_deref()
+                        .is_none_or(|sha| !is_sha256(sha))
+                    || mesh_sha.as_deref().is_none_or(|sha| !is_sha256(sha))
+                    || manifest.mesh_terrain_sha256 != mesh_sha;
+                let grid_mismatch = manifest
+                    .grid_depth_sha256
+                    .as_deref()
+                    .is_none_or(|sha| !is_sha256(sha))
+                    || grid_sha.as_deref().is_none_or(|sha| !is_sha256(sha))
+                    || manifest.grid_depth_sha256 != grid_sha;
                 if mesh_mismatch || grid_mismatch {
                     status.ready = false;
                     status.detail = Some("Mesh Depth Does Not Match Its Mesh Or Grid".to_owned());
@@ -2372,8 +2541,11 @@ pub fn plan_delete(requested: &[ArtifactRef], statuses: &Statuses) -> ImportPlan
 fn link_tree(source_dir: &Path, destination_dir: &Path, prefix: &str) -> Result<u64, String> {
     let mut bytes = 0u64;
     for (relative, size) in collect_files(source_dir) {
-        if relative == "artifact.json" || size == u64::MAX {
+        if relative == "artifact.json" {
             continue;
+        }
+        if size == u64::MAX {
+            return Err(format!("{relative} is a symbolic link"));
         }
         if !prefix.is_empty() && !relative.starts_with(prefix) {
             continue;
@@ -2405,10 +2577,14 @@ fn view_signature(
     if let Some(grid) = grid {
         push_manifest(&mut parts, &ArtifactRef::grid(grid));
     } else {
-        // World metadata/biomes come from the core dataset.
+        // World metadata/biomes come from the core dataset. Hash
+        // contents, not just sizes: a same-size replacement must
+        // not reuse a composed view hardlinked to the old files.
         for name in ["metadata.json", "biomes.bin"] {
-            let size = file_size(&root.join(name)).unwrap_or(0);
-            parts.push(format!("core:{name}:{size}"));
+            let digest = std::fs::read(root.join(name))
+                .map(|bytes| sha256_hex(&bytes))
+                .unwrap_or_default();
+            parts.push(format!("core:{name}:{digest}"));
         }
     }
     if let Some(mesh) = mesh {
@@ -2422,6 +2598,64 @@ fn view_signature(
         }
     }
     sha256_hex(parts.join("\n").as_bytes())
+}
+
+/// Whether an existing composed view may be reused: manifest
+/// identity/signature match, profile flags match, and the exact
+/// expected file set (paths and sizes from `view.json`) is present
+/// with no missing, resized, extra or symlinked files. Anything
+/// else recomposes instead of reusing an incomplete view.
+fn view_is_complete(
+    target: &Path,
+    signature: &str,
+    grid: Option<&str>,
+    mesh: Option<&str>,
+    include_colours: bool,
+    include_mesh_depth: bool,
+) -> bool {
+    let Some(existing) = read_json_capped(&target.join("view.json"), 16 * 1024 * 1024) else {
+        return false;
+    };
+    if existing["version"].as_u64() != Some(1)
+        || existing["signature"].as_str() != Some(signature)
+        || existing["grid_id"].as_str() != grid
+        || existing["mesh_id"].as_str() != mesh
+    {
+        return false;
+    }
+    let Some(profile) = read_json_capped(&target.join("profile.json"), 1024 * 1024) else {
+        return false;
+    };
+    if profile["grid_id"].as_str() != grid
+        || profile["mesh_id"].as_str() != mesh
+        || profile["mesh_ready"].as_bool() != Some(mesh.is_some())
+        || profile["textures_ready"].as_bool() != Some(include_colours)
+        || profile["mesh_depth_ready"].as_bool() != Some(include_mesh_depth)
+    {
+        return false;
+    }
+    let Some(files) = existing["files"].as_array() else {
+        return false;
+    };
+    let mut expected: Vec<(String, u64)> = Vec::with_capacity(files.len());
+    for file in files {
+        let (Some(path), Some(bytes)) = (file["path"].as_str(), file["bytes"].as_u64()) else {
+            return false;
+        };
+        if path == "view.json" || !normal_relative(Path::new(path)) {
+            return false;
+        }
+        expected.push((path.to_owned(), bytes));
+    }
+    expected.sort();
+    if expected.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return false;
+    }
+    let actual: Vec<(String, u64)> = collect_files(target)
+        .into_iter()
+        .filter(|(path, _)| path != "view.json")
+        .collect();
+    actual == expected
 }
 
 /// Compose (or reuse) the runtime view for a grid/mesh pair under
@@ -2450,6 +2684,7 @@ pub fn compose_view_with_statuses(
     mesh: Option<&str>,
     statuses: &Statuses,
 ) -> Result<PathBuf, String> {
+    let _compose_guard = COMPOSE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let grid_id = grid
         .map(|id| grid_id_for(id).ok_or_else(|| format!("Unknown Terrain Grid {id}")))
         .transpose()?;
@@ -2491,12 +2726,14 @@ pub fn compose_view_with_statuses(
         include_colours,
         include_mesh_depth,
     );
-    if let Some(existing) = read_json_capped(&target.join("view.json"), 1024 * 1024)
-        && existing["signature"].as_str() == Some(signature.as_str())
-        && target.join("profile.json").is_file()
-        && (mesh.is_none() || target.join("mesh3d/terrain.bin").is_file())
-        && (grid_id.is_none() || target.join("depth-surface.bin").is_file())
-    {
+    if view_is_complete(
+        &target,
+        &signature,
+        grid_id.as_deref(),
+        mesh,
+        include_colours,
+        include_mesh_depth,
+    ) {
         return Ok(target);
     }
     let views = artifacts_root(root).join("views");
@@ -2542,6 +2779,9 @@ pub fn compose_view_with_statuses(
                     }
                 }
                 for name in &pngs {
+                    if !valid_palette_texture_name(name) {
+                        return Err(format!("Texture Palette Image Is Invalid: {name}"));
+                    }
                     let source = palette_dir.join(name);
                     link_or_copy(&source, &stage.join("terrain-colours").join(name))?;
                     bytes = bytes.saturating_add(file_size(&source).unwrap_or(0));
@@ -2619,6 +2859,20 @@ pub fn compose_view_with_statuses(
             "bytes": bytes,
         });
         write_json(&stage.join("profile.json"), &profile)?;
+        Ok(bytes)
+    };
+    let result = build(&stage).and_then(|_| {
+        // Record the exact expected file set for reuse checks.
+        let files: Vec<serde_json::Value> = collect_files(&stage)
+            .into_iter()
+            .map(|(path, bytes)| {
+                if bytes == u64::MAX {
+                    Err(format!("{path} is a symbolic link"))
+                } else {
+                    Ok(serde_json::json!({"path": path, "bytes": bytes}))
+                }
+            })
+            .collect::<Result<_, _>>()?;
         write_json(
             &stage.join("view.json"),
             &serde_json::json!({
@@ -2626,20 +2880,16 @@ pub fn compose_view_with_statuses(
                 "grid_id": grid_id,
                 "mesh_id": mesh,
                 "signature": signature,
+                "files": files,
             }),
         )?;
-        Ok(bytes)
-    };
-    match build(&stage) {
-        Ok(_) => {
-            activate_dir(&stage, &target)?;
-            Ok(target)
-        }
-        Err(error) => {
-            let _ = std::fs::remove_dir_all(&stage);
-            Err(error)
-        }
+        activate_dir(&stage, &target)?;
+        Ok(target.clone())
+    });
+    if result.is_err() {
+        let _ = remove_path(&stage);
     }
+    result
 }
 
 /// Publish a generated Mesh Depth sidecar into its artifact folder.
@@ -2651,6 +2901,7 @@ pub fn publish_mesh_depth(
     grid_id: &str,
     generated: &Path,
 ) -> Result<PathBuf, String> {
+    let _compose_guard = COMPOSE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let artifact = ArtifactRef::mesh_depth(mesh_id, grid_id);
     if !artifact.is_valid() {
         return Err(format!("Unknown Mesh Depth Pair {mesh_id} / {grid_id}"));
@@ -2681,9 +2932,19 @@ pub fn publish_mesh_depth(
                 .unwrap_or_else(|| "Mesh Depth Sidecar Is Invalid".to_owned()));
         }
         let mesh_sha = read_manifest(&ArtifactRef::mesh(mesh_id).dir(root))
-            .and_then(|m| manifest_file_sha(&m, "mesh3d/terrain.bin"));
+            .and_then(|m| manifest_file_sha(&m, "mesh3d/terrain.bin"))
+            .filter(|sha| is_sha256(sha))
+            .ok_or_else(|| {
+                format!("Mesh Depth Requires The Published Terrain Mesh {mesh_id} Manifest Hash")
+            })?;
         let grid_sha = read_manifest(&ArtifactRef::grid(grid_id).dir(root))
-            .and_then(|m| manifest_file_sha(&m, "depth-surface.bin"));
+            .and_then(|m| manifest_file_sha(&m, "depth-surface.bin"))
+            .filter(|sha| is_sha256(sha))
+            .ok_or_else(|| {
+                format!("Mesh Depth Requires The Published Terrain Grid {grid_id} Manifest Hash")
+            })?;
+        let identity =
+            root_identity(root).ok_or("Mesh Depth Requires An Imported Dataset Manifest")?;
         refresh_artifact_manifest(
             &stage,
             &artifact,
@@ -2691,6 +2952,8 @@ pub fn publish_mesh_depth(
                 "mesh_depth_resolution": verified.resolution,
                 "mesh_terrain_sha256": mesh_sha,
                 "grid_depth_sha256": grid_sha,
+                "game_id": identity.game_id,
+                "source_fingerprint": identity.source_fingerprint,
             }),
         )?;
         let target = artifact.dir(root);
@@ -2843,6 +3106,42 @@ mod tests {
             &ArtifactRef::mesh_depth("mini2-4m", "mini2-4m").dir(root),
         );
         let _ = std::fs::remove_dir_all(staging);
+        // Required artifact manifests carrying the dataset identity.
+        std::fs::write(
+            root.join("manifest.json"),
+            r#"{"format_version":2,"game_id":"subnautica","source_fingerprint":"fp"}"#,
+        )
+        .unwrap();
+        let identity = serde_json::json!({
+            "game_id": "subnautica",
+            "source_fingerprint": "fp",
+        });
+        for artifact in [
+            ArtifactRef::grid("mini2-4m"),
+            ArtifactRef::mesh("mini2-4m"),
+            ArtifactRef::palette(),
+            ArtifactRef::mapping("mini2-4m"),
+        ] {
+            refresh_artifact_manifest(&artifact.dir(root), &artifact, &identity).unwrap();
+        }
+        let mesh_manifest = read_manifest(&ArtifactRef::mesh("mini2-4m").dir(root)).unwrap();
+        let depth = ArtifactRef::mesh_depth("mini2-4m", "mini2-4m");
+        let depth_manifest_path = depth.dir(root).join("manifest.json");
+        let mut depth_manifest = read_json_capped(&depth_manifest_path, 1024 * 1024).unwrap();
+        depth_manifest["mesh_signature"] = serde_json::json!(mesh_manifest.mesh_signature);
+        write_json(&depth_manifest_path, &depth_manifest).unwrap();
+        let grid_manifest = read_manifest(&ArtifactRef::grid("mini2-4m").dir(root)).unwrap();
+        refresh_artifact_manifest(
+            &depth.dir(root),
+            &depth,
+            &serde_json::json!({
+                "game_id": "subnautica",
+                "source_fingerprint": "fp",
+                "mesh_terrain_sha256": manifest_file_sha(&mesh_manifest, "mesh3d/terrain.bin"),
+                "grid_depth_sha256": manifest_file_sha(&grid_manifest, "depth-surface.bin"),
+            }),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -2945,6 +3244,48 @@ mod tests {
     }
 
     #[test]
+    fn palette_texture_names_are_single_components() {
+        assert!(valid_palette_texture_name("sand.png"));
+        for invalid in [
+            "sub/sand.png",
+            "../sand.png",
+            "..\\sand.png",
+            "/sand.png",
+            "C:sand.png",
+            "sand.jpg",
+            ".png",
+            "",
+        ] {
+            // ".png" is a single Normal component on unix; only
+            // assert the traversal/subpath cases universally.
+            if invalid != ".png" {
+                assert!(!valid_palette_texture_name(invalid), "{invalid}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_or_copy_never_follows_symlinks() {
+        let root = temp_root("link-or-copy");
+        let source = root.join("source.bin");
+        std::fs::write(&source, b"data").unwrap();
+        // Broken-symlink destination: replaced, not written through.
+        let outside = root.join("outside.bin");
+        let destination = root.join("dest.bin");
+        std::os::unix::fs::symlink(&outside, &destination).unwrap();
+        link_or_copy(&source, &destination).unwrap();
+        assert!(!destination.is_symlink());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"data");
+        assert!(!outside.exists(), "copy wrote through the broken link");
+        // Symlinked source: rejected, not followed.
+        let linked = root.join("linked.bin");
+        std::os::unix::fs::symlink(&source, &linked).unwrap();
+        assert!(link_or_copy(&linked, &root.join("other.bin")).is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn compose_view_excludes_mini2_colours_and_keeps_mesh_depth() {
         let root = temp_root("compose");
         write_artifacts(&root);
@@ -2979,6 +3320,48 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_composed_view_recomposes_instead_of_reusing() {
+        let root = temp_root("compose-incomplete");
+        write_artifacts(&root);
+        let view = compose_view(&root, Some("mini2-4m"), Some("mini2-4m")).unwrap();
+        // Delete a non-headline grid file and add a stray file:
+        // signature still matches, but reuse must not happen.
+        std::fs::remove_file(view.join("biomes.bin")).unwrap();
+        std::fs::write(view.join("stray.bin"), b"stray").unwrap();
+        let recomposed = compose_view(&root, Some("mini2-4m"), Some("mini2-4m")).unwrap();
+        assert_eq!(recomposed, view);
+        assert!(view.join("biomes.bin").is_file(), "missing file restored");
+        assert!(!view.join("stray.bin").exists(), "stray file removed");
+        // Replace a mesh tile with a wrong-size file (remove first:
+        // view files are hardlinks, writing through would edit the
+        // source artifact): size mismatch also recomposes.
+        std::fs::remove_file(view.join("mesh3d/tiles/a.bin")).unwrap();
+        std::fs::write(view.join("mesh3d/tiles/a.bin"), b"tiny").unwrap();
+        compose_view(&root, Some("mini2-4m"), Some("mini2-4m")).unwrap();
+        assert!(
+            std::fs::metadata(view.join("mesh3d/tiles/a.bin"))
+                .unwrap()
+                .len()
+                > 4
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn no_grid_view_signature_hashes_core_contents() {
+        let root = temp_root("view-signature");
+        std::fs::write(root.join("metadata.json"), b"{\"a\":1}").unwrap();
+        std::fs::write(root.join("biomes.bin"), [1u8, 2, 3, 4]).unwrap();
+        let first = view_signature(&root, None, None, false, false);
+        std::fs::write(root.join("metadata.json"), b"{\"a\":2}").unwrap();
+        assert_ne!(first, view_signature(&root, None, None, false, false));
+        let second = view_signature(&root, None, None, false, false);
+        std::fs::write(root.join("biomes.bin"), [4u8, 3, 2, 1]).unwrap();
+        assert_ne!(second, view_signature(&root, None, None, false, false));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn status_verifies_files_not_manifest_claims() {
         let root = temp_root("verify");
         write_artifacts(&root);
@@ -3000,6 +3383,37 @@ mod tests {
         assert!(mesh_status.failed);
         assert!(!mesh_status.ready);
         assert_eq!(mesh_status.failure_key, "map-artifact:mesh:mini2-4m");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn artifact_manifest_is_required_and_identity_checked() {
+        let root = temp_root("manifest-identity");
+        write_artifacts(&root);
+        let mesh = ArtifactRef::mesh("mini2-4m");
+        assert!(statuses_for(Game::Subnautica, &root).ready(&mesh));
+        // Missing manifest: present but never ready.
+        std::fs::remove_file(mesh.dir(&root).join("artifact.json")).unwrap();
+        let status = statuses_for(Game::Subnautica, &root);
+        let mesh_status = status.get(&mesh).unwrap();
+        assert!(mesh_status.present && !mesh_status.ready);
+        // Wrong game/source identity: also never ready.
+        write_artifacts(&root);
+        let manifest_path = mesh.dir(&root).join("artifact.json");
+        let mut doc = read_json_capped(&manifest_path, 1024 * 1024).unwrap();
+        doc["game_id"] = serde_json::json!("below-zero");
+        write_json(&manifest_path, &doc).unwrap();
+        assert!(!statuses_for(Game::Subnautica, &root).ready(&mesh));
+        doc["game_id"] = serde_json::json!("subnautica");
+        doc["source_fingerprint"] = serde_json::json!("other-game-build");
+        write_json(&manifest_path, &doc).unwrap();
+        assert!(!statuses_for(Game::Subnautica, &root).ready(&mesh));
+        // Empty file list is invalid even with matching identity.
+        doc["source_fingerprint"] = serde_json::json!("fp");
+        doc["files"] = serde_json::json!([]);
+        doc["bytes"] = serde_json::json!(0);
+        write_json(&manifest_path, &doc).unwrap();
+        assert!(!statuses_for(Game::Subnautica, &root).ready(&mesh));
         let _ = std::fs::remove_dir_all(root);
     }
 

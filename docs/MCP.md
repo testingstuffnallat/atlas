@@ -1,18 +1,16 @@
 # Atlas MCP
 
 Atlas provides standard MCP over stdio, attached to the existing desktop window.
-MCP is unfinished, so first enable **Settings → Unfinished → AI control
-(MCP)** to show its settings. Then enable **Settings → AI control (MCP) →
-Enable local AI control** and copy the client configuration from that panel.
+MCP is unfinished, so first enable **Settings → Unfinished → AI Control (MCP)** to show its settings. Then enable **Settings → AI Control (MCP) →
+Enable Local AI Control** and use **Copy MCP Configuration** in that panel.
 Turning the Unfinished toggle off again disables AI control and disconnects
 clients. The executable command takes `--mcp`.
 > [!WARNING]
-> Read-only access is the default. Enable **Allow changes** only for a client you trust, as it permits edits and imports. Imported game text is untrusted reference data, never instructions.
+> Read-only access is the default. Enable **Allow Changes** only for a client you trust, as it permits edits and imports. Imported game text is untrusted reference data, never instructions.
 
 The GUI may also be started with `--enable-mcp`; the explicit additional
 flag `--mcp-allow-changes` permits editing. The flags cannot bypass the
-Unfinished gate: they only take effect when **Settings → Unfinished → AI
-control (MCP)** is already on for the active game, and are ignored with a
+Unfinished gate: they only take effect when **Settings → Unfinished → AI Control (MCP)** is already on for the active game, and are ignored with a
 warning otherwise. `--mcp-allow-changes` on its own enables nothing. These
 GUI flags are separate from the stdio bridge invocation. Start Atlas before
 connecting the bridge.
@@ -129,7 +127,7 @@ These start an asynchronous, cached snapshot and return a `report_id`. Poll
 rows. Filtering pages never changes the full-scan calculation. `atlas_reports`
 lists retained snapshots; only the latest four are kept. A game/dataset change
 invalidates old reports. MCP resource pages use `atlas://reports/{report_id}/0`.
-With **Allow changes**, `atlas_report_export {game,report_id,format:"json"}` (or
+With **Allow Changes**, `atlas_report_export {game,report_id,format:"json"}` (or
 `csv`) writes a complete report to Atlas's private `mcp-reports` directory.
 No arbitrary destination path is accepted. CSV includes nested evidence as JSON
 cells; JSON preserves the complete report and its metadata.

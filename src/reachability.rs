@@ -170,7 +170,6 @@ impl Evidence {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn from_values_complete(
         metadata: Option<&Value>,
         identifiers: Option<&Value>,
@@ -1375,10 +1374,10 @@ fn sha256_hex(bytes: &[u8]) -> String {
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
-    for block in padded.chunks_exact(64) {
+    for block in padded.as_chunks::<64>().0 {
         let mut words = [0u32; 64];
-        for (index, chunk) in block.chunks_exact(4).enumerate() {
-            words[index] = u32::from_be_bytes(chunk.try_into().unwrap());
+        for (index, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+            words[index] = u32::from_be_bytes(*chunk);
         }
         for index in 16..64 {
             let s0 = words[index - 15].rotate_right(7)

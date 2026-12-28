@@ -157,11 +157,14 @@ class PackagingTests(unittest.TestCase):
         )
         self.assertNotIn("atlas-downloads", text)
         self.assertNotIn('src="docs/screenshots/', text)
+        # Screenshots pin to this version's release tag, not main.
         self.assertIn(
-            "https://raw.githubusercontent.com/testingstuffnallat/atlas/main/"
-            "docs/screenshots/Map-Object.png",
+            "https://raw.githubusercontent.com/testingstuffnallat/atlas/v"
+            + p.VERSION
+            + "/docs/screenshots/Map-Object.png",
             text,
         )
+        self.assertNotIn("atlas/main/docs/screenshots/", text)
         # Links to files that ship beside the packaged README stay relative.
         self.assertIn("](docs/BASE_BUILDING_RULES.md)", text)
         self.assertIn("](docs/RELEASING.md)", text)
@@ -183,6 +186,44 @@ class PackagingTests(unittest.TestCase):
         )
         self.assertIn("](THIRD-PARTY/THIRD_PARTY_NOTICES.md)", native)
         self.assertNotIn("](distribution/THIRD_PARTY_NOTICES.md)", native)
+        for doc in ("docs/BIOME_MESH.md", "docs/MCP.md"):
+            self.assertIn(
+                "](https://github.com/testingstuffnallat/atlas/blob/main/"
+                + doc
+                + ")",
+                native,
+            )
+            self.assertNotIn("](" + doc + ")", native)
+
+    def test_packaged_readme_relative_links_resolve_in_native_package(self):
+        # Every relative link/image in the native packaged README
+        # must name a file that actually ships beside it: the
+        # allowlisted folders plus the files build() writes/copies
+        # into the resources root. A new README link to a doc that
+        # does not ship fails here instead of in the download.
+        shipped = {
+            folder + "/" + name
+            for folder, names in p.NATIVE_ALLOWLIST.items()
+            for name in names
+        } | {
+            "README.md",
+            "LICENSE",
+            "VERSION",
+            "THIRD-PARTY/THIRD_PARTY_NOTICES.md",
+        }
+        native = p.packaged_readme(native=True)
+        targets = re.findall(r"\]\(([^)\s]+)\)", native) + re.findall(
+            r'src="([^"]+)"', native
+        )
+        relative = [
+            target.split("#", 1)[0]
+            for target in targets
+            if not target.startswith(("http://", "https://", "mailto:", "#"))
+        ]
+        self.assertTrue(relative)
+        self.assertEqual(
+            [target for target in relative if target not in shipped], []
+        )
 
     def test_rejects_embedded_game_dataset(self):
         with tempfile.TemporaryDirectory() as tmp:

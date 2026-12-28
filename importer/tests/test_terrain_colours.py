@@ -213,8 +213,8 @@ class TerrainColourTests(unittest.TestCase):
 
     def test_delete_mesh_keeps_palette_and_grid(self):
         # Palette, mapping, mesh and grid are separate artifacts:
-        # deleting a mesh cascades to its mapping (which samples
-        # that mesh) but keeps the palette and grid for reuse.
+        # deleting a mesh deletes exactly that artifact, keeping
+        # its mapping, the palette and the grid for reuse.
         import io
         from contextlib import redirect_stdout
 
@@ -242,6 +242,6 @@ class TerrainColourTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 orchestrator.run_delete(plan, Registry())
             self.assertFalse(folders["meshes"].exists())
-            self.assertFalse(folders["mappings"].exists())
+            self.assertTrue(folders["mappings"].exists())
             self.assertTrue(folders["palette"].exists())
             self.assertTrue(folders["grids"].exists())

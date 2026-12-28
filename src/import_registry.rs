@@ -108,10 +108,21 @@ impl ArtifactSelection {
             grid_id: Some(grid_id.to_owned()),
         }
     }
-    /// Failure-record key, matching the orchestrator's
-    /// `map-artifact:<kind>:<id>` form.
+    /// Canonical failure-record key, identical in Rust and the
+    /// Python orchestrator: grids normalise to `grid`, the
+    /// palette has no id suffix, Mesh Depth names its pair.
     pub fn failure_key(&self) -> String {
-        format!("map-artifact:{}:{}", self.kind, self.id)
+        match self.kind.as_str() {
+            "palette" => "map-artifact:palette".into(),
+            "grids" => format!("map-artifact:grid:{}", self.id),
+            "mesh-depth" => match &self.grid_id {
+                Some(grid_id) => {
+                    format!("map-artifact:mesh-depth:{}:{grid_id}", self.id)
+                }
+                None => format!("map-artifact:mesh-depth:{}", self.id),
+            },
+            kind => format!("map-artifact:{kind}:{}", self.id),
+        }
     }
 }
 
@@ -187,7 +198,6 @@ pub fn basic_preset(preset: &str, game: atlas_core::Game) -> Option<PresetSpec> 
 /// Card ids in display order (the registry map is alphabetical;
 /// the UI order is Crafting, Base Planning, Tools, Encyclopedia,
 /// Events).
-
 pub fn basic_card_sections(card: &str) -> &'static [String] {
     registry()
         .basic_cards
@@ -210,6 +220,7 @@ pub fn expand_selection(
     basic_preset_id: Option<&str>,
     basic_cards: &BTreeMap<String, bool>,
     artifacts: &[ArtifactSelection],
+    exact_artifacts: bool,
 ) -> Result<(Vec<String>, Vec<ArtifactSelection>), String> {
     let mut out_sections: Vec<String> = Vec::new();
     let mut out_artifacts: Vec<ArtifactSelection> = Vec::new();
@@ -305,7 +316,11 @@ pub fn expand_selection(
             }
         }
     }
-    for entry in out_artifacts.clone() {
+    for entry in if exact_artifacts {
+        Vec::new()
+    } else {
+        out_artifacts.clone()
+    } {
         match entry.kind.as_str() {
             "mapping" => {
                 add_artifact(
@@ -347,7 +362,16 @@ pub fn expand_selection(
 /// estimates are the measured Full Terrain 1 m values; other
 /// details scale by expected data volume, and the Mini2 scanner
 /// source is a small fraction of Full Terrain.
-fn scaled_artifact_estimate(kind: &str, id: &str, estimate: Option<Estimate>) -> Option<Estimate> {
+/// Registry Mesh Depth estimate basis resolution (the product
+/// default); other resolutions scale by raster area.
+pub const MESH_DEPTH_BASE_RESOLUTION: usize = 8192;
+
+fn scaled_artifact_estimate(
+    kind: &str,
+    id: &str,
+    estimate: Option<Estimate>,
+    mesh_depth_resolution: Option<usize>,
+) -> Option<Estimate> {
     let estimate = estimate?;
     let mini2 = id.starts_with("mini2");
     let detail = id.rsplit('-').next().unwrap_or("");
@@ -363,7 +387,15 @@ fn scaled_artifact_estimate(kind: &str, id: &str, estimate: Option<Estimate>) ->
         ("mesh" | "mapping" | "mesh-depth", "third") => 6.0,
         ("mesh" | "mapping" | "mesh-depth", "quarter") => 10.0,
         _ => 1.0,
-    } * if mini2 { 0.05 } else { 1.0 };
+    } * if mini2 { 0.05 } else { 1.0 }
+        * if kind == "mesh-depth" {
+            let resolution = mesh_depth_resolution
+                .filter(|resolution| *resolution > 0)
+                .unwrap_or(MESH_DEPTH_BASE_RESOLUTION) as f64;
+            (resolution / MESH_DEPTH_BASE_RESOLUTION as f64).powi(2)
+        } else {
+            1.0
+        };
     Some(Estimate {
         bytes: estimate
             .bytes
@@ -380,19 +412,47 @@ fn script_estimate(id: &str) -> Option<Estimate> {
         .and_then(|script| script.estimate)
 }
 
+/// Per-mesh Mesh Depth estimate at a resolution, from the
+/// registry script estimate scaled by raster area.
+pub fn mesh_depth_estimate(resolution: usize) -> (f64, f64) {
+    let estimate = scaled_artifact_estimate(
+        "mesh-depth",
+        "full-1m",
+        script_estimate("build_mesh_depth"),
+        Some(resolution),
+    );
+    match estimate {
+        Some(estimate) => (
+            estimate.bytes.map_or(0.0, |bytes| bytes as f64),
+            estimate.seconds.unwrap_or(0.0),
+        ),
+        None => (0.0, 0.0),
+    }
+}
+
 pub fn estimate(
     game: atlas_core::Game,
     sections: &[String],
     artifacts: &[ArtifactSelection],
     imported_current: &BTreeSet<String>,
 ) -> (f64, f64, bool) {
+    estimate_with_resolution(game, sections, artifacts, imported_current, None)
+}
+
+/// As `estimate`, with Mesh Depth scaled by the selected
+/// resolution (area scaling from the 8192 registry basis).
+pub fn estimate_with_resolution(
+    game: atlas_core::Game,
+    sections: &[String],
+    artifacts: &[ArtifactSelection],
+    imported_current: &BTreeSet<String>,
+    mesh_depth_resolution: Option<usize>,
+) -> (f64, f64, bool) {
     // Node id -> (estimate, dependencies, section key).
-    let mut nodes: BTreeMap<String, (Option<Estimate>, Vec<String>, Option<String>)> =
-        BTreeMap::new();
-    fn add_intermediate(
-        id: &str,
-        nodes: &mut BTreeMap<String, (Option<Estimate>, Vec<String>, Option<String>)>,
-    ) -> String {
+    type EstimateNode = (Option<Estimate>, Vec<String>, Option<String>);
+    type EstimateNodes = BTreeMap<String, EstimateNode>;
+    let mut nodes: EstimateNodes = BTreeMap::new();
+    fn add_intermediate(id: &str, nodes: &mut EstimateNodes) -> String {
         let node_id = format!("intermediate:{id}");
         if nodes.contains_key(&node_id) {
             return node_id;
@@ -486,6 +546,7 @@ pub fn estimate(
                             "grids",
                             &entry.id,
                             script_estimate("build_small_caves"),
+                            None,
                         ),
                         vec![stream_id],
                         None,
@@ -517,6 +578,7 @@ pub fn estimate(
                     &entry.kind,
                     &entry.id,
                     script.and_then(|script| script.estimate),
+                    mesh_depth_resolution,
                 ),
                 dependencies,
                 None,
@@ -543,7 +605,7 @@ pub fn estimate(
     }
     fn critical(
         node_id: &str,
-        nodes: &BTreeMap<String, (Option<Estimate>, Vec<String>, Option<String>)>,
+        nodes: &EstimateNodes,
         imported_current: &BTreeSet<String>,
         memo: &mut BTreeMap<String, f64>,
         visiting: &mut BTreeSet<String>,
