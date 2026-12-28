@@ -1161,6 +1161,11 @@ fn force_due(attempts: usize, last_force: Option<std::time::Instant>) -> bool {
         && last_force.is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(2))
 }
 
+pub(super) struct CommandFailure {
+    message: String,
+    events: Vec<serde_json::Value>,
+}
+
 pub(super) fn run_command(
     command: &mut Command,
     tx: &mpsc::SyncSender<Message>,
@@ -1168,6 +1173,16 @@ pub(super) fn run_command(
     started: std::time::Instant,
     log: &mut LogFile,
 ) -> Result<Vec<serde_json::Value>, String> {
+    run_command_detailed(command, tx, cancelled, started, log).map_err(|failure| failure.message)
+}
+
+fn run_command_detailed(
+    command: &mut Command,
+    tx: &mpsc::SyncSender<Message>,
+    cancelled: &Arc<AtomicBool>,
+    started: std::time::Instant,
+    log: &mut LogFile,
+) -> Result<Vec<serde_json::Value>, CommandFailure> {
     // Python's Windows locale can be cp1252. Every worker and its children
     // must agree with Rust's UTF-8 JSON/log readers.
     command
@@ -1179,12 +1194,18 @@ pub(super) fn run_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| {
-            format!("Could not start extraction tool: {e}. Check the Python/tool locations.")
+        .map_err(|e| CommandFailure {
+            message: format!(
+                "Could not start extraction tool: {e}. Check the Python/tool locations."
+            ),
+            events: Vec::new(),
         })?;
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         crate::process::terminate_and_reap(&mut child, std::time::Duration::from_secs(2));
-        return Err("Missing helper output pipe".into());
+        return Err(CommandFailure {
+            message: "Missing helper output pipe".into(),
+            events: Vec::new(),
+        });
     };
     let errors_rx = read_lines_lossy(stderr);
     let lines_rx = read_lines_lossy(stdout);
@@ -1231,7 +1252,10 @@ pub(super) fn run_command(
         match child.try_wait() {
             Err(error) => {
                 crate::process::terminate_and_reap(&mut child, std::time::Duration::from_secs(2));
-                return Err(error.to_string());
+                return Err(CommandFailure {
+                    message: error.to_string(),
+                    events: events.into_iter().collect(),
+                });
             }
             Ok(Some(status)) => {
                 // Drain whatever the pipes still hold, without blocking on a
@@ -1313,7 +1337,10 @@ pub(super) fn run_command(
         );
     }
     if cancelled.load(Ordering::Acquire) {
-        return Err("Import cancelled. The existing cache, if any, was retained.".into());
+        return Err(CommandFailure {
+            message: "Import cancelled. The existing cache, if any, was retained.".into(),
+            events: events.into_iter().collect(),
+        });
     }
     if !status.success() {
         // The orchestrator's typed error event carries every failed
@@ -1336,15 +1363,18 @@ pub(super) fn run_command(
                     .collect();
                 (!failed.is_empty()).then(|| failed.join("; "))
             });
-        return Err(match detailed {
-            Some(message) if !message.trim().is_empty() => message,
-            _ => format!(
-                "Import tool stopped ({status}). {}",
-                errors
-                    .back()
-                    .map(String::as_str)
-                    .unwrap_or("See the import log for details.")
-            ),
+        return Err(CommandFailure {
+            message: match detailed {
+                Some(message) if !message.trim().is_empty() => message,
+                _ => format!(
+                    "Import tool stopped ({status}). {}",
+                    errors
+                        .back()
+                        .map(String::as_str)
+                        .unwrap_or("See the import log for details.")
+                ),
+            },
+            events: events.into_iter().collect(),
         });
     }
     Ok(events.into_iter().collect())
@@ -1897,190 +1927,79 @@ fn executable_regular_file(path: &Path) -> bool {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct PythonCandidate {
-    program: String,
-    args: Vec<String>,
-    label: String,
-}
-
-fn is_windows_apps_stub(path: &Path) -> bool {
-    path.to_string_lossy()
-        .split(['\\', '/'])
-        .any(|component| component.eq_ignore_ascii_case("WindowsApps"))
-}
-
-fn python_probe_accepts(major: u32, minor: u32, bits: u32) -> bool {
-    major == 3 && (10..=13).contains(&minor) && bits == 64
-}
-
-fn parse_python_probe(output: &str) -> Option<(u32, u32, u32, String)> {
-    let mut fields = output.trim().split('\t');
-    let major = fields.next()?.parse().ok()?;
-    let minor = fields.next()?.parse().ok()?;
-    let bits = fields.next()?.parse().ok()?;
-    let executable = fields.next()?.trim().to_owned();
-    (!executable.is_empty()).then_some((major, minor, bits, executable))
-}
-
-fn path_candidates(name: &str) -> Vec<PathBuf> {
-    let Some(paths) = std::env::var_os("PATH") else {
-        return Vec::new();
-    };
-    let names: Vec<String> =
-        if cfg!(target_os = "windows") && !name.to_ascii_lowercase().ends_with(".exe") {
-            vec![format!("{name}.exe"), name.to_owned()]
-        } else {
-            vec![name.to_owned()]
-        };
-    let mut found = Vec::new();
-    for directory in std::env::split_paths(&paths) {
-        for file_name in &names {
-            let path = directory.join(file_name);
-            if executable_regular_file(&path) && !found.contains(&path) {
-                found.push(path);
-            }
-        }
+fn python_options(
+    options: &ImportOptions,
+    cancelled: &Arc<AtomicBool>,
+) -> crate::python_setup::Options {
+    crate::python_setup::Options {
+        resources: options.root.clone(),
+        tools: options.home.join("tools"),
+        configured: options.python.clone(),
+        permit_download: options.download,
+        acquire: true,
+        cancel_file: Some(options.cancel_file.clone()),
+        cancelled: Some(cancelled.clone()),
     }
-    found
 }
 
-fn python_candidates(root: &Path, configured: &str) -> Vec<PythonCandidate> {
-    let mut candidates = Vec::new();
-    let mut push = |program: String, args: Vec<String>, label: String| {
-        let candidate = PythonCandidate {
-            program,
-            args,
-            label,
-        };
-        if !candidates.contains(&candidate) {
-            candidates.push(candidate);
-        }
-    };
-    // Bundled runtime first: packaged Atlas must not depend on a
-    // system Python or the Microsoft Store alias.
-    for path in [
-        root.join("runtime/python/python.exe"),
-        root.join("runtime/python/bin/python3"),
-        root.join("runtime/python/python/bin/python3"),
-    ] {
-        if executable_regular_file(&path) {
-            push(
-                path.to_string_lossy().into(),
-                Vec::new(),
-                "bundled Python".into(),
+fn resolve_python_for_import(
+    options: &ImportOptions,
+    tx: &mpsc::SyncSender<Message>,
+    cancelled: &Arc<AtomicBool>,
+    started: std::time::Instant,
+    log: &mut LogFile,
+    force_private: bool,
+) -> Result<crate::python_setup::Selected, String> {
+    let mut last_stage = String::new();
+    let mut progress = |stage: &str, fraction: Option<f64>| {
+        if stage != last_stage {
+            last_stage = stage.to_owned();
+            send_log(
+                tx,
+                log,
+                format!(
+                    "{} {stage}",
+                    crate::format::elapsed_clock(started.elapsed())
+                ),
             );
         }
-    }
-    let configured = configured.trim();
-    if !configured.is_empty() {
-        let mut parts = configured.split_whitespace();
-        if let (Some(first), Some(version), None) = (parts.next(), parts.next(), parts.next())
-            && matches!(first.to_ascii_lowercase().as_str(), "py" | "py.exe")
-            && version.starts_with("-3.")
-        {
-            for launcher in path_candidates("py") {
-                push(
-                    launcher.to_string_lossy().into(),
-                    vec![version.to_owned()],
-                    "configured py launcher".into(),
-                );
+        match fraction {
+            Some(fraction) => {
+                let _ = tx.try_send(Message::Progress(fraction.clamp(0.0, 1.0) as f32));
+            }
+            None => {
+                let _ = tx.try_send(Message::ProgressUnknown);
             }
         }
-        let path = Path::new(configured);
-        if path.components().count() > 1 || path.is_absolute() {
-            push(configured.into(), Vec::new(), "configured Python".into());
-        } else {
-            for found in path_candidates(configured) {
-                push(
-                    found.to_string_lossy().into(),
-                    Vec::new(),
-                    format!("configured {configured}"),
-                );
-            }
-        }
-    }
-    if cfg!(target_os = "windows") {
-        for launcher in path_candidates("py") {
-            for minor in (10..=13).rev() {
-                push(
-                    launcher.to_string_lossy().into(),
-                    vec![format!("-3.{minor}-64")],
-                    format!("py launcher 3.{minor}"),
-                );
-            }
-        }
-    }
-    for name in ["python", "python3"] {
-        for found in path_candidates(name) {
-            push(found.to_string_lossy().into(), Vec::new(), name.into());
-        }
-    }
-    candidates
-}
-
-fn probe_python(candidate: &PythonCandidate) -> Result<String, String> {
-    let path = Path::new(&candidate.program);
-    if is_windows_apps_stub(path) {
-        return Err("Microsoft Store alias".into());
-    }
-    if !executable_regular_file(path) {
-        return Err("not an executable file".into());
-    }
-    let mut command = crate::process::command(&candidate.program);
-    command
-        .args(&candidate.args)
-        .arg("-c")
-        .arg("import struct,sys;print(f'{sys.version_info[0]}\\t{sys.version_info[1]}\\t{struct.calcsize(chr(80))*8}\\t{sys.executable}')")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let output = command
-        .output()
-        .map_err(|error| format!("could not start ({error})"))?;
-    if !output.status.success() {
-        return Err(format!("probe exited with {}", output.status));
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let (major, minor, bits, executable) =
-        parse_python_probe(&text).ok_or("probe returned unexpected output")?;
-    if !python_probe_accepts(major, minor, bits) {
-        return Err(format!("Python {major}.{minor} {bits}-bit is unsupported"));
-    }
-    if is_windows_apps_stub(Path::new(&executable)) {
-        return Err("Microsoft Store alias".into());
-    }
-    Ok(executable)
-}
-
-/// Resolve a usable interpreter before bootstrap/orchestrator run.
-/// This prevents Windows from executing the Microsoft Store
-/// `python.exe` alias, which only prompts to install Python.
-pub(super) fn python_preflight(root: &Path, configured: &str) -> Result<String, String> {
-    let candidates = python_candidates(root, configured);
-    let mut rejected = Vec::new();
-    for candidate in &candidates {
-        match probe_python(candidate) {
-            Ok(executable) => return Ok(executable),
-            Err(reason) => rejected.push(format!("{}: {reason}", candidate.label)),
-        }
-    }
-    let packaged = root.join("runtime").exists()
-        || Path::new(configured.trim()).starts_with(root.join("runtime"));
-    let detail = if rejected.is_empty() {
-        "No Python candidate was found.".to_owned()
-    } else {
-        format!("Checked {}.", rejected.join(", "))
     };
-    if packaged {
-        Err(format!(
-            "Atlas's bundled Python runtime is missing or broken, and no usable system Python was found. Reinstall the complete Atlas package. {detail}"
-        ))
+    let setup_options = python_options(options, cancelled);
+    let selected = if force_private {
+        crate::python_setup::force_private(&setup_options, &mut progress)
     } else {
-        Err(format!(
-            "Atlas needs 64-bit Python 3.10–3.13 for a source build. Install it from python.org with the py launcher and 'Add python.exe to PATH', then reopen Atlas; the Microsoft Store Python alias cannot be used. You can also set Tool Locations → Python to a real python.exe. {detail}"
-        ))
+        crate::python_setup::resolve(&setup_options, &mut progress)
+    }?;
+    for note in &selected.notes {
+        send_log(
+            tx,
+            log,
+            format!("{} {note}", crate::format::elapsed_clock(started.elapsed())),
+        );
     }
+    send_log(
+        tx,
+        log,
+        format!(
+            "{} Using {} Python {}.{}.{} ({}) at {}",
+            crate::format::elapsed_clock(started.elapsed()),
+            selected.source.as_str(),
+            selected.version.0,
+            selected.version.1,
+            selected.version.2,
+            selected.architecture,
+            selected.executable.display()
+        ),
+    );
+    Ok(selected)
 }
 
 /// The app-private environment bootstrap creates at
@@ -2117,8 +2036,8 @@ fn app_private_venv_python(path: &Path, tools: &Path) -> bool {
 /// Validate bootstrap's ready event before Atlas executes the Python
 /// it names or hands its config to the importer. The config must be a
 /// small, real file under the Atlas tools directory; the interpreter
-/// must be the one the user configured, a bare system name, live
-/// under the Atlas tools/resource roots, or be the exact app-private
+/// must be the selected interpreter, live under the Atlas
+/// tools/resource roots, or be the exact app-private
 /// venv interpreter described above. Other tool paths must at least
 /// exist with the expected kind: system dotnet, checkout SchemaProbe
 /// and rasterizers, and data-tools AssetStudio/TerrainProbe are all
@@ -2201,45 +2120,36 @@ pub(super) fn validate_bootstrap_ready(
     }
     let ready_python = bootstrap_path(ready, "python")?;
     let config_python = bootstrap_path(&config_json, "python")?;
-    if let (Some(ready_python), Some(config_python)) = (&ready_python, &config_python)
-        && ready_python != config_python
-    {
+    if ready_python.is_none() || ready_python != config_python {
         return Err("Tool setup returned inconsistent Python paths.".into());
     }
-    let python = ready_python
-        .clone()
-        .or_else(|| config_python.clone())
-        .unwrap_or_else(|| configured_python.to_owned());
-    if !matches!(python.as_str(), "python" | "python3" | "python.exe") {
-        let path = Path::new(&python);
-        if !executable_regular_file(path) {
-            return Err("Tool setup returned a missing Python interpreter.".into());
-        }
-        let canonical = path
-            .canonicalize()
-            .map_err(|error| format!("Tool setup Python is unavailable: {error}"))?;
-        let configured = Path::new(configured_python)
-            .canonicalize()
-            .ok()
-            .filter(|_| executable_regular_file(Path::new(configured_python)));
-        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-        // The venv exception needs the ready event and the config
-        // the importer will read to name the same interpreter;
-        // either one alone is not enough to trust a symlink whose
-        // target lives outside Atlas.
-        let venv = ready_python.as_deref() == Some(python.as_str())
-            && config_python.as_deref() == Some(python.as_str())
-            && app_private_venv_python(path, &tools);
-        if !canonical.starts_with(&tools)
-            && !canonical.starts_with(&root)
-            && configured.as_ref() != Some(&canonical)
-            && !venv
-        {
-            return Err(
-                "Tool setup returned a Python interpreter outside the configured and Atlas locations."
-                    .into(),
-            );
-        }
+    let python = ready_python.unwrap();
+    let path = Path::new(&python);
+    if !path.is_absolute() || !executable_regular_file(path) {
+        return Err("Tool setup returned a missing Python interpreter.".into());
+    }
+    let canonical = path
+        .canonicalize()
+        .map_err(|error| format!("Tool setup Python is unavailable: {error}"))?;
+    let configured = Path::new(configured_python)
+        .canonicalize()
+        .ok()
+        .filter(|_| executable_regular_file(Path::new(configured_python)));
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    // The venv exception needs the ready event and the config
+    // the importer will read to name the same interpreter;
+    // either one alone is not enough to trust a symlink whose
+    // target lives outside Atlas.
+    let venv = app_private_venv_python(path, &tools);
+    if !canonical.starts_with(&tools)
+        && !canonical.starts_with(&root)
+        && configured.as_ref() != Some(&canonical)
+        && !venv
+    {
+        return Err(
+            "Tool setup returned a Python interpreter outside the selected and Atlas locations."
+                .into(),
+        );
     }
     Ok((config_path, python))
 }
@@ -2352,40 +2262,78 @@ fn run_import_inner(
             options.root.display()
         ));
     }
-    let selected_python = python_preflight(&options.root, &options.python)?;
-    // Delete needs no tools: one orchestrator delete plan with
-    // the configured Python, no bootstrap download.
+    let mut selected_python =
+        resolve_python_for_import(&options, tx, cancelled, started, log, false)?;
+    // Delete needs no tool bootstrap, but it uses the same automatic
+    // Python resolution and may acquire Atlas's private runtime when
+    // downloads are enabled.
     let (python, tool_config) = if deleting {
-        (selected_python.clone(), None)
+        (
+            selected_python.executable.to_string_lossy().into_owned(),
+            None,
+        )
     } else {
-        let mut command = crate::process::command(&selected_python);
-        root_env(&mut command, &options.home, options.game_id);
-        command
-            .arg("-u")
-            .arg(&bootstrap)
-            .arg("--tools-dir")
-            .arg(options.home.join("tools"))
-            .arg("--json")
-            .arg("--rasterizers")
-            .arg(options.root.join("bin"))
-            .arg("--schema-probe")
-            .arg(options.root.join("schema-probe/SchemaProbe.dll"))
-            .arg("--terrain-probe")
-            .arg(options.root.join("terrain-probe/TerrainProbe.dll"))
-            .arg("--cancel-file")
-            .arg(&cancel);
-        if options.download {
-            command.arg("--download-tools");
-        }
-        if !options.assetstudio.trim().is_empty() {
-            command.arg("--assetstudio").arg(&options.assetstudio);
-        }
-        if !options.dotnet.trim().is_empty() {
-            command.arg("--dotnet").arg(&options.dotnet);
-        }
         let tools_before = measured_tree(&options.home.join("tools"));
         let bootstrap_started = std::time::Instant::now();
-        let events = run_command(&mut command, tx, cancelled, started, log)?;
+        let mut retried_private = false;
+        let events = loop {
+            let mut command = crate::process::command(&selected_python.executable);
+            root_env(&mut command, &options.home, options.game_id);
+            command
+                .arg("-u")
+                .arg(&bootstrap)
+                .arg("--tools-dir")
+                .arg(options.home.join("tools"))
+                .arg("--json")
+                .arg("--python")
+                .arg(&selected_python.executable)
+                .arg("--python-source")
+                .arg(selected_python.source.as_str())
+                .arg("--rasterizers")
+                .arg(options.root.join("bin"))
+                .arg("--schema-probe")
+                .arg(options.root.join("schema-probe/SchemaProbe.dll"))
+                .arg("--terrain-probe")
+                .arg(options.root.join("terrain-probe/TerrainProbe.dll"))
+                .arg("--cancel-file")
+                .arg(&cancel);
+            if options.download {
+                command.arg("--download-tools");
+            }
+            if !options.assetstudio.trim().is_empty() {
+                command.arg("--assetstudio").arg(&options.assetstudio);
+            }
+            if !options.dotnet.trim().is_empty() {
+                command.arg("--dotnet").arg(&options.dotnet);
+            }
+            match run_command_detailed(&mut command, tx, cancelled, started, log) {
+                Ok(events) => break events,
+                Err(failure) => {
+                    let base_unusable = failure.events.iter().any(|event| {
+                        event.get("code").and_then(|value| value.as_str())
+                            == Some("python_base_unusable")
+                    });
+                    if !base_unusable
+                        || retried_private
+                        || selected_python.source == crate::python_setup::Source::Private
+                        || !options.download
+                    {
+                        return Err(failure.message);
+                    }
+                    retried_private = true;
+                    send_log(
+                        tx,
+                        log,
+                        format!(
+                            "{} Selected Python could not prepare its environment; retrying with Atlas's private Python",
+                            crate::format::elapsed_clock(started.elapsed())
+                        ),
+                    );
+                    selected_python =
+                        resolve_python_for_import(&options, tx, cancelled, started, log, true)?;
+                }
+            }
+        };
         let tools_after = measured_tree(&options.home.join("tools"));
         log_measured_size(
             tx,
@@ -2415,8 +2363,10 @@ fn run_import_inner(
             .rev()
             .find(|e| e.get("event").and_then(|v| v.as_str()) == Some("ready"))
             .ok_or("Tool setup did not return a ready configuration.")?;
+        let selected_path = selected_python.executable.to_string_lossy().into_owned();
         let (config, python) =
-            validate_bootstrap_ready(ready, &options.home, &options.root, &selected_python)?;
+            validate_bootstrap_ready(ready, &options.home, &options.root, &selected_path)?;
+        crate::python_setup::prune_private_runtimes(&options.home.join("tools"), &selected_python);
         (python, Some(config))
     };
     // One plan file in scratch, one orchestrator invocation.
@@ -2559,22 +2509,6 @@ mod historical_log_tests {
         );
         assert_eq!(names.len(), 3, "{names:?}");
         let _ = std::fs::remove_dir_all(home);
-    }
-
-    #[test]
-    fn python_preflight_rejects_store_stub_and_unsupported_versions() {
-        assert!(is_windows_apps_stub(Path::new(
-            r"C:\Users\x\AppData\Local\Microsoft\WindowsApps\python.exe"
-        )));
-        assert!(python_probe_accepts(3, 10, 64));
-        assert!(python_probe_accepts(3, 13, 64));
-        assert!(!python_probe_accepts(3, 9, 64));
-        assert!(!python_probe_accepts(3, 14, 64));
-        assert!(!python_probe_accepts(3, 12, 32));
-        assert_eq!(
-            parse_python_probe("3\t12\t64\tC:\\Python312\\python.exe\n"),
-            Some((3, 12, 64, r"C:\Python312\python.exe".into()))
-        );
     }
 
     fn result_events(pairs: &[(&str, &str)]) -> Vec<serde_json::Value> {

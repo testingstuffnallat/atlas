@@ -1,7 +1,10 @@
+import contextlib
 import hashlib
 import importlib.util
 import io
+import json
 from pathlib import Path
+import platform
 import sys
 import tarfile
 import tempfile
@@ -98,8 +101,23 @@ class BootstrapTests(unittest.TestCase):
             with zipfile.ZipFile(archive, "w") as z:
                 z.writestr("Tool.dll", "one")
                 z.writestr("tool.dll", "two")
+            collide_out = root / "collide-out"
+            collide_out.mkdir()
+            if b._filesystem_case_insensitive(collide_out):
+                with self.assertRaises(b.SetupError):
+                    b.unpack(archive, collide_out, b.Reporter())
+            else:
+                # Case variants coexist on this filesystem (the pinned
+                # Linux Python archive relies on that for terminfo).
+                b.unpack(archive, collide_out, b.Reporter())
+                self.assertEqual((collide_out / "Tool.dll").read_text(), "one")
+                self.assertEqual((collide_out / "tool.dll").read_text(), "two")
+            duplicate = root / "duplicate.zip"
+            with zipfile.ZipFile(duplicate, "w") as z:
+                z.writestr("same.dll", "one")
+                z.writestr("same.dll", "two")
             with self.assertRaises(b.SetupError):
-                b.unpack(archive, root / "collide-out", b.Reporter())
+                b.unpack(duplicate, root / "duplicate-out", b.Reporter())
 
     def test_swap_directory_keeps_old_tree_until_new_lands(self):
         with tempfile.TemporaryDirectory() as t:
@@ -725,3 +743,349 @@ class BootstrapFallbackTests(unittest.TestCase):
             ), mock.patch.object(b.time, "sleep", lambda seconds: None):
                 result = b.download(entry, cache, b.Reporter())
             self.assertEqual(result.read_bytes(), payload)
+
+
+class PythonBootstrapTests(unittest.TestCase):
+    def base_info(self, executable=None):
+        return {
+            "executable": executable or sys.executable,
+            "sys_executable": executable or sys.executable,
+            "version": ".".join(str(part) for part in sys.version_info[:3]),
+            "version_info": tuple(sys.version_info[:3]),
+            "architecture": b._normalize_architecture(platform.machine()) or "x64",
+            "machine": platform.machine(),
+            "bits": 64,
+            "implementation": "CPython",
+            "source": "automatic",
+        }
+
+    def venv_executable(self, cache):
+        return Path(cache) / "python-env" / (
+            "Scripts/python.exe" if os.name == "nt" else "bin/python"
+        )
+
+    def write_venv(self, cache, stamp):
+        executable = self.venv_executable(cache)
+        executable.parent.mkdir(parents=True, exist_ok=True)
+        executable.write_bytes(b"python")
+        if stamp is not None:
+            b._write_python_env_stamp(Path(cache) / "python-env", stamp)
+        return executable
+
+    def matching_stamp(self, source="system"):
+        return b._python_env_stamp(
+            self.base_info(), source, b._requirements_lock_sha256()
+        )
+
+    def test_stamped_venv_is_reused_offline_without_installing(self):
+        with tempfile.TemporaryDirectory() as t:
+            cache = Path(t)
+            executable = self.write_venv(cache, self.matching_stamp())
+            with (
+                mock.patch.object(
+                    b, "check_python_base", return_value=self.base_info()
+                ),
+                # Selected base is not package-ready; the venv is.
+                mock.patch.object(b, "python_ready", side_effect=[False, True]),
+                mock.patch.object(b, "run") as run,
+            ):
+                selected = b.prepare_python(
+                    sys.executable, cache, False, b.Reporter(), source="automatic"
+                )
+            self.assertEqual(selected, str(executable.absolute()))
+            run.assert_not_called()
+            stamp = b._read_python_env_stamp(cache / "python-env")
+            self.assertEqual(stamp["source"], "automatic")
+            self.assertEqual(stamp["base_executable"], os.path.abspath(sys.executable))
+            self.assertEqual(
+                stamp["requirements_lock_sha256"], b._requirements_lock_sha256()
+            )
+            self.assertEqual(stamp["packages"], b._expected_python_packages())
+
+    def test_stamp_mismatch_is_not_reused_offline(self):
+        with tempfile.TemporaryDirectory() as t:
+            cache = Path(t)
+            stamp = self.matching_stamp()
+            stamp["requirements_lock_sha256"] = "0" * 64
+            self.write_venv(cache, stamp)
+            with (
+                mock.patch.object(
+                    b, "check_python_base", return_value=self.base_info()
+                ),
+                mock.patch.object(b, "python_ready", side_effect=[False, False]),
+                mock.patch.object(b, "run") as run,
+            ):
+                with self.assertRaisesRegex(b.SetupError, "Enable downloads"):
+                    b.prepare_python(sys.executable, cache, False, b.Reporter())
+            run.assert_not_called()
+
+    def test_stamp_mismatch_rebuilds_in_staging_and_restamps(self):
+        with tempfile.TemporaryDirectory() as t:
+            cache = Path(t)
+            stamp = self.matching_stamp()
+            stamp["base_executable"] = str(cache / "other-python")
+            self.write_venv(cache, stamp)
+            calls = []
+
+            def fake_run(command, *args, **kwargs):
+                calls.append(command)
+                (cache / "python-env.installing").mkdir(exist_ok=True)
+                return ""
+
+            with (
+                mock.patch.object(
+                    b, "check_python_base", return_value=self.base_info()
+                ),
+                mock.patch.object(
+                    b, "python_ready", side_effect=[False, False, True]
+                ),
+                mock.patch.object(b, "run", side_effect=fake_run),
+            ):
+                selected = b.prepare_python(
+                    sys.executable, cache, True, b.Reporter(), source="system"
+                )
+            self.assertEqual(selected, str(self.venv_executable(cache).absolute()))
+            self.assertFalse((cache / "python-env.installing").exists())
+            stamp = b._read_python_env_stamp(cache / "python-env")
+            self.assertEqual(stamp["source"], "system")
+            self.assertEqual(stamp["base_version"], self.base_info()["version"])
+            self.assertEqual(
+                stamp["architecture"], self.base_info()["architecture"]
+            )
+            self.assertEqual(
+                stamp["requirements_lock_sha256"], b._requirements_lock_sha256()
+            )
+            self.assertEqual(stamp["packages"], b._expected_python_packages())
+            pip_install = calls[-1]
+            for option in (
+                "--require-hashes",
+                "--isolated",
+                "--only-binary=:all:",
+                "--no-deps",
+            ):
+                self.assertIn(option, pip_install)
+            self.assertTrue(pip_install[-1].endswith("python-requirements.lock"))
+
+    def test_ready_selected_python_works_offline(self):
+        with tempfile.TemporaryDirectory() as t:
+            with (
+                mock.patch.object(
+                    b, "check_python_base", return_value=self.base_info()
+                ),
+                mock.patch.object(b, "python_ready", return_value=True),
+                mock.patch.object(b, "run") as run,
+            ):
+                selected = b.prepare_python(
+                    sys.executable, Path(t), False, b.Reporter(), source="system"
+                )
+            self.assertEqual(selected, sys.executable)
+            run.assert_not_called()
+
+    def test_offline_not_ready_error_is_short_without_manual_instruction(self):
+        with tempfile.TemporaryDirectory() as t:
+            with (
+                mock.patch.object(
+                    b, "check_python_base", return_value=self.base_info()
+                ),
+                mock.patch.object(b, "python_ready", side_effect=[False, False]),
+                mock.patch.object(b, "run") as run,
+            ):
+                with self.assertRaises(b.SetupError) as caught:
+                    b.prepare_python(sys.executable, Path(t), False, b.Reporter())
+            run.assert_not_called()
+            message = str(caught.exception)
+            self.assertIn("Enable downloads or reconnect", message)
+            for forbidden in ("python.org", "Install", "provide", "select a"):
+                self.assertNotIn(forbidden, message)
+
+    def test_store_alias_is_structured_unusable_without_manual_instruction(self):
+        with mock.patch.object(b.subprocess, "run") as run:
+            with self.assertRaises(b.PythonBaseUnusable) as caught:
+                b.check_python_base(
+                    r"C:\Users\x\AppData\Local\Microsoft\WindowsApps\python.exe"
+                )
+        run.assert_not_called()
+        self.assertEqual(caught.exception.code, "python_base_unusable")
+        for forbidden in ("python.org", "Install", "set a real"):
+            self.assertNotIn(forbidden, str(caught.exception))
+        # A private base failure is a real error, not a retry code.
+        with self.assertRaises(b.SetupError) as private:
+            b.check_python_base(
+                r"C:\Users\x\AppData\Local\Microsoft\WindowsApps\python.exe",
+                source="private",
+            )
+        self.assertNotIsInstance(private.exception, b.PythonBaseUnusable)
+
+    def test_incomplete_or_unsupported_base_is_structured_unusable(self):
+        incomplete = subprocess.CompletedProcess(
+            [], 1, stdout="", stderr="ModuleNotFoundError: No module named 'ensurepip'"
+        )
+        with mock.patch.object(b.subprocess, "run", return_value=incomplete):
+            with self.assertRaises(b.PythonBaseUnusable) as caught:
+                b.check_python_base(sys.executable, source="system")
+        self.assertIn("ensurepip", str(caught.exception))
+        self.assertNotIn("python.org", str(caught.exception))
+        for info in (
+            {"implementation": "PyPy", "version": [3, 11, 0], "bits": 64,
+             "machine": "x86_64", "executable": sys.executable},
+            {"implementation": "CPython", "version": [3, 14, 0], "bits": 64,
+             "machine": "x86_64", "executable": sys.executable},
+            {"implementation": "CPython", "version": [3, 12, 0], "bits": 32,
+             "machine": "x86_64", "executable": sys.executable},
+            {"implementation": "CPython", "version": [3, 12, 0], "bits": 64,
+             "machine": "i386", "executable": sys.executable},
+        ):
+            result = subprocess.CompletedProcess(
+                [], 0, stdout=json.dumps(info), stderr=""
+            )
+            with mock.patch.object(b.subprocess, "run", return_value=result):
+                with self.assertRaises(b.PythonBaseUnusable, msg=str(info)):
+                    b.check_python_base(sys.executable)
+
+    def test_prepare_python_source_controls_retry_code(self):
+        def incomplete(python, source="automatic"):
+            raise b._python_base_error("incomplete base", source, python)
+
+        with tempfile.TemporaryDirectory() as t:
+            with mock.patch.object(b, "check_python_base", side_effect=incomplete):
+                with self.assertRaises(b.PythonBaseUnusable):
+                    b.prepare_python(
+                        sys.executable, Path(t), True, b.Reporter(), source="system"
+                    )
+                with self.assertRaises(b.SetupError) as private:
+                    b.prepare_python(
+                        sys.executable, Path(t), True, b.Reporter(), source="private"
+                    )
+            self.assertNotIsInstance(private.exception, b.PythonBaseUnusable)
+            with self.assertRaisesRegex(b.SetupError, "Unknown Python source"):
+                b.prepare_python(
+                    sys.executable, Path(t), True, b.Reporter(), source="manual"
+                )
+
+    def test_venv_failure_due_to_base_is_unusable_and_keeps_old_env(self):
+        with tempfile.TemporaryDirectory() as t:
+            cache = Path(t)
+            executable = self.write_venv(cache, None)
+            (cache / "python-env/old.txt").write_text("old")
+
+            def fake_run(command, *args, **kwargs):
+                (cache / "python-env.installing").mkdir(exist_ok=True)
+                raise b.SetupError("Tool step failed\nensurepip is not available")
+
+            with (
+                mock.patch.object(
+                    b, "check_python_base", return_value=self.base_info()
+                ),
+                mock.patch.object(b, "python_ready", side_effect=[False, False]),
+                mock.patch.object(b, "run", side_effect=fake_run),
+            ):
+                with self.assertRaises(b.PythonBaseUnusable):
+                    b.prepare_python(sys.executable, cache, True, b.Reporter())
+            self.assertTrue(executable.is_file())
+            self.assertEqual((cache / "python-env/old.txt").read_text(), "old")
+            self.assertFalse((cache / "python-env.installing").exists())
+
+    def test_pip_network_failure_is_reconnect_not_base_unusable(self):
+        with tempfile.TemporaryDirectory() as t:
+            cache = Path(t)
+            outcomes = [
+                "",
+                "",
+                b.SetupError(
+                    "Tool step failed\nTemporary failure in name resolution"
+                ),
+            ]
+
+            def fake_run(command, *args, **kwargs):
+                (cache / "python-env.installing").mkdir(exist_ok=True)
+                outcome = outcomes.pop(0)
+                if isinstance(outcome, Exception):
+                    raise outcome
+                return outcome
+
+            with (
+                mock.patch.object(
+                    b, "check_python_base", return_value=self.base_info()
+                ),
+                mock.patch.object(b, "python_ready", side_effect=[False, False]),
+                mock.patch.object(b, "run", side_effect=fake_run),
+            ):
+                with self.assertRaises(b.SetupError) as caught:
+                    b.prepare_python(sys.executable, cache, True, b.Reporter())
+            self.assertNotIsInstance(caught.exception, b.PythonBaseUnusable)
+            self.assertIn("Reconnect", str(caught.exception))
+            self.assertFalse((cache / "python-env.installing").exists())
+
+    def test_python_source_argument_and_check_only(self):
+        args = b.parser().parse_args(
+            [
+                "--tools-dir", "tools",
+                "--python", "/selected/python",
+                "--python-source", "private",
+            ]
+        )
+        self.assertEqual(args.python, "/selected/python")
+        self.assertEqual(args.python_source, "private")
+        self.assertEqual(
+            b.parser().parse_args(["--tools-dir", "tools"]).python_source,
+            "automatic",
+        )
+        for source in b.PYTHON_SOURCES:
+            parsed = b.parser().parse_args(
+                ["--tools-dir", "tools", "--python-source", source]
+            )
+            self.assertEqual(parsed.python_source, source)
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                b.parser().parse_args(
+                    ["--tools-dir", "tools", "--python-source", "manual"]
+                )
+        seen = {}
+
+        def fake_prepare(args, reporter):
+            seen["download_tools"] = args.download_tools
+            seen["python_source"] = args.python_source
+            return {"config_path": "tools/tool-config.json"}
+
+        output = io.StringIO()
+        with (
+            mock.patch.object(
+                sys,
+                "argv",
+                [
+                    "bootstrap_tools.py",
+                    "--tools-dir", "tools",
+                    "--json",
+                    "--check-only",
+                    "--download-tools",
+                    "--python", "/selected/python",
+                    "--python-source", "bundled",
+                ],
+            ),
+            mock.patch.object(b, "prepare", side_effect=fake_prepare),
+            contextlib.redirect_stdout(output),
+        ):
+            self.assertEqual(b.main(), 0)
+        self.assertFalse(seen["download_tools"])
+        self.assertEqual(seen["python_source"], "bundled")
+
+    def test_main_retains_structured_unusable_code_and_exit(self):
+        output = io.StringIO()
+        with (
+            mock.patch.object(
+                sys, "argv", ["bootstrap_tools.py", "--tools-dir", "tools", "--json"]
+            ),
+            mock.patch.object(
+                b,
+                "prepare",
+                side_effect=b.PythonBaseUnusable(
+                    "incomplete base", source="system", python="/selected/python"
+                ),
+            ),
+            contextlib.redirect_stdout(output),
+        ):
+            self.assertEqual(b.main(), 1)
+        event = json.loads(output.getvalue())
+        self.assertEqual(event["event"], "error")
+        self.assertEqual(event["code"], "python_base_unusable")
+        self.assertEqual(event["message"], "incomplete base")

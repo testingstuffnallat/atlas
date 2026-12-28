@@ -374,30 +374,6 @@ pub fn resources() -> PathBuf {
         std::env::var_os("ATLAS_DEV_RESOURCES").is_some_and(|value| value == "1"),
     )
 }
-fn python_default(root: &Path) -> String {
-    // A bundled interpreter may be a symlink, but only within the
-    // validated resource root; a link escaping it is not trusted.
-    if let Some(root) = validated_resources(root) {
-        for path in [
-            root.join("runtime/python/bin/python3"),
-            root.join("runtime/python/python.exe"),
-            root.join("runtime/python/python/bin/python3"),
-        ] {
-            if path.is_file()
-                && path
-                    .canonicalize()
-                    .is_ok_and(|canonical| canonical.starts_with(&root))
-            {
-                return path.to_string_lossy().into();
-            }
-        }
-    }
-    if cfg!(target_os = "windows") {
-        "python".into()
-    } else {
-        "python3".into()
-    }
-}
 #[cfg(test)]
 pub fn normalize_game(input: &Path) -> Result<PathBuf, String> {
     normalize_game_for(crate::game_profile::active(), input)
@@ -844,7 +820,7 @@ impl Setup {
             profile,
             game: existing_game_folder(profile),
             mode: ImportMode::Full,
-            python: python_default(&resources()),
+            python: String::new(),
             assetstudio: String::new(),
             dotnet: String::new(),
             terrain_resolution: 2048,
@@ -2778,14 +2754,14 @@ impl Setup {
                             ui.horizontal_wrapped(|ui| {
                                 ui.checkbox(&mut self.download, "Download Extraction Tools")
                                     .hover_text_once(
-                                        "Download missing extraction tools and prepare a private Python environment.",
+                                        "Download missing extraction tools, Atlas's private Python runtime and Python packages.",
                                     );
                             });
                             crate::ui_polish::collapsing_header(ui, "Tool Locations").show(
                                 ui,
                                 |ui| {
-                                    ui.weak("Blank Uses Cache").hover_text_once(
-                                        "Leave AssetStudio and .NET blank to use the private tools cache or an installed runtime.",
+                                    ui.weak("Blank Uses Automatic Setup").hover_text_once(
+                                        "Leave Python blank for automatic setup. Leave AssetStudio and .NET blank to use the private tools cache or an installed runtime.",
                                     );
                                     let label_width =
                                         ["Python", "AssetStudio CLI DLL", ".NET executable"]
@@ -5193,17 +5169,26 @@ mod tests {
         let schema_probe = root.join("importer/SchemaProbe/published/SchemaProbe.dll");
         let rasterizers = root.join("bin");
         let dotnet = base.join("system/dotnet/dotnet");
-        for file in [&assetstudio, &terrain_probe, &schema_probe, &dotnet] {
+        let python = tools.join("python-env/bin/python");
+        for file in [
+            &assetstudio,
+            &terrain_probe,
+            &schema_probe,
+            &dotnet,
+            &python,
+        ] {
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(file, "tool").unwrap();
         }
         std::fs::set_permissions(&dotnet, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(tools.join("python-env/pyvenv.cfg"), "home = /outside\n").unwrap();
         std::fs::create_dir_all(&rasterizers).unwrap();
         let values = serde_json::json!({
             "terrain_probe": terrain_probe,
             "assetstudio": assetstudio,
             "dotnet": dotnet,
-            "python": "python3",
+            "python": python,
             "rasterizers": rasterizers,
             "schema_probe": schema_probe,
             "platform": "osx-arm64",
@@ -5213,7 +5198,7 @@ mod tests {
         let mut ready = values.clone();
         ready["event"] = "ready".into();
         ready["config_path"] = serde_json::json!(config);
-        assert!(validate_bootstrap_ready(&ready, &home, &root, "python3").is_ok());
+        assert!(validate_bootstrap_ready(&ready, &home, &root, python.to_str().unwrap()).is_ok());
 
         // The ready event cannot name different tools from the
         // config handed to the importer.
@@ -5221,7 +5206,7 @@ mod tests {
         std::fs::write(&other_dotnet, "tool").unwrap();
         std::fs::set_permissions(&other_dotnet, std::fs::Permissions::from_mode(0o755)).unwrap();
         ready["dotnet"] = serde_json::json!(other_dotnet);
-        assert!(validate_bootstrap_ready(&ready, &home, &root, "python3").is_err());
+        assert!(validate_bootstrap_ready(&ready, &home, &root, python.to_str().unwrap()).is_err());
         std::fs::remove_dir_all(base).unwrap();
     }
     #[test]
@@ -5233,10 +5218,14 @@ mod tests {
     }
 }
 
-pub fn local_python() -> String {
-    let root = resources();
-    runner::python_preflight(&root, &python_default(&root))
-        .unwrap_or_else(|_| python_default(&root))
+pub fn local_python() -> Result<String, String> {
+    crate::python_setup::resolve_existing(&resources(), &app_dir().join("tools"))
+        .map(|selected| selected.executable.to_string_lossy().into_owned())
+        .map_err(|error| {
+            format!(
+                "Atlas Python setup is required before this action. Start an import or tool setup, then try again. {error}"
+            )
+        })
 }
 
 /// Friendly label for an extraction script in the step list.

@@ -909,7 +909,8 @@ impl Manager {
                         .as_nanos()
                 ));
                 std::fs::write(&plan_path, plan.to_string()).map_err(|e| e.to_string())?;
-                let mut command = crate::process::command(crate::setup::local_python());
+                let python = crate::setup::local_python()?;
+                let mut command = crate::process::command(python);
                 crate::setup::pin_root_env(&mut command, &crate::setup::app_dir(), game.id());
                 command
                     .arg("-u")

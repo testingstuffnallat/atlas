@@ -46,27 +46,32 @@
       "osx-arm64": {
         "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20250818/cpython-3.13.7%2B20250818-aarch64-apple-darwin-install_only_stripped.tar.gz",
         "sha256": "024a3a1c95f171e97a4eaa6d2d289baf6802b72e4767023e3d9e4fa246be11bb",
-        "filename": "cpython-3.13.7+20250818-aarch64-apple-darwin-install_only_stripped.tar.gz"
+        "filename": "cpython-3.13.7+20250818-aarch64-apple-darwin-install_only_stripped.tar.gz",
+        "size": 15618039
       },
       "osx-x64": {
         "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20250818/cpython-3.13.7%2B20250818-x86_64-apple-darwin-install_only_stripped.tar.gz",
         "sha256": "b4ca23de90fdeaaee2efcd8d604d8336572ee54aeca29cec56b148171f6eaace",
-        "filename": "cpython-3.13.7+20250818-x86_64-apple-darwin-install_only_stripped.tar.gz"
+        "filename": "cpython-3.13.7+20250818-x86_64-apple-darwin-install_only_stripped.tar.gz",
+        "size": 15950816
       },
       "linux-x64": {
         "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20250818/cpython-3.13.7%2B20250818-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
         "sha256": "2968f91b0c2b5e85dae64950b7629052d90d2fd868ad90deeef343ba610a4a0c",
-        "filename": "cpython-3.13.7+20250818-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
+        "filename": "cpython-3.13.7+20250818-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
+        "size": 32349402
       },
       "linux-arm64": {
         "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20250818/cpython-3.13.7%2B20250818-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz",
         "sha256": "6724fd90a45d34bce09bce319ea330a1485735270da620a4310366d79a0577d8",
-        "filename": "cpython-3.13.7+20250818-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz"
+        "filename": "cpython-3.13.7+20250818-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz",
+        "size": 26506248
       },
       "win-x64": {
         "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20250818/cpython-3.13.7%2B20250818-x86_64-pc-windows-msvc-install_only_stripped.tar.gz",
         "sha256": "d60173a7693c3134b8364814b80f98ddde0638e0e75e5b004f37452fccf67a33",
-        "filename": "cpython-3.13.7+20250818-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
+        "filename": "cpython-3.13.7+20250818-x86_64-pc-windows-msvc-install_only_stripped.tar.gz",
+        "size": 21072753
       }
     }
   },

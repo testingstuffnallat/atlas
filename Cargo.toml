@@ -16,6 +16,13 @@ rodio = { version = "=0.21.1", default-features = false, features = ["playback",
 flate2 = "=1.1.11"
 chrono = { version = "=0.4.42", default-features = false, features = ["clock", "std"] }
 png = "=0.18.1"
+# Automatic private Python setup (src/python_setup.rs). ureq is
+# pinned to the last 3.5.x because 3.6 switched its rustls feature
+# from the ring provider to aws-lc-rs, whose native build needs
+# CMake/NASM tooling Atlas does not otherwise require.
+ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
+sha2 = { version = "=0.11.3", default-features = false }
+tar = { version = "=0.4.47", default-features = false }
 
 [lib]
 name = "atlas_core"

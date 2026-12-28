@@ -233,6 +233,23 @@ class Cancelled(SetupError):
     pass
 
 
+class PythonBaseUnusable(SetupError):
+    """The selected Python base cannot bootstrap an environment.
+
+    ``main`` retains this as ``code: python_base_unusable`` on the
+    structured error event (exit status unchanged) so the caller can
+    retry once with a private Python. A private base that fails is a
+    plain SetupError instead: there is no further retry.
+    """
+
+    code = "python_base_unusable"
+
+    def __init__(self, message, source="automatic", python=None):
+        super().__init__(message)
+        self.source = source
+        self.python = python
+
+
 def format_duration(seconds):
     """Human duration, mirroring importer/timing.py (bootstrap is standalone)."""
     seconds = max(0.0, float(seconds))
@@ -444,6 +461,26 @@ MAX_MEMBER_BYTES = 512 * 1024**2
 MAX_ARCHIVE_MEMBERS = 100000
 
 
+def _filesystem_case_insensitive(destination):
+    """Whether destination folds case, probed on that filesystem.
+
+    The pinned Linux Python archive legitimately contains terminfo
+    case variants that coexist on case-sensitive filesystems but
+    would collide on case-insensitive ones.
+    """
+    probe = destination / f".atlas-case-probe-{os.getpid()}-{time.time_ns()}"
+    try:
+        probe.write_bytes(b"")
+        return probe.with_name(probe.name.upper()).exists()
+    except OSError:
+        return os.name == "nt" or sys.platform == "darwin"
+    finally:
+        try:
+            probe.unlink()
+        except OSError:
+            pass
+
+
 def unpack(archive, destination, reporter):
     """Extract bounded data archives, retaining only safe runtime links."""
     destination = Path(destination)
@@ -452,13 +489,13 @@ def unpack(archive, destination, reporter):
     destination.mkdir(parents=True, exist_ok=True)
     total = count = 0
     seen = set()
+    case_insensitive = _filesystem_case_insensitive(destination)
 
     def claim(path):
-        # Windows filesystems alias case variants; reject
-        # archives whose members would collide there.
-        key = str(path.relative_to(destination)).casefold()
+        relative = str(path.relative_to(destination))
+        key = relative.casefold() if case_insensitive else relative
         if key in seen:
-            raise SetupError("Archive members collide on Windows: " + key)
+            raise SetupError("Archive members collide: " + relative)
         seen.add(key)
 
     def reserve(size):
@@ -963,99 +1000,490 @@ def compiler_hint(system=None):
 
 
 
-def check_python_base(python):
-    """Reject Store aliases and unsupported bases with a named error."""
-    if any(part.lower() == "windowsapps" for part in str(python).replace("\\", "/").split("/")):
-        raise SetupError(
-            "The selected Python is the Microsoft Store app-execution alias, "
-            "which cannot run Atlas imports. Install 64-bit Python 3.10-3.13 "
-            "from python.org with the py launcher, or set a real python.exe."
+PYTHON_SOURCES = ("automatic", "configured", "bundled", "private", "system")
+PYTHON_ENV_STAMP_NAME = ".atlas-python-env.json"
+PYTHON_PACKAGE_NAMES = ("numpy", "shapely", "Pillow")
+
+# Failure classification for the venv/pip bootstrap steps. Only
+# failures attributable to the selected base become
+# python_base_unusable (the caller may retry with a private Python);
+# network and local filesystem failures are real errors as they are.
+_PIP_NETWORK_MARKERS = (
+    "temporary failure in name resolution",
+    "name or service not known",
+    "nodename nor servname",
+    "getaddrinfo failed",
+    "network is unreachable",
+    "connection refused",
+    "connection reset",
+    "connection aborted",
+    "read timed out",
+    "connecttimeout",
+    "newconnectionerror",
+    "failed to establish a new connection",
+    "remote end closed connection",
+)
+_PIP_BASE_MARKERS = (
+    "not a supported wheel",
+    "no matching distribution found",
+    "could not find a version that satisfies",
+    "certificate_verify_failed",
+    "certificate verify failed",
+)
+_VENV_LOCAL_MARKERS = (
+    "no space left on device",
+    "permission denied",
+    "read-only file system",
+    "disk quota exceeded",
+)
+
+
+def _validate_python_source(source):
+    if source not in PYTHON_SOURCES:
+        raise SetupError("Unknown Python source: " + str(source))
+    return source
+
+
+def _python_base_error(message, source, python=None):
+    """Base failure: retryable code, except private is a real error."""
+    if source == "private":
+        return SetupError(message)
+    return PythonBaseUnusable(message, source=source, python=python)
+
+
+def _is_store_alias(python):
+    return any(
+        part.lower() == "windowsapps"
+        for part in str(python).replace("\\", "/").split("/")
+    )
+
+
+def _normalize_architecture(machine):
+    machine = str(machine or "").lower()
+    if machine in ("x86_64", "amd64"):
+        return "x64"
+    if machine in ("arm64", "aarch64"):
+        return "arm64"
+    return None
+
+
+def _expected_python_packages():
+    return {
+        name: CATALOG["python_packages"][name] for name in PYTHON_PACKAGE_NAMES
+    }
+
+
+def _requirements_lock_sha256(strict=False):
+    try:
+        return sha256_capped(BASE / "python-requirements.lock")
+    except (OSError, ValueError):
+        if strict:
+            raise SetupError("The Python package lock is missing or unreadable.")
+        return None
+
+
+def _python_probe_environment():
+    env = {
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONNOUSERSITE": "1",
+        "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8",
+        "LANG": "C",
+        "LC_ALL": "C",
+    }
+    if os.name == "nt":
+        system_root = os.environ.get("SystemRoot", r"C:\Windows")
+        env.update(
+            PATH=system_root + r"\System32;" + system_root,
+            SystemRoot=system_root,
+            WINDIR=system_root,
+            PATHEXT=".EXE;.CMD;.BAT;.COM",
+        )
+        names = ("TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "ProgramData")
+    else:
+        env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
+        names = ("HOME", "TMPDIR", "USER", "LOGNAME")
+    for name in names:
+        value = os.environ.get(name)
+        if value and (name in ("USER", "LOGNAME") or os.path.isabs(value)):
+            env[name] = value
+    return env
+
+
+def check_python_base(python, source="automatic"):
+    """Revalidate the selected base interpreter; return its identity.
+
+    The base must be CPython 3.10-3.13, 64-bit, on a supported
+    architecture, with venv, ensurepip, ssl, hashlib, tarfile and
+    zipfile importable. The Microsoft Store alias is rejected by
+    path, without running it. Failures are python_base_unusable
+    (a plain SetupError for a private base) and never instruct the
+    user to install or select Python manually.
+    """
+    _validate_python_source(source)
+    if _is_store_alias(python):
+        raise _python_base_error(
+            "The selected Python is the Microsoft Store app-execution "
+            "alias and cannot run Atlas imports.",
+            source,
+            python,
         )
     probe = (
-        "import platform,struct,sys;"
-        "print(sys.version_info[0],sys.version_info[1],"
-        "struct.calcsize('P')*8,platform.machine())"
+        "import ensurepip,hashlib,json,platform,ssl,struct,sys,"
+        "tarfile,venv,zipfile;"
+        "hashlib.sha256(b'atlas').hexdigest();tarfile.data_filter;"
+        "print(json.dumps({"
+        "'implementation':platform.python_implementation(),"
+        "'version':list(sys.version_info[:3]),"
+        "'bits':struct.calcsize('P')*8,"
+        "'machine':platform.machine(),"
+        "'executable':sys.executable,"
+        "'openssl':ssl.OPENSSL_VERSION,"
+        "'ensurepip':ensurepip.version(),"
+        "'venv':venv.EnvBuilder.__name__,"
+        "'tarfile':tarfile.TarFile.__name__,"
+        "'zipfile':zipfile.ZipFile.__name__}))"
     )
     try:
+        kwargs = {}
+        if os.name == "nt":
+            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
         result = subprocess.run(
-            [str(python), "-c", probe], capture_output=True, text=True, timeout=30
+            [str(python), "-I", "-B", "-c", probe],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=_python_probe_environment(),
+            **kwargs,
         )
-        major, minor, bits, machine = result.stdout.split()
-        major, minor, bits = int(major), int(minor), int(bits)
-    except (OSError, subprocess.TimeoutExpired, ValueError):
-        raise SetupError(f"Python at {python} could not be started or identified.")
-    if result.returncode != 0 or major != 3 or not 10 <= minor <= 13 or bits != 64:
-        raise SetupError(
-            f"Atlas needs 64-bit Python 3.10-3.13; {python} is "
-            f"Python {major}.{minor} {bits}-bit ({machine})."
+    except (OSError, subprocess.TimeoutExpired):
+        raise _python_base_error(
+            f"The selected Python could not be started: {python}", source, python
         )
+    if result.returncode != 0:
+        detail = (result.stderr or "").strip().splitlines()
+        detail = detail[-1].strip() if detail else ""
+        missing = re.search(r"No module named '([^']+)'", detail)
+        if missing:
+            message = (
+                "The selected Python is incomplete: missing "
+                + missing.group(1)
+                + "."
+            )
+        else:
+            message = (
+                "The selected Python is incomplete and cannot create "
+                "an Atlas environment."
+            )
+            if detail:
+                message += " (" + detail[:300] + ")"
+        raise _python_base_error(message, source, python)
+    try:
+        info = json.loads(result.stdout.strip().splitlines()[-1])
+        implementation = str(info["implementation"])
+        version = tuple(int(part) for part in info["version"][:3])
+        bits = int(info["bits"])
+        machine = str(info["machine"])
+        executable = str(info["executable"])
+    except (ValueError, KeyError, TypeError, IndexError):
+        raise _python_base_error(
+            f"The selected Python could not be identified: {python}",
+            source,
+            python,
+        )
+    if _is_store_alias(executable):
+        raise _python_base_error(
+            "The selected Python is the Microsoft Store app-execution "
+            "alias and cannot run Atlas imports.",
+            source,
+            python,
+        )
+    version_text = ".".join(str(part) for part in version)
+    architecture = _normalize_architecture(machine)
+    if implementation != "CPython":
+        raise _python_base_error(
+            f"Atlas needs CPython 3.10-3.13; the selected Python is "
+            f"{implementation} {version_text}.",
+            source,
+            python,
+        )
+    if version[:2] < (3, 10) or version[:2] > (3, 13) or bits != 64:
+        raise _python_base_error(
+            f"Atlas needs 64-bit CPython 3.10-3.13; the selected Python "
+            f"is {version_text} {bits}-bit ({machine}).",
+            source,
+            python,
+        )
+    if architecture is None:
+        raise _python_base_error(
+            f"The selected Python architecture is unsupported: {machine}.",
+            source,
+            python,
+        )
+    return {
+        "executable": str(python),
+        "sys_executable": executable,
+        "version": version_text,
+        "version_info": version,
+        "architecture": architecture,
+        "machine": machine,
+        "bits": bits,
+        "implementation": implementation,
+        "source": source,
+    }
 
-def prepare_python(value, cache, permit_downloads, reporter):
+
+def _python_path_key(value):
+    return os.path.normcase(os.path.abspath(os.path.expanduser(str(value))))
+
+
+def _python_env_stamp(base_info, source, lock_sha256):
+    return {
+        "format": "atlas-python-env/1",
+        "base_executable": os.path.abspath(
+            os.path.expanduser(str(base_info["executable"]))
+        ),
+        "base_version": base_info["version"],
+        "architecture": base_info["architecture"],
+        "source": source,
+        "requirements_lock_sha256": lock_sha256,
+        "packages": _expected_python_packages(),
+    }
+
+
+def _write_python_env_stamp(venv, stamp):
+    venv = Path(venv)
+    target = venv / PYTHON_ENV_STAMP_NAME
+    temporary = venv / (PYTHON_ENV_STAMP_NAME + ".tmp")
+    temporary.write_text(json.dumps(stamp, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(target)
+
+
+def _read_python_env_stamp(venv):
+    try:
+        stamp = read_json_capped(Path(venv) / PYTHON_ENV_STAMP_NAME)
+    except (OSError, ValueError):
+        return None
+    return stamp if isinstance(stamp, dict) else None
+
+
+def _python_env_stamp_matches(stamp, selected, lock_sha256, base_info=None):
+    """Reuse only a venv stamped for this base and package lock.
+
+    ``base_info`` is None when the base itself no longer validates;
+    a ready venv may still be reused then, matched on the selected
+    executable and lock. Source is recorded in the stamp but is not
+    part of the match: the same base reached another way is the
+    same environment.
+    """
+    if not stamp or not lock_sha256:
+        return False
+    if stamp.get("requirements_lock_sha256") != lock_sha256:
+        return False
+    if stamp.get("packages") != _expected_python_packages():
+        return False
+    recorded = stamp.get("base_executable")
+    if not recorded or _python_path_key(recorded) != _python_path_key(selected):
+        return False
+    if stamp.get("architecture") not in ("x64", "arm64"):
+        return False
+    try:
+        version = tuple(
+            int(part) for part in str(stamp.get("base_version", "")).split(".")[:2]
+        )
+    except ValueError:
+        return False
+    if len(version) != 2 or version < (3, 10) or version > (3, 13):
+        return False
+    if base_info is not None:
+        if stamp.get("base_version") != base_info["version"]:
+            return False
+        if stamp.get("architecture") != base_info["architecture"]:
+            return False
+    return True
+
+
+def _reusable_python_env(venv, executable, selected, base_info, source):
+    lock_sha256 = _requirements_lock_sha256()
+    stamp = _read_python_env_stamp(venv)
+    if not _python_env_stamp_matches(stamp, selected, lock_sha256, base_info):
+        return False
+    if not executable.is_file() or not python_ready(executable):
+        return False
+    if stamp.get("source") != source:
+        stamp = dict(stamp, source=source)
+        try:
+            _write_python_env_stamp(venv, stamp)
+        except OSError:
+            pass
+    return True
+
+
+def prepare_python(value, cache, permit_downloads, reporter, source="automatic"):
+    """Return a Python with the pinned packages, building a venv if needed.
+
+    ``value`` is the explicitly selected interpreter (a path or a
+    name to look up); ``source`` records where the selection came
+    from. With downloads disabled (including --check-only) a ready
+    stamped venv or a ready selected Python is reused and nothing
+    is downloaded or installed.
+    """
+    _validate_python_source(source)
+    cache = Path(cache)
     if value and Path(value).expanduser().is_file():
         base = str(Path(value).expanduser().absolute())
     else:
         base = shutil.which(value) if value else sys.executable
-    if not base:
-        raise SetupError("Python executable was not found.")
-    check_python_base(base)
-    if value and python_ready(base):
-        return base
     venv = cache / "python-env"
     executable = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    if executable.is_file() and python_ready(executable):
+    if not base:
+        base_error = _python_base_error(
+            "The selected Python was not found.", source, value
+        )
+        if _reusable_python_env(venv, executable, value, None, source):
+            return str(executable.absolute())
+        if not permit_downloads:
+            raise SetupError(
+                "Python environment is not ready. "
+                "Enable downloads or reconnect, then try again."
+            )
+        raise base_error
+    base_info = None
+    base_error = None
+    try:
+        base_info = check_python_base(base, source)
+    except SetupError as error:
+        base_error = error
+    if base_error is not None:
+        # A ready stamped venv still works even if its base has
+        # since become incomplete; otherwise the base failure is
+        # reported for a private retry when downloads are allowed.
+        if _reusable_python_env(venv, executable, base, None, source):
+            return str(executable.absolute())
+        if not permit_downloads:
+            raise SetupError(
+                "Python environment is not ready. "
+                "Enable downloads or reconnect, then try again."
+            )
+        raise base_error
+    if value and python_ready(base):
+        return base
+    if _reusable_python_env(venv, executable, base, base_info, source):
         return str(executable.absolute())
     if python_ready(base) and not permit_downloads:
         return base
     if not permit_downloads:
         raise SetupError(
-            "Python needs numpy, Shapely 2 and Pillow. Enable tool downloads to create an app-private environment, or provide a Python 3.10–3.13 environment containing these packages."
+            "Python environment is not ready. "
+            "Enable downloads or reconnect, then try again."
         )
+    lock_sha256 = _requirements_lock_sha256(strict=True)
     python_started = time.monotonic()
-    reporter.emit("python", "Preparing the app-private Python environment")
-    # Build beside the existing environment and swap only after pip and the
-    # import check succeed, so a failed setup keeps any working environment.
+    reporter.emit("python", "Preparing Python Environment")
+    # Build beside the existing environment and swap only after pip, the
+    # import check and the stamp succeed, so a failed setup keeps any
+    # working environment.
     staging = cache / "python-env.installing"
     if staging.exists():
         shutil.rmtree(staging)
     staging_executable = staging / (
         "Scripts/python.exe" if os.name == "nt" else "bin/python"
     )
-    run(
-        [base, "-m", "venv", "--clear", str(staging)],
-        reporter,
-        cache / "logs/python-venv.log",
-    )
     requirements = BASE / "python-requirements.lock"
-    run(
-        [
-            str(staging_executable),
-            "-m",
-            "pip",
-            "--isolated",
-            "install",
-            "--disable-pip-version-check",
-            "--index-url",
-            "https://pypi.org/simple",
-            "--require-hashes",
-            "--only-binary=:all:",
-            "--no-deps",
-            "-r",
-            str(requirements),
-        ],
-        reporter,
-        cache / "logs/python-packages.log",
-    )
-    if not python_ready(staging_executable):
-        shutil.rmtree(staging, ignore_errors=True)
-        raise SetupError("The installed Python environment failed its import check.")
-    swap_directory(staging, venv)
+    try:
+        try:
+            run(
+                [base, "-m", "venv", "--clear", str(staging)],
+                reporter,
+                cache / "logs/python-venv.log",
+            )
+        except Cancelled:
+            raise
+        except SetupError as error:
+            if any(
+                marker in str(error).lower() for marker in _VENV_LOCAL_MARKERS
+            ):
+                raise
+            raise _python_base_error(
+                "The selected Python could not create an environment. Log: "
+                + str(cache / "logs/python-venv.log"),
+                source,
+                base,
+            ) from error
+        try:
+            run(
+                [str(staging_executable), "-m", "pip", "--version"],
+                reporter,
+                cache / "logs/python-pip.log",
+            )
+        except Cancelled:
+            raise
+        except SetupError as error:
+            raise _python_base_error(
+                "The selected Python environment has no working pip. Log: "
+                + str(cache / "logs/python-pip.log"),
+                source,
+                base,
+            ) from error
+        try:
+            run(
+                [
+                    str(staging_executable),
+                    "-m",
+                    "pip",
+                    "--isolated",
+                    "install",
+                    "--disable-pip-version-check",
+                    "--index-url",
+                    "https://pypi.org/simple",
+                    "--require-hashes",
+                    "--only-binary=:all:",
+                    "--no-deps",
+                    "-r",
+                    str(requirements),
+                ],
+                reporter,
+                cache / "logs/python-packages.log",
+            )
+        except Cancelled:
+            raise
+        except SetupError as error:
+            detail = str(error).lower()
+            if any(marker in detail for marker in _PIP_NETWORK_MARKERS):
+                raise SetupError(
+                    "Downloading Python packages failed. "
+                    "Reconnect, then try again. Log: "
+                    + str(cache / "logs/python-packages.log")
+                ) from error
+            if any(marker in detail for marker in _PIP_BASE_MARKERS):
+                raise _python_base_error(
+                    "The selected Python cannot use the pinned Python "
+                    "packages. Log: "
+                    + str(cache / "logs/python-packages.log"),
+                    source,
+                    base,
+                ) from error
+            raise
+        if not python_ready(staging_executable):
+            raise _python_base_error(
+                "The installed Python environment failed its import check.",
+                source,
+                base,
+            )
+        _write_python_env_stamp(
+            staging, _python_env_stamp(base_info, source, lock_sha256)
+        )
+        swap_directory(staging, venv)
+    except BaseException:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        raise
     reporter.emit(
         "python",
         "Finished preparing the Python environment in "
         + format_duration(time.monotonic() - python_started),
     )
     return str(executable.absolute())
-
 
 def _pinned_terrain_source_current(resource_root):
     """Whether local TerrainProbe source matches the pinned helper.
@@ -1329,6 +1757,10 @@ def _acquire_setup_lock(cache, reporter, timeout=600, stale_after=None):
 
 
 def prepare(args, reporter):
+    if getattr(args, "check_only", False):
+        # Check-only never downloads or installs packages, however
+        # the caller set the download flag.
+        args.download_tools = False
     cache = Path(args.tools_dir).expanduser().resolve()
     cache.mkdir(parents=True, exist_ok=True)
     # Two Atlas instances must not race the same tools cache.
@@ -1473,7 +1905,13 @@ def _prepare_locked(args, reporter, cache):
         cache / "logs/assetstudio-check.log",
         environment(dotnet),
     )
-    python = prepare_python(args.python, cache, args.download_tools, reporter)
+    python = prepare_python(
+        args.python,
+        cache,
+        args.download_tools,
+        reporter,
+        source=getattr(args, "python_source", "automatic"),
+    )
     resource_root = BASE.parent
     rasterizers = (
         Path(args.rasterizers).expanduser().resolve()
@@ -1532,7 +1970,13 @@ def parser():
     )
     p.add_argument("--assetstudio")
     p.add_argument("--dotnet")
-    p.add_argument("--python")
+    p.add_argument("--python", help="Selected Python interpreter")
+    p.add_argument(
+        "--python-source",
+        choices=PYTHON_SOURCES,
+        default="automatic",
+        help="Where the selected Python came from",
+    )
     p.add_argument("--rasterizers")
     p.add_argument("--schema-probe")
     p.add_argument("--terrain-probe")
@@ -1560,6 +2004,11 @@ def main():
             stage="tools",
             message=str(error),
         )
+        if isinstance(error, PythonBaseUnusable):
+            # Retained on the structured event so the caller can
+            # retry once with a private Python; the exit status
+            # below is unchanged.
+            result["code"] = error.code
         print(json.dumps(result) if args.json else str(error), flush=True)
         return 2 if isinstance(error, Cancelled) else 1
 

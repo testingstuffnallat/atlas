@@ -53,6 +53,7 @@ mod overlays;
 mod persistence;
 mod planning;
 mod process;
+mod python_setup;
 mod reachability;
 mod reference_cache;
 mod relaunch;
@@ -98,6 +99,26 @@ fn main() -> eframe::Result {
         std::process::exit(1);
     }
     install_panic_hook();
+    if std::env::args().any(|a| a == "--prepare-python") {
+        match crate::python_setup::prepare_python_file(
+            &setup::resources(),
+            &setup::app_dir().join("tools"),
+        ) {
+            Ok(path) => {
+                let _ = std::fs::create_dir_all(setup::app_dir());
+                let _ = std::fs::write(
+                    setup::app_dir().join("atlas-python-setup.log"),
+                    format!("Python ready: {}\n", path.display()),
+                );
+                println!("{}", path.display());
+            }
+            Err(error) => {
+                eprintln!("Atlas Python setup failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
     // Debug options are global. A --log launch turns the runtime log
     // on and persists that, so later launches without the flag keep
     // logging until Settings -> Debug turns it off.

@@ -43,7 +43,8 @@ impl Saves {
             );
 
             (|| -> Result<Value, String> {
-                let mut command = crate::process::command(crate::setup::local_python());
+                let python = crate::setup::local_python()?;
+                let mut command = crate::process::command(python);
                 crate::setup::pin_root_env(&mut command, &root, game.id());
                 command.args([
                     "-",
