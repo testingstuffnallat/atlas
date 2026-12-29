@@ -26,7 +26,7 @@ import tempfile
 import threading
 import time
 import zlib
-from fs_utils import clear_directory, ensure_dir, exclusive_lock
+from fs_utils import clear_directory, ensure_dir, exclusive_lock, normalize_command, normalize_env
 
 # Unconsumed batches retained per mesher worker, including the batch being
 # consumed. One batch gave no slack for the large batch-to-batch variance in
@@ -304,13 +304,13 @@ def _extract_locked(args):
 
     def start(command):
         process = subprocess.Popen(
-            [str(v) for v in command],
+            normalize_command([str(v) for v in command]),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=None,
             text=True,
             encoding="utf-8",
-            env=env,
+            env=normalize_env(env),
             bufsize=1,
         )
         children.append(process)

@@ -12,7 +12,7 @@ import argparse, base64, concurrent.futures, json, math, os, re, shutil, struct,
 from pathlib import Path
 from extract_encyclopedia_details import component_rows, scalar
 from game_layout import bundle_dir
-from fs_utils import ensure_dir, resolve_path
+from fs_utils import ensure_dir, normalize_command, normalize_env, resolve_path
 from prefab_dump import (
     PREFAB_DUMP_TYPES,
     asset_file_stems,
@@ -1400,8 +1400,8 @@ def extract(
                 ]
                 with (work / (stem + ".log")).open("a", encoding="utf-8") as log:
                     subprocess.run(
-                        command,
-                        env=dict(os.environ, DOTNET_ROLL_FORWARD="Major"),
+                        normalize_command(command),
+                        env=normalize_env(dict(os.environ, DOTNET_ROLL_FORWARD="Major")),
                         stdout=log,
                         stderr=log,
                         check=True,

@@ -538,9 +538,9 @@ fn absolute_path(path: &Path) -> PathBuf {
     if let (Some(parent), Some(name)) = (joined.parent(), joined.file_name())
         && let Ok(canonical_parent) = std::fs::canonicalize(parent)
     {
-        return canonical_parent.join(name);
+        return crate::common::normalize_windows_path(&canonical_parent.join(name));
     }
-    joined
+    crate::common::normalize_windows_path(&joined)
 }
 
 fn sanitise_probe_env(command: &mut std::process::Command) {

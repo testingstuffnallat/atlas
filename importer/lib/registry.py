@@ -12,7 +12,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-REGISTRY_PATH = Path(__file__).resolve().parents[1] / "registry.json"
+import fs_ops
+
+REGISTRY_PATH = fs_ops.normalize_windows_path(Path(__file__).resolve().parents[1]) / "registry.json"
 FORMAT_VERSION = 2
 
 

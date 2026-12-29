@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fs_ops
 from timing import format_duration, format_elapsed
 
-HERE = Path(__file__).resolve().parent
+HERE = fs_ops.normalize_windows_path(Path(__file__).resolve().parent)
 APP = HERE.parent
 sys.path.insert(0, str(APP / "tools"))
 import cache_key
@@ -232,7 +232,7 @@ def game_id(root):
 
 # Accept the selected installation layout, then use one normalized root throughout extraction.
 def normalize_game(selected: Path):
-    selected = selected.expanduser().resolve()
+    selected = fs_ops.normalize_windows_path(fs_ops.normalize_windows_path(selected).expanduser().resolve())
     candidates = [
         selected,
         selected / "Subnautica_Data",
@@ -274,7 +274,7 @@ def normalize_game(selected: Path):
         raise ValueError(
             "Expected one Standalone Addressables bundle directory in the selected game."
         )
-    return game, bundles[0]
+    return fs_ops.normalize_windows_path(game), fs_ops.normalize_windows_path(bundles[0])
 
 
 # Tile validation facts memoised by file identity. validate_view_mesh and
@@ -1105,7 +1105,7 @@ class Importer:
                 args.terrain_probe = (
                     helper.parent / self.profile.terrain_probe_subdir / "TerrainProbe.dll"
                 )
-        self.output = args.output.expanduser().resolve()
+        self.output = fs_ops.normalize_windows_path(fs_ops.normalize_windows_path(args.output).expanduser().resolve())
         existing = fs_ops.read(self.output, "manifest.json", {})
         if existing and legacy_profile(existing.get("game_id")).id != identity:
             raise ValueError(
@@ -1120,7 +1120,7 @@ class Importer:
         # sibling default keeps standalone importer runs unchanged.
         scratch_arg = getattr(args, "scratch", None)
         self.scratch = (
-            Path(scratch_arg).expanduser().resolve()
+            fs_ops.normalize_windows_path(fs_ops.normalize_windows_path(scratch_arg).expanduser().resolve())
             if scratch_arg
             else self.output.parent
             / (
@@ -1202,10 +1202,10 @@ class Importer:
             ignore=shutil.ignore_patterns("__pycache__", "test_*"),
         )
         self.env = dict(
-            os.environ,
+            fs_ops.normalize_env(dict(os.environ)),
             ATLAS_GAME_ROOT=str(self.game),
             ATLAS_BUNDLE_DIR=str(self.bundles),
-            ATLAS_DOTNET=str(args.dotnet),
+            ATLAS_DOTNET=str(fs_ops.normalize_windows_path(args.dotnet)) if args.dotnet else "",
             ATLAS_CATALOG_CACHE=str(self.scratch / "addressables-catalog-cache.json"),
             ATLAS_MODEL_CACHE=str(self.build / "work/model-cache"),
             DOTNET_ROLL_FORWARD="Major",
@@ -1301,11 +1301,16 @@ class Importer:
         lock, so Popen never iterates a dict another thread is resizing.
         """
         with self.__dict__.setdefault("_env_lock", threading.Lock()):
-            self.env[name] = value
+            self.env[name] = fs_ops.normalize_env({name: value})[name]
 
     # Give each extraction process its own process group so cancellation also stops its child tools.
     def run(self, command, *, label=None, cwd=None):
         self.check_cancel()
+        command = fs_ops.normalize_command(command)
+        for arg in command:
+            if isinstance(arg, str) and (arg[1:3] in (":\\", ":/") or arg.startswith("\\\\")):
+                fs_ops.validate_windows_handoff_path(arg)
+        cwd = fs_ops.normalize_windows_path(cwd) if cwd else None
         started = time.monotonic()
         last_notice = started
         activity = label or self.stage
@@ -1317,9 +1322,9 @@ class Importer:
             )
             log.flush()
             with self.__dict__.setdefault("_env_lock", threading.Lock()):
-                environment = dict(self.env)
+                environment = fs_ops.normalize_env(dict(self.env))
             kw = {
-                "cwd": str(cwd or self.build),
+                "cwd": str(fs_ops.normalize_windows_path(cwd or self.build)),
                 "env": environment,
                 "stdout": log,
                 "stderr": subprocess.STDOUT,
@@ -1543,16 +1548,16 @@ class Importer:
         # the main bundle and resources.assets were previously exported about
         # nine times each per full import.  Materialisation hard-links,
         # so consumers unlink before rewriting an exported file.
-        destination = destination.resolve()
+        destination = fs_ops.normalize_windows_path(fs_ops.normalize_windows_path(destination).resolve())
         # Parallel setup addons generate in isolated build trees whose
         # reusable work caches are symlinks into the main build tree, so a
         # destination such as work/encyclopedia-textures resolves into the
         # main tree, not the isolated one. Accept a dedicated subdirectory
         # of either work root; anything else is still rejected.
-        roots = {(self.build / "work").resolve()}
+        roots = {fs_ops.normalize_windows_path((self.build / "work").resolve())}
         main = self.__dict__.get("_build")
         if main is not None:
-            roots.add((main / "work").resolve())
+            roots.add(fs_ops.normalize_windows_path((main / "work").resolve()))
         if not any(root in destination.parents for root in roots):
             raise ValueError(
                 "Asset Exports must use a dedicated import work subdirectory"
@@ -1618,8 +1623,9 @@ class Importer:
         if folder:
             candidate = Path(folder) / (name + suffix)
             if candidate.is_file():
-                self.rasterizers[name] = candidate.resolve()
-                return candidate.resolve()
+                resolved = fs_ops.normalize_windows_path(candidate.resolve())
+                self.rasterizers[name] = resolved
+                return resolved
         raise RuntimeError(
             f"Native helper {name} is missing. Atlas does not compile "
             "helpers during import: use a complete Atlas package, or "
@@ -1646,7 +1652,7 @@ class Importer:
         """
         explicit = getattr(getattr(self, "args", None), "schema_probe", None)
         return (
-            Path(explicit)
+            fs_ops.normalize_windows_path(explicit)
             if explicit
             else HERE / "SchemaProbe/published/SchemaProbe.dll"
         )

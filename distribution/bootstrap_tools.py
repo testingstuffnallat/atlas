@@ -26,7 +26,45 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-BASE = Path(__file__).resolve().parent
+def normalize_windows_path(path):
+    """Ordinary spelling of a Windows verbatim drive/UNC path.
+
+    Local copy: bootstrap is standalone. Keep semantics identical
+    to tools/fs_utils.normalize_windows_path.
+    """
+    text = str(path).replace("/", "\\")
+    if text.startswith("\\\\?\\UNC\\"):
+        return Path("\\\\" + text[8:])
+    if (
+        text.startswith("\\\\?\\")
+        and len(text) >= 7
+        and text[4].isalpha()
+        and text[5] == ":"
+        and text[6] == "\\"
+    ):
+        return Path(text[4:])
+    return Path(path)
+
+
+def _normalize_arg(arg):
+    if isinstance(arg, (str, os.PathLike)):
+        text = str(arg).replace("/", "\\")
+        if text.startswith("\\\\?\\"):
+            return str(normalize_windows_path(arg))
+    return arg
+
+
+def normalize_command(command):
+    return [_normalize_arg(arg) for arg in command]
+
+
+def normalize_env(env):
+    if env is None:
+        return None
+    return {key: _normalize_arg(value) for key, value in env.items()}
+
+
+BASE = normalize_windows_path(Path(__file__).resolve().parent)
 
 # Stat-before-read caps for bootstrap's own small authored/state files
 # and tool logs. Downloads and archives have their own checksum and
@@ -692,31 +730,34 @@ def rid():
 
 def command_path(value, default):
     if value:
-        path = Path(value).expanduser()
+        path = normalize_windows_path(value).expanduser()
         if path.is_file():
-            return str(path.resolve())
+            return str(normalize_windows_path(path.resolve()))
         located = shutil.which(value)
         if located:
-            return str(Path(located).resolve())
+            return str(normalize_windows_path(Path(located).resolve()))
         raise SetupError("Executable does not exist: " + value)
     located = shutil.which(default)
-    return str(Path(located).resolve()) if located else None
+    return str(normalize_windows_path(Path(located).resolve())) if located else None
 
 
 def environment(dotnet=None):
-    env = dict(
+    env = normalize_env(dict(
         os.environ,
         DOTNET_ROLL_FORWARD="Major",
         DOTNET_CLI_TELEMETRY_OPTOUT="1",
         DOTNET_NOLOGO="1",
-    )
+    ))
     if dotnet:
-        env["DOTNET_ROOT"] = str(Path(dotnet).parent)
+        env["DOTNET_ROOT"] = str(normalize_windows_path(dotnet).parent)
     return env
 
 
 def run(command, reporter, log, env=None):
     reporter.check()
+    command = normalize_command(command)
+    log = normalize_windows_path(log)
+    env = normalize_env(env)
     log.parent.mkdir(parents=True, exist_ok=True)
     kwargs = (
         {"start_new_session": True}
@@ -773,7 +814,7 @@ def python_ready(python):
     try:
         return (
             subprocess.run(
-                [str(python), "-c", probe], capture_output=True, text=True, timeout=30
+                normalize_command([str(python), "-c", probe]), capture_output=True, text=True, timeout=30
             ).returncode
             == 0
         )
@@ -1358,7 +1399,7 @@ def prepare_python(value, cache, permit_downloads, reporter, source="automatic")
     _validate_python_source(source)
     cache = Path(cache)
     if value and Path(value).expanduser().is_file():
-        base = str(Path(value).expanduser().absolute())
+        base = str(normalize_windows_path(Path(value).expanduser().absolute()))
     else:
         base = shutil.which(value) if value else sys.executable
     venv = cache / "python-env"
@@ -1368,7 +1409,7 @@ def prepare_python(value, cache, permit_downloads, reporter, source="automatic")
             "The selected Python was not found.", source, value
         )
         if _reusable_python_env(venv, executable, value, None, source):
-            return str(executable.absolute())
+            return str(normalize_windows_path(executable.absolute()))
         if not permit_downloads:
             raise SetupError(
                 "Python environment is not ready. "
@@ -1386,7 +1427,7 @@ def prepare_python(value, cache, permit_downloads, reporter, source="automatic")
         # since become incomplete; otherwise the base failure is
         # reported for a private retry when downloads are allowed.
         if _reusable_python_env(venv, executable, base, None, source):
-            return str(executable.absolute())
+            return str(normalize_windows_path(executable.absolute()))
         if not permit_downloads:
             raise SetupError(
                 "Python environment is not ready. "
@@ -1396,7 +1437,7 @@ def prepare_python(value, cache, permit_downloads, reporter, source="automatic")
     if value and python_ready(base):
         return base
     if _reusable_python_env(venv, executable, base, base_info, source):
-        return str(executable.absolute())
+        return str(normalize_windows_path(executable.absolute()))
     if python_ready(base) and not permit_downloads:
         return base
     if not permit_downloads:
@@ -1510,7 +1551,7 @@ def prepare_python(value, cache, permit_downloads, reporter, source="automatic")
         "Finished Preparing the Python Environment in "
         + format_duration(time.monotonic() - python_started),
     )
-    return str(executable.absolute())
+    return str(normalize_windows_path(executable.absolute()))
 
 def _pinned_terrain_source_current(resource_root):
     """Whether local TerrainProbe source matches the pinned helper.
@@ -1551,11 +1592,11 @@ def ensure_schema_probe(resource_root, explicit=None):
     the helper without its source, stamped with its source digest,
     so it stays trusted there without a rebuild.
     """
-    resource_root = Path(resource_root)
+    resource_root = normalize_windows_path(resource_root)
     schema_sources = helper_source_files(resource_root / "importer/SchemaProbe")
     candidates = []
     if explicit:
-        candidates.append(Path(explicit).expanduser().resolve())
+        candidates.append(normalize_windows_path(normalize_windows_path(explicit).expanduser().resolve()))
     candidates.append(resource_root / "schema-probe/SchemaProbe.dll")
     candidates.append(
         resource_root / "importer/SchemaProbe/published/SchemaProbe.dll"
@@ -1564,7 +1605,7 @@ def ensure_schema_probe(resource_root, explicit=None):
         if schema.is_file() and not helper_stale(
             [schema], schema_sources, stamp_dir=schema.parent
         ):
-            return schema
+            return normalize_windows_path(schema)
     # Import never compiles. Packaged releases ship SchemaProbe
     # prebuilt; source checkouts publish it explicitly with the
     # republish script after pulling helper source changes.
@@ -1592,15 +1633,15 @@ def ensure_terrain_probe(resource_root, cache, download_tools, reporter, explici
     that path does not exist, which must fall through to the download rather
     than reporting no helper.
     """
-    resource_root = Path(resource_root)
-    cache = Path(cache)
+    resource_root = normalize_windows_path(resource_root)
+    cache = normalize_windows_path(cache)
     packaged = resource_root / "terrain-probe/TerrainProbe.dll"
     source_dir = resource_root / "importer/TerrainProbe"
     published = source_dir / "published/TerrainProbe.dll"
     cached = cache / "terrain-probe/TerrainProbe.dll"
     candidates = []
     if explicit:
-        candidates.append(Path(explicit).expanduser().resolve())
+        candidates.append(normalize_windows_path(normalize_windows_path(explicit).expanduser().resolve()))
     candidates.extend([packaged, cached, published])
     sources = helper_source_files(source_dir)
     stale = False
@@ -1621,7 +1662,7 @@ def ensure_terrain_probe(resource_root, cache, download_tools, reporter, explici
         ):
             stale = True
             continue
-        return terrain
+        return normalize_windows_path(terrain)
     if resource_root.name == "atlas-distribution":
         # Packaged releases ship TerrainProbe prebuilt. Missing or
         # stale means a broken install: error clearly instead of
@@ -1638,7 +1679,7 @@ def ensure_terrain_probe(resource_root, cache, download_tools, reporter, explici
     if not (source_dir / "TerrainProbe.csproj").is_file():
         for terrain in candidates:
             if terrain.is_file():
-                return terrain
+                return normalize_windows_path(terrain)
         return None
     pinned_current = _pinned_terrain_source_current(resource_root)
     if pinned_current is False:
@@ -1715,7 +1756,7 @@ def ensure_terrain_probe(resource_root, cache, download_tools, reporter, explici
         "Finished Installing TerrainProbe Helper in "
         + format_duration(time.monotonic() - terrain_started),
     )
-    return cached
+    return normalize_windows_path(cached)
 
 
 SETUP_LOCK_STALE_SECONDS = 180
@@ -1788,7 +1829,7 @@ def prepare(args, reporter):
         # Check-only never downloads or installs packages, however
         # the caller set the download flag.
         args.download_tools = False
-    cache = Path(args.tools_dir).expanduser().resolve()
+    cache = normalize_windows_path(normalize_windows_path(args.tools_dir).expanduser().resolve())
     cache.mkdir(parents=True, exist_ok=True)
     # Two Atlas instances must not race the same tools cache.
     lock, stop_heartbeat = _acquire_setup_lock(cache, reporter)
@@ -1889,7 +1930,7 @@ def _prepare_locked(args, reporter, cache):
             raise SetupError(
                 "The downloaded .NET runtime failed its version check."
             )
-    asset = Path(args.assetstudio).expanduser().resolve() if args.assetstudio else None
+    asset = normalize_windows_path(normalize_windows_path(args.assetstudio).expanduser().resolve()) if args.assetstudio else None
     if asset and asset.is_dir():
         asset = next(asset.rglob("AssetStudioModCLI.dll"), None)
     target = cache / ("assetstudio-" + CATALOG["assetstudio"]["version"])
@@ -1941,7 +1982,7 @@ def _prepare_locked(args, reporter, cache):
     )
     resource_root = BASE.parent
     rasterizers = (
-        Path(args.rasterizers).expanduser().resolve()
+        normalize_windows_path(normalize_windows_path(args.rasterizers).expanduser().resolve())
         if args.rasterizers
         else resource_root / "bin"
     )
@@ -1970,19 +2011,19 @@ def _prepare_locked(args, reporter, cache):
         getattr(args, "terrain_probe", None),
     )
     config = dict(
-        terrain_probe=str(terrain) if terrain else None,
-        assetstudio=str(asset),
-        dotnet=str(Path(dotnet).resolve()),
-        python=python,
-        rasterizers=str(rasterizers),
-        schema_probe=str(schema),
+        terrain_probe=str(normalize_windows_path(terrain)) if terrain else None,
+        assetstudio=str(normalize_windows_path(asset)),
+        dotnet=str(normalize_windows_path(Path(dotnet).resolve())),
+        python=str(normalize_windows_path(python)),
+        rasterizers=str(normalize_windows_path(rasterizers)),
+        schema_probe=str(normalize_windows_path(schema)),
         platform=host,
     )
     output = cache / "tool-config.json"
     temp = output.with_suffix(".tmp")
     temp.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
     temp.replace(output)
-    return dict(event="ready", **config, config_path=str(output))
+    return dict(event="ready", **config, config_path=str(normalize_windows_path(output)))
 
 
 def parser():

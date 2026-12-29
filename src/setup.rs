@@ -36,6 +36,7 @@ pub(crate) fn env_path(name: &str) -> Option<PathBuf> {
     std::env::var_os(name)
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
+        .map(|path| crate::common::normalize_windows_path(&path))
 }
 
 /// Why the Atlas root cannot be resolved safely, if it cannot.
@@ -208,6 +209,7 @@ fn migrate_home(base: &Path) -> PathBuf {
 /// Stored paths may still name the old home after the atomic directory rename.
 /// Custom external data folders and existing paths are left untouched.
 pub fn relocated_path(path: PathBuf) -> PathBuf {
+    let path = crate::common::normalize_windows_path(&path);
     if path.exists() {
         return path;
     }
@@ -286,7 +288,7 @@ fn validated_resources(path: &Path) -> Option<PathBuf> {
             return None;
         }
     }
-    Some(root)
+    Some(crate::common::normalize_windows_path(&root))
 }
 
 #[cfg(test)]
@@ -362,7 +364,7 @@ fn resources_from(
     }
     // Preserve the explicit or compile-time path for the error message
     // when nothing usable exists anywhere.
-    explicit.unwrap_or(manifest_dir)
+    crate::common::normalize_windows_path(&explicit.unwrap_or(manifest_dir))
 }
 
 pub fn resources() -> PathBuf {
@@ -3593,9 +3595,11 @@ impl Setup {
                     // Preserve the choices into the new root, not
                     // only the old one: after restart every state
                     // lookup resolves under the chosen folder.
-                    let new_root = chosen
-                        .canonicalize()
-                        .unwrap_or_else(|_| chosen.to_path_buf());
+                    let new_root = crate::common::normalize_windows_path(
+                        &chosen
+                            .canonicalize()
+                            .unwrap_or_else(|_| chosen.to_path_buf()),
+                    );
                     let new_state = self.profile.state_at(&new_root);
                     self.save_selection_to(&new_state);
                     self.save_selection();

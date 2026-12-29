@@ -157,6 +157,10 @@ def _load_fs_utils():
 
 _fs_utils = _load_fs_utils()
 resolve_path = _fs_utils.resolve_path
+normalize_windows_path = _fs_utils.normalize_windows_path
+validate_windows_handoff_path = _fs_utils.validate_windows_handoff_path
+normalize_command = _fs_utils.normalize_command
+normalize_env = _fs_utils.normalize_env
 ensure_dir = _fs_utils.ensure_dir
 clear_directory = _fs_utils.clear_directory
 acquire_exclusive_lock = _fs_utils.acquire_exclusive_lock
@@ -174,7 +178,7 @@ def link_dir(source, destination, runner=None, platform=None):
     """
     import os, subprocess
 
-    source, destination = Path(source), Path(destination)
+    source, destination = normalize_windows_path(source), normalize_windows_path(destination)
     try:
         destination.symlink_to(source, target_is_directory=True)
         return "symlink"

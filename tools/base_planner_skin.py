@@ -29,7 +29,7 @@ def _probe_sha256(path):
             _probe_hash_cache[key] = hit
     return hit
 from extract_encyclopedia_prefabs import _parsed_obj, index, json_file, matrix
-from fs_utils import ensure_dir
+from fs_utils import ensure_dir, normalize_command, normalize_env
 
 
 def prepare_skin(args, folder: Path, root_override, links=None):
@@ -93,16 +93,16 @@ def prepare_skin(args, folder: Path, root_override, links=None):
     if not output.is_file():
         with (output.parent / "read.log").open("a", encoding="utf-8") as log:
             subprocess.run(
-                [
+                normalize_command([
                     str(args.dotnet),
                     str(args.schema_probe),
                     "--model-skin-state",
                     str(args.assetstudio.parent / "AssetStudio.dll"),
                     str(output),
                     str(staged),
-                ],
+                ]),
                 check=True,
-                env=dict(os.environ, DOTNET_ROLL_FORWARD="Major"),
+                env=normalize_env(dict(os.environ, DOTNET_ROLL_FORWARD="Major")),
                 stdout=log,
                 stderr=log,
             )

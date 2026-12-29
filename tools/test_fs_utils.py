@@ -2,7 +2,7 @@ import os, sys, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 sys.path.insert(0, str(Path(__file__).parent))
-from fs_utils import ensure_dir, exclusive_lock, resolve_path
+from fs_utils import ensure_dir, exclusive_lock, normalize_command, normalize_windows_path, resolve_path, validate_windows_handoff_path
 
 class EnsureDirTests(unittest.TestCase):
     def test_creates_nested(self):
@@ -57,6 +57,17 @@ class EnsureDirTests(unittest.TestCase):
             except OSError:
                 self.skipTest("symlinks unavailable")
             self.assertEqual(resolve_path(link/"x"/"y"), Path(os.path.realpath(target))/"x"/"y")
+class WindowsPathTests(unittest.TestCase):
+    def test_verbatim_drive_unc_and_device(self):
+        self.assertEqual(str(normalize_windows_path(r"\\?\C:\Users\user\atlas-data")), r"C:\Users\user\atlas-data")
+        self.assertEqual(str(normalize_windows_path(r"\\?\UNC\server\share\atlas")), r"\\server\share\atlas")
+        self.assertEqual(str(normalize_windows_path(r"\\?\GLOBALROOT\Device\x")), r"\\?\GLOBALROOT\Device\x")
+        self.assertEqual(normalize_command([r"\\?\C:\atlas\out", "--filter", "a/b"]), [r"C:\atlas\out", "--filter", "a/b"])
+    def test_unsafe_handoff_rejected(self):
+        with self.assertRaises(ValueError): validate_windows_handoff_path(r"C:\atlas-data.")
+        with self.assertRaises(ValueError): validate_windows_handoff_path(r"C:\CON\atlas")
+        with self.assertRaises(ValueError): validate_windows_handoff_path("C:\\" + "a" * 260)
+
 class ExclusiveLockTests(unittest.TestCase):
     def test_second_holder_is_rejected_and_release_frees_the_lock(self):
         with tempfile.TemporaryDirectory() as d:

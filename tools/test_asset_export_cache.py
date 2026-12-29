@@ -135,6 +135,18 @@ class ExportCacheTests(unittest.TestCase):
             for stem in ["alpha", "beta", "gamma"]
         ]
 
+    def test_command_never_hands_assetstudio_verbatim_destination(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            _, cache = self.make(root, [])
+            command = cache._command(
+                r"\\?\C:\game\resources.assets",
+                r"\\?\C:\Users\user\Desktop\atlas-data\import-work\.tmp-abc",
+                ["-m", "dump"],
+            )
+            self.assertFalse(any(arg.startswith("\\\\?\\") for arg in command))
+            self.assertIn(r"C:\Users\user\Desktop\atlas-data\import-work\.tmp-abc", command)
+
     def test_many_bundles_one_process_split_to_per_bundle_layout(self):
         with tempfile.TemporaryDirectory() as t:
             root = Path(t)

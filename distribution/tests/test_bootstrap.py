@@ -21,6 +21,11 @@ spec.loader.exec_module(b)
 
 
 class BootstrapTests(unittest.TestCase):
+    def test_windows_verbatim_paths_normalise(self):
+        self.assertEqual(str(b.normalize_windows_path(r"\\?\C:\Users\user\atlas-data")), r"C:\Users\user\atlas-data")
+        self.assertEqual(str(b.normalize_windows_path(r"\\?\UNC\server\share\atlas")), r"\\server\share\atlas")
+        self.assertEqual(b.normalize_command([r"\\?\C:\atlas\dotnet.exe", "--info"]), [r"C:\atlas\dotnet.exe", "--info"])
+
     @unittest.skipIf(os.name == "nt", "Unix symlink regression")
     def test_private_environment_repairs_a_moved_application_interpreter(self):
         with tempfile.TemporaryDirectory() as t:

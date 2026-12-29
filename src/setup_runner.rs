@@ -173,6 +173,8 @@ pub(crate) fn cpu_budget() -> usize {
 }
 
 pub(crate) fn root_env(command: &mut Command, home: &Path, game_id: &str) {
+    let home_owned = crate::common::normalize_windows_path(home);
+    let home = &home_owned;
     // Per-game temp: two games importing at once must not share
     // TMPDIR, where helpers may use fixed file names.
     let tmp = home.join("tmp").join(game_id);
@@ -1696,26 +1698,26 @@ fn plan_json(
 ) -> serde_json::Value {
     let mut tools = serde_json::json!({
         "atlas_executable": std::env::current_exe()
-            .map(|path| path.display().to_string())
+            .map(|path| crate::common::normalize_windows_path(&path).display().to_string())
             .unwrap_or_default(),
     });
     if let Some(config) = tool_config {
-        tools["tool_config"] = serde_json::json!(config);
+        tools["tool_config"] = serde_json::json!(crate::common::normalize_windows_path(config));
     }
     if !options.assetstudio.trim().is_empty() {
-        tools["assetstudio"] = serde_json::json!(options.assetstudio);
+        tools["assetstudio"] = serde_json::json!(crate::common::normalize_windows_path_str(&options.assetstudio));
     }
     if !options.dotnet.trim().is_empty() {
-        tools["dotnet"] = serde_json::json!(options.dotnet);
+        tools["dotnet"] = serde_json::json!(crate::common::normalize_windows_path_str(&options.dotnet));
     }
     let mut plan = serde_json::json!({
         "action": selection.action,
         "game_id": options.game_id,
-        "game": options.game,
-        "output": options.data,
-        "scratch": options.scratch,
-        "cancel_file": options.cancel_file,
-        "failure_file": crate::import_failures::path_for_data(&options.data),
+        "game": crate::common::normalize_windows_path(&options.game),
+        "output": crate::common::normalize_windows_path(&options.data),
+        "scratch": crate::common::normalize_windows_path(&options.scratch),
+        "cancel_file": crate::common::normalize_windows_path(&options.cancel_file),
+        "failure_file": crate::common::normalize_windows_path(&crate::import_failures::path_for_data(&options.data)),
         "tools": tools,
         "sections": selection.sections,
         "checkboxes": selection.checkboxes,
@@ -2151,7 +2153,10 @@ pub(super) fn validate_bootstrap_ready(
                 .into(),
         );
     }
-    Ok((config_path, python))
+    Ok((
+        crate::common::normalize_windows_path(&config_path),
+        crate::common::normalize_windows_path_str(&python),
+    ))
 }
 
 /// (bytes, files, unreadable). Anything that cannot be stat'ed or
@@ -2236,12 +2241,23 @@ fn log_final_measured_totals(
 }
 
 fn run_import_inner(
-    options: ImportOptions,
+    mut options: ImportOptions,
     tx: &mpsc::SyncSender<Message>,
     cancelled: &Arc<AtomicBool>,
     started: std::time::Instant,
     log: &mut LogFile,
-) -> Result<(), String> {
+ ) -> Result<(), String> {
+    options.game = crate::common::normalize_windows_path(&options.game);
+    options.root = crate::common::normalize_windows_path(&options.root);
+    options.home = crate::common::normalize_windows_path(&options.home);
+    options.data = crate::common::normalize_windows_path(&options.data);
+    options.scratch = crate::common::normalize_windows_path(&options.scratch);
+    options.cancel_file = crate::common::normalize_windows_path(&options.cancel_file);
+    options.log_file = crate::common::normalize_windows_path(&options.log_file);
+    options.assetstudio = crate::common::normalize_windows_path_str(&options.assetstudio);
+    options.dotnet = crate::common::normalize_windows_path_str(&options.dotnet);
+    crate::common::validate_windows_handoff_path(&options.home)?;
+    crate::common::validate_windows_handoff_path(&options.root)?;
     std::fs::create_dir_all(&options.home).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&options.scratch).map_err(|e| e.to_string())?;
     let cancel = options.cancel_file.clone();

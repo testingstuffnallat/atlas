@@ -9,7 +9,7 @@ from import_status import status
 import argparse, hashlib, io, json, os, re, shutil, struct, subprocess
 from pathlib import Path
 from game_layout import bundle_dir
-from fs_utils import ensure_dir
+from fs_utils import ensure_dir, normalize_command, normalize_env
 from bundle_index import bundle_members
 
 # Shader property names vary between game builds and material variants.
@@ -126,8 +126,8 @@ def run(a, inputs, output, options, assembly=True):
     ]
     with (a.work / "assetstudio.log").open("a", encoding="utf-8") as log:
         subprocess.run(
-            command,
-            env=dict(os.environ, DOTNET_ROLL_FORWARD="Major"),
+            normalize_command(command),
+            env=normalize_env(dict(os.environ, DOTNET_ROLL_FORWARD="Major")),
             stdout=log,
             stderr=log,
             check=True,
@@ -257,15 +257,15 @@ def extract(a):
     refs = a.work / "references.json"
     with (a.work / "assetstudio.log").open("a", encoding="utf-8") as log:
         subprocess.run(
-            [
+            normalize_command([
                 str(a.dotnet),
                 str(a.schema_probe),
                 "--asset-references",
                 str(a.assetstudio.parent / "AssetStudio.dll"),
                 str(refs),
                 *[str(p) for p in palette_inputs],
-            ],
-            env=dict(os.environ, DOTNET_ROLL_FORWARD="Major"),
+            ]),
+            env=normalize_env(dict(os.environ, DOTNET_ROLL_FORWARD="Major")),
             stdout=log,
             stderr=log,
             check=True,
@@ -295,15 +295,15 @@ def extract(a):
     allrefs = a.work / "material-references.json"
     with (a.work / "assetstudio.log").open("a", encoding="utf-8") as log:
         subprocess.run(
-            [
+            normalize_command([
                 str(a.dotnet),
                 str(a.schema_probe),
                 "--asset-references",
                 str(a.assetstudio.parent / "AssetStudio.dll"),
                 str(allrefs),
                 *[str(p) for p in sorted(material_bundles)],
-            ],
-            env=dict(os.environ, DOTNET_ROLL_FORWARD="Major"),
+            ]),
+            env=normalize_env(dict(os.environ, DOTNET_ROLL_FORWARD="Major")),
             stdout=log,
             stderr=log,
             check=True,

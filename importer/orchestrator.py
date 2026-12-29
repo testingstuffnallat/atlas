@@ -36,12 +36,16 @@ import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+# fs_ops is loaded after HERE joins sys.path below.
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 from lib import dataset  # noqa: E402
 from lib.context import ImportCancelled, ImportContext  # noqa: E402
 from lib.registry import Registry  # noqa: E402
+import fs_ops  # noqa: E402
+
+HERE = fs_ops.normalize_windows_path(HERE)
 
 RESOURCE_CAPS = {"cpu": 4, "assetstudio": 2, "terrain": 1, "io": 1}
 _started = time.monotonic()
@@ -822,7 +826,7 @@ def _is_cancelled(error: BaseException, context: ImportContext) -> bool:
 
 def run_import(plan: dict, registry: Registry) -> dict:
     game_id = plan["game_id"]
-    output = Path(plan["output"]).expanduser().resolve()
+    output = fs_ops.normalize_windows_path(Path(plan["output"]).expanduser().resolve())
     expanded = registry.expand_selection(
         plan, game_id, exact_artifacts=bool(plan.get("exact_artifacts"))
     )
@@ -1159,7 +1163,7 @@ def run_import(plan: dict, registry: Registry) -> dict:
 
 def run_delete(plan: dict, registry: Registry) -> dict:
     game_id = plan["game_id"]
-    output = Path(plan["output"]).expanduser().resolve()
+    output = fs_ops.normalize_windows_path(Path(plan["output"]).expanduser().resolve())
     expanded = registry.expand_selection(plan, game_id, include_requires=False)
     delete_views = bool(plan.get("delete_composed_views"))
     if not expanded["sections"] and not expanded["artifacts"] and not delete_views:
@@ -1284,7 +1288,7 @@ def main(argv=None) -> int:
             run_delete(plan, registry)
             return 0
         if action == "status":
-            output = Path(plan["output"]).expanduser().resolve()
+            output = fs_ops.normalize_windows_path(Path(plan["output"]).expanduser().resolve())
             print(
                 json.dumps(
                     {

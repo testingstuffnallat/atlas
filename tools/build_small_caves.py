@@ -4,6 +4,7 @@ from pathlib import Path
 import json, subprocess, collections, os
 from game_world import bz_small_group
 from game_profile import profile_from_metadata
+from fs_utils import normalize_command, normalize_env, normalize_windows_path
 
 BASE = Path(__file__).resolve().parents[1]
 # Normalize authored biome tags into the named small-cave groups presented by the UI.
@@ -73,7 +74,7 @@ if __name__ == "__main__":
     # Never compile it here: packaged Atlas ships it, source
     # builds publish it with
     # `python3 distribution/republish_helpers.py`.
-    configured = os.environ.get("ATLAS_SMALL_CAVES_BINARY")
+    configured = str(normalize_windows_path(os.environ["ATLAS_SMALL_CAVES_BINARY"])) if os.environ.get("ATLAS_SMALL_CAVES_BINARY") else None
     if not configured or not Path(configured).is_file():
         raise SystemExit(
             "Native helper build_small_caves is missing. Atlas does "
@@ -83,11 +84,9 @@ if __name__ == "__main__":
         )
     binary = Path(configured)
     subprocess.run(
-        [str(binary), str(BASE / "data"), str(temporary), str(tags)],
+        normalize_command([str(binary), str(BASE / "data"), str(temporary), str(tags)]),
         check=True,
-        env=dict(
-            os.environ, ATLAS_CAVE_GROUPING=profile.small_cave_grouping
-        ),
+        env=normalize_env(dict(os.environ, ATLAS_CAVE_GROUPING=profile.small_cave_grouping)),
     )
     counts = collections.Counter((BASE / "data/small-cave-groups.bin").read_bytes())
     surface = collections.Counter(

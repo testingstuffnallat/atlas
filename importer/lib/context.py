@@ -18,6 +18,8 @@ import threading
 from pathlib import Path
 from types import SimpleNamespace
 
+import fs_ops
+
 
 class ImportCancelled(RuntimeError):
     """User cancellation: a distinct terminal outcome, never a
@@ -28,10 +30,10 @@ class ImportContext:
     def __init__(self, plan: dict):
         self.plan = plan
         self.game_id = plan["game_id"]
-        self.output = Path(plan["output"]).expanduser().resolve()
-        self.scratch = Path(plan["scratch"]).expanduser().resolve()
+        self.output = fs_ops.normalize_windows_path(Path(plan["output"]).expanduser().resolve())
+        self.scratch = fs_ops.normalize_windows_path(Path(plan["scratch"]).expanduser().resolve())
         self.cancel_file = (
-            Path(plan["cancel_file"]) if plan.get("cancel_file") else None
+            fs_ops.normalize_windows_path(plan["cancel_file"]) if plan.get("cancel_file") else None
         )
         self._importer = None
         self._importer_lock = threading.Lock()
@@ -54,23 +56,23 @@ class ImportContext:
         # report status and delete without loading the extractor.
         import sys
 
-        importer_dir = Path(__file__).resolve().parents[1]
+        importer_dir = fs_ops.normalize_windows_path(Path(__file__).resolve().parents[1])
         if str(importer_dir) not in sys.path:
             sys.path.insert(0, str(importer_dir))
         import import_game
 
         tools = self.plan.get("tools") or {}
         args = SimpleNamespace(
-            game=Path(self.plan["game"]),
+            game=fs_ops.normalize_windows_path(self.plan["game"]),
             game_id=self.game_id,
             output=self.output,
             scratch=self.scratch,
-            tool_config=Path(tools["tool_config"]) if tools.get("tool_config") else None,
-            assetstudio=Path(tools["assetstudio"]) if tools.get("assetstudio") else None,
-            dotnet=tools.get("dotnet"),
-            schema_probe=Path(tools["schema_probe"]) if tools.get("schema_probe") else None,
-            rasterizers=Path(tools["rasterizers"]) if tools.get("rasterizers") else None,
-            terrain_probe=Path(tools["terrain_probe"]) if tools.get("terrain_probe") else None,
+            tool_config=fs_ops.normalize_windows_path(tools["tool_config"]) if tools.get("tool_config") else None,
+            assetstudio=fs_ops.normalize_windows_path(tools["assetstudio"]) if tools.get("assetstudio") else None,
+            dotnet=str(fs_ops.normalize_windows_path(tools["dotnet"])) if tools.get("dotnet") else None,
+            schema_probe=fs_ops.normalize_windows_path(tools["schema_probe"]) if tools.get("schema_probe") else None,
+            rasterizers=fs_ops.normalize_windows_path(tools["rasterizers"]) if tools.get("rasterizers") else None,
+            terrain_probe=fs_ops.normalize_windows_path(tools["terrain_probe"]) if tools.get("terrain_probe") else None,
             cancel_file=self.cancel_file,
             terrain_source="full",
             terrain_resolution=4096,
@@ -80,9 +82,9 @@ class ImportContext:
             config = json.loads(args.tool_config.read_text(encoding="utf-8-sig"))
             for key in ("assetstudio", "schema_probe", "rasterizers", "terrain_probe"):
                 if getattr(args, key) is None and config.get(key):
-                    setattr(args, key, Path(config[key]))
+                    setattr(args, key, fs_ops.normalize_windows_path(config[key]))
             if not args.dotnet:
-                args.dotnet = config.get("dotnet")
+                args.dotnet = str(fs_ops.normalize_windows_path(config["dotnet"])) if config.get("dotnet") else None
         importer = import_game.Importer(args)
         node_id = getattr(self._progress_local, "node_id", None)
         sink = getattr(self._progress_local, "sink", None)

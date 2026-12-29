@@ -3,6 +3,81 @@
 
 use std::ffi::OsStr;
 
+/// Ordinary spelling of a Windows verbatim drive/UNC path.
+/// Canonicalisation is still used internally for containment and
+/// equality; this is only for values that escape to display,
+/// persistence, environment, plans, configs or subprocesses, where
+/// `\\?\` breaks tools that string-join path components. Other
+/// device paths have no ordinary equivalent and are unchanged.
+pub(crate) fn normalize_windows_path(path: &std::path::Path) -> std::path::PathBuf {
+    let text = path.to_string_lossy();
+    let slash = text.replace('/', "\\");
+    if let Some(rest) = slash.strip_prefix("\\\\?\\UNC\\") {
+        return std::path::PathBuf::from(format!("\\\\{rest}"));
+    }
+    if let Some(rest) = slash.strip_prefix("\\\\?\\")
+        && rest.len() >= 3
+        && rest.as_bytes()[1] == b':'
+        && rest.as_bytes()[2] == b'\\'
+        && rest.as_bytes()[0].is_ascii_alphabetic()
+    {
+        return std::path::PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
+pub(crate) fn normalize_windows_path_str(text: &str) -> String {
+    normalize_windows_path(std::path::Path::new(text))
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Reject ordinary Windows spellings that cannot safely represent
+/// the path handed to a helper. Callers validate the actual final
+/// argument where suffixes are appended by that helper.
+pub(crate) fn validate_windows_handoff_path(path: &std::path::Path) -> Result<(), String> {
+    let ordinary = normalize_windows_path(path);
+    let text = ordinary.to_string_lossy();
+    let is_windows_absolute = (text.len() >= 3
+        && text.as_bytes()[1] == b':'
+        && matches!(text.as_bytes()[2], b'\\' | b'/'))
+        || text.starts_with("\\\\");
+    if !is_windows_absolute {
+        return Ok(());
+    }
+    if text.chars().count() > 259 {
+        return Err(format!(
+            "Path is too long for Windows import tools: {}. Choose a shorter Atlas folder.",
+            ordinary.display()
+        ));
+    }
+    for component in text.split(['\\', '/']).filter(|part| !part.is_empty()) {
+        if component.ends_with(['.', ' ']) && !component.ends_with(':') {
+            return Err(format!(
+                "Path contains a folder name Windows import tools cannot use safely: {}. Choose a different Atlas folder.",
+                ordinary.display()
+            ));
+        }
+        let stem = component
+            .split('.')
+            .next()
+            .unwrap_or(component)
+            .to_ascii_uppercase();
+        if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || (stem.len() == 4
+                && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                && stem.as_bytes()[3].is_ascii_digit()
+                && stem.as_bytes()[3] != b'0')
+        {
+            return Err(format!(
+                "Path contains a reserved Windows folder name: {}. Choose a different Atlas folder.",
+                ordinary.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Reveal a folder or URL with the OS opener; best effort, no error
 /// surface.
 fn open_external_command(target: impl AsRef<OsStr>) -> std::process::Command {
@@ -18,7 +93,7 @@ fn open_external_command(target: impl AsRef<OsStr>) -> std::process::Command {
     // `open` accepts `--`; xdg-open and Windows explorer reject it.
     #[cfg(target_os = "macos")]
     command.arg("--");
-    command.arg(target);
+    command.arg(normalize_windows_path_str(&target.as_ref().to_string_lossy()));
     command
 }
 
@@ -153,7 +228,7 @@ pub(crate) fn unique_test_dir(label: &str) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn relative_path_predicates_keep_their_edges() {
@@ -181,6 +256,35 @@ mod tests {
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
         assert_eq!(args, ["--", "-leading-dash"]);
+    }
+
+    #[test]
+    fn windows_verbatim_paths_normalise_for_handoff() {
+        assert_eq!(
+            normalize_windows_path(Path::new(r"\\?\C:\Users\user\atlas-data")),
+            PathBuf::from(r"C:\Users\user\atlas-data")
+        );
+        assert_eq!(
+            normalize_windows_path(Path::new(r"\\?\UNC\server\share\atlas")),
+            PathBuf::from(r"\\server\share\atlas")
+        );
+        assert_eq!(
+            normalize_windows_path(Path::new("//?/C:/Users/user/atlas")),
+            PathBuf::from(r"C:\Users\user\atlas")
+        );
+        assert_eq!(
+            normalize_windows_path(Path::new(r"\\?\GLOBALROOT\Device\HarddiskVolume1")),
+            PathBuf::from(r"\\?\GLOBALROOT\Device\HarddiskVolume1")
+        );
+        assert_eq!(
+            normalize_windows_path(Path::new("/home/user/atlas")),
+            PathBuf::from("/home/user/atlas")
+        );
+        assert!(validate_windows_handoff_path(Path::new(r"C:\Users\user\atlas-data")).is_ok());
+        assert!(validate_windows_handoff_path(Path::new(r"\\?\C:\atlas-data.")).is_err());
+        assert!(validate_windows_handoff_path(Path::new(r"C:\CON\atlas")).is_err());
+        let long = format!(r"C:\{}", "a".repeat(260));
+        assert!(validate_windows_handoff_path(Path::new(&long)).is_err());
     }
 
     #[test]

@@ -10,7 +10,7 @@ stale dumps until someone bumps a version string.
 
 import concurrent.futures, json, os, subprocess, xml.etree.ElementTree as ET
 from pathlib import Path
-from fs_utils import ensure_dir, exclusive_lock, resolve_path
+from fs_utils import ensure_dir, exclusive_lock, normalize_command, normalize_env, resolve_path
 import cache_key
 
 DUMP_TYPES = {
@@ -223,8 +223,8 @@ class BundleCache:
         ]
         with log.open("a", encoding="utf-8") as stream:
             subprocess.run(
-                command,
-                env=dict(os.environ, DOTNET_ROLL_FORWARD="Major"),
+                normalize_command(command),
+                env=normalize_env(dict(os.environ, DOTNET_ROLL_FORWARD="Major")),
                 stdout=stream,
                 stderr=stream,
                 check=True,
@@ -346,15 +346,15 @@ class BundleCache:
                 self.spawns += 1
                 with log.open("a", encoding="utf-8") as stream:
                     subprocess.run(
-                        [
+                        normalize_command([
                             str(self.dotnet),
                             str(self.schema_probe),
                             "--asset-references",
                             str(self.assetstudio.parent / "AssetStudio.dll"),
                             str(mapping),
                             str(stage),
-                        ],
-                        env=dict(os.environ, DOTNET_ROLL_FORWARD="Major"),
+                        ]),
+                        env=normalize_env(dict(os.environ, DOTNET_ROLL_FORWARD="Major")),
                         stdout=stream,
                         stderr=stream,
                         check=True,
@@ -414,7 +414,7 @@ class BundleCache:
                 self.spawns += 1
                 with (folder / "export.log").open("a", encoding="utf-8") as stream:
                     subprocess.run(
-                        [
+                        normalize_command([
                             str(self.dotnet),
                             str(self.schema_probe),
                             "--model-physics-state"
@@ -423,8 +423,8 @@ class BundleCache:
                             str(self.assetstudio.parent / "AssetStudio.dll"),
                             str(state_file),
                             str(folder / "bundles"),
-                        ],
-                        env=dict(os.environ, DOTNET_ROLL_FORWARD="Major"),
+                        ]),
+                        env=normalize_env(dict(os.environ, DOTNET_ROLL_FORWARD="Major")),
                         stdout=stream,
                         stderr=stream,
                         check=True,

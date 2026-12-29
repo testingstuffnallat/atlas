@@ -60,7 +60,7 @@ pub fn pointer_path() -> PathBuf {
 fn read_config(path: &Path) -> Option<PathBuf> {
     let bytes = std::fs::read(path).ok()?;
     match serde_json::from_slice::<Config>(&bytes)
-        .map(|c| crate::setup::relocated_path(c.data_directory))
+        .map(|c| crate::common::normalize_windows_path(&crate::setup::relocated_path(c.data_directory)))
     {
         Ok(directory) if directory.is_absolute() => Some(directory),
         Ok(_) => {
@@ -349,7 +349,9 @@ pub(crate) fn save_location(
         return Err("Choose an absolute folder path.".into());
     }
     std::fs::create_dir_all(directory).map_err(|e| format!("Cannot create data folder: {e}"))?;
-    let directory = directory.canonicalize().map_err(|e| e.to_string())?;
+    let canonical_directory = directory.canonicalize().map_err(|e| e.to_string())?;
+    let directory = crate::common::normalize_windows_path(&canonical_directory);
+    crate::common::validate_windows_handoff_path(&directory)?;
     // Avoid selecting a game installation or an unrelated nonempty folder.
     if !looks_like_atlas_root(&directory) {
         for entry in std::fs::read_dir(&directory).map_err(|e| e.to_string())? {
@@ -375,7 +377,7 @@ pub(crate) fn save_location(
     let default_canonical = default
         .canonicalize()
         .unwrap_or_else(|_| default.to_owned());
-    if directory == default_canonical {
+    if canonical_directory == default_canonical {
         let _ = std::fs::remove_file(pointer);
     } else {
         crate::persistence::write_json(
@@ -521,7 +523,7 @@ mod tests {
         let target = temp.join("external");
         assert_eq!(configured_root_at(&pointer, &default), default);
         save_location(&pointer, &default, &target).unwrap();
-        let root = target.canonicalize().unwrap();
+        let root = crate::common::normalize_windows_path(&target.canonicalize().unwrap());
         assert_eq!(configured_root_at(&pointer, &default), root);
         // Imported data for both games sits inside the one root.
         assert_eq!(
@@ -539,6 +541,25 @@ mod tests {
         save_location(&pointer, &default, &default).unwrap();
         assert!(!pointer.exists());
         assert_eq!(configured_root_at(&pointer, &default), default);
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn verbatim_pointer_heals_to_ordinary_path() {
+        let (temp, default, pointer) = fixture("verbatim-pointer");
+        std::fs::create_dir_all(pointer.parent().unwrap()).unwrap();
+        crate::persistence::write_json(
+            &pointer,
+            &Config {
+                data_directory: PathBuf::from(r"\\?\C:\Users\user\Desktop\atlas-data"),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            configured_root_at(&pointer, &default),
+            PathBuf::from(r"C:\Users\user\Desktop\atlas-data")
+        );
         std::fs::remove_dir_all(temp).unwrap();
     }
 

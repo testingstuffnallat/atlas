@@ -20,13 +20,92 @@ import shutil
 import time
 
 
+def normalize_windows_path(path):
+    """Ordinary spelling of a Windows verbatim drive/UNC path.
+
+    Canonical/real paths remain useful internally for containment;
+    values handed to display, persistence, environment, plans,
+    configs or subprocesses must not carry ``\\\\?\\`` because some
+    helpers string-join components and Windows then rejects the
+    resulting double separator. Other device paths are unchanged.
+    """
+    text = str(path).replace("/", "\\")
+    if text.startswith("\\\\?\\UNC\\"):
+        return Path("\\\\" + text[8:])
+    if (
+        text.startswith("\\\\?\\")
+        and len(text) >= 7
+        and text[4].isalpha()
+        and text[5] == ":"
+        and text[6] == "\\"
+    ):
+        return Path(text[4:])
+    return Path(path)
+
+
+def validate_windows_handoff_path(path):
+    ordinary = normalize_windows_path(path)
+    text = str(ordinary)
+    windows_absolute = (
+        len(text) >= 3 and text[1] == ":" and text[2] in "\\/"
+    ) or text.startswith("\\\\")
+    if not windows_absolute:
+        return ordinary
+    if len(text) > 259:
+        raise ValueError(
+            f"Path is too long for Windows import tools: {ordinary}. "
+            "Choose a shorter Atlas folder."
+        )
+    for component in text.replace("/", "\\").split("\\"):
+        if not component:
+            continue
+        if component.endswith((".", " ")) and not component.endswith(":"):
+            raise ValueError(
+                "Path contains a folder name Windows import tools cannot "
+                f"use safely: {ordinary}. Choose a different Atlas folder."
+            )
+        stem = component.split(".", 1)[0].upper()
+        if stem in {"CON", "PRN", "AUX", "NUL"} or (
+            len(stem) == 4
+            and stem[:3] in {"COM", "LPT"}
+            and stem[3].isdigit()
+            and stem[3] != "0"
+        ):
+            raise ValueError(
+                f"Path contains a reserved Windows folder name: {ordinary}. "
+                "Choose a different Atlas folder."
+            )
+    return ordinary
+
+
+def _normalize_arg(arg):
+    if isinstance(arg, (str, os.PathLike)):
+        text = str(arg).replace("/", "\\")
+        if text.startswith("\\\\?\\"):
+            return str(normalize_windows_path(arg))
+    return arg
+
+
+def normalize_command(command):
+    return [_normalize_arg(arg) for arg in command]
+
+
+def normalize_env(env):
+    if env is None:
+        return None
+    return {
+        key: _normalize_arg(value)
+        for key, value in env.items()
+    }
+
+
 def resolve_path(path):
     """Resolve links in the existing part of ``path``.
 
     The non-existent tail is appended unchanged, so the result names
     the same location without passing through a symlink or junction.
     """
-    path = Path(path)
+    path = normalize_windows_path(path)
     tail = []
     current = path
     while not current.exists() and not current.is_symlink():
@@ -34,10 +113,10 @@ def resolve_path(path):
             break
         tail.append(current.name)
         current = current.parent
-    resolved = Path(os.path.realpath(current))
+    resolved = normalize_windows_path(os.path.realpath(current))
     for name in reversed(tail):
         resolved = resolved / name
-    return resolved
+    return normalize_windows_path(resolved)
 
 
 def ensure_dir(path, parents=False, exist_ok=False):

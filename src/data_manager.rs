@@ -918,9 +918,9 @@ impl Manager {
                 "action": "delete",
                 "game_id": game.id(),
                 "game": "",
-                "output": root,
-                "scratch": scratch,
-                "failure_file": crate::import_failures::path_for_data(&root),
+                "output": crate::common::normalize_windows_path(&root),
+                "scratch": crate::common::normalize_windows_path(&scratch),
+                "failure_file": crate::common::normalize_windows_path(&crate::import_failures::path_for_data(&root)),
                 "sections": sections,
                 "artifacts": artifacts,
                 // All/Map free the composed views too: they

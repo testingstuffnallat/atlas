@@ -48,7 +48,7 @@ import threading
 import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from fs_utils import ensure_dir
+from fs_utils import ensure_dir, normalize_command, normalize_env, normalize_windows_path, validate_windows_handoff_path
 import cache_key as _cache_key
 
 # Producer identity for cache keys and the persisted
@@ -90,7 +90,7 @@ def _unique_dir(parent, prefix, mkdir=None):
     directory is never reused -- another export may own it.
     """
     mkdir = mkdir or os.mkdir
-    parent = Path(os.path.realpath(parent))
+    parent = normalize_windows_path(os.path.realpath(normalize_windows_path(parent)))
     try:
         ensure_dir(parent, parents=True, exist_ok=True)
     except FileExistsError:
@@ -442,11 +442,12 @@ class ExportCache:
         # Resolve junctions/symlinks: creating cache entries through a
         # Windows junction path can fail with WinError 183 even though
         # reads through it work, so operate on the real target.
-        ensure_dir(Path(root), parents=True, exist_ok=True)
-        self.root = Path(os.path.realpath(root))
-        self.dotnet = str(dotnet)
-        self.assetstudio = Path(assetstudio)
-        self.managed = Path(managed)
+        root = normalize_windows_path(root)
+        ensure_dir(root, parents=True, exist_ok=True)
+        self.root = normalize_windows_path(os.path.realpath(root))
+        self.dotnet = str(normalize_windows_path(dotnet))
+        self.assetstudio = normalize_windows_path(assetstudio)
+        self.managed = normalize_windows_path(managed)
         self.runner = runner
         # Producer identity owned here so no caller can forget it:
         # the whole AssetStudio directory (main DLL plus siblings),
@@ -588,7 +589,8 @@ class ExportCache:
 
     # -- single export ----------------------------------------------------
     def _command(self, source, destination, options):
-        return [
+        destination = validate_windows_handoff_path(destination)
+        return normalize_command([
             self.dotnet,
             str(self.assetstudio),
             str(source),
@@ -597,15 +599,19 @@ class ExportCache:
             "--assembly-folder",
             str(self.managed),
             *[str(o) for o in options],
-        ]
+        ])
 
     def _run(self, command, log=None):
+        command = normalize_command(command)
+        for arg in command:
+            if isinstance(arg, str) and (arg[1:3] in (":\\", ":/") or arg.startswith("\\\\")):
+                validate_windows_handoff_path(arg)
         with self._lock:
             self.spawns += 1
         if self.runner is not None:
             self.runner(command)
             return
-        env = dict(os.environ, DOTNET_ROLL_FORWARD="Major")
+        env = normalize_env(dict(os.environ, DOTNET_ROLL_FORWARD="Major"))
         if log is not None:
             ensure_dir(Path(log).parent, parents=True, exist_ok=True)
             with Path(log).open("a", encoding="utf-8") as stream:
