@@ -606,7 +606,7 @@ def build_mesh_depth(context, node):
         str(executable), "--mesh-depth-prototype", str(view), str(output),
         "--resolution", str(resolution), "--memory-mb", str(memory), "--no-compare",
     ]
-    result = subprocess.run(fs_ops.normalize_command(command), env=fs_ops.normalize_env(dict(os.environ)), capture_output=True, text=True, encoding="utf-8", errors="replace")
+    result = fs_ops.run_child(command, env=dict(os.environ), capture_output=True, text=True, encoding="utf-8", errors="replace", retry_transient=True, logger=lambda m: print(m, flush=True))
     if result.returncode:
         raise RuntimeError(
             "Mesh Depth generation failed: " + (result.stderr or result.stdout)[-4000:]

@@ -32,7 +32,7 @@ from addressables_catalog import load_game as load_catalog
 from base_planner_textures import write_bindings, combine_materials, export_textures
 from base_planner_rules import apply_rules
 from base_planner_skin import prepare_skin as _prepare_skin
-from fs_utils import ensure_dir, normalize_command, normalize_env, resolve_path
+from fs_utils import ensure_dir, normalize_command, normalize_env, run_child, resolve_path
 
 GROUPS = {
     "BasePieces",
@@ -1495,9 +1495,9 @@ def _extract(args):
 
     def run(command):
         with (work / "import.log").open("a", encoding="utf-8") as log:
-            subprocess.run(
+            run_child(
                 normalize_command([str(v) for v in command]),
-                check=True,
+                check=True, retry_transient=True, logger=lambda m: print(m, flush=True),
                 env=normalize_env(dict(os.environ, DOTNET_ROLL_FORWARD="Major")),
                 stdout=log,
                 stderr=subprocess.STDOUT,

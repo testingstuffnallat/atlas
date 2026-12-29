@@ -34,7 +34,7 @@ import struct
 from pathlib import Path
 
 from import_status import status
-from fs_utils import normalize_command, normalize_env
+from fs_utils import normalize_command, normalize_env, run_child
 
 # Conversion calls that prove a parameter's type. The capture is the
 # expression being converted; single-argument Parse forms count too.
@@ -2069,7 +2069,7 @@ def main():
                 )
             with tempfile.TemporaryDirectory() as temp:
                 output = Path(temp) / "scene.json"
-                subprocess.run(
+                run_child(
                     normalize_command([
                         args.dotnet,
                         str(args.schemaprobe),
@@ -2078,7 +2078,7 @@ def main():
                         str(output),
                         str(bundle),
                     ]),
-                    check=True,
+                    check=True, retry_transient=True, logger=lambda m: print(m, flush=True),
                     env=normalize_env(dict(__import__("os").environ)),
                 )
                 return json.loads(output.read_text(encoding="utf-8-sig"))

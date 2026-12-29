@@ -1322,6 +1322,44 @@ class Importer:
 
     # Give each extraction process its own process group so cancellation also stops its child tools.
     def run(self, command, *, label=None, cwd=None):
+        # A direct helper (or the Python stage process itself) can die
+        # during Windows DLL initialisation before doing any work.
+        # Retry that narrow startup failure; ordinary tool failures,
+        # cancellations and long-running crashes are never rerun here.
+        for attempt in range(1, 5):
+            try:
+                return self._run_once(command, label=label, cwd=cwd)
+            except RuntimeError as error:
+                code = getattr(error, "child_returncode", None)
+                elapsed = getattr(error, "child_elapsed", None)
+                if (
+                    attempt >= 4
+                    or elapsed is None
+                    or elapsed > 30
+                    or not fs_ops.is_transient_child_failure(returncode=code)
+                ):
+                    raise
+                self._log_marker(
+                    f"{label or self.stage} died during Windows startup "
+                    f"({fs_ops.format_child_status(code)}); retrying "
+                    f"({attempt + 1}/4)"
+                )
+                emit(
+                    stage=self.stage,
+                    message=f"{label or self.stage} – retrying after Windows startup failure",
+                    progress=None,
+                )
+                time.sleep(min(4.0, 0.5 * (2 ** (attempt - 1))))
+            except OSError as error:
+                if attempt >= 4 or not fs_ops.is_transient_child_failure(error=error):
+                    raise
+                self._log_marker(
+                    f"{label or self.stage} failed to start ({error}); "
+                    f"retrying ({attempt + 1}/4)"
+                )
+                time.sleep(min(4.0, 0.5 * (2 ** (attempt - 1))))
+
+    def _run_once(self, command, *, label=None, cwd=None):
         self.check_cancel()
         command = fs_ops.normalize_command(command)
         for arg in command:
@@ -1354,7 +1392,7 @@ class Importer:
                 kw["start_new_session"] = True
             progress_position = self.log.stat().st_size
             progress_buffer = ""
-            process = subprocess.Popen([str(v) for v in command], **kw)
+            process = fs_ops.popen_child([str(v) for v in command], **kw)
 
             def relay():
                 nonlocal progress_position, progress_buffer, last_notice, activity
@@ -1452,7 +1490,7 @@ class Importer:
             while process.poll() is None:
                 if self.cancelled():
                     if os.name == "nt":
-                        subprocess.run(
+                        fs_ops.run_child(
                             ["taskkill", "/F", "/T", "/PID", str(process.pid)],
                             stdout=log,
                             stderr=log,
@@ -1497,7 +1535,7 @@ class Importer:
                 ]
                 # Full output is already in import.log; the raised
                 # message is the concise root cause for summaries.
-                raise RuntimeError(
+                error = RuntimeError(
                     concise_failure_message(
                         tail, label or self.stage
                     )
@@ -1507,6 +1545,9 @@ class Importer:
                     )
                     else f"{label or self.stage} failed (exit {process.returncode})"
                 )
+                error.child_returncode = process.returncode
+                error.child_elapsed = time.monotonic() - started
+                raise error
         duration = time.monotonic() - started
         self._log_marker(
             f"Finished {label or self.stage} in {format_duration(duration)}"

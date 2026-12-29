@@ -165,6 +165,10 @@ ensure_dir = _fs_utils.ensure_dir
 clear_directory = _fs_utils.clear_directory
 acquire_exclusive_lock = _fs_utils.acquire_exclusive_lock
 exclusive_lock = _fs_utils.exclusive_lock
+popen_child = _fs_utils.popen_child
+run_child = _fs_utils.run_child
+is_transient_child_failure = _fs_utils.is_transient_child_failure
+format_child_status = _fs_utils.format_child_status
 
 
 def link_dir(source, destination, runner=None, platform=None):
@@ -189,7 +193,7 @@ def link_dir(source, destination, runner=None, platform=None):
     if runner is not None:
         runner(command)
     else:
-        subprocess.run(command, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        run_child(command, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace", retry_transient=True)
     if not destination.is_dir():
         raise OSError("Junction was not created: " + str(destination))
     return "junction"

@@ -42,13 +42,15 @@ batched output tree is deleted after storing, which only unlinks.
 import concurrent.futures
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
+import time
 import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from fs_utils import ensure_dir, normalize_command, normalize_env, normalize_windows_path, validate_windows_handoff_path
+from fs_utils import ensure_dir, format_child_status, is_transient_child_failure, normalize_command, normalize_env, normalize_windows_path, run_child, validate_windows_handoff_path
 import cache_key as _cache_key
 
 # Producer identity for cache keys and the persisted
@@ -606,20 +608,84 @@ class ExportCache:
         for arg in command:
             if isinstance(arg, str) and (arg[1:3] in (":\\", ":/") or arg.startswith("\\\\")):
                 validate_windows_handoff_path(arg)
-        with self._lock:
-            self.spawns += 1
+        # AssetStudio writes into a caller-owned temporary destination.
+        # A helper that dies during Windows DLL initialisation can leave
+        # a partial tree there; clear only that -o directory before a
+        # retry so the next attempt cannot inherit half an export.
+        destination = None
+        if "-o" in command:
+            destination = Path(command[command.index("-o") + 1])
+
+        def clear_partial(_attempt, _failure):
+            if destination is not None and destination.is_dir():
+                for child in destination.iterdir():
+                    if child.is_dir() and not child.is_symlink():
+                        shutil.rmtree(child, ignore_errors=True)
+                    else:
+                        child.unlink(missing_ok=True)
+
         if self.runner is not None:
-            self.runner(command)
+            # The importer runner owns progress/cancellation and raises
+            # RuntimeError("... failed (exit N)") rather than returning a
+            # code.  Retry only the same transient Windows statuses.
+            for attempt in range(1, 5):
+                with self._lock:
+                    self.spawns += 1
+                try:
+                    self.runner(command)
+                    return
+                except RuntimeError as error:
+                    match = re.search(r"\(exit (-?\d+)\)", str(error))
+                    code = int(match.group(1)) if match else None
+                    if attempt >= 4 or not is_transient_child_failure(
+                        returncode=code
+                    ):
+                        raise
+                    self._log(
+                        "AssetStudio died during Windows startup "
+                        f"({format_child_status(code)}); retrying "
+                        f"({attempt + 1}/4)"
+                    )
+                    clear_partial(attempt, code)
+                    time.sleep(min(4.0, 0.5 * (2 ** (attempt - 1))))
             return
         env = normalize_env(dict(os.environ, DOTNET_ROLL_FORWARD="Major"))
+
+        def counted_logger(message):
+            self._log("AssetStudio " + message)
+
+        # run_child retries internally; count the first spawn here and
+        # each retry in before_retry.
+        with self._lock:
+            self.spawns += 1
+
+        def before_retry(attempt, failure):
+            with self._lock:
+                self.spawns += 1
+            clear_partial(attempt, failure)
+
         if log is not None:
             ensure_dir(Path(log).parent, parents=True, exist_ok=True)
             with Path(log).open("a", encoding="utf-8") as stream:
-                subprocess.run(
-                    command, env=env, stdout=stream, stderr=stream, check=True
+                run_child(
+                    command,
+                    env=env,
+                    stdout=stream,
+                    stderr=stream,
+                    check=True,
+                    retry_transient=True,
+                    logger=counted_logger,
+                    before_retry=before_retry,
                 )
         else:
-            subprocess.run(command, env=env, check=True)
+            run_child(
+                command,
+                env=env,
+                check=True,
+                retry_transient=True,
+                logger=counted_logger,
+                before_retry=before_retry,
+            )
 
     def _store(self, key, produced):
         """Validate and atomically publish a produced export directory."""

@@ -17,6 +17,8 @@ import contextlib
 import os
 from pathlib import Path
 import shutil
+import subprocess
+import threading
 import time
 
 
@@ -254,3 +256,146 @@ def exclusive_lock(path, blocking=False):
         yield handle
     finally:
         handle.close()
+
+
+# -- child processes ---------------------------------------------------------
+# Windows can fail a helper before its own code runs when many emulated
+# x64 processes start under memory/desktop-heap pressure.  The observed
+# case was dotnet.exe dying with STATUS_DLL_INIT_FAILED (0xc0000142) and
+# Windows showing a modal Application Error dialog, which blocked the
+# import until dismissed and then failed the whole section.  CREATE_NO_WINDOW
+# does not suppress that dialog.  SetErrorMode is inherited at process
+# creation, so set the no-dialog flags only around Popen and restore the
+# parent mode immediately afterwards; a lock makes that safe across the
+# importer's parallel branches.  Retries are deliberately narrow: only
+# known transient startup/resource statuses, only for callers that declare
+# the command idempotent, and never for architecture/corruption statuses
+# such as STATUS_INVALID_IMAGE_FORMAT (0xc000007b).
+WINDOWS_TRANSIENT_CHILD_STATUSES = {
+    0xC0000017,  # STATUS_NO_MEMORY
+    0xC000009A,  # STATUS_INSUFFICIENT_RESOURCES
+    0xC0000142,  # STATUS_DLL_INIT_FAILED
+    0xC000026B,  # STATUS_DLL_INIT_FAILED_LOGOFF (shutdown race)
+}
+WINDOWS_TRANSIENT_SPAWN_ERRORS = {
+    8,     # ERROR_NOT_ENOUGH_MEMORY
+    1114,  # ERROR_DLL_INIT_FAILED
+    1455,  # ERROR_COMMITMENT_LIMIT
+}
+_CHILD_SPAWN_LOCK = threading.Lock()
+
+
+def windows_status(returncode):
+    """Unsigned Windows NTSTATUS for a subprocess return code, or None."""
+    if not isinstance(returncode, int) or returncode == 0:
+        return None
+    return returncode & 0xFFFFFFFF
+
+
+def is_transient_child_failure(returncode=None, error=None):
+    if error is not None:
+        code = getattr(error, "winerror", None) or getattr(error, "errno", None)
+        return code in WINDOWS_TRANSIENT_SPAWN_ERRORS
+    return windows_status(returncode) in WINDOWS_TRANSIENT_CHILD_STATUSES
+
+
+def format_child_status(returncode):
+    status = windows_status(returncode)
+    if status is not None and status >= 0x80000000:
+        return f"exit 0x{status:08x}"
+    return f"exit {returncode}"
+
+
+@contextlib.contextmanager
+def _windows_child_error_mode():
+    if os.name != "nt":
+        yield
+        return
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    set_error_mode = kernel32.SetErrorMode
+    set_error_mode.argtypes = [ctypes.c_uint]
+    set_error_mode.restype = ctypes.c_uint
+    # SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX |
+    # SEM_NOOPENFILEERRORBOX.  Preserve any flags the parent already had.
+    no_dialogs = 0x0001 | 0x0002 | 0x8000
+    with _CHILD_SPAWN_LOCK:
+        previous = set_error_mode(no_dialogs)
+        # SetErrorMode replaces rather than ORs; if the parent had extra
+        # flags, include them for the child and restore exactly after.
+        if previous & ~no_dialogs:
+            set_error_mode(previous | no_dialogs)
+        try:
+            yield
+        finally:
+            set_error_mode(previous)
+
+
+def popen_child(command, **kwargs):
+    """Popen with Windows helper dialogs suppressed for the child."""
+    if os.name == "nt":
+        kwargs["creationflags"] = kwargs.get("creationflags", 0) | getattr(
+            subprocess, "CREATE_NO_WINDOW", 0x08000000
+        )
+    with _windows_child_error_mode():
+        return subprocess.Popen(command, **kwargs)
+
+
+def run_child(command, *, retry_transient=False, attempts=4, logger=None,
+              before_retry=None, sleep=time.sleep, **kwargs):
+    """Run an idempotent helper, retrying transient Windows startup death.
+
+    ``before_retry(attempt, returncode_or_error)`` may clear partial output
+    in a caller-owned temporary destination.  Non-transient failures and
+    ``check=True`` semantics are preserved: after retries are exhausted a
+    CalledProcessError is raised when check is true, otherwise the final
+    CompletedProcess is returned.  Spawn OSErrors are retried only for the
+    transient Windows codes above.
+    """
+    check = kwargs.pop("check", False)
+    command = normalize_command(command)
+    if "env" in kwargs:
+        kwargs["env"] = normalize_env(kwargs["env"])
+    total = max(1, attempts if retry_transient else 1)
+    for attempt in range(1, total + 1):
+        started = time.monotonic()
+        try:
+            process = popen_child(command, **kwargs)
+        except OSError as error:
+            if attempt >= total or not is_transient_child_failure(error=error):
+                raise
+            if logger:
+                logger(
+                    f"helper failed to start ({error}); retrying "
+                    f"({attempt + 1}/{total})"
+                )
+            if before_retry:
+                before_retry(attempt, error)
+            sleep(min(4.0, 0.5 * (2 ** (attempt - 1))))
+            continue
+        stdout, stderr = process.communicate()
+        elapsed = time.monotonic() - started
+        result = subprocess.CompletedProcess(
+            command, process.returncode, stdout, stderr
+        )
+        if (
+            attempt < total
+            and elapsed <= 30
+            and is_transient_child_failure(returncode=process.returncode)
+        ):
+            if logger:
+                logger(
+                    "helper died during Windows startup "
+                    f"({format_child_status(process.returncode)}); retrying "
+                    f"({attempt + 1}/{total})"
+                )
+            if before_retry:
+                before_retry(attempt, process.returncode)
+            sleep(min(4.0, 0.5 * (2 ** (attempt - 1))))
+            continue
+        if check and process.returncode:
+            raise subprocess.CalledProcessError(
+                process.returncode, command, output=stdout, stderr=stderr
+            )
+        return result

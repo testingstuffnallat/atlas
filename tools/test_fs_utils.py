@@ -2,7 +2,8 @@ import os, sys, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 sys.path.insert(0, str(Path(__file__).parent))
-from fs_utils import ensure_dir, exclusive_lock, normalize_command, normalize_windows_path, resolve_path, validate_windows_handoff_path
+from fs_utils import ensure_dir, exclusive_lock, is_transient_child_failure, normalize_command, normalize_windows_path, resolve_path, run_child, validate_windows_handoff_path
+import fs_utils
 
 class EnsureDirTests(unittest.TestCase):
     def test_creates_nested(self):
@@ -87,5 +88,29 @@ class ExclusiveLockTests(unittest.TestCase):
             with exclusive_lock(lock):
                 lock.unlink()
                 self.assertFalse(lock.exists())
+class ChildRetryTests(unittest.TestCase):
+    def test_only_transient_windows_startup_statuses_retry(self):
+        self.assertTrue(is_transient_child_failure(returncode=-1073741502))  # 0xc0000142
+        self.assertFalse(is_transient_child_failure(returncode=-1073741795))  # 0xc000007b invalid image
+        self.assertFalse(is_transient_child_failure(returncode=1))
+    def test_run_child_retries_dll_init_then_succeeds(self):
+        class Fake:
+            def __init__(self, code): self.returncode=code
+            def communicate(self): return (None, None)
+        processes=[Fake(-1073741502), Fake(0)]
+        messages=[]
+        with mock.patch.object(fs_utils, "popen_child", side_effect=processes):
+            result=run_child(["dotnet","helper.dll"], retry_transient=True, logger=messages.append, sleep=lambda _: None)
+        self.assertEqual(result.returncode,0)
+        self.assertEqual(len(messages),1)
+        self.assertIn("0xc0000142",messages[0])
+    def test_run_child_does_not_retry_ordinary_failure(self):
+        class Fake:
+            returncode=1
+            def communicate(self): return (None,None)
+        with mock.patch.object(fs_utils,"popen_child",return_value=Fake()) as popen:
+            result=run_child(["dotnet"],retry_transient=True,sleep=lambda _:None)
+        self.assertEqual(result.returncode,1)
+        self.assertEqual(popen.call_count,1)
 if __name__ == "__main__":
     unittest.main()

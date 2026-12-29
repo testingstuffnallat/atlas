@@ -10,7 +10,7 @@ stale dumps until someone bumps a version string.
 
 import concurrent.futures, json, os, subprocess, xml.etree.ElementTree as ET
 from pathlib import Path
-from fs_utils import ensure_dir, exclusive_lock, normalize_command, normalize_env, resolve_path
+from fs_utils import ensure_dir, exclusive_lock, normalize_command, normalize_env, resolve_path, run_child
 import cache_key
 
 DUMP_TYPES = {
@@ -222,12 +222,12 @@ class BundleCache:
             "-r",
         ]
         with log.open("a", encoding="utf-8") as stream:
-            subprocess.run(
+            run_child(
                 normalize_command(command),
                 env=normalize_env(dict(os.environ, DOTNET_ROLL_FORWARD="Major")),
                 stdout=stream,
                 stderr=stream,
-                check=True,
+                check=True, retry_transient=True, logger=lambda m: print(m, flush=True),
             )
 
     def _dump_types(self, group, folder, types, log, items=None):
@@ -345,7 +345,7 @@ class BundleCache:
                 mapping = folder / "sources.json"
                 self.spawns += 1
                 with log.open("a", encoding="utf-8") as stream:
-                    subprocess.run(
+                    run_child(
                         normalize_command([
                             str(self.dotnet),
                             str(self.schema_probe),
@@ -357,7 +357,7 @@ class BundleCache:
                         env=normalize_env(dict(os.environ, DOTNET_ROLL_FORWARD="Major")),
                         stdout=stream,
                         stderr=stream,
-                        check=True,
+                        check=True, retry_transient=True, logger=lambda m: print(m, flush=True),
                     )
                 _atomic_json(
                     marker,
@@ -413,7 +413,7 @@ class BundleCache:
             if self.schema_probe and not state_file.is_file():
                 self.spawns += 1
                 with (folder / "export.log").open("a", encoding="utf-8") as stream:
-                    subprocess.run(
+                    run_child(
                         normalize_command([
                             str(self.dotnet),
                             str(self.schema_probe),
@@ -427,7 +427,7 @@ class BundleCache:
                         env=normalize_env(dict(os.environ, DOTNET_ROLL_FORWARD="Major")),
                         stdout=stream,
                         stderr=stream,
-                        check=True,
+                        check=True, retry_transient=True, logger=lambda m: print(m, flush=True),
                     )
             # Sidecar index: a cache hit otherwise re-parses assets.xml
             # and recursively walks dump/meshes for every batch, which

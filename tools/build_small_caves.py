@@ -4,7 +4,7 @@ from pathlib import Path
 import json, subprocess, collections, os
 from game_world import bz_small_group
 from game_profile import profile_from_metadata
-from fs_utils import normalize_command, normalize_env, normalize_windows_path
+from fs_utils import normalize_command, normalize_env, normalize_windows_path, run_child
 
 BASE = Path(__file__).resolve().parents[1]
 # Normalize authored biome tags into the named small-cave groups presented by the UI.
@@ -83,9 +83,9 @@ if __name__ == "__main__":
             "`python3 distribution/republish_helpers.py` and try again."
         )
     binary = Path(configured)
-    subprocess.run(
+    run_child(
         normalize_command([str(binary), str(BASE / "data"), str(temporary), str(tags)]),
-        check=True,
+        check=True, retry_transient=True, logger=lambda m: print(m, flush=True),
         env=normalize_env(dict(os.environ, ATLAS_CAVE_GROUPING=profile.small_cave_grouping)),
     )
     counts = collections.Counter((BASE / "data/small-cave-groups.bin").read_bytes())

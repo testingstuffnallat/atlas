@@ -9,7 +9,7 @@ from import_status import status
 import argparse, hashlib, io, json, os, re, shutil, struct, subprocess
 from pathlib import Path
 from game_layout import bundle_dir
-from fs_utils import ensure_dir, normalize_command, normalize_env
+from fs_utils import ensure_dir, normalize_command, normalize_env, run_child
 from bundle_index import bundle_members
 
 # Shader property names vary between game builds and material variants.
@@ -125,12 +125,12 @@ def run(a, inputs, output, options, assembly=True):
         "-r",
     ]
     with (a.work / "assetstudio.log").open("a", encoding="utf-8") as log:
-        subprocess.run(
+        run_child(
             normalize_command(command),
             env=normalize_env(dict(os.environ, DOTNET_ROLL_FORWARD="Major")),
             stdout=log,
             stderr=log,
-            check=True,
+            check=True, retry_transient=True, logger=lambda m: print(m, flush=True),
         )
 
 
@@ -256,7 +256,7 @@ def extract(a):
         raise ValueError("Selected game has no valid global terrain palette")
     refs = a.work / "references.json"
     with (a.work / "assetstudio.log").open("a", encoding="utf-8") as log:
-        subprocess.run(
+        run_child(
             normalize_command([
                 str(a.dotnet),
                 str(a.schema_probe),
@@ -268,7 +268,7 @@ def extract(a):
             env=normalize_env(dict(os.environ, DOTNET_ROLL_FORWARD="Major")),
             stdout=log,
             stderr=log,
-            check=True,
+            check=True, retry_transient=True, logger=lambda m: print(m, flush=True),
         )
     links = json.loads(refs.read_text(encoding="utf-8-sig"))
 
@@ -294,7 +294,7 @@ def extract(a):
     # Each bundle's serialized-file external table is needed for texture pointers.
     allrefs = a.work / "material-references.json"
     with (a.work / "assetstudio.log").open("a", encoding="utf-8") as log:
-        subprocess.run(
+        run_child(
             normalize_command([
                 str(a.dotnet),
                 str(a.schema_probe),
@@ -306,7 +306,7 @@ def extract(a):
             env=normalize_env(dict(os.environ, DOTNET_ROLL_FORWARD="Major")),
             stdout=log,
             stderr=log,
-            check=True,
+            check=True, retry_transient=True, logger=lambda m: print(m, flush=True),
         )
     links.update(json.loads(allrefs.read_text(encoding="utf-8-sig")))
     docs = {}
