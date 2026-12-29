@@ -2567,7 +2567,11 @@ class Importer:
         ]
         if ion_augmentation:
             branches.append(("catalog-ion", ion))
-        self.parallel_stages(branches)
+        # Branches write disjoint roots: one branch's failure must not
+        # abort its siblings' dumps, which later stages may still use.
+        errors = self.parallel_stages(branches, collect_errors=True)
+        if errors:
+            raise next(errors[name] for name, _ in branches if name in errors)
         # Dedicated orange-tablet target.
         if ion_augmentation:
             target = self.bundle("precursor_dgrabandonedbase_key.prefab_")
