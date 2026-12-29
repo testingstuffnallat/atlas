@@ -5200,6 +5200,8 @@ mod tests {
             "rasterizers": rasterizers,
             "schema_probe": schema_probe,
             "platform": "osx-arm64",
+            "dotnet_architecture": "arm64",
+            "dotnet_rid": "osx-arm64",
         });
         let config = tools.join("tool-config.json");
         std::fs::write(&config, values.to_string()).unwrap();

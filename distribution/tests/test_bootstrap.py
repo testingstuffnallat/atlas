@@ -26,6 +26,92 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(str(b.normalize_windows_path(r"\\?\UNC\server\share\atlas")), r"\\server\share\atlas")
         self.assertEqual(b.normalize_command([r"\\?\C:\atlas\dotnet.exe", "--info"]), [r"C:\atlas\dotnet.exe", "--info"])
 
+    def test_dotnet_info_and_pe_architecture(self):
+        self.assertEqual(
+            b.parse_dotnet_info("Architecture: Arm64\nRID: win-arm64\n"),
+            ("arm64", "win-arm64"),
+        )
+        with tempfile.TemporaryDirectory() as t:
+            path = Path(t) / "helper.dll"
+            data = bytearray(512)
+            data[:2] = b"MZ"
+            data[0x3C:0x40] = (128).to_bytes(4, "little")
+            data[128:132] = b"PE\0\0"
+            data[132:134] = (0x8664).to_bytes(2, "little")
+            data[134:136] = (1).to_bytes(2, "little")
+            data[148:150] = (240).to_bytes(2, "little")
+            data[152:154] = (0x20B).to_bytes(2, "little")
+            directories = 152 + 112
+            data[directories + 14 * 8 : directories + 14 * 8 + 4] = (4096).to_bytes(4, "little")
+            section = 152 + 240
+            data[section + 8 : section + 12] = (512).to_bytes(4, "little")
+            data[section + 12 : section + 16] = (4096).to_bytes(4, "little")
+            data[section + 20 : section + 24] = (256).to_bytes(4, "little")
+            data[256 + 16 : 256 + 20] = (1).to_bytes(4, "little")
+            path.write_bytes(data)
+            self.assertEqual(b._pe_info(path), ("x64", 1))
+            b.validate_helper_architecture(path, "arm64", "Helper")
+
+    def _dotnet_args(self, explicit=None, download=False):
+        return type("Args", (), {
+            "dotnet": explicit,
+            "download_tools": download,
+            "assetstudio": None,
+            "python": sys.executable,
+            "python_source": "automatic",
+            "rasterizers": None,
+            "schema_probe": None,
+            "terrain_probe": None,
+        })()
+
+    def test_explicit_wrong_architecture_dotnet_hard_fails(self):
+        with tempfile.TemporaryDirectory() as t:
+            with (
+                mock.patch.object(b, "rid", return_value="win-x64"),
+                mock.patch.object(b, "command_path", return_value=r"C:\Program Files\dotnet\dotnet.exe"),
+                mock.patch.object(b, "dotnet_probe", return_value={"architecture": "arm64", "majors": [8]}),
+            ):
+                with self.assertRaisesRegex(b.SetupError, "expected x64"):
+                    b._prepare_locked(self._dotnet_args("dotnet"), b.Reporter(), Path(t))
+
+    def test_automatic_dotnet_skips_wrong_architecture(self):
+        with tempfile.TemporaryDirectory() as t:
+            probes = {
+                "arm": {"architecture": "arm64", "majors": [8]},
+                "x64": {"architecture": "x64", "majors": [8]},
+            }
+            with (
+                mock.patch.object(b, "rid", return_value="win-x64"),
+                mock.patch.object(b, "dotnet_candidates", return_value=["arm", "x64"]),
+                mock.patch.object(b, "dotnet_probe", side_effect=lambda path, *_: probes[path]),
+            ):
+                with self.assertRaisesRegex(b.SetupError, "AssetStudioModCLI"):
+                    b._prepare_locked(self._dotnet_args(), b.Reporter(), Path(t))
+
+    def test_automatic_dotnet_downloads_pinned_rid_cache(self):
+        with tempfile.TemporaryDirectory() as t:
+            cache = Path(t)
+            installed = []
+            def install(entry, cache_arg, destination, reporter, name):
+                installed.append(destination)
+                destination.mkdir(parents=True)
+                path = destination / name
+                path.write_text("dotnet")
+                return path
+            probes = iter([
+                {"architecture": "arm64", "majors": [8]},
+                {"architecture": "x64", "majors": [8]},
+            ])
+            with (
+                mock.patch.object(b, "rid", return_value="win-x64"),
+                mock.patch.object(b, "dotnet_candidates", return_value=["arm"]),
+                mock.patch.object(b, "dotnet_probe", side_effect=lambda *_: next(probes)),
+                mock.patch.object(b, "install_archive", side_effect=install),
+            ):
+                with self.assertRaisesRegex(b.SetupError, "AssetStudioModCLI"):
+                    b._prepare_locked(self._dotnet_args(download=True), b.Reporter(), cache)
+            self.assertEqual(installed[0].name, "dotnet-" + b.CATALOG["dotnet"]["version"] + "-win-x64")
+
     @unittest.skipIf(os.name == "nt", "Unix symlink regression")
     def test_private_environment_repairs_a_moved_application_interpreter(self):
         with tempfile.TemporaryDirectory() as t:

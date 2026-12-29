@@ -1845,6 +1845,172 @@ def prepare(args, reporter):
         shutil.rmtree(lock, ignore_errors=True)
 
 
+def _pe_info(path):
+    """(architecture, COR flags or None) for a PE file, else None."""
+    try:
+        data = Path(path).read_bytes()[:1024 * 1024]
+    except OSError:
+        return None
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        return None
+    pe = int.from_bytes(data[0x3C:0x40], "little")
+    if pe + 24 > len(data) or data[pe : pe + 4] != b"PE\0\0":
+        return None
+    machine = int.from_bytes(data[pe + 4 : pe + 6], "little")
+    architecture = {0x8664: "x64", 0xAA64: "arm64", 0x14C: "x86"}.get(machine)
+    if architecture is None:
+        return None
+    optional = pe + 24
+    magic = int.from_bytes(data[optional : optional + 2], "little")
+    directories = optional + (112 if magic == 0x20B else 96)
+    cor = None
+    if directories + 15 * 8 + 8 <= len(data):
+        rva = int.from_bytes(
+            data[directories + 14 * 8 : directories + 14 * 8 + 4], "little"
+        )
+        sections = optional + int.from_bytes(data[pe + 20 : pe + 22], "little")
+        count = int.from_bytes(data[pe + 6 : pe + 8], "little")
+        for index in range(count):
+            section = sections + index * 40
+            if section + 40 > len(data):
+                break
+            virtual_size = int.from_bytes(data[section + 8 : section + 12], "little")
+            virtual_address = int.from_bytes(
+                data[section + 12 : section + 16], "little"
+            )
+            raw = int.from_bytes(data[section + 20 : section + 24], "little")
+            if virtual_address <= rva < virtual_address + max(virtual_size, 1):
+                offset = raw + (rva - virtual_address)
+                if offset + 20 <= len(data):
+                    cor = int.from_bytes(data[offset + 16 : offset + 20], "little")
+                break
+    return architecture, cor
+
+
+def executable_architecture(path):
+    pe = _pe_info(path)
+    if pe:
+        return pe[0]
+    try:
+        data = Path(path).read_bytes()[:64]
+    except OSError:
+        return None
+    if data[:4] == b"\x7fELF" and len(data) >= 20:
+        endian = "little" if data[5] == 1 else "big"
+        machine = int.from_bytes(data[18:20], endian)
+        return {62: "x64", 183: "arm64"}.get(machine)
+    if len(data) >= 8:
+        magic = data[:4]
+        cpu = int.from_bytes(
+            data[4:8], "little" if magic in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe") else "big"
+        )
+        return {0x01000007: "x64", 0x0100000C: "arm64"}.get(cpu)
+    return None
+
+
+def parse_dotnet_info(text):
+    architecture = None
+    rid_value = None
+    for line in (text or "").splitlines():
+        key, separator, value = line.partition(":")
+        if not separator:
+            continue
+        key = key.strip().lower()
+        value = value.strip().lower()
+        if key == "architecture":
+            architecture = _normalize_architecture(value)
+        elif key == "rid":
+            rid_value = value
+            if architecture is None:
+                architecture = _normalize_architecture(value.rsplit("-", 1)[-1])
+    return architecture, rid_value
+
+
+def dotnet_candidates():
+    candidates = []
+    name = "dotnet.exe" if os.name == "nt" else "dotnet"
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        if folder:
+            candidates.append(Path(folder) / name)
+    if os.name == "nt":
+        for root in (
+            os.environ.get("ProgramFiles"),
+            os.environ.get("ProgramFiles(x86)"),
+            os.environ.get("LOCALAPPDATA"),
+            os.environ.get("USERPROFILE"),
+        ):
+            if root:
+                candidates.extend(
+                    [Path(root) / "dotnet" / name, Path(root) / ".dotnet" / name]
+                )
+                if root == os.environ.get("LOCALAPPDATA"):
+                    candidates.append(Path(root) / "Microsoft/dotnet" / name)
+    else:
+        candidates.extend(
+            [
+                Path("/usr/local/share/dotnet/dotnet"),
+                Path("/usr/share/dotnet/dotnet"),
+                Path("/opt/homebrew/share/dotnet/dotnet"),
+                Path.home() / ".dotnet/dotnet",
+            ]
+        )
+    found = []
+    seen = set()
+    for candidate in candidates:
+        candidate = normalize_windows_path(candidate)
+        if not candidate.is_file():
+            continue
+        key = str(candidate.resolve()).lower() if os.name == "nt" else str(candidate.resolve())
+        if key not in seen:
+            seen.add(key)
+            found.append(str(normalize_windows_path(candidate.resolve())))
+    return found
+
+
+def dotnet_probe(dotnet, reporter, cache):
+    architecture = executable_architecture(dotnet)
+    rid_value = None
+    try:
+        info = run(
+            [dotnet, "--info"],
+            reporter,
+            Path(cache) / "logs/dotnet-info.log",
+            environment(dotnet),
+        )
+        info_architecture, rid_value = parse_dotnet_info(info)
+        architecture = info_architecture or architecture
+    except (SetupError, OSError):
+        pass
+    return {
+        "path": str(normalize_windows_path(dotnet)),
+        "architecture": architecture,
+        "rid": rid_value,
+        "majors": dotnet_runtime_majors(dotnet, reporter, cache),
+    }
+
+
+def validate_helper_architecture(path, expected_architecture, label):
+    info = _pe_info(path)
+    if info is None:
+        architecture = executable_architecture(path)
+        if architecture and architecture != expected_architecture:
+            raise SetupError(
+                f"{label} architecture is {architecture}, expected "
+                f"{expected_architecture}: {path}"
+            )
+        return
+    architecture, cor_flags = info
+    # IL-only managed assemblies load under either host architecture;
+    # a native or mixed-mode image must match the selected dotnet.
+    if cor_flags is not None and cor_flags & 1:
+        return
+    if architecture != expected_architecture:
+        raise SetupError(
+            f"{label} architecture is {architecture}, expected "
+            f"{expected_architecture}: {path}"
+        )
+
+
 def dotnet_runtime_majors(dotnet, reporter, cache):
     """Installed Microsoft.NETCore.App major versions, [] if unusable."""
     try:
@@ -1873,63 +2039,82 @@ def _prepare_locked(args, reporter, cache):
     # a discovered system dotnet that is too old falls back to the
     # app-private pinned runtime instead of being a hard error.
     explicit_dotnet = command_path(args.dotnet, "dotnet") if args.dotnet else None
-    system_dotnet = explicit_dotnet or command_path(None, "dotnet")
-    # Versioned cache dirs: an unversioned cache silently kept serving
-    # the previous pinned runtime after a catalog bump.
-    dotnet_dir = cache / ("dotnet-" + CATALOG["dotnet"]["version"])
+    expected_architecture = host.rsplit("-", 1)[-1]
+    dotnet_dir = cache / ("dotnet-" + CATALOG["dotnet"]["version"] + "-" + host)
+    legacy_dotnet_dir = cache / ("dotnet-" + CATALOG["dotnet"]["version"])
     local_dotnet = dotnet_dir / ("dotnet.exe" if os.name == "nt" else "dotnet")
+    legacy_local_dotnet = legacy_dotnet_dir / local_dotnet.name
     dotnet = None
-    too_old = []
-    for candidate in dict.fromkeys(
-        filter(
-            None,
-            [system_dotnet, str(local_dotnet) if local_dotnet.is_file() else None],
-        )
-    ):
-        majors = dotnet_runtime_majors(candidate, reporter, cache)
-        if any(v >= 8 for v in majors):
-            dotnet = candidate
-            break
-        too_old.append(candidate)
-        if explicit_dotnet:
-            break
-    if dotnet is None:
-        if explicit_dotnet:
+    dotnet_architecture = None
+    rejected = []
+    if explicit_dotnet:
+        probe = dotnet_probe(explicit_dotnet, reporter, cache)
+        if probe["architecture"] != expected_architecture:
+            raise SetupError(
+                "The provided dotnet architecture is "
+                + (probe["architecture"] or "unknown")
+                + f", expected {expected_architecture} for {host}: "
+                + explicit_dotnet
+            )
+        if not any(v >= 8 for v in probe["majors"]):
             raise SetupError(
                 "The provided dotnet host has no .NET 8+ runtime: "
                 + explicit_dotnet
             )
+        dotnet = explicit_dotnet
+        dotnet_architecture = probe["architecture"]
+    else:
+        candidates = dotnet_candidates()
+        for cached in (local_dotnet, legacy_local_dotnet):
+            if cached.is_file():
+                candidates.append(str(normalize_windows_path(cached.resolve())))
+        for candidate in dict.fromkeys(candidates):
+            probe = dotnet_probe(candidate, reporter, cache)
+            if probe["architecture"] != expected_architecture:
+                rejected.append(
+                    f"{candidate} ({probe['architecture'] or 'unknown'} architecture)"
+                )
+                continue
+            if not any(v >= 8 for v in probe["majors"]):
+                rejected.append(f"{candidate} (older than .NET 8)")
+                continue
+            dotnet = candidate
+            dotnet_architecture = probe["architecture"]
+            break
+    if dotnet is None:
         if not args.download_tools:
             raise SetupError(
-                "A .NET 8+ runtime is needed"
-                + (
-                    " (the system dotnet is older than .NET 8)"
-                    if too_old
-                    else ""
-                )
-                + ". Enable downloads for an app-private runtime, or install/provide dotnet: https://dotnet.microsoft.com/download/dotnet/8.0"
+                f"A .NET 8+ {expected_architecture} runtime is needed for {host}"
+                + (". Found: " + "; ".join(rejected) if rejected else "")
+                + ". Enable downloads for an app-private runtime."
             )
-        if too_old:
+        if rejected:
             reporter.emit(
                 "tools",
-                "System dotnet has no .NET 8+ runtime; using the "
-                "app-private pinned runtime",
+                "No matching system dotnet; using the app-private pinned runtime",
             )
         dotnet = str(
-            install_archive(
-                CATALOG["dotnet"]["runtimes"][host],
-                cache,
-                dotnet_dir,
-                reporter,
-                local_dotnet.name,
+            normalize_windows_path(
+                install_archive(
+                    CATALOG["dotnet"]["runtimes"][host],
+                    cache,
+                    dotnet_dir,
+                    reporter,
+                    local_dotnet.name,
+                )
             )
         )
-        if not any(
-            v >= 8 for v in dotnet_runtime_majors(dotnet, reporter, cache)
+        probe = dotnet_probe(dotnet, reporter, cache)
+        if probe["architecture"] != expected_architecture or not any(
+            v >= 8 for v in probe["majors"]
         ):
             raise SetupError(
-                "The downloaded .NET runtime failed its version check."
+                "The downloaded .NET runtime failed its architecture/version check."
             )
+        dotnet_architecture = probe["architecture"]
+    reporter.emit(
+        "tools", f"Using .NET {dotnet_architecture} for {host}: {dotnet}"
+    )
     asset = normalize_windows_path(normalize_windows_path(args.assetstudio).expanduser().resolve()) if args.assetstudio else None
     if asset and asset.is_dir():
         asset = next(asset.rglob("AssetStudioModCLI.dll"), None)
@@ -1963,10 +2148,12 @@ def _prepare_locked(args, reporter, cache):
     )
     if not decoder.is_file():
         raise SetupError(
-            "AssetStudio is missing its native texture decoder for "
+            "AssetStudioModCLI is missing its native texture decoder for "
             + host
             + ". Select the complete portable CLI distribution, not just its DLL."
         )
+    validate_helper_architecture(decoder, expected_architecture, "AssetStudio native decoder")
+    validate_helper_architecture(asset, expected_architecture, "AssetStudio")
     run(
         [dotnet, str(asset), "--help"],
         reporter,
@@ -2010,6 +2197,20 @@ def _prepare_locked(args, reporter, cache):
         reporter,
         getattr(args, "terrain_probe", None),
     )
+    validate_helper_architecture(schema, expected_architecture, "SchemaProbe")
+    for dependency in ("Mono.Cecil.dll", "ICSharpCode.Decompiler.dll"):
+        dependency_path = Path(schema).parent / dependency
+        if dependency_path.is_file():
+            validate_helper_architecture(
+                dependency_path, expected_architecture, dependency
+            )
+    if terrain:
+        validate_helper_architecture(terrain, expected_architecture, "TerrainProbe")
+        below_zero = Path(terrain).parent / "below-zero/TerrainProbe.dll"
+        if below_zero.is_file():
+            validate_helper_architecture(
+                below_zero, expected_architecture, "Below Zero TerrainProbe"
+            )
     config = dict(
         terrain_probe=str(normalize_windows_path(terrain)) if terrain else None,
         assetstudio=str(normalize_windows_path(asset)),
@@ -2018,6 +2219,8 @@ def _prepare_locked(args, reporter, cache):
         rasterizers=str(normalize_windows_path(rasterizers)),
         schema_probe=str(normalize_windows_path(schema)),
         platform=host,
+        dotnet_architecture=dotnet_architecture,
+        dotnet_rid=host,
     )
     output = cache / "tool-config.json"
     temp = output.with_suffix(".tmp")

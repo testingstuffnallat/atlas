@@ -2095,6 +2095,8 @@ pub(super) fn validate_bootstrap_ready(
         "rasterizers",
         "dotnet",
         "platform",
+        "dotnet_architecture",
+        "dotnet_rid",
     ] {
         if bootstrap_path(ready, field)? != bootstrap_path(&config_json, field)? {
             return Err(format!("Tool setup returned inconsistent {field} paths."));
@@ -2111,6 +2113,17 @@ pub(super) fn validate_bootstrap_ready(
             if (directory && !path.is_dir()) || (!directory && !path.is_file()) {
                 return Err(format!("Tool setup returned a missing {field} path."));
             }
+        }
+    }
+    if let Some(platform) = bootstrap_path(&config_json, "platform")? {
+        let expected_architecture = platform.rsplit('-').next().unwrap_or_default();
+        if bootstrap_path(&config_json, "dotnet_rid")?.as_deref() != Some(platform.as_str())
+            || bootstrap_path(&config_json, "dotnet_architecture")?.as_deref()
+                != Some(expected_architecture)
+        {
+            return Err(format!(
+                "Tool setup returned dotnet for the wrong architecture (expected {platform})."
+            ));
         }
     }
     if let Some(dotnet) = bootstrap_path(&config_json, "dotnet")?
