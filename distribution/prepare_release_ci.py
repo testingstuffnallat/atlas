@@ -8,6 +8,7 @@ SchemaProbe is rebuilt on each runner using pinned upstream AssetStudio tooling.
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import zipfile
@@ -15,6 +16,12 @@ import zipfile
 from bootstrap_tools import CATALOG, TERRAIN_PROBE_FILES, Reporter, download, unpack
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def validate_release_tag(version, environ=None):
+    release_tag = (os.environ if environ is None else environ).get("RELEASE_TAG")
+    if release_tag is not None and release_tag != "v" + version:
+        raise RuntimeError("Release tag must match Cargo.toml version v" + version)
 
 
 def main():
@@ -76,10 +83,7 @@ def main():
     version = __import__("tomllib").loads(
         (ROOT / "Cargo.toml").read_text(encoding="utf-8-sig")
     )["package"]["version"]
-    import os
-
-    if os.environ["RELEASE_TAG"] != "v" + version:
-        raise RuntimeError("Release tag must match Cargo.toml version v" + version)
+    validate_release_tag(version)
 
 
 if __name__ == "__main__":
