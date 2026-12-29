@@ -147,32 +147,25 @@ class ExportCacheTests(unittest.TestCase):
             self.assertFalse(any(arg.startswith("\\\\?\\") for arg in command))
             self.assertIn(r"C:\Users\user\Desktop\atlas-data\import-work\.tmp-abc", command)
 
-    def test_transient_dotnet_startup_failure_retries_and_clears_partial(self):
+    def test_runner_transient_failure_is_not_retried_twice(self):
+        # Importer.run is the retry layer for runner-backed exports;
+        # the cache must not multiply attempts around it.
         with tempfile.TemporaryDirectory() as t:
             root = Path(t)
             calls = []
-            messages = []
-            bundles, cache = self.make(root, calls, messages=messages)
-            real = cache.runner
+            bundles, cache = self.make(root, calls)
             attempts = []
             def flaky(command):
                 attempts.append(command)
-                if len(attempts) == 1:
-                    destination = Path(command[command.index("-o") + 1])
-                    destination.mkdir(parents=True, exist_ok=True)
-                    (destination / "partial.txt").write_text("partial", encoding="utf-8")
-                    raise RuntimeError("Reading game assets failed (exit -1073741502)")
-                return real(command)
+                raise RuntimeError("Reading game assets failed (exit 3221225794)")
             cache.runner = flaky
-            with mock.patch.object(asset_export_cache.time, "sleep", lambda _: None):
+            with self.assertRaises(RuntimeError):
                 cache.export(
                     bundles / "alpha.prefab_abc.bundle",
                     root / "work" / "alpha",
                     ["-m", "dump"],
                 )
-            self.assertEqual(len(attempts), 2)
-            self.assertTrue(any("0xc0000142" in m for m in messages))
-            self.assertFalse((root / "work" / "alpha" / "partial.txt").exists())
+            self.assertEqual(len(attempts), 1)
 
     def test_many_bundles_one_process_split_to_per_bundle_layout(self):
         with tempfile.TemporaryDirectory() as t:

@@ -7,7 +7,7 @@ after validation; failed/cancelled imports retain the last complete dataset.
 """
 
 from __future__ import annotations
-import ast, copy, re, array, concurrent.futures, hashlib, json, math, os, shutil, signal, struct, subprocess, sys, time, uuid, threading, weakref
+import ast, copy, random, re, array, concurrent.futures, hashlib, json, math, os, shutil, signal, struct, subprocess, sys, time, uuid, threading, weakref
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -232,7 +232,7 @@ def concise_failure_message(message, label=None):
         return f"{label or 'Game Schema'} failed: .NET architecture incompatible"
     if "filename, directory name, or volume label syntax is incorrect" in text:
         return f"{label or 'AssetStudio'} export failed: invalid Windows path syntax"
-    if "-1073741502" in text or "0xc0000142" in text.lower():
+    if "-1073741502" in text or "3221225794" in text or "0xc0000142" in text.lower():
         return f"{label or 'Import'} failed: Windows helper startup failed (DLL initialisation)"
     # First meaningful line only; full command/log/traceback stays in log.
     lines = [line.strip() for line in text.splitlines() if line.strip()]
@@ -1351,7 +1351,18 @@ class Importer:
                     message=f"{label or self.stage} – retrying after Windows startup failure",
                     progress=None,
                 )
-                time.sleep(min(4.0, 0.5 * (2 ** (attempt - 1))))
+                # AssetStudio exports write to a temporary -o tree;
+                # never let a retry inherit a partial export.
+                command_list = [str(v) for v in command]
+                if "-o" in command_list:
+                    destination = Path(command_list[command_list.index("-o") + 1])
+                    if destination.is_dir():
+                        for child in destination.iterdir():
+                            if child.is_dir() and not child.is_symlink():
+                                shutil.rmtree(child, ignore_errors=True)
+                            else:
+                                child.unlink(missing_ok=True)
+                time.sleep((2 ** (attempt - 1)) + random.uniform(0, 0.5))
             except OSError as error:
                 if attempt >= 4 or not fs_ops.is_transient_child_failure(error=error):
                     raise
@@ -1359,7 +1370,7 @@ class Importer:
                     f"{label or self.stage} failed to start ({error}); "
                     f"retrying ({attempt + 1}/4)"
                 )
-                time.sleep(min(4.0, 0.5 * (2 ** (attempt - 1))))
+                time.sleep((2 ** (attempt - 1)) + random.uniform(0, 0.5))
 
     def _run_once(self, command, *, label=None, cwd=None):
         self.check_cancel()

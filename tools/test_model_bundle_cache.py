@@ -205,18 +205,18 @@ class OnePassDumpTests(unittest.TestCase):
                 (folder / "3.obj").write_text("obj")
 
         cache.run = run
-        original = model_bundle_cache.subprocess.run
+        original = model_bundle_cache.run_child
 
         def probe(command, **kwargs):
             Path(command[4]).write_text(
                 json.dumps({"CAB-a": {}} if "state" in command[2] else {"CAB-a": []})
             )
 
-        model_bundle_cache.subprocess.run = probe
+        model_bundle_cache.run_child = probe
         try:
             cache.prepare(["a.bundle"])
         finally:
-            model_bundle_cache.subprocess.run = original
+            model_bundle_cache.run_child = original
         return cache, calls
 
     def test_cold_batch_dumps_union_types_in_one_pass(self):
@@ -273,7 +273,7 @@ class OnePassDumpTests(unittest.TestCase):
             before = len(calls)
             import model_bundle_cache
 
-            original = model_bundle_cache.subprocess.run
+            original = model_bundle_cache.run_child
 
             def probe(command, **kwargs):
                 Path(command[4]).write_text(
@@ -282,11 +282,11 @@ class OnePassDumpTests(unittest.TestCase):
                     )
                 )
 
-            model_bundle_cache.subprocess.run = probe
+            model_bundle_cache.run_child = probe
             try:
                 cache.prepare(["a.bundle"])
             finally:
-                model_bundle_cache.subprocess.run = original
+                model_bundle_cache.run_child = original
             self.assertGreater(len(calls), before)
 
     def test_type_dump_failure_falls_back_to_pathid_chunks(self):

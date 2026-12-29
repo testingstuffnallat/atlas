@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import platform
+import random
 import re
 import shutil
 import signal
@@ -89,11 +90,13 @@ def _windows_child_error_mode():
     set_error_mode = kernel32.SetErrorMode
     set_error_mode.argtypes = [ctypes.c_uint]
     set_error_mode.restype = ctypes.c_uint
+    get_error_mode = kernel32.GetErrorMode
+    get_error_mode.argtypes = []
+    get_error_mode.restype = ctypes.c_uint
     no_dialogs = 0x0001 | 0x0002 | 0x8000
     with _CHILD_SPAWN_LOCK:
-        previous = set_error_mode(no_dialogs)
-        if previous & ~no_dialogs:
-            set_error_mode(previous | no_dialogs)
+        previous = get_error_mode()
+        set_error_mode(previous | no_dialogs)
         try:
             yield
         finally:
@@ -110,6 +113,10 @@ def popen_child(command, **kwargs):
 def run_child(command, *, retry_transient=True, attempts=4, logger=None, sleep=time.sleep, **kwargs):
     check = kwargs.pop("check", False)
     timeout = kwargs.pop("timeout", None)
+    input_data = kwargs.pop("input", None)
+    if kwargs.pop("capture_output", False):
+        kwargs.setdefault("stdout", subprocess.PIPE)
+        kwargs.setdefault("stderr", subprocess.PIPE)
     command = normalize_command(command)
     if "env" in kwargs:
         kwargs["env"] = normalize_env(kwargs["env"])
@@ -123,10 +130,10 @@ def run_child(command, *, retry_transient=True, attempts=4, logger=None, sleep=t
                 raise
             if logger:
                 logger(f"helper failed to start ({error}); retrying ({attempt + 1}/{total})")
-            sleep(min(4.0, 0.5 * (2 ** (attempt - 1))))
+            sleep((2 ** (attempt - 1)) + random.uniform(0, 0.5))
             continue
         try:
-            stdout, stderr = process.communicate(timeout=timeout)
+            stdout, stderr = process.communicate(input=input_data, timeout=timeout)
         except subprocess.TimeoutExpired:
             process.kill()
             stdout, stderr = process.communicate()
@@ -136,7 +143,7 @@ def run_child(command, *, retry_transient=True, attempts=4, logger=None, sleep=t
         if attempt < total and elapsed <= 30 and is_transient_child_failure(returncode=process.returncode):
             if logger:
                 logger(f"helper died during Windows startup (exit 0x{process.returncode & 0xFFFFFFFF:08x}); retrying ({attempt + 1}/{total})")
-            sleep(min(4.0, 0.5 * (2 ** (attempt - 1))))
+            sleep((2 ** (attempt - 1)) + random.uniform(0, 0.5))
             continue
         if check and process.returncode:
             raise subprocess.CalledProcessError(process.returncode, command, output=stdout, stderr=stderr)
@@ -842,12 +849,12 @@ def run(command, reporter, log, env=None):
             if attempt >= 4 or time.monotonic() - started > 30 or not is_transient_child_failure(returncode=code):
                 raise
             reporter.emit("tools", f"Helper died during Windows startup (exit 0x{code & 0xFFFFFFFF:08x}); retrying ({attempt + 1}/4)")
-            time.sleep(min(4.0, 0.5 * (2 ** (attempt - 1))))
+            time.sleep((2 ** (attempt - 1)) + random.uniform(0, 0.5))
         except OSError as error:
             if attempt >= 4 or not is_transient_child_failure(error=error):
                 raise
             reporter.emit("tools", f"Helper failed to start ({error}); retrying ({attempt + 1}/4)")
-            time.sleep(min(4.0, 0.5 * (2 ** (attempt - 1))))
+            time.sleep((2 ** (attempt - 1)) + random.uniform(0, 0.5))
 
 
 def _run_once(command, reporter, log, env=None):

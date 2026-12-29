@@ -15,6 +15,26 @@ pub fn spawn(kind: Kind, ctx: egui::Context) -> Receiver<Result<Option<String>, 
     crate::worker::spawn(ctx, move || pick(kind))
 }
 pub fn pick(kind: Kind) -> Result<Option<String>, String> {
+    // A picker that dies during Windows DLL initialisation looks
+    // exactly like a cancellation; retry it instead of silently
+    // doing nothing.
+    for attempt in 1..=4 {
+        match pick_once(kind.clone()) {
+            Err(error) if error == "__transient_windows_startup__" && attempt < 4 => {
+                std::thread::sleep(std::time::Duration::from_secs(1 << (attempt - 1)));
+            }
+            Err(error) if error == "__transient_windows_startup__" => {
+                return Err(
+                    "File picker unavailable. Enter a path instead. Windows helper startup failed (DLL initialisation)"
+                        .to_owned(),
+                );
+            }
+            result => return result,
+        }
+    }
+    unreachable!()
+}
+fn pick_once(kind: Kind) -> Result<Option<String>, String> {
     match kind {
         Kind::GameFolder => pick_directory(0),
         Kind::SaveFolder => pick_directory(1),
@@ -26,8 +46,20 @@ pub fn pick(kind: Kind) -> Result<Option<String>, String> {
     }
 }
 fn decode_output(output: io::Result<Output>) -> Result<Option<String>, String> {
-    let output =
-        output.map_err(|e| format!("File picker unavailable. Enter a path instead. {e}"))?;
+    let output = match output {
+        Ok(output) => output,
+        Err(error) if crate::process::is_transient_windows_spawn_error(&error) => {
+            return Err("__transient_windows_startup__".to_owned());
+        }
+        Err(error) => {
+            return Err(format!(
+                "File picker unavailable. Enter a path instead. {error}"
+            ));
+        }
+    };
+    if crate::process::is_transient_windows_child_status(output.status) {
+        return Err("__transient_windows_startup__".to_owned());
+    }
     if !output.status.success() {
         return Ok(None);
     }

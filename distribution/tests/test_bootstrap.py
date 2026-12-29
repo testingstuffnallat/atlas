@@ -29,7 +29,7 @@ class BootstrapTests(unittest.TestCase):
     def test_transient_windows_child_startup_retries(self):
         class Fake:
             def __init__(self, code): self.returncode = code
-            def communicate(self, timeout=None): return ("", "")
+            def communicate(self, input=None, timeout=None): return ("", "")
         messages = []
         with mock.patch.object(b, "popen_child", side_effect=[Fake(-1073741502), Fake(0)]):
             result = b.run_child(["dotnet", "--info"], logger=messages.append, sleep=lambda _: None)
@@ -1036,7 +1036,7 @@ class PythonBootstrapTests(unittest.TestCase):
                 self.assertNotIn(forbidden, message)
 
     def test_store_alias_is_structured_unusable_without_manual_instruction(self):
-        with mock.patch.object(b.subprocess, "run") as run:
+        with mock.patch.object(b, "run_child") as run:
             with self.assertRaises(b.PythonBaseUnusable) as caught:
                 b.check_python_base(
                     r"C:\Users\x\AppData\Local\Microsoft\WindowsApps\python.exe"
@@ -1067,7 +1067,7 @@ class PythonBootstrapTests(unittest.TestCase):
             "executable": sys.executable,
         }
         result = subprocess.CompletedProcess([], 0, stdout=json.dumps(info), stderr="")
-        with mock.patch.object(b.subprocess, "run", return_value=result):
+        with mock.patch.object(b, "run_child", return_value=result):
             base = b.check_python_base(sys.executable, source="system")
         self.assertEqual(base["architecture"], "x64")
         self.assertEqual(base["machine"], "ARM64")
@@ -1101,7 +1101,7 @@ class PythonBootstrapTests(unittest.TestCase):
         incomplete = subprocess.CompletedProcess(
             [], 1, stdout="", stderr="ModuleNotFoundError: No module named 'ensurepip'"
         )
-        with mock.patch.object(b.subprocess, "run", return_value=incomplete):
+        with mock.patch.object(b, "run_child", return_value=incomplete):
             with self.assertRaises(b.PythonBaseUnusable) as caught:
                 b.check_python_base(sys.executable, source="system")
         self.assertIn("ensurepip", str(caught.exception))
@@ -1119,7 +1119,7 @@ class PythonBootstrapTests(unittest.TestCase):
             result = subprocess.CompletedProcess(
                 [], 0, stdout=json.dumps(info), stderr=""
             )
-            with mock.patch.object(b.subprocess, "run", return_value=result):
+            with mock.patch.object(b, "run_child", return_value=result):
                 with self.assertRaises(b.PythonBaseUnusable, msg=str(info)):
                     b.check_python_base(sys.executable)
 

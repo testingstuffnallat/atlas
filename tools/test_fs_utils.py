@@ -96,7 +96,7 @@ class ChildRetryTests(unittest.TestCase):
     def test_run_child_retries_dll_init_then_succeeds(self):
         class Fake:
             def __init__(self, code): self.returncode=code
-            def communicate(self): return (None, None)
+            def communicate(self,input=None,timeout=None): return (None, None)
         processes=[Fake(-1073741502), Fake(0)]
         messages=[]
         with mock.patch.object(fs_utils, "popen_child", side_effect=processes):
@@ -104,10 +104,21 @@ class ChildRetryTests(unittest.TestCase):
         self.assertEqual(result.returncode,0)
         self.assertEqual(len(messages),1)
         self.assertIn("0xc0000142",messages[0])
+    def test_run_child_translates_capture_output_and_input(self):
+        class Fake:
+            returncode=0
+            def communicate(self, input=None, timeout=None):
+                self.input=input; self.timeout=timeout; return ("out","err")
+        fake=Fake()
+        with mock.patch.object(fs_utils,"popen_child",return_value=fake) as popen:
+            result=run_child(["helper"],capture_output=True,input="data",timeout=5)
+        self.assertEqual((result.stdout,result.stderr),("out","err"))
+        self.assertEqual(fake.input,"data")
+        self.assertNotIn("capture_output",popen.call_args.kwargs)
     def test_run_child_does_not_retry_ordinary_failure(self):
         class Fake:
             returncode=1
-            def communicate(self): return (None,None)
+            def communicate(self,input=None,timeout=None): return (None,None)
         with mock.patch.object(fs_utils,"popen_child",return_value=Fake()) as popen:
             result=run_child(["dotnet"],retry_transient=True,sleep=lambda _:None)
         self.assertEqual(result.returncode,1)

@@ -625,29 +625,12 @@ class ExportCache:
                         child.unlink(missing_ok=True)
 
         if self.runner is not None:
-            # The importer runner owns progress/cancellation and raises
-            # RuntimeError("... failed (exit N)") rather than returning a
-            # code.  Retry only the same transient Windows statuses.
-            for attempt in range(1, 5):
-                with self._lock:
-                    self.spawns += 1
-                try:
-                    self.runner(command)
-                    return
-                except RuntimeError as error:
-                    match = re.search(r"\(exit (-?\d+)\)", str(error))
-                    code = int(match.group(1)) if match else None
-                    if attempt >= 4 or not is_transient_child_failure(
-                        returncode=code
-                    ):
-                        raise
-                    self._log(
-                        "AssetStudio died during Windows startup "
-                        f"({format_child_status(code)}); retrying "
-                        f"({attempt + 1}/4)"
-                    )
-                    clear_partial(attempt, code)
-                    time.sleep(min(4.0, 0.5 * (2 ** (attempt - 1))))
+            # The importer runner is the single retry layer for this
+            # path (it clears the -o destination before retrying);
+            # retrying here as well would multiply attempts.
+            with self._lock:
+                self.spawns += 1
+            self.runner(command)
             return
         env = normalize_env(dict(os.environ, DOTNET_ROLL_FORWARD="Major"))
 

@@ -21,12 +21,15 @@ import json
 import os
 from pathlib import Path
 import queue
+import random
+import re
+import shutil
 import subprocess
 import tempfile
 import threading
 import time
 import zlib
-from fs_utils import clear_directory, ensure_dir, exclusive_lock, normalize_command, normalize_env, popen_child
+from fs_utils import clear_directory, ensure_dir, exclusive_lock, format_child_status, is_transient_child_failure, normalize_command, normalize_env, popen_child
 
 # Unconsumed batches retained per mesher worker, including the batch being
 # consumed. One batch gave no slack for the large batch-to-batch variance in
@@ -135,9 +138,11 @@ def receive(process, messages):
     arrived, line = messages.get()
     if line is None:
         if process.wait():
-            raise RuntimeError(
-                f"Terrain helper failed (exit {process.returncode}); see the import log above."
+            error = RuntimeError(
+                f"Terrain helper failed ({format_child_status(process.returncode)}); see the import log above."
             )
+            error.child_returncode = process.returncode
+            raise error
         return None, arrived
     try:
         return json.loads(line), arrived
@@ -232,7 +237,46 @@ def extract(args):
     # scratch folder, so this mainly guards standalone tool runs.
     work = Path(args.work)
     with exclusive_lock(work.with_name(work.name + ".lock")):
-        return _extract_locked(args)
+        for attempt in range(1, 5):
+            started = time.monotonic()
+            try:
+                return _extract_locked(args)
+            except Exception as error:
+                returncode = getattr(error, "child_returncode", None)
+                if returncode is None:
+                    match = re.search(r"\(exit (-?\d+|0x[0-9a-fA-F]+)\)", str(error))
+                    if match:
+                        returncode = int(match.group(1), 0)
+                # A pipeline child cannot be respawned mid-stream, but
+                # the whole extraction is rerun-safe: mesh3d is cleared
+                # at start and grid outputs are cleared below.  Only
+                # retry a transient startup death, never a long run.
+                if (
+                    attempt >= 4
+                    or time.monotonic() - started > 30
+                    or not is_transient_child_failure(returncode=returncode)
+                ):
+                    raise
+                print(
+                    "terrain helper died during Windows startup "
+                    f"({format_child_status(returncode)}); retrying "
+                    f"({attempt + 1}/4)",
+                    flush=True,
+                )
+                grids, meshes = parse_outputs(args)
+                mesh_paths = {str(output["path"]) for output in meshes}
+                for output in grids:
+                    path = output["path"]
+                    if not path.is_dir():
+                        continue
+                    for child in path.iterdir():
+                        if str(path) in mesh_paths and child.name == "mesh3d":
+                            continue
+                        if child.is_dir() and not child.is_symlink():
+                            shutil.rmtree(child, ignore_errors=True)
+                        else:
+                            child.unlink(missing_ok=True)
+                time.sleep((2 ** (attempt - 1)) + random.uniform(0, 0.5))
 
 
 def _extract_locked(args):

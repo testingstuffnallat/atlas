@@ -15,6 +15,7 @@ packaged layouts).
 
 import contextlib
 import os
+import random
 from pathlib import Path
 import shutil
 import subprocess
@@ -317,15 +318,15 @@ def _windows_child_error_mode():
     set_error_mode = kernel32.SetErrorMode
     set_error_mode.argtypes = [ctypes.c_uint]
     set_error_mode.restype = ctypes.c_uint
+    get_error_mode = kernel32.GetErrorMode
+    get_error_mode.argtypes = []
+    get_error_mode.restype = ctypes.c_uint
     # SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX |
     # SEM_NOOPENFILEERRORBOX.  Preserve any flags the parent already had.
     no_dialogs = 0x0001 | 0x0002 | 0x8000
     with _CHILD_SPAWN_LOCK:
-        previous = set_error_mode(no_dialogs)
-        # SetErrorMode replaces rather than ORs; if the parent had extra
-        # flags, include them for the child and restore exactly after.
-        if previous & ~no_dialogs:
-            set_error_mode(previous | no_dialogs)
+        previous = get_error_mode()
+        set_error_mode(previous | no_dialogs)
         try:
             yield
         finally:
@@ -354,6 +355,11 @@ def run_child(command, *, retry_transient=False, attempts=4, logger=None,
     transient Windows codes above.
     """
     check = kwargs.pop("check", False)
+    input_data = kwargs.pop("input", None)
+    timeout = kwargs.pop("timeout", None)
+    if kwargs.pop("capture_output", False):
+        kwargs.setdefault("stdout", subprocess.PIPE)
+        kwargs.setdefault("stderr", subprocess.PIPE)
     command = normalize_command(command)
     if "env" in kwargs:
         kwargs["env"] = normalize_env(kwargs["env"])
@@ -372,9 +378,16 @@ def run_child(command, *, retry_transient=False, attempts=4, logger=None,
                 )
             if before_retry:
                 before_retry(attempt, error)
-            sleep(min(4.0, 0.5 * (2 ** (attempt - 1))))
+            sleep((2 ** (attempt - 1)) + random.uniform(0, 0.5))
             continue
-        stdout, stderr = process.communicate()
+        try:
+            stdout, stderr = process.communicate(input=input_data, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            stdout, stderr = process.communicate()
+            raise subprocess.TimeoutExpired(
+                command, timeout, output=stdout, stderr=stderr
+            )
         elapsed = time.monotonic() - started
         result = subprocess.CompletedProcess(
             command, process.returncode, stdout, stderr
@@ -392,7 +405,7 @@ def run_child(command, *, retry_transient=False, attempts=4, logger=None,
                 )
             if before_retry:
                 before_retry(attempt, process.returncode)
-            sleep(min(4.0, 0.5 * (2 ** (attempt - 1))))
+            sleep((2 ** (attempt - 1)) + random.uniform(0, 0.5))
             continue
         if check and process.returncode:
             raise subprocess.CalledProcessError(

@@ -111,7 +111,7 @@ pub fn terminate_tree(child: &mut Child, force: bool) {
     }
     #[cfg(target_os = "windows")]
     {
-        let mut command = Command::new("taskkill");
+        let mut command = command("taskkill");
         command.args(["/PID", &pid.to_string(), "/T"]);
         if force {
             command.arg("/F");

@@ -321,7 +321,7 @@ class IncompleteDumpTests(unittest.TestCase):
             with mock.patch(
                 "asset_export_cache.ExportCache", FakeCache
             ), mock.patch(
-                "extract_encyclopedia_prefabs.subprocess.run", fake_run
+                "extract_encyclopedia_prefabs.run_child", fake_run
             ):
                 return extract(
                     game,

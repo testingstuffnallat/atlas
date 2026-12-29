@@ -23,7 +23,7 @@
 use crate::ui_polish::HoverTextOnce as _;
 use eframe::egui;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -753,19 +753,13 @@ fn run_command(
     env: &[(&str, &str)],
     timeout: Duration,
 ) -> Option<String> {
-    let mut command = Command::new(program);
+    let mut command = crate::process::command(program);
     command
         .args(args)
         .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW: never flash a console from the GUI app.
-        command.creation_flags(0x0800_0000);
-    }
     let mut child = command.spawn().ok()?;
     // Drain stdout on a helper thread so a chatty command cannot deadlock
     // against a full pipe while we poll for exit.
