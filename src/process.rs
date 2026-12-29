@@ -17,7 +17,7 @@ pub fn suppress_windows_error_dialogs() {
     #[cfg(target_os = "windows")]
     unsafe {
         #[link(name = "kernel32")]
-        extern "system" {
+        unsafe extern "system" {
             fn SetErrorMode(mode: u32) -> u32;
         }
         // SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX |
@@ -33,7 +33,6 @@ pub fn suppress_windows_error_dialogs() {
 pub fn is_transient_windows_child_status(status: ExitStatus) -> bool {
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::ExitStatusExt;
         matches!(
             status.code().map(|code| code as u32),
             Some(0xC000_0017 | 0xC000_009A | 0xC000_0142 | 0xC000_026B)
