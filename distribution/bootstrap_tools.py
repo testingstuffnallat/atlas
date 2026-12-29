@@ -17,6 +17,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import contextlib
 import sys
 import sysconfig
 import tarfile
@@ -62,6 +63,84 @@ def normalize_env(env):
     if env is None:
         return None
     return {key: _normalize_arg(value) for key, value in env.items()}
+
+
+# Standalone copy of tools/fs_utils child-process handling: bootstrap
+# cannot import tools.  Keep transient statuses and dialog suppression
+# semantics identical.
+WINDOWS_TRANSIENT_CHILD_STATUSES = {0xC0000017, 0xC000009A, 0xC0000142, 0xC000026B}
+WINDOWS_TRANSIENT_SPAWN_ERRORS = {8, 1114, 1455}
+_CHILD_SPAWN_LOCK = threading.Lock()
+
+
+def is_transient_child_failure(returncode=None, error=None):
+    if error is not None:
+        return (getattr(error, "winerror", None) or getattr(error, "errno", None)) in WINDOWS_TRANSIENT_SPAWN_ERRORS
+    return isinstance(returncode, int) and (returncode & 0xFFFFFFFF) in WINDOWS_TRANSIENT_CHILD_STATUSES
+
+
+@contextlib.contextmanager
+def _windows_child_error_mode():
+    if os.name != "nt":
+        yield
+        return
+    import ctypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    set_error_mode = kernel32.SetErrorMode
+    set_error_mode.argtypes = [ctypes.c_uint]
+    set_error_mode.restype = ctypes.c_uint
+    no_dialogs = 0x0001 | 0x0002 | 0x8000
+    with _CHILD_SPAWN_LOCK:
+        previous = set_error_mode(no_dialogs)
+        if previous & ~no_dialogs:
+            set_error_mode(previous | no_dialogs)
+        try:
+            yield
+        finally:
+            set_error_mode(previous)
+
+
+def popen_child(command, **kwargs):
+    if os.name == "nt":
+        kwargs["creationflags"] = kwargs.get("creationflags", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    with _windows_child_error_mode():
+        return subprocess.Popen(command, **kwargs)
+
+
+def run_child(command, *, retry_transient=True, attempts=4, logger=None, sleep=time.sleep, **kwargs):
+    check = kwargs.pop("check", False)
+    timeout = kwargs.pop("timeout", None)
+    command = normalize_command(command)
+    if "env" in kwargs:
+        kwargs["env"] = normalize_env(kwargs["env"])
+    total = max(1, attempts if retry_transient else 1)
+    for attempt in range(1, total + 1):
+        started = time.monotonic()
+        try:
+            process = popen_child(command, **kwargs)
+        except OSError as error:
+            if attempt >= total or not is_transient_child_failure(error=error):
+                raise
+            if logger:
+                logger(f"helper failed to start ({error}); retrying ({attempt + 1}/{total})")
+            sleep(min(4.0, 0.5 * (2 ** (attempt - 1))))
+            continue
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            stdout, stderr = process.communicate()
+            raise subprocess.TimeoutExpired(command, timeout, output=stdout, stderr=stderr)
+        elapsed = time.monotonic() - started
+        result = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+        if attempt < total and elapsed <= 30 and is_transient_child_failure(returncode=process.returncode):
+            if logger:
+                logger(f"helper died during Windows startup (exit 0x{process.returncode & 0xFFFFFFFF:08x}); retrying ({attempt + 1}/{total})")
+            sleep(min(4.0, 0.5 * (2 ** (attempt - 1))))
+            continue
+        if check and process.returncode:
+            raise subprocess.CalledProcessError(process.returncode, command, output=stdout, stderr=stderr)
+        return result
 
 
 BASE = normalize_windows_path(Path(__file__).resolve().parent)
@@ -754,6 +833,24 @@ def environment(dotnet=None):
 
 
 def run(command, reporter, log, env=None):
+    for attempt in range(1, 5):
+        started = time.monotonic()
+        try:
+            return _run_once(command, reporter, log, env=env)
+        except SetupError as error:
+            code = getattr(error, "child_returncode", None)
+            if attempt >= 4 or time.monotonic() - started > 30 or not is_transient_child_failure(returncode=code):
+                raise
+            reporter.emit("tools", f"Helper died during Windows startup (exit 0x{code & 0xFFFFFFFF:08x}); retrying ({attempt + 1}/4)")
+            time.sleep(min(4.0, 0.5 * (2 ** (attempt - 1))))
+        except OSError as error:
+            if attempt >= 4 or not is_transient_child_failure(error=error):
+                raise
+            reporter.emit("tools", f"Helper failed to start ({error}); retrying ({attempt + 1}/4)")
+            time.sleep(min(4.0, 0.5 * (2 ** (attempt - 1))))
+
+
+def _run_once(command, reporter, log, env=None):
     reporter.check()
     command = normalize_command(command)
     log = normalize_windows_path(log)
@@ -765,7 +862,7 @@ def run(command, reporter, log, env=None):
         else {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
     )
     with log.open("w", encoding="utf-8") as output:
-        process = subprocess.Popen(
+        process = popen_child(
             [str(x) for x in command],
             stdout=output,
             stderr=subprocess.STDOUT,
@@ -779,9 +876,10 @@ def run(command, reporter, log, env=None):
         except BaseException:
             if process.poll() is None:
                 if os.name == "nt":
-                    subprocess.run(
+                    run_child(
                         ["taskkill", "/PID", str(process.pid), "/T", "/F"],
                         capture_output=True,
+                        retry_transient=False,
                     )
                 else:
                     os.killpg(process.pid, signal.SIGTERM)
@@ -796,7 +894,9 @@ def run(command, reporter, log, env=None):
             raise
     if process.returncode:
         tail = read_log_tail(log, 65536)[-4000:]
-        raise SetupError("Tool step failed; log: " + str(log) + "\n" + tail)
+        error = SetupError("Tool step failed; log: " + str(log) + "\n" + tail)
+        error.child_returncode = process.returncode
+        raise error
     return read_log_tail(log)
 
 
@@ -813,8 +913,8 @@ def python_ready(python):
     )
     try:
         return (
-            subprocess.run(
-                normalize_command([str(python), "-c", probe]), capture_output=True, text=True, timeout=30
+            run_child(
+                [str(python), "-c", probe], capture_output=True, text=True, timeout=30
             ).returncode
             == 0
         )
@@ -885,7 +985,7 @@ def parse_set_output(text):
     return env
 
 
-def vcvars_environment(install_root, runner=subprocess.run):
+def vcvars_environment(install_root, runner=run_child):
     """Environment vcvarsall.bat x64 would set, or None if unavailable."""
     bat = Path(install_root) / "VC" / "Auxiliary" / "Build" / "vcvarsall.bat"
     if not bat.is_file():
@@ -987,7 +1087,7 @@ def _probe_compiler(compiler, runner):
 
 
 def find_cpp_compiler(
-    system=None, env=None, which=shutil.which, runner=subprocess.run, probe=None
+    system=None, env=None, which=shutil.which, runner=run_child, probe=None
 ):
     """(compiler, environment overlay) or (None, {}).
 
@@ -1213,7 +1313,7 @@ def check_python_base(python, source="automatic"):
         kwargs = {}
         if os.name == "nt":
             kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-        result = subprocess.run(
+        result = run_child(
             [str(python), "-I", "-B", "-c", probe],
             capture_output=True,
             text=True,

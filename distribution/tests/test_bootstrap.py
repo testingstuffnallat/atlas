@@ -26,6 +26,17 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(str(b.normalize_windows_path(r"\\?\UNC\server\share\atlas")), r"\\server\share\atlas")
         self.assertEqual(b.normalize_command([r"\\?\C:\atlas\dotnet.exe", "--info"]), [r"C:\atlas\dotnet.exe", "--info"])
 
+    def test_transient_windows_child_startup_retries(self):
+        class Fake:
+            def __init__(self, code): self.returncode = code
+            def communicate(self, timeout=None): return ("", "")
+        messages = []
+        with mock.patch.object(b, "popen_child", side_effect=[Fake(-1073741502), Fake(0)]):
+            result = b.run_child(["dotnet", "--info"], logger=messages.append, sleep=lambda _: None)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("0xc0000142", messages[0])
+        self.assertFalse(b.is_transient_child_failure(returncode=-1073741795))
+
     def test_dotnet_info_and_pe_architecture(self):
         self.assertEqual(
             b.parse_dotnet_info("Architecture: Arm64\nRID: win-arm64\n"),
