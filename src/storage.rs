@@ -59,9 +59,9 @@ pub fn pointer_path() -> PathBuf {
 
 fn read_config(path: &Path) -> Option<PathBuf> {
     let bytes = std::fs::read(path).ok()?;
-    match serde_json::from_slice::<Config>(&bytes)
-        .map(|c| crate::common::normalize_windows_path(&crate::setup::relocated_path(c.data_directory)))
-    {
+    match serde_json::from_slice::<Config>(&bytes).map(|c| {
+        crate::common::normalize_windows_path(&crate::setup::relocated_path(c.data_directory))
+    }) {
         Ok(directory) if directory.is_absolute() => Some(directory),
         Ok(_) => {
             set_config_error(format!(

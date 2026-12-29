@@ -226,6 +226,23 @@ def plain_tool_label(name: str) -> str:
         words = words[1:]
     return " ".join(word.capitalize() for word in words if word) or "Import Data"
 
+def concise_failure_message(message, label=None):
+    text = str(message or "")
+    if "assembly architecture is not compatible" in text:
+        return f"{label or 'Game Schema'} failed: .NET architecture incompatible"
+    if "filename, directory name, or volume label syntax is incorrect" in text:
+        return f"{label or 'AssetStudio'} export failed: invalid Windows path syntax"
+    # First meaningful line only; full command/log/traceback stays in log.
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    line = next((line for line in lines if not line.startswith(("COMMAND ", "Traceback", 'File "'))), "")
+    line = re.sub(r"\s+See\s+(?:[A-Za-z]:\\|/|\\\\)\S+.*$", "", line)
+    line = re.sub(r"(?:[A-Za-z]:\\|\\\\[^\s]+\\|/[^\s]+/)[^\s:'\"]+", "<path>", line)
+    line = re.sub(r"Also Required data failed to import:.*", "Required data failed to import", line)
+    if len(line) > 240:
+        line = line[:237].rstrip() + "..."
+    return line or f"{label or 'Import'} failed"
+
+
 def game_id(root):
     return profile_for_game_root(root).id
 
@@ -1478,9 +1495,17 @@ class Importer:
                 tail = self.log.read_text(errors="replace", encoding="utf-8-sig")[
                     -5000:
                 ]
+                # Full output is already in import.log; the raised
+                # message is the concise root cause for summaries.
                 raise RuntimeError(
-                    f"{label or self.stage} failed (exit {process.returncode}). See {self.log}\n"
-                    + tail
+                    concise_failure_message(
+                        tail, label or self.stage
+                    )
+                    if (
+                        "assembly architecture is not compatible" in tail
+                        or "filename, directory name, or volume label syntax is incorrect" in tail
+                    )
+                    else f"{label or self.stage} failed (exit {process.returncode})"
                 )
         duration = time.monotonic() - started
         self._log_marker(

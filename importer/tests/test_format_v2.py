@@ -768,7 +768,7 @@ class OrchestratorTests(unittest.TestCase):
         failures = json.loads(
             (Path(self.tmp.name) / "import-failures.json").read_text()
         )
-        self.assertIn("Also Required data failed to import", failures["icons"]["message"])
+        self.assertIn("Required data failed: Recipes", failures["icons"]["message"])
         self.assertIn("boom", failures["recipes"]["message"])
         by_key = {
             event["key"]: event["status"]
@@ -917,7 +917,7 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(
             sorted(result["failed_sections"]), ["icons", "recipes"]
         )
-        self.assertIn("Also Required data failed to import", result["errors"]["section:icons"])
+        self.assertIn("Required data failed: Recipes", result["errors"]["section:icons"])
         self.assertFalse((self.root / "sections/icons").exists())
 
     def test_failed_import_leaves_legacy_dataset_untouched(self):

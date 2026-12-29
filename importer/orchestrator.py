@@ -27,6 +27,7 @@ import hashlib
 import importlib
 import json
 import os
+import re
 import shutil
 import sys
 import threading
@@ -449,8 +450,25 @@ def artifact_failure_key(entry: dict) -> str:
     return f"map-artifact:{kind}:{identity}"
 
 
+def concise_failure_message(message, label=None):
+    text = str(message or "")
+    if "assembly architecture is not compatible" in text:
+        return f"{label or 'Game Schema'} failed: .NET architecture incompatible"
+    if "filename, directory name, or volume label syntax is incorrect" in text:
+        return f"{label or 'AssetStudio'} export failed: invalid Windows path syntax"
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    line = next((line for line in lines if not line.startswith(("COMMAND ", "Traceback", 'File "'))), "")
+    line = re.sub(r"\s+See\s+(?:[A-Za-z]:\\|/|\\\\)\S+.*$", "", line)
+    line = re.sub(r"(?:[A-Za-z]:\\|\\\\[^\s]+\\|/[^\s]+/)[^\s:'\"]+", "<path>", line)
+    if "Also Required data failed to import:" in line:
+        line = "Required data failed to import"
+    if len(line) > 240:
+        line = line[:237].rstrip() + "..."
+    return line or f"{label or 'Import'} failed"
+
+
 def _bounded_failure_message(message: str) -> str:
-    encoded = str(message).encode("utf-8", "replace")
+    encoded = concise_failure_message(message).encode("utf-8", "replace")
     if len(encoded) <= MAX_FAILURE_MESSAGE_BYTES:
         return encoded.decode("utf-8")
     return encoded[:MAX_FAILURE_MESSAGE_BYTES].decode("utf-8", "ignore")
@@ -883,6 +901,7 @@ def run_import(plan: dict, registry: Registry) -> dict:
     # result is superseded by a published/discarded result at
     # finalisation; only published clears a failure record.
     terminal: dict[str, dict] = {}
+    root_causes: dict[str, set[str]] = {}
     terminal_lock = threading.Lock()
 
     def record_terminal(node, status, message, detail=None, *, emit_event=True):
@@ -903,12 +922,14 @@ def run_import(plan: dict, registry: Registry) -> dict:
             emit("section-result", **result)
         return result
 
-    def fail_node(node, status, message, detail=None):
+    def fail_node(node, status, message, detail=None, causes=None):
         """Dependency-failed / unschedulable / failed terminal:
         a failure record for section/artifact nodes, structured
         result for every node."""
+        message = concise_failure_message(message, node["label"])
         results[node["id"]] = "failed"
         errors[node["id"]] = message
+        root_causes[node["id"]] = set(causes or {message})
         key = _node_failure_key(node)
         if key:
             _record_failure(plan, output, key, message)
@@ -945,9 +966,10 @@ def run_import(plan: dict, registry: Registry) -> dict:
             fail_node(
                 node,
                 "dependency-failed",
-                "Also Required data failed to import: " + "; ".join(
-                    f"{by_id[dep]['label']}: {errors.get(dep, 'failed')}"
-                    for dep in failed_dependencies
+                "Required data failed: "
+                + ", ".join(by_id[dep]["label"] for dep in failed_dependencies),
+                causes=set().union(
+                    *(root_causes.get(dep, {errors.get(dep, "failed")}) for dep in failed_dependencies)
                 ),
             )
             return
@@ -1146,6 +1168,28 @@ def run_import(plan: dict, registry: Registry) -> dict:
         context.succeeded = (
             not failed_sections and not failed_artifacts and not cancelled
         )
+        failed_items = [
+            {"label": node["label"], "kind": node["kind"]}
+            for node in nodes
+            if node["kind"] in ("section", "artifact")
+            and results.get(node["id"]) == "failed"
+        ]
+        cause_counts = {}
+        for node in nodes:
+            if node["kind"] not in ("section", "artifact"):
+                continue
+            if results.get(node["id"]) != "failed":
+                continue
+            for cause in root_causes.get(node["id"], set()):
+                cause_counts[cause] = cause_counts.get(cause, 0) + 1
+        failure_summary = {
+            "title": "Import Failed",
+            "failed_items": failed_items,
+            "root_causes": [
+                {"message": cause, "affected_count": count}
+                for cause, count in sorted(cause_counts.items())
+            ],
+        }
         job_result = {
             "sections": expanded["sections"],
             "artifacts": expanded["artifacts"],
@@ -1153,6 +1197,7 @@ def run_import(plan: dict, registry: Registry) -> dict:
             "failed_artifacts": failed_artifacts,
             "cancelled": cancelled,
             "errors": errors,
+            "failure_summary": failure_summary,
             "results": [terminal[node["id"]] for node in nodes if node["id"] in terminal],
         }
         emit("job-result", message="Import results recorded", **job_result)
@@ -1265,20 +1310,8 @@ def main(argv=None) -> int:
                 emit(
                     "error",
                     stage="Import failed",
-                    message="Some import sections failed: "
-                    + "; ".join(
-                        f"{registry.sections[key]['label']}: "
-                        f"{result['errors'].get('section:' + key, 'failed')}"
-                        for key in result["failed_sections"]
-                    )
-                    + ("; " if result["failed_sections"] and result["failed_artifacts"] else "")
-                    + "; ".join(
-                        f"{artifact_name(a)}: "
-                        + result["errors"].get(
-                            f"artifact:{a['kind']}:{a['id']}", "failed"
-                        )
-                        for a in result["failed_artifacts"]
-                    ),
+                    message="Import Failed",
+                    failure_summary=result["failure_summary"],
                     detail=json.dumps(result["errors"], indent=2),
                 )
                 return 1
@@ -1312,7 +1345,7 @@ def main(argv=None) -> int:
         emit(
             "error",
             stage="Import failed",
-            message=str(error),
+            message=concise_failure_message(error),
             detail=traceback.format_exc(),
         )
         return 1

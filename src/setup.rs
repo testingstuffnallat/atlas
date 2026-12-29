@@ -11,7 +11,8 @@ pub(crate) use runner::root_env as pin_root_env;
 #[cfg(all(test, unix))]
 use runner::run_command;
 use runner::{
-    ImportMode, ImportOptions, Message, QueuedImport, import_log_history_dir, import_queue,
+    ImportFailureSummary, ImportMode, ImportOptions, Message, QueuedImport, import_log_history_dir,
+    import_queue,
 };
 #[cfg(test)]
 use runner::{read_lines_lossy, validate_bootstrap_ready};
@@ -522,7 +523,7 @@ pub struct Setup {
     log_file_current: bool,
     /// Lines received this import, including ones the capped view dropped.
     log_lines_total: usize,
-    error: Option<String>,
+    error: Option<ImportFailureSummary>,
     receiver: mpsc::Receiver<Message>,
     sender: mpsc::SyncSender<Message>,
     pub ready: bool,
@@ -846,7 +847,7 @@ impl Setup {
             log_file: runner::import_log_path(&app_dir()),
             log_file_current: false,
             log_lines_total: 0,
-            error,
+            error: error.map(ImportFailureSummary::from),
             receiver,
             sender,
             ready: false,
@@ -1094,7 +1095,7 @@ impl Setup {
     }
     pub(crate) fn mcp_status(&self) -> serde_json::Value {
         let (label, progress, info, remaining) = self.footer();
-        serde_json::json!({"label":label,"progress":progress,"info":info,"remaining":remaining,"running":self.running,"queued":self.queued,"ready":self.ready,"cancelled":self.cancelled.load(Ordering::Acquire),"cancelling":self.cancelling,"error":self.error,"log_file":self.log_file.display().to_string(),"logs":self.logs.iter().rev().take(20).collect::<Vec<_>>()})
+        serde_json::json!({"label":label,"progress":progress,"info":info,"remaining":remaining,"running":self.running,"queued":self.queued,"ready":self.ready,"cancelled":self.cancelled.load(Ordering::Acquire),"cancelling":self.cancelling,"error":self.error.as_ref().map(|error| &error.message),"log_file":self.log_file.display().to_string(),"logs":self.logs.iter().rev().take(20).collect::<Vec<_>>()})
     }
     fn save_selection(&self) {
         self.save_selection_to(&self.state_dir());
@@ -1740,7 +1741,7 @@ impl Setup {
             normalize_game_for(self.profile, Path::new(&self.game))
         };
         match game {
-            Err(error) => self.error = Some(error),
+            Err(error) => self.error = Some(error.into()),
             Ok(game) => {
                 if !deletion && !self.mesh_depth_explicit() {
                     crate::persistence::save(
@@ -2415,6 +2416,98 @@ impl Setup {
     }
     /// Full-panel view while an import runs (or after it ends with a log):
     /// overall bar, step bars, current operation, then the log taking the rest.
+    fn failure_banner(&self, ui: &mut egui::Ui, show_go_to_log: bool) -> bool {
+        let Some(error) = &self.error else {
+            return false;
+        };
+        let mut go_to_log = false;
+        egui::Frame::new()
+            .fill(crate::ui_polish::RED().gamma_multiply(0.14))
+            .stroke(egui::Stroke::new(1_f32, crate::ui_polish::RED()))
+            .inner_margin(crate::ui_polish::SPACE_SM)
+            .corner_radius(crate::ui_polish::CARD_RADIUS)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&error.title)
+                                .strong()
+                                .color(crate::ui_polish::RED()),
+                        )
+                        .halign(egui::Align::Min),
+                    );
+                    if !error.failed_items.is_empty() {
+                        crate::ui_polish::badge(
+                            ui,
+                            &format!(
+                                "{} {}",
+                                error.failed_items.len(),
+                                if error.failed_items.len() == 1 {
+                                    "Section"
+                                } else {
+                                    "Sections"
+                                }
+                            ),
+                            crate::ui_polish::RED(),
+                        );
+                    }
+                    if !error.root_causes.is_empty() {
+                        crate::ui_polish::badge(
+                            ui,
+                            &format!(
+                                "{} {}",
+                                error.root_causes.len(),
+                                if error.root_causes.len() == 1 {
+                                    "Cause"
+                                } else {
+                                    "Causes"
+                                }
+                            ),
+                            crate::ui_polish::RED(),
+                        );
+                    }
+                    if show_go_to_log && ui.button("Go to Log").clicked() {
+                        go_to_log = true;
+                    }
+                });
+                egui::ScrollArea::vertical()
+                    .id_salt("import-failure-summary")
+                    .max_height(96.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        if error.root_causes.is_empty() {
+                            ui.add(
+                                egui::Label::new(&error.message)
+                                    .wrap()
+                                    .halign(egui::Align::Min),
+                            );
+                        } else {
+                            for (cause, affected) in &error.root_causes {
+                                let text = if *affected > 1 {
+                                    format!("• {cause} ({affected} affected)")
+                                } else {
+                                    format!("• {cause}")
+                                };
+                                ui.add(egui::Label::new(text).wrap().halign(egui::Align::Min));
+                            }
+                        }
+                        if !error.failed_items.is_empty() {
+                            ui.add(
+                                egui::Label::new(format!(
+                                    "Failed: {}",
+                                    error.failed_items.join(", ")
+                                ))
+                                .wrap()
+                                .halign(egui::Align::Min),
+                            );
+                        }
+                    });
+            });
+        go_to_log
+    }
+
     fn progress_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         crate::ui_polish::page_header(ui, self.mode.title());
         if self.running {
@@ -2472,9 +2565,7 @@ impl Setup {
             }
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
-        if let Some(error) = &self.error {
-            crate::ui_polish::error_label(ui, error);
-        }
+        self.failure_banner(ui, false);
         if !self.running && !self.basic_available && ui.button("Change Options").clicked() {
             self.show_options = true;
         }
@@ -2717,8 +2808,9 @@ impl Setup {
         });
         egui::TopBottomPanel::bottom("setup-footer").show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = crate::ui_polish::SPACE_XS;
-            if let Some(error) = &self.error {
-                crate::ui_polish::error_label(ui, error);
+            if self.failure_banner(ui, true) {
+                self.show_options = false;
+                self.basic_show_log = true;
             }
             ui.add_enabled_ui(!self.running, |ui| {
                 let action = self.primary_action_label();
@@ -3221,41 +3313,8 @@ impl Setup {
                 });
                 ctx.request_repaint_after(std::time::Duration::from_millis(200));
             } else {
-                if let Some(error) = self.error.clone() {
-                    // Failure: red banner, short explanation, log.
-                    egui::Frame::new()
-                        .fill(crate::ui_polish::RED().gamma_multiply(0.14))
-                        .stroke(egui::Stroke::new(1_f32, crate::ui_polish::RED()))
-                        .inner_margin(crate::ui_polish::SPACE_SM)
-                        .corner_radius(crate::ui_polish::CARD_RADIUS)
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal_top(|ui| {
-                                let button_width = crate::ui_polish::button_width(ui, "Go to Log");
-                                let label_width = (ui.available_width()
-                                    - button_width
-                                    - ui.spacing().item_spacing.x)
-                                    .max(24.0);
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(label_width, 0.0),
-                                    egui::Layout::top_down(egui::Align::Min),
-                                    |ui| {
-                                        ui.set_width(label_width);
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(error)
-                                                    .color(crate::ui_polish::RED()),
-                                            )
-                                            .wrap()
-                                            .halign(egui::Align::Min),
-                                        );
-                                    },
-                                );
-                                if ui.button("Go to Log").clicked() {
-                                    self.basic_show_log = true;
-                                }
-                            });
-                        });
+                if self.failure_banner(ui, true) {
+                    self.basic_show_log = true;
                 }
                 let action = self.basic_action_label();
                 let (bytes, seconds, unknown) = self.estimate();
@@ -3612,7 +3671,7 @@ impl Setup {
                     }
                     self.restart_requested = true;
                 }
-                Err(error) => self.error = Some(error),
+                Err(error) => self.error = Some(error.into()),
             }
             return;
         }
@@ -4690,6 +4749,8 @@ mod tests {
         // game path fails validation and opens Setup with the
         // error, no confirmation or plan list intervening, and
         // dependent regeneration has been forced on.
+        let _ = render(&mut setup, vec![]);
+        // Bottom panel resizes to the bounded banner on the next frame.
         let output = render(&mut setup, vec![]);
         let labels: Vec<_> = output
             .shapes
@@ -4889,7 +4950,10 @@ mod tests {
         let _ = ctx.run(egui::RawInput::default(), |ctx| setup.ui(ctx));
         assert!(!setup.ready);
         assert!(!setup.running);
-        assert_eq!(setup.error.as_deref(), Some("Missing game files"));
+        assert_eq!(
+            setup.error.as_ref().map(|e| e.message.as_str()),
+            Some("Missing game files")
+        );
         assert_eq!(setup.logs.back().unwrap(), "Reading local game files");
         for _ in 0..1200 {
             setup.push("progress".into());

@@ -1,0 +1,35 @@
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import orchestrator
+
+
+class FailureSummaryTests(unittest.TestCase):
+    def test_raw_command_log_and_path_are_not_displayed(self):
+        raw = (
+            "COMMAND ['dotnet', 'C:\\\\Users\\\\user\\\\SchemaProbe.dll']\n"
+            "System.IO.FileLoadException: Could not load file or assembly "
+            "'C:\\\\Users\\\\user\\\\SchemaProbe.dll'. The assembly architecture "
+            "is not compatible with the current process architecture.\n"
+            "Traceback (most recent call last):\n"
+        )
+        message = orchestrator.concise_failure_message(raw, "Game Schema")
+        self.assertEqual(
+            message, "Game Schema failed: .NET architecture incompatible"
+        )
+        self.assertNotIn("COMMAND", message)
+        self.assertNotIn("C:\\", message)
+
+    def test_nested_dependency_text_collapses(self):
+        raw = "Also Required data failed to import: A: COMMAND [x] " + "x" * 5000
+        self.assertEqual(
+            orchestrator.concise_failure_message(raw),
+            "Required data failed to import",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

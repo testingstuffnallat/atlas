@@ -15,6 +15,71 @@ use std::{
     thread,
 };
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ImportFailureSummary {
+    pub(super) title: String,
+    pub(super) message: String,
+    pub(super) failed_items: Vec<String>,
+    pub(super) root_causes: Vec<(String, usize)>,
+}
+
+impl ImportFailureSummary {
+    pub(super) fn from_event(event: &serde_json::Value) -> Option<Self> {
+        let summary = event.get("failure_summary")?;
+        let failed_items = summary
+            .get("failed_items")?
+            .as_array()?
+            .iter()
+            .filter_map(|item| item.get("label").and_then(|v| v.as_str()))
+            .map(crate::common::concise_failure_message)
+            .collect();
+        let root_causes = summary
+            .get("root_causes")?
+            .as_array()?
+            .iter()
+            .filter_map(|cause| {
+                Some((
+                    crate::common::concise_failure_message(cause.get("message")?.as_str()?),
+                    cause
+                        .get("affected_count")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(1) as usize,
+                ))
+            })
+            .collect();
+        Some(Self {
+            title: "Import Failed".into(),
+            message: "Import Failed".into(),
+            failed_items,
+            root_causes,
+        })
+    }
+}
+
+impl From<String> for ImportFailureSummary {
+    fn from(message: String) -> Self {
+        let message = crate::common::concise_failure_message(&message);
+        Self {
+            title: "Import Failed".into(),
+            root_causes: vec![(message.clone(), 1)],
+            message,
+            failed_items: Vec::new(),
+        }
+    }
+}
+
+impl From<&str> for ImportFailureSummary {
+    fn from(message: &str) -> Self {
+        Self::from(message.to_owned())
+    }
+}
+
+impl std::fmt::Display for ImportFailureSummary {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
 pub(super) enum Message {
     Started,
     Log(String),
@@ -25,7 +90,7 @@ pub(super) enum Message {
     DataFolder(Option<String>),
     /// Map import published but a derived step (Mesh Depth) failed
     /// or was cancelled. The import still counts as complete.
-    Finished(Result<(), String>),
+    Finished(Result<(), ImportFailureSummary>),
 }
 #[derive(Clone, Default)]
 pub(super) enum ImportMode {
@@ -155,9 +220,9 @@ fn run_queued_import(job: QueuedImport) {
             .map(|message| (*message).to_owned())
             .or_else(|| payload.downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "unknown panic".into());
-        Err(format!(
+        Err(ImportFailureSummary::from(format!(
             "Import stopped unexpectedly ({detail}). Existing data was retained; try the import again."
-        ))
+        )))
     });
     let _ = sender.send(Message::Finished(result));
     context.request_repaint();
@@ -881,10 +946,12 @@ pub(super) fn import_queue() -> &'static mpsc::SyncSender<QueuedImport> {
                         mpsc::TrySendError::Full(job)
                         | mpsc::TrySendError::Disconnected(job) => job,
                     };
-                    let _ = job.sender.send(Message::Finished(Err(format!(
-                        "Import queue for {} is full ({MAX_QUEUED_PER_LANE} waiting). Wait for queued imports to finish, then start this one again.",
-                        job.options.game_id
-                    ))));
+                    let _ = job.sender.send(Message::Finished(Err(
+                        ImportFailureSummary::from(format!(
+                            "Import queue for {} is full ({MAX_QUEUED_PER_LANE} waiting). Wait for queued imports to finish, then start this one again.",
+                            job.options.game_id
+                        )),
+                    )));
                     job.context.request_repaint();
                 }
             }
@@ -918,7 +985,7 @@ pub(crate) fn dataset_lock(game_id: &'static str) -> std::sync::MutexGuard<'stat
     lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn run_queued_import_inner(job: QueuedImport) -> Result<(), String> {
+fn run_queued_import_inner(job: QueuedImport) -> Result<(), ImportFailureSummary> {
     let _dataset_guard = dataset_lock(job.options.game_id);
     if job.cancelled.load(Ordering::Acquire) {
         // Still leave a log file for this attempt at the
@@ -1164,7 +1231,7 @@ fn force_due(attempts: usize, last_force: Option<std::time::Instant>) -> bool {
 }
 
 pub(super) struct CommandFailure {
-    message: String,
+    message: ImportFailureSummary,
     events: Vec<serde_json::Value>,
 }
 
@@ -1174,7 +1241,7 @@ pub(super) fn run_command(
     cancelled: &Arc<AtomicBool>,
     started: std::time::Instant,
     log: &mut LogFile,
-) -> Result<Vec<serde_json::Value>, String> {
+) -> Result<Vec<serde_json::Value>, ImportFailureSummary> {
     run_command_detailed(command, tx, cancelled, started, log).map_err(|failure| failure.message)
 }
 
@@ -1197,9 +1264,9 @@ fn run_command_detailed(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| CommandFailure {
-            message: format!(
+            message: ImportFailureSummary::from(format!(
                 "Could not start extraction tool: {e}. Check the Python/tool locations."
-            ),
+            )),
             events: Vec::new(),
         })?;
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
@@ -1255,7 +1322,7 @@ fn run_command_detailed(
             Err(error) => {
                 crate::process::terminate_and_reap(&mut child, std::time::Duration::from_secs(2));
                 return Err(CommandFailure {
-                    message: error.to_string(),
+                    message: error.to_string().into(),
                     events: events.into_iter().collect(),
                 });
             }
@@ -1352,30 +1419,28 @@ fn run_command_detailed(
             .iter()
             .rev()
             .find(|event| event.get("event").and_then(|value| value.as_str()) == Some("error"))
-            .and_then(|event| event.get("message").and_then(|value| value.as_str()))
-            .map(str::to_owned)
+            .and_then(ImportFailureSummary::from_event)
             .or_else(|| {
-                let failed: Vec<&str> = events
+                events
                     .iter()
-                    .filter(|event| {
-                        event.get("event").and_then(|value| value.as_str())
-                            == Some("section-failed")
+                    .rev()
+                    .find(|event| {
+                        event.get("event").and_then(|value| value.as_str()) == Some("error")
                     })
-                    .filter_map(|event| event.get("message").and_then(|value| value.as_str()))
-                    .collect();
-                (!failed.is_empty()).then(|| failed.join("; "))
+                    .and_then(|event| event.get("message").and_then(|value| value.as_str()))
+                    .filter(|message| !message.trim().is_empty())
+                    .map(ImportFailureSummary::from)
             });
         return Err(CommandFailure {
-            message: match detailed {
-                Some(message) if !message.trim().is_empty() => message,
-                _ => format!(
+            message: detailed.unwrap_or_else(|| {
+                ImportFailureSummary::from(format!(
                     "Import tool stopped ({status}). {}",
                     errors
                         .back()
                         .map(String::as_str)
                         .unwrap_or("See the import log for details.")
-                ),
-            },
+                ))
+            }),
             events: events.into_iter().collect(),
         });
     }
@@ -1385,7 +1450,7 @@ pub(super) fn run_import(
     options: ImportOptions,
     tx: &mpsc::SyncSender<Message>,
     cancelled: &Arc<AtomicBool>,
-) -> Result<(), String> {
+) -> Result<(), ImportFailureSummary> {
     let started = std::time::Instant::now();
     let started_local = chrono::Local::now();
     let (mut log, warnings) =
@@ -1455,7 +1520,8 @@ pub(super) fn run_import(
     let (outcome, status) = match &result {
         Ok(()) => ("Import finished.".to_owned(), "complete"),
         Err(error)
-            if cancelled.load(Ordering::Acquire) || error.to_lowercase().contains("cancel") =>
+            if cancelled.load(Ordering::Acquire)
+                || error.message.to_lowercase().contains("cancel") =>
         {
             (format!("Import stopped: {error}"), "cancelled")
         }
@@ -1705,10 +1771,13 @@ fn plan_json(
         tools["tool_config"] = serde_json::json!(crate::common::normalize_windows_path(config));
     }
     if !options.assetstudio.trim().is_empty() {
-        tools["assetstudio"] = serde_json::json!(crate::common::normalize_windows_path_str(&options.assetstudio));
+        tools["assetstudio"] = serde_json::json!(crate::common::normalize_windows_path_str(
+            &options.assetstudio
+        ));
     }
     if !options.dotnet.trim().is_empty() {
-        tools["dotnet"] = serde_json::json!(crate::common::normalize_windows_path_str(&options.dotnet));
+        tools["dotnet"] =
+            serde_json::json!(crate::common::normalize_windows_path_str(&options.dotnet));
     }
     let mut plan = serde_json::json!({
         "action": selection.action,
@@ -1830,7 +1899,7 @@ fn update_import_failures(
     state_dir: &Path,
     attempted: &[String],
     events: &[serde_json::Value],
-    result: &Result<(), String>,
+    result: &Result<(), ImportFailureSummary>,
     deleting: bool,
     cancelled: bool,
 ) {
@@ -1882,7 +1951,7 @@ fn update_import_failures(
             result
                 .as_ref()
                 .err()
-                .cloned()
+                .map(|summary| summary.message.clone())
                 .unwrap_or_else(|| "Failed Import".to_owned()),
         )];
     }
@@ -2259,7 +2328,7 @@ fn run_import_inner(
     cancelled: &Arc<AtomicBool>,
     started: std::time::Instant,
     log: &mut LogFile,
- ) -> Result<(), String> {
+) -> Result<(), ImportFailureSummary> {
     options.game = crate::common::normalize_windows_path(&options.game);
     options.root = crate::common::normalize_windows_path(&options.root);
     options.home = crate::common::normalize_windows_path(&options.home);
@@ -2286,9 +2355,8 @@ fn run_import_inner(
             .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
     };
     if !script_ok(&orchestrator) || (!deleting && !script_ok(&bootstrap)) {
-        return Err(format!(
-            "Atlas's importer resources are missing under {}. Use the complete application package, or run a source build from inside its checkout.",
-            options.root.display()
+        return Err(ImportFailureSummary::from(
+            "Atlas importer resources are missing. Use the complete application package, or run a source build from inside its checkout.",
         ));
     }
     let mut selected_python =
@@ -2621,7 +2689,7 @@ mod historical_log_tests {
             &state,
             &attempted,
             &events,
-            &Err("terrain failed".to_owned()),
+            &Err("terrain failed".into()),
             false,
             false,
         );
@@ -2669,7 +2737,7 @@ mod historical_log_tests {
             &state,
             &attempted,
             &events,
-            &Err("sampling failed".to_owned()),
+            &Err("sampling failed".into()),
             false,
             false,
         );

@@ -140,7 +140,10 @@ fn load(path: &Path) -> Load {
     let mut doc = Document {
         failures: failures
             .into_iter()
-            .map(|(key, failure)| (normalize_key(&key), failure))
+            .map(|(key, mut failure)| {
+                failure.message = crate::common::concise_failure_message(&failure.message);
+                (normalize_key(&key), failure)
+            })
             .collect(),
     };
     let before = doc.failures.len();
@@ -499,13 +502,7 @@ pub fn mark(state_dir: &Path, key: &str, message: &str) -> Result<(), String> {
     if !valid_key(&key) {
         return Err(format!("Invalid failed-import option key: {key}"));
     }
-    // Bounded to 4096 UTF-8 bytes, matching the load check and
-    // the Python orchestrator; 4096 chars could exceed it.
-    let mut end = message.len().min(4096);
-    while end > 0 && !message.is_char_boundary(end) {
-        end -= 1;
-    }
-    let message = message[..end].to_owned();
+    let message = crate::common::concise_failure_message(message);
     let failure = Failure {
         message,
         failed_at_unix: std::time::SystemTime::now()

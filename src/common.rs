@@ -93,8 +93,69 @@ fn open_external_command(target: impl AsRef<OsStr>) -> std::process::Command {
     // `open` accepts `--`; xdg-open and Windows explorer reject it.
     #[cfg(target_os = "macos")]
     command.arg("--");
-    command.arg(normalize_windows_path_str(&target.as_ref().to_string_lossy()));
+    command.arg(normalize_windows_path_str(
+        &target.as_ref().to_string_lossy(),
+    ));
     command
+}
+
+/// Concise failure text for banners/records. Full command, log,
+/// traceback and paths remain in the import log only.
+pub(crate) fn concise_failure_message(message: &str) -> String {
+    if message.contains("assembly architecture is not compatible") {
+        return "Game Schema failed: .NET architecture incompatible".into();
+    }
+    if message.contains("filename, directory name, or volume label syntax is incorrect") {
+        return "AssetStudio export failed: invalid Windows path syntax".into();
+    }
+    let mut line = message
+        .lines()
+        .map(str::trim)
+        .find(|line| {
+            !line.is_empty()
+                && !line.starts_with("COMMAND ")
+                && !line.starts_with("Traceback")
+                && !line.starts_with("File \"")
+        })
+        .unwrap_or("Import Failed")
+        .to_owned();
+    if line.contains("Also Required data failed to import:") {
+        line = "Required data failed to import".into();
+    }
+    if let Some(index) = line.find(" See ") {
+        let tail = &line[index + 5..];
+        if tail.contains('\\') || tail.contains('/') {
+            line.truncate(index);
+        }
+    }
+    // Replace absolute-path-looking tokens without a regex dependency.
+    let mut cleaned = String::new();
+    for token in line.split_whitespace() {
+        let trimmed = token.trim_matches(|c| matches!(c, '\'' | '"' | '(' | ')' | ','));
+        let is_path = (trimmed.len() >= 3
+            && trimmed.as_bytes()[1] == b':'
+            && matches!(trimmed.as_bytes()[2], b'\\' | b'/'))
+            || trimmed.starts_with("\\\\")
+            || (trimmed.starts_with('/') && trimmed.matches('/').count() >= 2);
+        if !cleaned.is_empty() {
+            cleaned.push(' ');
+        }
+        cleaned.push_str(if is_path { "<path>" } else { token });
+    }
+    if cleaned.chars().count() > 240 {
+        cleaned = cleaned
+            .chars()
+            .take(237)
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
+            + "...";
+    }
+    if cleaned.is_empty() {
+        "Import Failed".into()
+    } else {
+        cleaned
+    }
 }
 
 pub(crate) fn open_external(target: impl AsRef<OsStr>) {
@@ -285,6 +346,19 @@ mod tests {
         assert!(validate_windows_handoff_path(Path::new(r"C:\CON\atlas")).is_err());
         let long = format!(r"C:\{}", "a".repeat(260));
         assert!(validate_windows_handoff_path(Path::new(&long)).is_err());
+    }
+
+    #[test]
+    fn failure_messages_are_concise() {
+        let raw = "COMMAND ['dotnet']\nSystem.IO.FileLoadException: assembly architecture is not compatible with the current process architecture.\nTraceback";
+        assert_eq!(
+            concise_failure_message(raw),
+            "Game Schema failed: .NET architecture incompatible"
+        );
+        assert_eq!(
+            concise_failure_message(&"x".repeat(5000)).chars().count(),
+            240
+        );
     }
 
     #[test]
