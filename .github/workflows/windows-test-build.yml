@@ -1,0 +1,57 @@
+name: Windows Test Build
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit to build (blank for current ref)
+        required: false
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: windows-test-build-${{ inputs.ref || github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '8.0.x'
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.95'
+          components: rust-docs
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Enable Windows C++ tools
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+      - name: Prepare audited import helpers
+        run: python distribution/prepare_release_ci.py
+      - name: Build
+        run: cargo build --release --locked
+      - name: Package
+        run: python distribution/package_release.py --platform 'win-x64' --schema-probe-dir .release-tools/schema-probe --terrain-probe-dir .release-tools/terrain-probe --output outputs
+      - name: Record checksums and audit
+        run: |
+          python -c "import hashlib,pathlib; p=pathlib.Path('outputs/Atlas-win-x64.zip'); p.with_suffix('.zip.sha256').write_text(hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.name+'\n')"
+          cp outputs/release-audit.json outputs/audit-win-x64.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Atlas-win-x64-test
+          path: |
+            outputs/Atlas-win-x64.zip
+            outputs/Atlas-win-x64.zip.sha256
+            outputs/audit-win-x64.json
+          if-no-files-found: error
