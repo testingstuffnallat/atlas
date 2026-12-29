@@ -1233,6 +1233,7 @@ fn force_due(attempts: usize, last_force: Option<std::time::Instant>) -> bool {
 pub(super) struct CommandFailure {
     message: ImportFailureSummary,
     events: Vec<serde_json::Value>,
+    transient_startup: bool,
 }
 
 pub(super) fn run_command(
@@ -1252,6 +1253,34 @@ fn run_command_detailed(
     started: std::time::Instant,
     log: &mut LogFile,
 ) -> Result<Vec<serde_json::Value>, CommandFailure> {
+    for attempt in 1..=4 {
+        match run_command_once(command, tx, cancelled, started, log) {
+            Err(failure) if attempt < 4 && failure.transient_startup => {
+                send_log(
+                    tx,
+                    log,
+                    format!(
+                        "{} [Atlas: helper died during Windows startup; retrying ({}/4)]",
+                        crate::format::elapsed_clock(started.elapsed()),
+                        attempt + 1
+                    ),
+                );
+                std::thread::sleep(std::time::Duration::from_millis(500 << (attempt - 1)));
+            }
+            result => return result,
+        }
+    }
+    unreachable!()
+}
+
+fn run_command_once(
+    command: &mut Command,
+    tx: &mpsc::SyncSender<Message>,
+    cancelled: &Arc<AtomicBool>,
+    started: std::time::Instant,
+    log: &mut LogFile,
+) -> Result<Vec<serde_json::Value>, CommandFailure> {
+    let attempt_started = std::time::Instant::now();
     // Python's Windows locale can be cp1252. Every worker and its children
     // must agree with Rust's UTF-8 JSON/log readers.
     command
@@ -1268,12 +1297,14 @@ fn run_command_detailed(
                 "Could not start extraction tool: {e}. Check the Python/tool locations."
             )),
             events: Vec::new(),
+            transient_startup: crate::process::is_transient_windows_spawn_error(&e),
         })?;
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         crate::process::terminate_and_reap(&mut child, std::time::Duration::from_secs(2));
         return Err(CommandFailure {
             message: "Missing helper output pipe".into(),
             events: Vec::new(),
+            transient_startup: false,
         });
     };
     let errors_rx = read_lines_lossy(stderr);
@@ -1324,6 +1355,7 @@ fn run_command_detailed(
                 return Err(CommandFailure {
                     message: error.to_string().into(),
                     events: events.into_iter().collect(),
+                    transient_startup: false,
                 });
             }
             Ok(Some(status)) => {
@@ -1409,6 +1441,7 @@ fn run_command_detailed(
         return Err(CommandFailure {
             message: "Import cancelled. The existing cache, if any, was retained.".into(),
             events: events.into_iter().collect(),
+            transient_startup: false,
         });
     }
     if !status.success() {
@@ -1441,6 +1474,9 @@ fn run_command_detailed(
                         .unwrap_or("See the import log for details.")
                 ))
             }),
+            transient_startup: attempt_started.elapsed() <= std::time::Duration::from_secs(30)
+                && events.is_empty()
+                && crate::process::is_transient_windows_child_status(status),
             events: events.into_iter().collect(),
         });
     }

@@ -7,6 +7,57 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Suppress Windows modal error dialogs for Atlas and every child it
+/// creates.  CREATE_NO_WINDOW hides consoles but does not stop the
+/// Application Error dialog when a helper dies in DLL initialisation;
+/// that dialog blocked an import until dismissed.  SetErrorMode is
+/// inherited by child processes.  Atlas reports failures in its own
+/// log/UI, so the OS dialog is never the useful surface.
+pub fn suppress_windows_error_dialogs() {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetErrorMode(mode: u32) -> u32;
+        }
+        // SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX |
+        // SEM_NOOPENFILEERRORBOX, preserving existing flags.
+        let no_dialogs = 0x0001 | 0x0002 | 0x8000;
+        let previous = SetErrorMode(no_dialogs);
+        if previous & !no_dialogs != 0 {
+            SetErrorMode(previous | no_dialogs);
+        }
+    }
+}
+
+pub fn is_transient_windows_child_status(status: ExitStatus) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::ExitStatusExt;
+        matches!(
+            status.code().map(|code| code as u32),
+            Some(0xC000_0017 | 0xC000_009A | 0xC000_0142 | 0xC000_026B)
+        )
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = status;
+        false
+    }
+}
+
+pub fn is_transient_windows_spawn_error(error: &std::io::Error) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        matches!(error.raw_os_error(), Some(8 | 1114 | 1455))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = error;
+        false
+    }
+}
+
 pub fn command(program: impl AsRef<OsStr>) -> Command {
     let mut command = Command::new(program);
     // Helper scripts must not drop __pycache__ beside the installed
@@ -158,17 +209,57 @@ pub fn output_capped_with_input(
     stdout_limit: usize,
     stderr_limit: usize,
 ) -> Result<CappedOutput, String> {
+    // Short-lived probes/helpers are idempotent.  Retry only a child
+    // that died during Windows startup, before it could do work.
+    for attempt in 1..=4 {
+        let started = Instant::now();
+        match output_capped_once(command, input.clone(), timeout, stdout_limit, stderr_limit) {
+            Ok(output)
+                if attempt < 4
+                    && started.elapsed() <= Duration::from_secs(30)
+                    && is_transient_windows_child_status(output.status) =>
+            {
+                std::thread::sleep(Duration::from_millis(500 << (attempt - 1)));
+            }
+            Ok(output) => return Ok(output),
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!()
+}
+
+fn output_capped_once(
+    command: &mut Command,
+    input: Option<Vec<u8>>,
+    timeout: Duration,
+    stdout_limit: usize,
+    stderr_limit: usize,
+) -> Result<CappedOutput, String> {
     isolate(command);
-    let mut child = command
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| error.to_string())?;
+    let mut child = loop {
+        match command
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => break child,
+            Err(error) if is_transient_windows_spawn_error(&error) => {
+                std::thread::sleep(Duration::from_millis(500));
+                // One immediate retry at this layer; the outer loop
+                // handles repeated startup-status deaths.
+                match command.spawn() {
+                    Ok(child) => break child,
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    };
     if let Some(input) = input {
         let Some(mut stdin) = child.stdin.take() else {
             terminate_and_reap(&mut child, Duration::from_secs(2));

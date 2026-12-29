@@ -652,6 +652,23 @@ fn probe_candidate(
     timeout: Duration,
     expected_packages: Option<&[(String, String)]>,
 ) -> Result<ProbeOutcome, String> {
+    for attempt in 1..=4 {
+        match probe_candidate_once(candidate, cancel, timeout, expected_packages) {
+            Err(error) if attempt < 4 && error.starts_with("transient Windows startup failure") => {
+                std::thread::sleep(Duration::from_millis(500 << (attempt - 1)));
+            }
+            result => return result,
+        }
+    }
+    unreachable!()
+}
+
+fn probe_candidate_once(
+    candidate: &Candidate,
+    cancel: &Cancel,
+    timeout: Duration,
+    expected_packages: Option<&[(String, String)]>,
+) -> Result<ProbeOutcome, String> {
     cancel.check()?;
     if is_windows_apps_path(&candidate.program) {
         return Err("Microsoft Store alias".to_owned());
@@ -679,9 +696,13 @@ fn probe_candidate(
         .stderr(Stdio::piped());
     sanitise_probe_env(&mut command);
     crate::process::isolate(&mut command);
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("could not start ({error})"))?;
+    let mut child = command.spawn().map_err(|error| {
+        if crate::process::is_transient_windows_spawn_error(&error) {
+            format!("transient Windows startup failure: could not start ({error})")
+        } else {
+            format!("could not start ({error})")
+        }
+    })?;
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         crate::process::terminate_and_reap(&mut child, Duration::from_secs(2));
         return Err("missing probe output pipe".to_owned());
@@ -716,6 +737,11 @@ fn probe_candidate(
         .recv_timeout(Duration::from_secs(5))
         .unwrap_or_default();
     if !status.success() {
+        if crate::process::is_transient_windows_child_status(status) {
+            return Err(format!(
+                "transient Windows startup failure: probe exited with {status}"
+            ));
+        }
         let text = String::from_utf8_lossy(&stderr);
         let detail = text
             .lines()
