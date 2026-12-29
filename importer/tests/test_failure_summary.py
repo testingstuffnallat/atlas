@@ -23,6 +23,14 @@ class FailureSummaryTests(unittest.TestCase):
         self.assertNotIn("COMMAND", message)
         self.assertNotIn("C:\\", message)
 
+    def test_windows_dll_init_status_is_concise(self):
+        self.assertEqual(
+            orchestrator.concise_failure_message(
+                "Overlay Sites failed (exit -1073741502)", "Placed Objects"
+            ),
+            "Placed Objects failed: Windows helper startup failed (DLL initialisation)",
+        )
+
     def test_nested_dependency_text_collapses(self):
         raw = "Also Required data failed to import: A: COMMAND [x] " + "x" * 5000
         self.assertEqual(

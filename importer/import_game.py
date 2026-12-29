@@ -232,6 +232,8 @@ def concise_failure_message(message, label=None):
         return f"{label or 'Game Schema'} failed: .NET architecture incompatible"
     if "filename, directory name, or volume label syntax is incorrect" in text:
         return f"{label or 'AssetStudio'} export failed: invalid Windows path syntax"
+    if "-1073741502" in text or "0xc0000142" in text.lower():
+        return f"{label or 'Import'} failed: Windows helper startup failed (DLL initialisation)"
     # First meaningful line only; full command/log/traceback stays in log.
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     line = next((line for line in lines if not line.startswith(("COMMAND ", "Traceback", 'File "'))), "")
