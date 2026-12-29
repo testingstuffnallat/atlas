@@ -1252,7 +1252,7 @@ fn run_command_detailed(
     cancelled: &Arc<AtomicBool>,
     started: std::time::Instant,
     log: &mut LogFile,
-) -> Result<Vec<serde_json::Value>, CommandFailure> {
+) -> Result<Vec<serde_json::Value>, Box<CommandFailure>> {
     for attempt in 1..=4 {
         match run_command_once(command, tx, cancelled, started, log) {
             Err(failure) if attempt < 4 && failure.transient_startup => {
@@ -1279,7 +1279,7 @@ fn run_command_once(
     cancelled: &Arc<AtomicBool>,
     started: std::time::Instant,
     log: &mut LogFile,
-) -> Result<Vec<serde_json::Value>, CommandFailure> {
+) -> Result<Vec<serde_json::Value>, Box<CommandFailure>> {
     let attempt_started = std::time::Instant::now();
     // Python's Windows locale can be cp1252. Every worker and its children
     // must agree with Rust's UTF-8 JSON/log readers.
@@ -1292,20 +1292,22 @@ fn run_command_once(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| CommandFailure {
-            message: ImportFailureSummary::from(format!(
-                "Could not start extraction tool: {e}. Check the Python/tool locations."
-            )),
-            events: Vec::new(),
-            transient_startup: crate::process::is_transient_windows_spawn_error(&e),
+        .map_err(|e| {
+            Box::new(CommandFailure {
+                message: ImportFailureSummary::from(format!(
+                    "Could not start extraction tool: {e}. Check the Python/tool locations."
+                )),
+                events: Vec::new(),
+                transient_startup: crate::process::is_transient_windows_spawn_error(&e),
+            })
         })?;
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         crate::process::terminate_and_reap(&mut child, std::time::Duration::from_secs(2));
-        return Err(CommandFailure {
+        return Err(Box::new(CommandFailure {
             message: "Missing helper output pipe".into(),
             events: Vec::new(),
             transient_startup: false,
-        });
+        }));
     };
     let errors_rx = read_lines_lossy(stderr);
     let lines_rx = read_lines_lossy(stdout);
@@ -1352,11 +1354,11 @@ fn run_command_once(
         match child.try_wait() {
             Err(error) => {
                 crate::process::terminate_and_reap(&mut child, std::time::Duration::from_secs(2));
-                return Err(CommandFailure {
+                return Err(Box::new(CommandFailure {
                     message: error.to_string().into(),
                     events: events.into_iter().collect(),
                     transient_startup: false,
-                });
+                }));
             }
             Ok(Some(status)) => {
                 // Drain whatever the pipes still hold, without blocking on a
@@ -1438,11 +1440,11 @@ fn run_command_once(
         );
     }
     if cancelled.load(Ordering::Acquire) {
-        return Err(CommandFailure {
+        return Err(Box::new(CommandFailure {
             message: "Import cancelled. The existing cache, if any, was retained.".into(),
             events: events.into_iter().collect(),
             transient_startup: false,
-        });
+        }));
     }
     if !status.success() {
         // The orchestrator's typed error event carries every failed
@@ -1464,7 +1466,7 @@ fn run_command_once(
                     .filter(|message| !message.trim().is_empty())
                     .map(ImportFailureSummary::from)
             });
-        return Err(CommandFailure {
+        return Err(Box::new(CommandFailure {
             message: detailed.unwrap_or_else(|| {
                 ImportFailureSummary::from(format!(
                     "Import tool stopped ({status}). {}",
@@ -1478,7 +1480,7 @@ fn run_command_once(
                 && events.is_empty()
                 && crate::process::is_transient_windows_child_status(status),
             events: events.into_iter().collect(),
-        });
+        }));
     }
     Ok(events.into_iter().collect())
 }

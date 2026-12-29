@@ -18,10 +18,12 @@ pub fn pick(kind: Kind) -> Result<Option<String>, String> {
     // A picker that dies during Windows DLL initialisation looks
     // exactly like a cancellation; retry it instead of silently
     // doing nothing.
-    for attempt in 1..=4 {
+    let mut attempt = 1;
+    loop {
         match pick_once(kind.clone()) {
             Err(error) if error == "__transient_windows_startup__" && attempt < 4 => {
                 std::thread::sleep(std::time::Duration::from_secs(1 << (attempt - 1)));
+                attempt += 1;
             }
             Err(error) if error == "__transient_windows_startup__" => {
                 return Err(
@@ -32,7 +34,6 @@ pub fn pick(kind: Kind) -> Result<Option<String>, String> {
             result => return result,
         }
     }
-    unreachable!()
 }
 fn pick_once(kind: Kind) -> Result<Option<String>, String> {
     match kind {

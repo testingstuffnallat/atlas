@@ -236,28 +236,25 @@ fn output_capped_once(
     stderr_limit: usize,
 ) -> Result<CappedOutput, String> {
     isolate(command);
-    let mut child = loop {
-        match command
-            .stdin(if input.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
-            Ok(child) => break child,
-            Err(error) if is_transient_windows_spawn_error(&error) => {
-                std::thread::sleep(Duration::from_millis(500));
-                // One immediate retry at this layer; the outer loop
-                // handles repeated startup-status deaths.
-                match command.spawn() {
-                    Ok(child) => break child,
-                    Err(error) => return Err(error.to_string()),
+    command
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = {
+        let mut attempt = 1;
+        loop {
+            match command.spawn() {
+                Ok(child) => break child,
+                Err(error) if attempt < 4 && is_transient_windows_spawn_error(&error) => {
+                    std::thread::sleep(Duration::from_millis(500 << (attempt - 1)));
+                    attempt += 1;
                 }
+                Err(error) => return Err(error.to_string()),
             }
-            Err(error) => return Err(error.to_string()),
         }
     };
     if let Some(input) = input {
