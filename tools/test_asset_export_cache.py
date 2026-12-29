@@ -320,17 +320,21 @@ class BatchSplitSalvageTests(unittest.TestCase):
         cache.export_many(jobs)
         return root, calls, messages, cache
 
-    def test_listed_but_unexported_asset_does_not_fail_the_batch(self):
-        # Regression: drillable batches listed assets AssetStudio failed
-        # to read, so the split rejected the whole batch and every bundle
-        # was exported a second time, one process each.
+    def test_listed_but_unexported_asset_falls_back_for_that_bundle_only(self):
+        # A partial batched split must not be cached as canonical: the
+        # affected bundle is verified with a single-bundle export
+        # (which here has the same gap and is accepted), while the
+        # other bundles are salvaged from the batch.
         root, calls, messages, cache = self.run_layout("missing-file")
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls), 2)
         beta = root / "work/beta"
         self.assertEqual((beta / "1.txt").read_text(), "dump of beta")
         entries = list(ET.parse(beta / "assets.xml").getroot())
         self.assertEqual([e.findtext("PathID") for e in entries], ["1", "2"])
-        self.assertTrue(any("no exported file" in m for m in messages))
+        self.assertTrue(
+            any("1/2 listed" in m and "MonoBehaviour: 1" in m for m in messages),
+            messages,
+        )
 
     def test_unmapped_source_falls_back_for_that_bundle_only(self):
         root, calls, messages, cache = self.run_layout("unmapped")

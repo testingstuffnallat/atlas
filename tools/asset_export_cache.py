@@ -25,10 +25,12 @@ exactly one serialized source (identified by the prefab container recorded in
 Jobs that cannot be split that way fall back to the previous
 one-process-per-bundle export, without discarding the jobs that did split;
 batching is disabled for the rest of the process only when a batch salvages
-nothing.  Listed assets with no exported file are kept as-is: AssetStudio
-lists some assets it then fails to read (seen in drillable prefab dumps),
-and a single-bundle export of the same bundle has exactly the same gap, so
-requiring every file made every such batch fall back and pay twice.
+nothing.  A job whose split is missing listed assets falls back to a
+per-bundle export for that job only: a batched --load-all export runs in an
+isolated staging folder and may not resolve dependency bundles a
+single-bundle export in the game directory can, so a partial split must
+never be cached as canonical.  If the single export has the same gap, its
+result is stored and accepted.
 Cache entries are written
 to a temporary directory, validated against a file manifest, then atomically
 renamed; a corrupt or partial entry is discarded and re-exported.
@@ -52,6 +54,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from fs_utils import ensure_dir, format_child_status, is_transient_child_failure, normalize_command, normalize_env, normalize_windows_path, run_child, validate_windows_handoff_path
 import cache_key as _cache_key
+from prefab_dump import asset_file_stems
 
 # Producer identity for cache keys and the persisted
 # batching-disabled marker: this module's code closure (split logic
@@ -978,13 +981,6 @@ class ExportCache:
                         )
                     )
                     identified[job["destination"]] = source
-                    if missing:
-                        self._log(
-                            f"{job['source'].name}: {missing} listed "
-                            "asset(s) had no exported file in the batched "
-                            "export (AssetStudio failed to read them; a "
-                            "single-bundle export has the same gap)"
-                        )
             finally:
                 for _, _, folder, _ in splits:
                     shutil.rmtree(folder, ignore_errors=True)
@@ -1058,10 +1054,10 @@ def _split_batch(produced, chunk):
     missing)`` for jobs that map to exactly one serialized source via
     their prefab container (or a known ``source_name``) with a present,
     non-empty export folder; failures are ``(job, reason)`` for the rest,
-    which the caller re-exports per bundle.  ``missing`` counts listed
-    assets with no exported file, which a single-bundle export would
-    also lack (AssetStudio lists assets it then fails to read), so they
-    do not fail the split.  Raises _BatchSplitError only when nothing
+    which the caller re-exports per bundle.  A split missing listed
+    assets is a per-job failure, so the caller verifies it with a
+    single-bundle export instead of caching a partial batched result.
+    Raises _BatchSplitError only when nothing
     can be trusted: no/unparseable assets.xml, an asset without a
     source, or duplicate prefab stems in the chunk.
     """
@@ -1144,10 +1140,18 @@ def _split_batch(produced, chunk):
                 )
             )
             continue
+        wanted_stems = set()
+        if job.get("filter_ids"):
+            for entry in entries:
+                wanted_stems.update(
+                    asset_file_stems(
+                        entry.findtext("Name"), entry.findtext("PathID")
+                    )
+                )
         folder = _unique_dir(produced.parent, ".split-")
         for path in sorted(exported.rglob("*")):
             if path.is_file():
-                if job.get("filter_ids") and path.stem not in wanted:
+                if job.get("filter_ids") and path.stem not in wanted_stems:
                     # The union filter may have exported same-PathID
                     # assets from this source for another job; keep
                     # only this job's subset.
@@ -1159,15 +1163,37 @@ def _split_batch(produced, chunk):
                 except OSError:
                     shutil.copy2(path, target)
         present = {p.stem for p in folder.rglob("*") if p.is_file()}
-        if entries and not present:
+        missing_entries = [
+            entry
+            for entry in entries
+            if not any(
+                stem in present
+                for stem in asset_file_stems(
+                    entry.findtext("Name"), entry.findtext("PathID")
+                )
+            )
+        ]
+        if missing_entries:
+            by_type = {}
+            for entry in missing_entries:
+                kind = entry.findtext("Type") or "unknown"
+                by_type[kind] = by_type.get(kind, 0) + 1
+            breakdown = ", ".join(
+                f"{kind}: {count}"
+                for kind, count in sorted(
+                    by_type.items(), key=lambda item: (-item[1], item[0])
+                )
+            )
             shutil.rmtree(folder, ignore_errors=True)
             failures.append(
-                (job, f"export folder for source {source} is empty")
+                (
+                    job,
+                    f"{len(missing_entries)}/{len(entries)} listed "
+                    f"asset(s) had no exported file ({breakdown})",
+                )
             )
             continue
-        missing = sum(
-            1 for entry in entries if entry.findtext("PathID") not in present
-        )
+        missing = 0
         document = ET.Element(root.tag, root.attrib)
         for entry in entries:
             document.append(entry)
