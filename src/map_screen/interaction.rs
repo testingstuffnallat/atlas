@@ -858,6 +858,12 @@ impl Atlas {
                                     ui.checkbox(&mut self.save_show_interior, "Show Interior");
                                 });
                                 ui.checkbox(&mut self.save_pda_signals, "PDA Signals");
+                                ui.add_enabled_ui(self.save_pda_signals, |ui| {
+                                    ui.checkbox(
+                                        &mut self.save_show_hidden_signals,
+                                        "Show Hidden Signals",
+                                    );
+                                });
                                 if self.save_floor_plans
                                     && self.save_map.builder_catalogue_missing
                                 {
@@ -1753,7 +1759,7 @@ impl Atlas {
                 {
                     crate::ui_polish::map_caption(
                         &painter,
-                        mouse + Vec2::new(12.0, -12.0),
+                        mouse + Vec2::new(20.0, -20.0),
                         egui::Align2::LEFT_BOTTOM,
                         label,
                         egui::TextStyle::Small.resolve(ui.style()),
@@ -2217,7 +2223,7 @@ impl Atlas {
                     );
                     crate::ui_polish::map_caption(
                         painter,
-                        point + Vec2::new(10.0, 0.0),
+                        point + Vec2::new(18.0, 0.0),
                         egui::Align2::LEFT_CENTER,
                         &structure.label,
                         egui::FontId::proportional(11.0),
@@ -2367,15 +2373,40 @@ impl Atlas {
                     painter.add(egui::Shape::mesh(mesh));
                 }
                 if lod != crate::save_map::Lod::Simplified {
+                    // Explicit unfeathered outline quads: egui's
+                    // feathered line_segment shoots anti-aliasing
+                    // vertices far from sharp projected-geometry
+                    // corners (Cyclops fins and hull slivers),
+                    // drawing long spikes across the map.
+                    let mut outline = egui::Mesh::default();
                     for polygon in &entry.polygons {
                         for ring in std::iter::once(&polygon.exterior).chain(polygon.holes.iter()) {
                             for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
-                                painter.line_segment(
-                                    [screen(a[0], a[2]), screen(b[0], b[2])],
-                                    Stroke::new(1.2_f32, stroke),
-                                );
+                                let a = screen(a[0], a[2]);
+                                let b = screen(b[0], b[2]);
+                                let delta = b - a;
+                                let length = delta.length();
+                                if length <= f32::EPSILON {
+                                    continue;
+                                }
+                                let normal = Vec2::new(-delta.y, delta.x) / length * 0.6;
+                                let base_index = outline.vertices.len() as u32;
+                                for point in [a + normal, a - normal, b - normal, b + normal] {
+                                    outline.colored_vertex(point, stroke);
+                                }
+                                outline.indices.extend([
+                                    base_index,
+                                    base_index + 1,
+                                    base_index + 2,
+                                    base_index,
+                                    base_index + 2,
+                                    base_index + 3,
+                                ]);
                             }
                         }
+                    }
+                    if !outline.indices.is_empty() {
+                        painter.add(egui::Shape::mesh(outline));
                     }
                 }
                 if let Some(mouse) = mouse
@@ -2428,8 +2459,11 @@ impl Atlas {
         let mut drawn = 0usize;
         for index in 0..self.save_map.signals.len() {
             let signal = self.save_map.signals[index].clone();
+            if !signal.visible && !self.save_show_hidden_signals {
+                continue;
+            }
             let point = screen(signal.position[0], signal.position[2]);
-            if !rect.expand(20.0).contains(point) {
+            if !rect.expand(40.0).contains(point) {
                 continue;
             }
             let selected = self.pick == Some(Pick::SaveSignal(index));
@@ -2450,7 +2484,7 @@ impl Atlas {
                 };
                 self.save_icons.get(ctx, &root, &file, revision)
             });
-            let max_size = 24.0 * self.marker_scale;
+            let max_size = 48.0 * self.marker_scale;
             let size = icon.as_ref().map_or(Vec2::splat(max_size), |icon| {
                 if icon.width == 0 || icon.height == 0 {
                     Vec2::splat(max_size)
@@ -2473,7 +2507,7 @@ impl Atlas {
             drawn += 1;
             if let Some(mouse) = mouse {
                 let distance = mouse.distance_sq(point);
-                if distance < (14.0 * self.marker_scale).powi(2) {
+                if distance < (28.0 * self.marker_scale).powi(2) {
                     better_candidate(
                         &mut candidate,
                         (1, distance, Pick::SaveSignal(index), signal.label.clone()),

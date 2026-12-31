@@ -1030,23 +1030,39 @@ fn world_entry(
     entry
 }
 
+/// Deck names arrive as joined raw room enum names
+/// ("Helm, BuildRoom, ..."); space them for display.
+fn spaced_deck_names(raw: &str) -> String {
+    raw.split(',')
+        .map(|name| {
+            let name = name.trim();
+            let mut spaced = String::new();
+            for (index, ch) in name.char_indices() {
+                if index > 0 && ch.is_uppercase() {
+                    spaced.push(' ');
+                }
+                spaced.push(ch);
+            }
+            spaced
+        })
+        .filter(|name| !name.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn compose_structure_entries(structure: &Structure, record: &Value) -> Vec<GeometryEntry> {
     let footprint = record.get("footprint").unwrap_or(record);
     let mut entries = Vec::new();
     if let Some(decks) = footprint["decks"].as_array() {
         for deck in decks {
-            let deck_name = string_field(deck, &["name"]);
+            let deck_name = spaced_deck_names(&string_field(deck, &["name"]));
             let level = deck["level"].as_i64().map(|level| level as i32);
             let y_range = vec2(&deck["y_range"]);
             let polygons = imported_polygons(deck, structure, [0.0; 3], identity(), [1.0; 3]);
             if !polygons.is_empty() {
                 entries.push(imported_entry(
                     structure,
-                    if deck_name.is_empty() {
-                        structure.label.clone()
-                    } else {
-                        deck_name.clone()
-                    },
+                    structure.label.clone(),
                     structure.tech.clone(),
                     EntryClass::Deck,
                     polygons,

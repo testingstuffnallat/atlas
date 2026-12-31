@@ -567,6 +567,12 @@ def extract_base_plans(objects, labels):
                 nonlocal unsupported
                 if not has_trailing:
                     return
+                if not flags:
+                    # Empty trailing capacity is normal game
+                    # serialization: Base arrays only ever grow
+                    # (EnsureArraySize), so a shrunk grid keeps its
+                    # old capacity in the save. Nothing was lost.
+                    return
                 if total > expected:
                     warning = (
                         f"The saved base {label} array contained {total:,} entries "

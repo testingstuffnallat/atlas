@@ -242,12 +242,10 @@ class SavedBasePlansTests(unittest.TestCase):
         result = extract_base_plans([obj], {})[0]
         self.assertEqual(len(result["plan"]["placements"]), 1)
         self.assertEqual(result["unsupported_count"], 0)
-        self.assertTrue(
-            any(
-                "cell array contained 11 entries" in warning
-                and "3x1x3 grid (9 expected)" in warning
-                for warning in result["warnings"]
-            )
+        # Empty trailing capacity is normal game serialization
+        # (arrays only grow), so it must not warn.
+        self.assertFalse(
+            any("trailing" in warning for warning in result["warnings"])
         )
 
     def test_active_trailing_entries_are_reported_not_silently_imported(self):
@@ -320,8 +318,8 @@ class SavedBasePlansTests(unittest.TestCase):
         result = extract_base_plans([obj], {})[0]
         self.assertEqual(len(result["plan"]["placements"]), 1)
         self.assertEqual(result["unsupported_count"], 0)
-        self.assertTrue(
-            any("mask array contained 10 entries" in w for w in result["warnings"])
+        self.assertFalse(
+            any("trailing" in w for w in result["warnings"])
         )
 
     def test_repeated_trailing_link_chunk_is_reported_not_used(self):

@@ -1111,12 +1111,17 @@ impl Dashboard {
             plan,
             &mut self.saved_floorplan,
         );
-        if let Some(warnings) = base["warnings"].as_array() {
-            for warning in warnings {
-                if let Some(s) = warning.as_str() {
-                    ui.colored_label(GOLD(), s);
-                }
-            }
+        if let Some(warnings) = base["warnings"].as_array()
+            && !warnings.is_empty()
+        {
+            crate::ui_polish::collapsing_header(ui, &format!("Warnings ({})", warnings.len()))
+                .show(ui, |ui| {
+                    for warning in warnings {
+                        if let Some(s) = warning.as_str() {
+                            ui.colored_label(GOLD(), s);
+                        }
+                    }
+                });
         }
         if preview_error.is_some() || rooms.is_none_or(|rooms| rooms == 0) {
             ui.add_enabled(false, egui::Button::new("Add to Plan"))

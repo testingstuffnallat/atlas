@@ -121,6 +121,7 @@ pub(crate) struct Atlas {
     pub(crate) save_floor_plans: bool,
     pub(crate) save_show_interior: bool,
     pub(crate) save_pda_signals: bool,
+    pub(crate) save_show_hidden_signals: bool,
     pub(crate) save_map: crate::save_map::Cache,
     pub(crate) save_icons: crate::icon_cache::Cache,
     pub(crate) save_player: bool,
@@ -690,6 +691,7 @@ impl Atlas {
             save_floor_plans: true,
             save_show_interior: false,
             save_pda_signals: true,
+            save_show_hidden_signals: true,
             save_map: Default::default(),
             save_icons: Default::default(),
             loaded_search: String::new(),
@@ -2344,8 +2346,30 @@ impl Atlas {
                     crate::ui_polish::GOLD(),
                 );
             }
-            for warning in &structure.warnings {
-                ui.colored_label(crate::ui_polish::GOLD(), warning);
+            let mut decks: Vec<&str> = Vec::new();
+            for entry in &structure.entries {
+                if let Some(deck) = entry.deck.as_deref()
+                    && !decks.contains(&deck)
+                {
+                    decks.push(deck);
+                }
+            }
+            if !decks.is_empty() {
+                ui.strong("Decks");
+                for deck in decks {
+                    ui.label(deck);
+                }
+            }
+            if !structure.warnings.is_empty() {
+                crate::ui_polish::collapsing_header(
+                    ui,
+                    &format!("Warnings ({})", structure.warnings.len()),
+                )
+                .show(ui, |ui| {
+                    for warning in &structure.warnings {
+                        ui.colored_label(crate::ui_polish::GOLD(), warning);
+                    }
+                });
             }
             if !structure.modules.is_empty() {
                 ui.strong("Modules");
