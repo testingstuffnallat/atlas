@@ -84,12 +84,21 @@ for block in re.split(r"\n\t\t\t\[\d+\]\n", section)[1:]:
     tech = ENUM[int(vals["key"])]
     d = BYTECH.setdefault(tech, {})
     add(d, "Scan time (s)", float(vals["scanTime"]))
-    if vals["isFragment"] == "True":
-        add(d, "Fragments to unlock", max(1, int(vals["totalFragments"])))
-    # Non-fragment scans can also grant a blueprint directly.
-    blueprint = int(vals.get("blueprint") or 0)
-    if blueprint:
+    # Every scanner definition joins key/blueprint/encyclopedia;
+    # isFragment only marks fragment objects. PDAScanner.Initialize
+    # clamps totalFragments to 1..30.
+    blueprint = int(vals.get("blueprint", 0) or 0)
+    if blueprint and ENUM.get(blueprint) not in (None, "None"):
+        total = max(1, min(30, int(vals.get("totalFragments", 1) or 1)))
         add(d, "Blueprint unlocked", name(blueprint))
+        if vals["isFragment"] == "True":
+            add(d, "Fragments to unlock", total)
+        elif total > 1:
+            add(d, "Scans to unlock", total)
+    if vals.get("locked") == "True":
+        add(d, "Listed Locked in PDA", True)
+    if vals.get("destroyAfterScan") == "True":
+        add(d, "Destroyed after scan", True)
     if vals.get("encyclopedia", '""') != '""':
         add(d, "Encyclopedia entry", json.loads(vals["encyclopedia"]))
 # TechData explicitly provided non-default properties.
@@ -108,7 +117,9 @@ for e in techdata:
     for key, label in [
         ("maxCharge", "Energy capacity"),
         ("charge", "Starting charge"),
-        ("energyCost", "Vehicle module energy cost"),
+        # TechData energyCost is read only by Vehicle quick-slot
+        # tool drain; station crafting charges a flat 5 energy.
+        ("energyCost", "Vehicle tool energy cost"),
         ("craftTime", "Craft time (s)"),
         ("harvestFinalCutBonus", "Final harvest bonus"),
         ("bioReactorCharge", "Bioreactor energy"),
@@ -116,6 +127,10 @@ for e in techdata:
     ]:
         if key in e:
             v = e[key]
+            if key == "craftTime":
+                # GhostCrafter duration is max(2.7s, craftTime)
+                # plus 0.1s; the raw TechData value understates it.
+                v = max(2.7, float(v)) + 0.1
             if key == "itemSize":
                 v = f"{v['x']} × {v['y']}"
             add(d, label, v)
@@ -215,7 +230,9 @@ STATS = {
     "aggressiveRange": "Aggression range",
     "regenerationRate": "Regeneration rate",
     "maxCharge": "Maximum charge",
-    "energyCost": "Vehicle module energy cost",
+    # Prefab energyCost fields are tool use costs (for example
+    # DiveReel, StasisRifle), never a crafting charge.
+    "energyCost": "Tool energy cost",
     "eatEnergy": "Bioreactor energy",
 }
 for entity in META["types"]:
