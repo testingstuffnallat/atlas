@@ -2357,6 +2357,10 @@ impl Atlas {
             if !self.structure_kind_enabled(&structure.kind) {
                 continue;
             }
+            // Signs get no circle marker at all.
+            if structure.tech == "Sign" {
+                continue;
+            }
             let min = screen(structure.bounds_xz[0], structure.bounds_xz[3]);
             let max = screen(structure.bounds_xz[2], structure.bounds_xz[1]);
             let bounds = egui::Rect::from_min_max(
@@ -2484,6 +2488,11 @@ impl Atlas {
             });
             for entry_index in entry_order {
                 let entry = &structure.entries[entry_index];
+                // Signs have no floor-plan shape and get no
+                // fallback circle marker.
+                if entry.tech == "Sign" {
+                    continue;
+                }
                 if entry.class.interior() && lod != crate::save_map::Lod::Interior {
                     continue;
                 }
