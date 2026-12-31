@@ -607,6 +607,7 @@ pub struct HideablePanel {
     pub width: f32,
     restore_width: f32,
     drag_raw_width: Option<f32>,
+    persisted_loaded: bool,
 }
 
 impl HideablePanel {
@@ -616,6 +617,7 @@ impl HideablePanel {
             width: default_width,
             restore_width: default_width,
             drag_raw_width: None,
+            persisted_loaded: false,
         }
     }
 }
@@ -627,6 +629,41 @@ impl HideablePanel {
 /// screen edge reopens it at its previous width, clamped to the
 /// current range. Contents are clipped to the dragged width.
 pub fn hideable_side_panel<R>(
+    ctx: &egui::Context,
+    id: egui::Id,
+    side: PanelSide,
+    state: &mut HideablePanel,
+    range: std::ops::RangeInclusive<f32>,
+    reopen_tooltip: &str,
+    content: impl FnOnce(&mut egui::Ui) -> R,
+) -> Option<R> {
+    // Dragged width and hidden state persist like every other
+    // panel (split panels and resizable sections use egui
+    // persisted data keyed by panel id).
+    let persist_id = egui::Id::new((id, "hideable-panel-state"));
+    if !state.persisted_loaded {
+        state.persisted_loaded = true;
+        if let Some((open, width, restore_width)) = ctx
+            .data_mut(|data| data.get_persisted::<(bool, f32, f32)>(persist_id))
+            .filter(|(_, width, restore)| {
+                width.is_finite() && *width > 0.0 && restore.is_finite() && *restore > 0.0
+            })
+        {
+            state.open = open;
+            state.width = width.clamp(*range.start(), *range.end());
+            state.restore_width = restore_width.clamp(*range.start(), *range.end());
+        }
+    }
+    let before = (state.open, state.width, state.restore_width);
+    let result = hideable_side_panel_inner(ctx, id, side, state, range, reopen_tooltip, content);
+    let after = (state.open, state.width, state.restore_width);
+    if after != before {
+        ctx.data_mut(|data| data.insert_persisted(persist_id, after));
+    }
+    result
+}
+
+fn hideable_side_panel_inner<R>(
     ctx: &egui::Context,
     id: egui::Id,
     side: PanelSide,
@@ -4801,6 +4838,12 @@ mod tests {
         );
         assert!(state.open);
         assert!((state.width - 360.0).abs() < 2.0, "{}", state.width);
+        // A rebuilt screen (relaunch, game switch) restores the
+        // dragged/hidden state from persisted data, clamped.
+        let mut rebuilt = HideablePanel::new(300.0);
+        frame(&mut rebuilt, vec![]);
+        assert!(rebuilt.open);
+        assert!((rebuilt.width - 360.0).abs() < 2.0, "{}", rebuilt.width);
     }
     #[test]
     fn every_theme_has_dark_and_light_variants() {
