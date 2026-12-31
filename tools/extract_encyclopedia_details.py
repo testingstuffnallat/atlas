@@ -379,26 +379,50 @@ def build(
                 }
             )
     # PDAEncyclopedia.Initialize silently adds every entry whose
-    # serialized unlocked flag is set: a live available-from-start
-    # route, separate from defaultTech blueprint ownership.
+    # serialized unlocked flag is set, so those entries are
+    # obtained from the start. Publish that as a Default route
+    # (default blueprint ownership via defaultTech is a separate
+    # route below).
     if want_acquisition:
-        ency_section = re.search(
-            r"^\tList`1 encyclopedia\n(.*?)(?=^\t[^\t]|\Z)", pda_text, re.M | re.S
-        )
-        if ency_section:
-            for block in re.split(r"^\t{3}\[\d+\]\n", ency_section[1], flags=re.M)[1:]:
-                key_match = re.search(r'string key = ("(?:\\.|[^"\\])*")', block)
-                if not key_match or not re.search(r"bool unlocked = True\b", block):
-                    continue
-                entry_key = json.loads(key_match[1])
-                if entry_key in entries:
-                    entries[entry_key]["acquisition"].append(
-                        {
-                            "method": "Available From Start",
-                            "description": "Entry is unlocked when the game starts.",
-                            "source": "PDAData.encyclopedia / PDAEncyclopedia.Initialize",
-                        }
-                    )
+        for authored in doc["entries"]:
+            if authored.get("unlocked") and authored["id"] in entries:
+                entries[authored["id"]]["acquisition"].append(
+                    {
+                        "method": "Default",
+                        "description": "Unlocked from the start of the game.",
+                        "source": "PDAData.encyclopedia unlocked / PDAEncyclopedia.Initialize",
+                    }
+                )
+        # Scanner specials are granted by hard-coded
+        # PDAEncyclopedia.Add calls in PDAScanner.Scan, not by a
+        # scanner definition. Only publish a special when the
+        # decompiled scanner code being imported actually contains
+        # that grant and the entry exists in this import.
+        scanner_code = ""
+        if code_dir:
+            scanner_path = Path(code_dir) / "PDAScanner.cs"
+            if scanner_path.is_file():
+                scanner_code = scanner_path.read_text(encoding="utf-8-sig")
+        specials = {
+            "Infection": "Scan an infected creature (not yourself).",
+            "CuredCreature": "Scan an infected creature whose infected amount is below 0.15.",
+            "HeroPeeper": "Scan a Peeper with enzymeAmount above zero.",
+            "AquariumPeeper": "Scan a Peeper flagged as in the prison aquarium.",
+        }
+        for key, description in specials.items():
+            if f'PDAEncyclopedia.Add("{key}"' not in scanner_code:
+                continue
+            entry_key = next(
+                (k for k in entries if k.casefold() == key.casefold()), None
+            )
+            if entry_key:
+                entries[entry_key]["acquisition"].append(
+                    {
+                        "method": "Scanning",
+                        "description": description,
+                        "source": "PDAScanner.Scan",
+                    }
+                )
     # AnalysisTech story goals fire when the trigger TechType is
     # first known (KnownTech.Analyze). An encyclopedia-type goal, or
     # a goal key naming an entry, is an acquisition route for that

@@ -25,11 +25,15 @@ struct Entry {
     deprecated: bool,
     #[serde(default)]
     enabled: Option<bool>,
-    /// Serialized unlocked flag from older imports. It is dead:
-    /// it does not make the entry available by default and must
-    /// never count as obtained evidence.
+    /// PDAEncyclopedia.EntryData.Kind: 0 Encyclopedia,
+    /// 1 Journal, 2 TimeCapsule. Absent in older imports and
+    /// Object Reference rows.
     #[serde(default)]
-    #[allow(dead_code)]
+    kind: Option<u32>,
+    /// Serialized unlocked flag. PDAEncyclopedia.Initialize
+    /// silently adds every unlocked entry at startup, so the
+    /// entry is obtained from the start of the game.
+    #[serde(default)]
     unlocked: bool,
     #[serde(default, flatten)]
     details: EntryDetails,
@@ -533,6 +537,12 @@ impl Encyclopedia {
                     if entry_is_unused(entry, &self.reachability, self.acquisition_coverage) {
                         crate::ui_polish::classification_badge(ui, "Unused");
                     }
+                    if let Some(kind) = entry_kind_label(entry) {
+                        crate::ui_polish::badge(ui, kind, crate::ui_polish::MUTED());
+                    }
+                    if entry.unlocked && self.save.is_none() {
+                        crate::ui_polish::badge(ui, "Obtained", crate::ui_polish::GREEN());
+                    }
                     if let Some(save) = &self.save {
                         let obtained = entry_obtained(save, entry);
                         crate::ui_polish::badge(
@@ -789,10 +799,13 @@ fn dedupe_alias_details(entry: &mut Entry) {
 //
 // A PDA body that is exactly "STATIC" is placeholder text, never an
 // in-game entry. Scanner records survive for creatures that cannot
-// actually be scanned, so scan-route evidence does not rescue it;
-// only a non-scanning acquisition route (story, script grant
-// and the like) proves the entry is really obtainable. The dead
-// serialized unlocked flag proves nothing.
+// actually be scanned, so a blueprint scan route does not rescue it;
+// only a route granting the entry itself (story, script grant, a
+// scanner definition naming this entry, and the like) proves the
+// entry is really obtainable. Default-unlocked entries and
+// Journal/TimeCapsule kinds are exempt from the unused rules:
+// the game adds the former at startup and the latter are not
+// ordinary encyclopedia entries.
 //
 // The reachability graph is deliberately narrow. A PDA entry is only
 // hidden as unobtainable when every recovered route is scanning, every
@@ -807,6 +820,9 @@ fn entry_is_unused(
 ) -> bool {
     if entry.unused || entry.deprecated || entry.enabled == Some(false) {
         return true;
+    }
+    if entry.unlocked || matches!(entry.kind, Some(1 | 2)) {
+        return false;
     }
     let placeholder = |s: &str| {
         let text = plain_text(s);
@@ -852,7 +868,8 @@ fn entry_is_unused(
                     | "PDA"
                     | "Encyclopedia"
                     | "Item Analysis"
-            )
+                    | "Default"
+            ) || (route.method == "Scanning" && route.source.as_deref() == Some("PDAData.scanner"))
         })
     {
         return true;
@@ -1058,8 +1075,9 @@ impl SaveEntryRecords {
     /// code the entry is added by scanning the object itself, a
     /// story goal or a script grant, so counting those records
     /// marked entries obtained that the player had never
-    /// unlocked. The serialized unlocked flag is dead and is not
-    /// evidence either. Object Reference `tech:` rows are
+    /// unlocked. Default-unlocked entries are handled by
+    /// `entry_obtained`, which knows the entry record. Object
+    /// Reference `tech:` rows are
     /// Atlas records about a TechType rather than PDA entries, so
     /// for those the tech records are the right evidence.
     pub(crate) fn obtained(&self, id: &str, _title: &str, techtypes: &[String]) -> bool {
@@ -1078,9 +1096,20 @@ impl SaveEntryRecords {
     }
 }
 fn entry_obtained(save: &serde_json::Value, entry: &Entry) -> bool {
-    // entry.unlocked is deliberately not consulted: the flag is
-    // dead and does not grant the entry by default.
-    SaveEntryRecords::build(save).obtained(&entry.id, &entry.title, &entry.details.techtypes)
+    // PDAEncyclopedia.Initialize adds unlocked entries at
+    // startup, before any save record exists.
+    entry.unlocked
+        || SaveEntryRecords::build(save).obtained(&entry.id, &entry.title, &entry.details.techtypes)
+}
+
+/// Display label for non-encyclopedia PDA kinds; ordinary
+/// encyclopedia entries (kind 0 or unknown) get no badge.
+fn entry_kind_label(entry: &Entry) -> Option<&'static str> {
+    match entry.kind {
+        Some(1) => Some("Journal"),
+        Some(2) => Some("Time Capsule"),
+        _ => None,
+    }
 }
 
 fn entry_label(entry: &Entry) -> String {
@@ -1101,6 +1130,9 @@ fn search_fields(entry: &Entry) -> Vec<String> {
     {
         fields.push(id.to_string());
         fields.push(format!("[{id}]"));
+    }
+    if let Some(kind) = entry_kind_label(entry) {
+        fields.push(kind.to_lowercase());
     }
     fields.extend(
         entry
@@ -1773,7 +1805,9 @@ fn tree_ui(
             Node::Entry(index) => {
                 let entry = &entries[*index];
                 let display = entry_label(entry);
-                let label = if let Some(save) = save {
+                let label = if entry.unlocked && save.is_none() {
+                    RichText::new(&display).color(crate::ui_polish::GREEN())
+                } else if let Some(save) = save {
                     // Green means obtained (done) only; missing is muted,
                     // not red (red is for destructive actions).
                     let color = if entry_obtained(save, entry) {
@@ -2404,11 +2438,11 @@ mod tests {
         ] {
             assert!(!entry_obtained(&save, &value), "{save}");
         }
-        // Seaglide/Mobile Vehicle Bay style regression: the dead
-        // serialized unlocked flag does not obtain the entry,
-        // even with no save records at all.
+        // PDAEncyclopedia.Initialize adds unlocked entries at
+        // startup, so the flag obtains the entry even with no
+        // save records at all.
         value.unlocked = true;
-        assert!(!entry_obtained(&serde_json::json!({}), &value));
+        assert!(entry_obtained(&serde_json::json!({}), &value));
         assert!(entry_obtained(
             &serde_json::json!({"encyclopedia": ["SyntheticCutter"]}),
             &value
@@ -2528,6 +2562,7 @@ mod tests {
             unused: false,
             deprecated: false,
             enabled: None,
+            kind: None,
             unlocked: false,
             details: EntryDetails::default(),
         }

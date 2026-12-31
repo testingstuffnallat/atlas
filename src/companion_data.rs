@@ -101,10 +101,10 @@ pub struct Knowledge {
     pub icons_revision: u64,
     /// Revision of events.json, for caches keyed on event data.
     pub events_revision: u64,
-    /// Always empty: the serialized PDA unlocked flag is dead
-    /// and no longer marks entries obtained by default. Kept so
-    /// Completion's denominator and call sites are unchanged
-    /// apart from losing that false obtained evidence.
+    /// Entries unlocked from the start: PDAEncyclopedia
+    /// .Initialize silently adds every entry whose serialized
+    /// unlocked flag is set. Completion counts these obtained
+    /// with or without a save.
     pub default_entries: std::collections::BTreeSet<String>,
     /// Alias TechTypes per encyclopedia entry id, from the details
     /// import. Completion checks obtained status through the same
@@ -230,10 +230,25 @@ fn assemble(values: &[Arc<Value>], revisions: &[u64]) -> Result<Knowledge, Strin
     let (details_value, _details_parts) =
         crate::split_data::merge_details(part(8), part(9), part(10));
     let details = &details_value;
-    // Dead PDA unlocked flag: a legacy Default acquisition route
-    // must not mark the entry obtained. Default blueprint routes
-    // (defaultTech) are a different, live method and are untouched.
-    let default_entries = std::collections::BTreeSet::new();
+    // Default-unlocked PDA entries: the authored unlocked flag
+    // in encyclopedia.json, or a Default acquisition route in
+    // the details import. Default blueprint routes (defaultTech)
+    // are a different method and do not obtain the PDA entry.
+    let mut default_entries: std::collections::BTreeSet<String> = list(3, "entries")
+        .iter()
+        .filter(|entry| entry["unlocked"] == true)
+        .filter_map(|entry| entry["id"].as_str().map(str::to_owned))
+        .collect();
+    if let Some(entries) = details["entries"].as_object() {
+        for (id, entry) in entries {
+            if entry["acquisition"]
+                .as_array()
+                .is_some_and(|routes| routes.iter().any(|route| route["method"] == "Default"))
+            {
+                default_entries.insert(id.clone());
+            }
+        }
+    }
     let mut entry_techtypes = std::collections::BTreeMap::new();
     if let Some(entries) = details["entries"].as_object() {
         for (id, entry) in entries {
@@ -883,11 +898,13 @@ mod tests {
         assert!(!data.known_fauna_techs.contains("MysteryFish"));
     }
     #[test]
-    fn dead_pda_unlocked_never_marks_default_entries() {
-        // Seaglide/Mobile Vehicle Bay style regression: a legacy
-        // Default route from the dead unlocked flag must not make
-        // the entry obtained. Current-format categories and
-        // messages load exactly as imported.
+    fn pda_unlocked_marks_default_entries() {
+        // PDAEncyclopedia.Initialize adds unlocked entries at
+        // startup: a Default acquisition route (and the authored
+        // unlocked flag) marks the entry obtained by default,
+        // while a Default Blueprint route alone does not.
+        // Current-format categories and messages load exactly as
+        // imported.
         let mut values: Vec<Arc<Value>> =
             (0..13).map(|_| Arc::new(serde_json::json!({}))).collect();
         values[11] = Arc::new(serde_json::json!([]));
@@ -905,8 +922,14 @@ mod tests {
                 {"method":"Default Blueprint","description":"Blueprint available at the start of the game."}
             ]}
         }}));
+        values[3] = Arc::new(serde_json::json!({"entries":[
+            {"id":"AuthoredDefault","unlocked":true},
+            {"id":"Ordinary","unlocked":false}
+        ]}));
         let data = assemble(&values, &[0; 13]).unwrap();
-        assert!(data.default_entries.is_empty());
+        assert!(data.default_entries.contains("Seaglide"));
+        assert!(data.default_entries.contains("AuthoredDefault"));
+        assert!(!data.default_entries.contains("Ordinary"));
         let categories: Vec<&str> = data
             .events
             .iter()
