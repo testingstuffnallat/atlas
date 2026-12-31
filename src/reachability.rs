@@ -499,21 +499,40 @@ impl Evidence {
         self.complete && !tech.is_empty() && !self.has_positive_route(tech)
     }
 
-    /// Whether a TechType itself is only represented by legacy recipes
-    /// or by an unobtainable raw-material record. A legacy flag alone
-    /// does not override positive route evidence: Below Zero cooked
-    /// and cured fish carry field-guide food records and ingredient
-    /// transformations even when an older import marked their recipes
-    /// legacy, and labelling them unused was wrong. Legacy-only
-    /// classification also requires complete evidence, because the
+    /// Whether a TechType itself is only represented by legacy
+    /// recipes, by an unobtainable raw-material record, or by a
+    /// crafted recipe with no route besides its own recipe
+    /// existing. The crafted leg matches Crafting: cut recipes
+    /// that keep their CraftData category are not legacy-flagged,
+    /// so a legacy/raw-only rule left their Encyclopedia reference
+    /// rows showing as current. A legacy flag alone does not
+    /// override positive route evidence: Below Zero cooked and
+    /// cured fish carry field-guide food records and ingredient
+    /// transformations even when an older import marked their
+    /// recipes legacy, and labelling them unused was wrong.
+    /// Classification also requires complete evidence, because the
     /// legacy flag itself can be an artefact of a stale or partial
-    /// import.
+    /// import. A TechType with no recipe record at all (creature,
+    /// fragment, story object) is never classified here.
     pub(crate) fn tech_is_unused(&self, tech: &str) -> bool {
         self.complete
             && ((self.legacy_recipe_techs.contains(tech)
                 && !self.current_recipe_techs.contains(tech)
                 && !self.has_strong_route(tech))
-                || (self.raw_recipe_techs.contains(tech) && self.resource_is_unobtainable(tech)))
+                || (self.raw_recipe_techs.contains(tech) && self.resource_is_unobtainable(tech))
+                || (self.current_crafted_techs.contains(tech)
+                    && !self.has_route_besides_own_recipe(tech)))
+    }
+
+    /// Whether a blueprint route to this TechType is actually
+    /// reachable in the imported evidence, as opposed to a route
+    /// record surviving for cut content (an unplaced fragment, an
+    /// unreachable analysis trigger, a locked-only reveal).
+    /// Callers must check `is_complete` first: with incomplete
+    /// evidence this is absence of evidence, not evidence of
+    /// absence.
+    pub(crate) fn blueprint_is_reachable(&self, tech: &str) -> bool {
+        self.reachable_blueprint_techs.contains(tech)
     }
 
     /// A fuel-table entry with no positive route and no current
@@ -945,15 +964,13 @@ fn validate_metadata(value: &Value) -> Option<MetadataInfo> {
         for row in rows.as_array()? {
             let row = object(row)?;
             let entity = row.get("entity")?.as_u64()?;
-            let count = row.get("count")?.as_u64()?;
+            row.get("count")?.as_u64()?;
             let weight = row.get("weight")?.as_f64()?;
             let slot = row.get("slot")?.as_u64()?;
-            if entity >= types.len() as u64
-                || count == 0
-                || !weight.is_finite()
-                || weight <= 0.0
-                || slot >= 5
-            {
+            // Count-zero candidates are kept by the producer as
+            // empty-mass competitors in the spawn weighting; they
+            // are coherent evidence, not malformation.
+            if entity >= types.len() as u64 || !weight.is_finite() || weight <= 0.0 || slot >= 5 {
                 return None;
             }
             candidate_count += 1;
@@ -1147,6 +1164,8 @@ fn validate_recipes(value: &Value, tech_ids: &BTreeSet<String>) -> bool {
                 .and_then(Value::as_str)
                 .is_some_and(|tech| tech_ids.contains(tech))
             || !optional_bool(recipe.get("legacy"))
+            || !optional_bool(recipe.get("blacklisted"))
+            || !optional_nonempty_string(recipe.get("recipe_issue"))
             || !optional_string(recipe.get("icon"))
             || !optional_string_array(recipe.get("linked_items"))
             || !optional_string_array(recipe.get("linked_item_ids"))
@@ -1154,9 +1173,15 @@ fn validate_recipes(value: &Value, tech_ids: &BTreeSet<String>) -> bool {
         {
             return false;
         }
+        // The producer keeps a recipe whose authored output is
+        // below 1, flagged with recipe_issue, rather than failing
+        // the whole import; that flagged shape is coherent
+        // evidence, an unflagged one is not.
         match recipe.get("output") {
             None => {}
-            Some(output) if output.as_u64().is_some_and(|output| output > 0) => {}
+            Some(output) if output.as_i64().is_some_and(|output| output > 0) => {}
+            Some(output)
+                if output.as_i64().is_some() && nonempty_string(recipe.get("recipe_issue")) => {}
             Some(_) => return false,
         }
         let Some(ingredients) = recipe.get("ingredients").and_then(Value::as_array) else {
@@ -1189,8 +1214,14 @@ fn validate_recipes(value: &Value, tech_ids: &BTreeSet<String>) -> bool {
     {
         return false;
     }
-    // The crafting catalogue rejects cycles and chains deeper than 128;
-    // reachability evidence with either shape is not a coherent import.
+    // Chains deeper than 128 are not a coherent import. Cycles
+    // are: the shipped TechData contains a self-consuming recipe,
+    // and the producer keeps cyclic recipes flagged with
+    // recipe_issue instead of deleting them. The reachability
+    // fixpoint handles a cycle without self-rescue (a routed seed
+    // is still required), so a back edge is coherent evidence.
+    // Rejecting it made every fresh import's evidence incomplete
+    // and silently showed categorised cut recipes as current.
     #[derive(Clone, Copy, PartialEq)]
     enum Mark {
         Visiting,
@@ -1207,15 +1238,16 @@ fn validate_recipes(value: &Value, tech_ids: &BTreeSet<String>) -> bool {
         }
         match marks.get(id) {
             Some(Mark::Done) => return true,
-            Some(Mark::Visiting) => return false,
+            // Back edge: a flagged cyclic recipe, coherent above.
+            Some(Mark::Visiting) => return true,
             None => {}
         }
         marks.insert(id, Mark::Visiting);
-        let acyclic = by_id[id]
+        let within_depth = by_id[id]
             .iter()
             .all(|ingredient| visit(ingredient, by_id, marks, depth + 1));
         marks.insert(id, Mark::Done);
-        acyclic
+        within_depth
     }
     let mut marks = BTreeMap::new();
     by_id
@@ -1298,8 +1330,11 @@ fn validate_field_guide(value: &Value, tech_ids: &BTreeSet<String>) -> bool {
                 return false;
             }
         }
+        // The producer emits these counts through its numeric
+        // helper, so a whole count arrives as a JSON float
+        // (8.0), not an integer.
         for field in ["harvest_count", "fruit_capacity"] {
-            if !optional_u64(food.get(field)) {
+            if !optional_nonnegative_number(food.get(field)) {
                 return false;
             }
         }
@@ -1377,11 +1412,34 @@ fn validate_tech_info(value: &Value, metadata_ids: &BTreeSet<String>) -> bool {
         Value::Number(number) => number.as_f64().is_some_and(|number| number.is_finite()),
         Value::Array(_) | Value::Object(_) => false,
     };
+    // The producer's normalised Inspect sizes are the one
+    // non-scalar shape it writes: item_size and container_size are
+    // [width, height] in whole cells, and container_sizes is the
+    // sorted distinct list of such pairs when a prefab family
+    // carries several (so it always holds at least two). Rejecting
+    // those shapes made every fresh import's evidence incomplete,
+    // which silently disabled classification by absence and left
+    // categorised cut recipes showing as current.
+    let size_pair = |value: &Value| {
+        value.as_array().is_some_and(|pair| {
+            pair.len() == 2
+                && pair
+                    .iter()
+                    .all(|axis| axis.as_u64().is_some_and(|axis| (1..=4096).contains(&axis)))
+        })
+    };
+    let field_shape = |field: &str, value: &Value| match field {
+        "item_size" | "container_size" => size_pair(value),
+        "container_sizes" => value
+            .as_array()
+            .is_some_and(|sizes| sizes.len() >= 2 && sizes.iter().all(&size_pair)),
+        _ => scalar(value),
+    };
     by_entity.values().chain(by_tech.values()).all(|record| {
         record.as_object().is_some_and(|record| {
             record.iter().all(|(field, value)| {
                 !field.is_empty()
-                    && scalar(value)
+                    && field_shape(field, value)
                     && (!matches!(field.as_str(), "Blueprint unlocked" | "Fragments to unlock")
                         || nonempty_string(Some(value)))
             })
@@ -1506,7 +1564,8 @@ mod tests {
             "schema_version": 1,
             "foods": [
                 {"tech": "PlacedOre", "name": "Placed Ore", "food": 1.0, "water": 1.0,
-                 "plant_tech": null, "map_tech": "PlacedOre", "growth_seconds": 10.0}
+                 "plant_tech": null, "map_tech": "PlacedOre", "growth_seconds": 10.0,
+                 "harvest_count": 1, "fruit_capacity": 8.0}
             ],
             "resources": [
                 {"tech": "OrphanOre", "name": "Orphan Ore", "category": "unknown", "source": []},
@@ -1585,8 +1644,20 @@ mod tests {
             "FragmentOre",
         ] {
             assert!(!evidence.resource_is_unobtainable(tech), "{tech}");
+        }
+        for tech in [
+            "PlacedOre",
+            "CandidateOre",
+            "DroppedOre",
+            "SourcedOre",
+            "FragmentOre",
+        ] {
             assert!(!evidence.tech_is_unused(tech), "{tech}");
         }
+        // CraftedOre's own recipe is a positive resource route,
+        // but with no route besides that recipe the TechType
+        // itself is unused, matching its Crafting row.
+        assert!(evidence.tech_is_unused("CraftedOre"));
         assert!(evidence.tech_is_unused("LegacyThing"));
         assert!(evidence.recipe_is_unused("LegacyThing", true, true));
         // A categorised recipe with no route besides itself is
@@ -1904,6 +1975,183 @@ mod tests {
         assert!(evidence.recipe_is_unused("CutB", true, true));
         assert!(evidence.tech_is_unused("CutA"));
         assert!(evidence.material_is_unused("CutB"));
+    }
+
+    #[test]
+    fn producer_shapes_keep_evidence_complete_and_cut_items_legacy() {
+        // Regression fixture mirroring the imported route evidence
+        // for cut content that keeps its CraftData category: no
+        // blacklist entry, no default blueprint, no databox, event
+        // or analysis unlock, no field-guide source, and no use by
+        // a routed recipe. One keeps a station-menu listing, one
+        // keeps a fragment scan record whose fragment is placed
+        // nowhere, one recipe consumes itself, and the two raw
+        // materials are consumed only by legacy recipes. The
+        // genuine controls are station upgrades routed by databox
+        // location records and staged Constructor pieces routed
+        // through a self-scanned platform. The fixture also
+        // carries the producers' current shapes: tech-info's
+        // normalised size fields, a flagged cyclic recipe, and
+        // float field-guide counts. Those shapes are part of a
+        // complete import, not malformation; rejecting any of
+        // them disables classification by absence entirely.
+        let mut values = valid_values();
+        let crafted = [
+            ("power_glide", "PowerGlide", "Workbench"),
+            ("lithium_ion_battery", "LithiumIonBattery", "Workbench"),
+            ("thermometer", "Thermometer", "Equipment"),
+            ("terraformer", "Terraformer", "Tools"),
+            ("transfuser", "Transfuser", "Tools"),
+            ("centrifuge", "Centrifuge", "Interior Module"),
+            ("ultra_glide_fins", "UltraGlideFins", "Workbench"),
+            ("swim_charge_fins", "SwimChargeFins", "Workbench"),
+            ("plasteel_tank", "PlasteelTank", "Workbench"),
+            ("high_capacity_tank", "HighCapacityTank", "Workbench"),
+            ("rocket_base", "RocketBase", "Constructor"),
+            ("rocket_stage1", "RocketStage1", "Constructor"),
+            ("rocket_stage2", "RocketStage2", "Constructor"),
+            ("rocket_stage3", "RocketStage3", "Constructor"),
+        ];
+        let recipes = values[2].as_array_mut().unwrap();
+        for (id, tech, category) in crafted {
+            let ingredient = if tech == "PowerGlide" {
+                "power_glide"
+            } else {
+                "placed"
+            };
+            recipes.push(serde_json::json!({
+                "id": id, "name": tech, "tech_type": tech,
+                "category": category, "legacy": false, "blacklisted": false,
+                "grouped": true,
+                "station_craftable": tech == "LithiumIonBattery",
+                "menus": if tech == "LithiumIonBattery" {
+                    serde_json::json!(["Workbench"])
+                } else {
+                    serde_json::json!([])
+                },
+                "ingredients": [{"item": ingredient, "quantity": 1}],
+                "recipe_issue": if tech == "PowerGlide" {
+                    serde_json::json!("cyclic")
+                } else {
+                    serde_json::Value::Null
+                }
+            }));
+        }
+        for (id, tech) in [
+            ("reefback_shell", "ReefbackShell"),
+            ("reefback_advanced_structure", "ReefbackAdvancedStructure"),
+        ] {
+            recipes.push(serde_json::json!({
+                "id": id, "name": tech, "tech_type": tech,
+                "category": "Raw materials", "legacy": false,
+                "ingredients": []
+            }));
+        }
+        for (id, tech, ingredient) in [
+            (
+                "hull_reinforcement_module2",
+                "HullReinforcementModule2",
+                "reefback_shell",
+            ),
+            (
+                "hull_reinforcement_module3",
+                "HullReinforcementModule3",
+                "reefback_advanced_structure",
+            ),
+        ] {
+            recipes.push(serde_json::json!({
+                "id": id, "name": tech, "tech_type": tech,
+                "category": "Crafted items", "legacy": true,
+                "ingredients": [{"item": ingredient, "quantity": 1}],
+                "recipe_issue": if tech == "PowerGlide" {
+                    serde_json::json!("cyclic")
+                } else {
+                    serde_json::Value::Null
+                }
+            }));
+        }
+        let mut next_id = 100;
+        for tech in crafted.iter().map(|(_, tech, _)| *tech).chain([
+            "ReefbackShell",
+            "ReefbackAdvancedStructure",
+            "HullReinforcementModule2",
+            "HullReinforcementModule3",
+            "TransfuserFragment",
+        ]) {
+            values[4]["tech_ids"][tech] = serde_json::json!(next_id);
+            values[4]["names"][tech] = serde_json::json!(tech);
+            next_id += 1;
+        }
+        values[4]["blueprints"]["Transfuser"] = serde_json::json!([
+            {"kind": "scan", "tech": "TransfuserFragment",
+             "is_fragment": true, "encyclopedia": null}
+        ]);
+        for tech in [
+            "UltraGlideFins",
+            "SwimChargeFins",
+            "PlasteelTank",
+            "HighCapacityTank",
+        ] {
+            values[4]["blueprints"][tech] = serde_json::json!([
+                {"kind": "location", "source": "databox", "id": tech}
+            ]);
+        }
+        values[4]["blueprints"]["RocketBase"] = serde_json::json!([
+            {"kind": "scan", "tech": "RocketBase", "is_fragment": false}
+        ]);
+        values[5]["by_entity"]["placed"]["container_size"] = serde_json::json!([6, 8]);
+        values[5]["by_entity"]["candidate"] =
+            serde_json::json!({"container_sizes": [[4, 4], [6, 8]]});
+        values[5]["by_tech"]["PowerGlide"] =
+            serde_json::json!({"item_size": [2, 2], "equipment_type": "Hand"});
+        values[5]["by_tech"]["UltraGlideFins"] = serde_json::json!({"item_size": [2, 2]});
+
+        let evidence = evidence_from(&values);
+        assert!(evidence.complete);
+        for tech in [
+            "PowerGlide",
+            "LithiumIonBattery",
+            "Thermometer",
+            "Terraformer",
+            "Transfuser",
+            "Centrifuge",
+        ] {
+            assert!(evidence.recipe_is_unused(tech, false, true), "{tech}");
+            assert!(evidence.tech_is_unused(tech), "{tech}");
+            assert!(evidence.material_is_unused(tech), "{tech}");
+        }
+        for tech in ["ReefbackShell", "ReefbackAdvancedStructure"] {
+            assert!(evidence.recipe_is_unused(tech, false, false), "{tech}");
+            assert!(evidence.tech_is_unused(tech), "{tech}");
+            assert!(evidence.material_is_unused(tech), "{tech}");
+        }
+        for tech in [
+            "UltraGlideFins",
+            "SwimChargeFins",
+            "PlasteelTank",
+            "HighCapacityTank",
+            "RocketBase",
+            "RocketStage1",
+            "RocketStage2",
+            "RocketStage3",
+        ] {
+            assert!(!evidence.recipe_is_unused(tech, false, true), "{tech}");
+            assert!(!evidence.tech_is_unused(tech), "{tech}");
+            assert!(!evidence.material_is_unused(tech), "{tech}");
+        }
+
+        // Malformed size shapes are still incomplete evidence:
+        // classification by absence hides nothing on them.
+        for malformed in [
+            serde_json::json!({"item_size": [0, 2]}),
+            serde_json::json!({"item_size": "2x2"}),
+            serde_json::json!({"container_sizes": [[4, 4]]}),
+            serde_json::json!({"container_size": [6]}),
+        ] {
+            let mut broken = values.clone();
+            broken[5]["by_tech"]["PowerGlide"] = malformed;
+            assert!(!evidence_from(&broken).complete);
+        }
     }
 
     #[test]

@@ -245,7 +245,16 @@ code.
   blacklist signal is not overridden by world placement, the
   recipe itself, or an unreachable blueprint record. With incomplete evidence nothing is
   classified by absence, and only the extractor legacy flag hides
-  a row.
+  a row. Encyclopedia `tech:` reference rows and Blueprints use
+  the same graph: a crafted TechType with no route besides its
+  own recipe is unused there too, and with complete evidence a
+  blueprint row needs a reachable route, not merely a surviving
+  route record. Evidence validation must match the shapes the
+  producers actually write, including tech-info's normalised
+  `item_size`/`container_size` cell pairs and `container_sizes`
+  pair lists; rejecting a producer shape makes every fresh
+  import's evidence incomplete and silently shows categorised
+  cut recipes as current.
 - STATIC bodies: a PDA body that is exactly `STATIC` is placeholder
   text. Only a route that grants the entry itself (default
   availability, authored PDA/terminal, game script, story/contacts/

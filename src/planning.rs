@@ -759,10 +759,28 @@ impl Data {
     /// legacy, or when planning data recovered no route that actually
     /// unlocks it. A locked reveal alone is not an unlock route.
     pub fn blueprint_is_unused(&self, tech: &str) -> bool {
+        self.blueprint_is_unused_with(tech, &crate::reachability::Evidence::default())
+    }
+    /// As `blueprint_is_unused`, but with reachability evidence:
+    /// when that evidence is complete, a route record alone is not
+    /// enough, because cut content keeps its fragment scan record
+    /// after the fragment stops being placed. The route must be
+    /// reachable, matching Crafting and Encyclopedia. Incomplete
+    /// evidence falls back to route presence, so missing evidence
+    /// hides nothing.
+    pub fn blueprint_is_unused_with(
+        &self,
+        tech: &str,
+        evidence: &crate::reachability::Evidence,
+    ) -> bool {
         self.categories
             .get(tech)
             .is_some_and(|category| category == "Legacy Recipes")
-            || !self.has_blueprint_unlock_route(tech)
+            || if evidence.is_complete() {
+                !evidence.blueprint_is_reachable(tech)
+            } else {
+                !self.has_blueprint_unlock_route(tech)
+            }
     }
     fn remap_legacy_blueprints(&mut self) {
         if self.tech_ids.is_empty() {
@@ -1649,17 +1667,18 @@ fn fragment_variants(index: &Value) -> BTreeMap<String, Vec<FragmentVariant>> {
 /// selection, so a cross-link never lands on a hidden row.
 fn blueprint_in_universe(
     data: &Data,
+    evidence: &crate::reachability::Evidence,
     show_unused: bool,
     show_only_unused: bool,
     selected: &str,
     tech: &str,
 ) -> bool {
     if show_only_unused {
-        data.blueprint_is_unused(tech)
+        data.blueprint_is_unused_with(tech, evidence)
     } else if show_unused {
         true
     } else {
-        !data.blueprint_is_unused(tech) || tech == selected
+        !data.blueprint_is_unused_with(tech, evidence) || tech == selected
     }
 }
 /// First group containing a blueprint, for revealing a cross-link
@@ -1756,6 +1775,9 @@ impl Tools {
     ) {
         let known_ids = Data::known_ids(save);
         let known = |tech: &str| data.known_with(&known_ids, tech);
+        // Reachability evidence is cached by file stamps, so this
+        // is a stamp check per frame, not a re-read.
+        let evidence = crate::reachability::Evidence::load(root);
         // Sorted blueprint list from the load-time index; only the
         // Available-first sort needs an owned copy.
         let fallback_all;
@@ -1808,7 +1830,7 @@ impl Tools {
         }
         if self.show_only_unused
             && !self.selected.is_empty()
-            && !data.blueprint_is_unused(&self.selected)
+            && !data.blueprint_is_unused_with(&self.selected, &evidence)
         {
             self.selected.clear();
             self.reveal_selected = false;
@@ -1825,6 +1847,7 @@ impl Tools {
             .filter(|tech| {
                 blueprint_in_universe(
                     data,
+                    &evidence,
                     self.show_unused,
                     self.show_only_unused,
                     &self.selected,
@@ -1892,6 +1915,7 @@ impl Tools {
                             data.blueprint_matches(tech, &query)
                                 && blueprint_in_universe(
                                     data,
+                                    &evidence,
                                     self.show_unused,
                                     self.show_only_unused,
                                     &self.selected,
@@ -1905,6 +1929,7 @@ impl Tools {
                         .filter(|tech| {
                             blueprint_in_universe(
                                 data,
+                                &evidence,
                                 self.show_unused,
                                 self.show_only_unused,
                                 &self.selected,
@@ -1983,7 +2008,7 @@ impl Tools {
                                 tech.clone(),
                                 data.blueprint_label(tech),
                                 known(tech),
-                                data.blueprint_is_unused(tech),
+                                data.blueprint_is_unused_with(tech, &evidence),
                             ),
                         })
                         .collect();
@@ -2007,7 +2032,8 @@ impl Tools {
                                         0,
                                         0.,
                                         known(tech).then_some("Unlocked"),
-                                        data.blueprint_is_unused(tech).then_some("Unused"),
+                                        data.blueprint_is_unused_with(tech, &evidence)
+                                            .then_some("Unused"),
                                     )
                                 }
                             })
@@ -2049,7 +2075,8 @@ impl Tools {
                                             } else {
                                                 ui.visuals().text_color()
                                             });
-                                            let unused = data.blueprint_is_unused(tech);
+                                            let unused =
+                                                data.blueprint_is_unused_with(tech, &evidence);
                                             let mut clicked = false;
                                             ui.horizontal_top(|ui| {
                                                 if grouped {
@@ -2106,7 +2133,7 @@ impl Tools {
                     let known = known(&self.selected);
                     let routes = data.blueprints.get(&self.selected);
                     crate::ui_polish::heading(ui, data.blueprint_label(&self.selected));
-                    if data.blueprint_is_unused(&self.selected) {
+                    if data.blueprint_is_unused_with(&self.selected, &evidence) {
                         crate::ui_polish::classification_badge(ui, "Unused");
                     }
                     let source_labels = data.source_labels(&self.selected);
@@ -5737,12 +5764,30 @@ mod tests {
         assert!(!data.blueprint_is_unused("GrantedThing"));
         assert!(data.blueprint_is_unused("ListedThing"));
         assert!(data.blueprint_is_unused("LegacyThing"));
+        // With complete reachability evidence a route record is
+        // not enough: ScannedThing's fragment is placed nowhere,
+        // so its blueprint is unused, while reachable default and
+        // granted routes stay used. Incomplete evidence (the
+        // default above) hides nothing on route presence alone.
+        let evidence = crate::reachability::Evidence::complete_for_test(
+            &[],
+            &[],
+            &[],
+            &["DefaultThing", "GrantedThing"],
+        );
+        assert!(!data.blueprint_is_unused_with("DefaultThing", &evidence));
+        assert!(data.blueprint_is_unused_with("ScannedThing", &evidence));
+        assert!(!data.blueprint_is_unused_with("GrantedThing", &evidence));
+        assert!(data.blueprint_is_unused_with("ListedThing", &evidence));
+        assert!(data.blueprint_is_unused_with("LegacyThing", &evidence));
+        let incomplete = crate::reachability::Evidence::default();
         // Universe: neither toggle shows used rows plus a
         // cross-linked unused selection; Show Unused adds every
         // unused row; Show Only Unused lists unused rows only,
         // with no selected used row leaking in.
         assert!(blueprint_in_universe(
             &data,
+            &incomplete,
             false,
             false,
             "",
@@ -5750,6 +5795,7 @@ mod tests {
         ));
         assert!(!blueprint_in_universe(
             &data,
+            &incomplete,
             false,
             false,
             "",
@@ -5757,6 +5803,7 @@ mod tests {
         ));
         assert!(blueprint_in_universe(
             &data,
+            &incomplete,
             false,
             false,
             "LegacyThing",
@@ -5764,20 +5811,36 @@ mod tests {
         ));
         assert!(blueprint_in_universe(
             &data,
+            &incomplete,
             true,
             false,
             "",
             "ScannedThing"
         ));
-        assert!(blueprint_in_universe(&data, true, false, "", "LegacyThing"));
+        assert!(blueprint_in_universe(
+            &data,
+            &incomplete,
+            true,
+            false,
+            "",
+            "LegacyThing"
+        ));
         assert!(!blueprint_in_universe(
             &data,
+            &incomplete,
             true,
             true,
             "ScannedThing",
             "ScannedThing"
         ));
-        assert!(blueprint_in_universe(&data, true, true, "", "LegacyThing"));
+        assert!(blueprint_in_universe(
+            &data,
+            &incomplete,
+            true,
+            true,
+            "",
+            "LegacyThing"
+        ));
     }
     #[test]
     fn blueprint_search_covers_source_location_and_event() {
