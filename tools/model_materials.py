@@ -9,7 +9,13 @@ def render_state(doc):
     dst = int(floats.get("_DstBlend", 0))
     cutout = bool(floats.get("_EnableCutOff", 0)) or mode == 1
     blended = not cutout and (mode in (2, 3) or dst != 0 or src != 1)
+    cull = int(floats.get("_MyCullVariable", floats.get("_Cull", 2)))
     return dict(
+        # Unity CullMode: 0 off, 1 front, 2 back (the shader default
+        # when the material does not author _Cull). Without this the
+        # planner drew reverse interior polygons two-sided, plugging
+        # window openings with the frame's back faces.
+        cull_mode=cull if cull in (0, 1, 2) else 2,
         alpha_mode=1 if cutout else 2 if blended else 0,
         cutoff=float(floats.get("_Cutoff", 0.5)),
         blend_src=src,

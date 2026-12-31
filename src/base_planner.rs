@@ -2882,10 +2882,14 @@ impl Planner {
                         {
                             continue;
                         }
-                        if roof && matches!(role, "roof" | "ceiling_cover")
+                        // Floor/ceiling covers are the interior
+                        // squares around ladder cells: they render in
+                        // stacked rooms too (lower ceiling, upper
+                        // floor), with only the fitted ladder/tank
+                        // cell opened above. Suppressing them when
+                        // stacked removed every ladder square.
+                        if roof && role == "roof"
                             || role == "roof" && above
-                            || role == "ceiling_cover" && above
-                            || role == "floor_cover" && below
                             || matches!(role, "exterior_floor" | "exterior_support") && below
                         {
                             continue;
@@ -4803,11 +4807,12 @@ mod tests {
                 .map(|i| i.mesh.clone())
                 .collect::<Vec<_>>()
         };
-        // Stacked rooms: no ceiling/floor cover slabs between layers,
+        // Stacked rooms: interior floor/ceiling cover squares render
+        // on both sides of the boundary (lower ceiling, upper floor);
         // plain reactor top without a dome.
         let stacked = names(&app);
-        assert_eq!(stacked.iter().filter(|m| *m == "ceiling-cover").count(), 1);
-        assert_eq!(stacked.iter().filter(|m| *m == "floor-cover").count(), 1);
+        assert_eq!(stacked.iter().filter(|m| *m == "ceiling-cover").count(), 2);
+        assert_eq!(stacked.iter().filter(|m| *m == "floor-cover").count(), 2);
         assert!(stacked.iter().any(|m| m == "reactor"));
         app.plan.attachments.push(Attachment {
             id: 4,

@@ -488,7 +488,7 @@ pub(crate) fn border_segments(regions: &[u16], w: usize, h: usize) -> Vec<[[f32;
 /// Detailed depth-map shading controls shared by desktop, web and
 /// export. The application default is the Desktop Classic preset.
 /// Missing fields in an existing saved depth object fill from the
-/// same Desktop Classic values below. A complete saved depth object
+/// legacy values below. A complete saved depth object
 /// (Desktop New, Reference, custom or any other preset) is preserved
 /// exactly; only fresh installs, Reset and other default paths use
 /// Desktop Classic. Those legacy
@@ -544,11 +544,12 @@ impl Default for DepthParams {
     }
 }
 impl DepthParams {
-    /// Original desktop values. These remain the Desktop Classic
-    /// preset, the base every other preset overrides, the fallback
-    /// for invalid saved values, and the fill for fields missing
-    /// from an older saved depth object, and the application
-    /// default for fresh installs and Reset.
+    /// Original desktop values. These remain the base every preset
+    /// overrides, the fallback for invalid saved values, and the
+    /// fill for fields missing from an older saved depth object.
+    /// Desktop Classic overrides only its occlusion values below;
+    /// fresh installs and Reset use that preset as the application
+    /// default.
     fn legacy_default() -> Self {
         Self {
             relief_strength: 0.95,
@@ -701,10 +702,14 @@ impl DepthPreset {
     pub(crate) fn params(self) -> DepthParams {
         let mut p = DepthParams::legacy_default();
         match self {
-            // Legacy parameter values only; shared discontinuity
-            // guards in relief shading still apply, as documented
-            // on DepthParams.
-            Self::DesktopClassic | Self::Custom => {}
+            // Legacy parameter values plus the approved occlusion
+            // tweak; shared discontinuity guards in relief shading
+            // still apply, as documented on DepthParams.
+            Self::DesktopClassic => {
+                p.occlusion_radius = 200.0;
+                p.occlusion_strength = 0.20;
+            }
+            Self::Custom => {}
             Self::DesktopNew => {
                 // Desktop Classic's pigment and gentle directional
                 // shading, retuned so relative depth carries more
@@ -2776,23 +2781,14 @@ mod tests {
                 if x * x + y * y <= 8. * 8. { 0. } else { -100. }
             })
             .collect();
+        // Isolate the discontinuity guards from Desktop Classic's
+        // intentional horizon occlusion, which darkens these points.
+        let mut classic_without_occlusion = DepthPreset::DesktopClassic.params();
+        classic_without_occlusion.occlusion_strength = 0.0;
         for (x, y) in [(96, 64), (32, 64), (64, 96), (64, 32)] {
             assert!(
-                (relief_with(
-                    &raised,
-                    &meta,
-                    x,
-                    y,
-                    [-200., 0.],
-                    DepthPreset::DesktopClassic.params()
-                ) - relief_with(
-                    &flat,
-                    &meta,
-                    x,
-                    y,
-                    [-200., 0.],
-                    DepthPreset::DesktopClassic.params()
-                ))
+                (relief_with(&raised, &meta, x, y, [-200., 0.], classic_without_occlusion)
+                    - relief_with(&flat, &meta, x, y, [-200., 0.], classic_without_occlusion))
                 .abs()
                     < 0.001
             );
@@ -2864,6 +2860,28 @@ mod tests {
     fn depth_presets_defaults_and_custom_detection() {
         assert_eq!(DepthParams::default(), DepthPreset::DesktopClassic.params());
         assert_eq!(DepthParams::default().preset(), DepthPreset::DesktopClassic);
+        assert_eq!(DepthParams::default().occlusion_radius, 200.0);
+        assert_eq!(DepthParams::default().occlusion_strength, 0.20);
+        for preset in [
+            DepthPreset::Soft,
+            DepthPreset::Detailed,
+            DepthPreset::HighContrast,
+            DepthPreset::FlatDepth,
+            DepthPreset::NoShadows,
+        ] {
+            assert_eq!(
+                preset.params().occlusion_radius,
+                128.0,
+                "{}",
+                preset.label()
+            );
+            assert_eq!(
+                preset.params().occlusion_strength,
+                0.0,
+                "{}",
+                preset.label()
+            );
+        }
         assert_ne!(DepthPreset::DesktopNew.params(), DepthParams::default());
         for preset in DepthPreset::ALL {
             assert_eq!(preset.params().preset(), preset, "{}", preset.label());
@@ -3101,8 +3119,12 @@ mod tests {
                 })
                 .sum::<f32>()
         };
-        let default = lobe(DepthPreset::DesktopClassic.params());
-        let mut no_local = DepthPreset::DesktopClassic.params();
+        // Isolate the discontinuity guards from Desktop Classic's
+        // intentional horizon occlusion, which darkens these points.
+        let mut classic_without_occlusion = DepthPreset::DesktopClassic.params();
+        classic_without_occlusion.occlusion_strength = 0.0;
+        let default = lobe(classic_without_occlusion);
+        let mut no_local = classic_without_occlusion;
         no_local.local_relief = false;
         let mut no_broad = DepthPreset::DesktopClassic.params();
         no_broad.fine_weight = 1.0;
@@ -3134,9 +3156,10 @@ mod tests {
         // test. The halo is the seabed ring beside the rim
         // shading far from far seabed at the same height. The
         // discontinuity guards remove Desktop Classic's old
-        // saturated hillshade band entirely; Desktop New and
-        // Reference retain only bounded enclosed-seabed
-        // darkening from local relief and horizon occlusion.
+        // saturated hillshade band entirely; Desktop Classic,
+        // Desktop New and Reference retain only bounded
+        // enclosed-seabed darkening from local relief and horizon
+        // occlusion.
         let meta = relief_metadata(128);
         let island: Vec<_> = (0..128 * 128)
             .map(|i| {
@@ -3166,7 +3189,7 @@ mod tests {
         let desktop_new = ring_deviation(DepthPreset::DesktopNew.params());
         let reference = ring_deviation(DepthPreset::Reference.params());
         assert!(
-            default < 0.001 && desktop_new < 0.065 && reference < 0.07 && desktop_new <= reference,
+            default < 0.08 && desktop_new < 0.065 && reference < 0.07 && desktop_new <= reference,
             "halo deviation default {default}, desktop new {desktop_new}, reference {reference}"
         );
         // Relative depth separates the island top from the

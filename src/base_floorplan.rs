@@ -1681,8 +1681,11 @@ pub(crate) fn compose(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let needs_reimport =
-        floorplan_version != FLOORPLAN_VERSION || entries.iter().any(|entry| entry.missing_shape);
+    // Only a stale catalogue version asks for a reimport. A missing
+    // shape in a current catalogue (unknown/modded piece, extractor
+    // gap) cannot be fixed by reimporting, so it is covered by the
+    // omitted count instead of a permanent warning on fresh imports.
+    let needs_reimport = floorplan_version != FLOORPLAN_VERSION;
     Composed {
         entries,
         joins,
@@ -2767,7 +2770,9 @@ mod tests {
         assert!(unknown.unknown && unknown.polygons.is_empty());
         assert_eq!(unknown.position, [7.0, 0.0, 8.0]);
         assert!(!unknown.interior());
-        assert!(hidden.needs_reimport);
+        // Unknown/modded pieces in a current catalogue must not
+        // demand a reimport that cannot fix them.
+        assert!(!hidden.needs_reimport);
         let geometry = floorplan_geometry(
             &hidden,
             Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0)),
@@ -3230,7 +3235,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_structural_shape_requests_catalogue_reimport() {
+    fn missing_structural_shape_in_current_catalogue_does_not_request_reimport() {
         let mut room = piece("BaseRoom", "BasePieces", "base_cell");
         room.floorplan.polygons.clear();
         let composed = compose_current(
@@ -3239,7 +3244,7 @@ mod tests {
             &[],
             false,
         );
-        assert!(composed.needs_reimport);
+        assert!(!composed.needs_reimport);
         assert!(composed.entries[0].missing_shape);
         assert!(!composed.entries[0].unknown);
     }
@@ -4152,7 +4157,9 @@ mod tests {
             .find(|entry| entry.tech == "BaseHatch")
             .unwrap();
         assert!(hatch_entry.missing_shape && hatch_entry.polygons.is_empty());
-        assert!(missing.needs_reimport);
+        // Current catalogue: a missing variant is an extractor gap a
+        // reimport cannot fix, so no reimport warning.
+        assert!(!missing.needs_reimport);
 
         // Merged partition: two halves in one cell become one entry.
         let mut large = shaped_piece(

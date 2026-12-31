@@ -22,6 +22,11 @@ class MaterialTests(unittest.TestCase):
         self.assertEqual(glass["alpha_mode"], 2)
         self.assertFalse(glass["depth_write"])
         self.assertEqual(render_state(doc(_EnableCutOff=1, _Cutoff=0.3))["cutoff"], 0.3)
+        # Cull mode must reach planner sidecars: reverse interior
+        # polygons drawn two-sided plug window openings.
+        self.assertEqual(render_state(doc(_Cull=1))["cull_mode"], 1)
+        self.assertEqual(render_state(doc(_MyCullVariable=0))["cull_mode"], 0)
+        self.assertEqual(render_state(doc())["cull_mode"], 2)
 
     def test_opaque_alpha_is_not_opacity_and_glass_composites(self):
         with tempfile.TemporaryDirectory() as tmp:
