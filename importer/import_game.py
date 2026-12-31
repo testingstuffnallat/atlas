@@ -2288,8 +2288,8 @@ class Importer:
         (overlapped with terrain extraction); the palette in
         data/terrain-colours must not be deleted or re-extracted.
         metadata overrides data/metadata.json for sampling that overlaps
-        the catalog branch rewriting it; TerrainProbe reads only the
-        origin from it, which the snapshot preserves.
+        the catalog branch rewriting it; TerrainProbe reads the origin
+        and game_id from it, both of which the snapshot preserves.
         """
         helper = self._terrain_probe_helper()
         output = (

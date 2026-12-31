@@ -89,41 +89,62 @@ internal sealed class Terrain : IVoxeland, IVoxelandChunk
 #endif
     Terrain(string game, string metadata)
     {
-        // Bind to the selected profile's world folder when metadata
-        // records it; an install holding both games' worlds must not
-        // mesh whichever folder enumerates first.
-        string? worldFolder = null;
-        using (var metaDoc = JsonDocument.Parse(File.ReadAllText(metadata)))
+        using var meta = JsonDocument.Parse(File.ReadAllText(metadata));
+        // Bind the world to the metadata's game profile instead of
+        // accepting whichever sole CompiledOctreesCache exists: an
+        // installation carrying both worlds must mesh the selected
+        // game's terrain, never the other game's.
+        string? gameId = meta.RootElement.TryGetProperty("game_id", out var idElement)
+            && idElement.ValueKind == JsonValueKind.String
+            ? idElement.GetString()
+            : null;
+        string? worldFolder = gameId switch
         {
-            if (metaDoc.RootElement.TryGetProperty("world_folder", out var folderValue)
-                && folderValue.ValueKind == JsonValueKind.String)
-                worldFolder = folderValue.GetString();
+            "subnautica" => "Build18",
+            "below-zero" => "Expansion",
+            null or "" => null,
+            _ => throw new InvalidDataException($"Unknown game id in terrain metadata: {gameId}"),
+        };
+        // Metadata also records the profile's world_folder; when
+        // both are present they must agree, never silently mesh the
+        // other game's world.
+        string? recordedFolder = meta.RootElement.TryGetProperty("world_folder", out var folderElement)
+            && folderElement.ValueKind == JsonValueKind.String
+            ? folderElement.GetString()
+            : null;
+        if (!string.IsNullOrEmpty(recordedFolder))
+        {
+            if (recordedFolder != Path.GetFileName(recordedFolder))
+                throw new InvalidDataException("Invalid terrain world folder in metadata.");
+            if (worldFolder != null && recordedFolder != worldFolder)
+                throw new InvalidDataException($"Terrain metadata game {gameId} expects world {worldFolder}, not {recordedFolder}.");
+            worldFolder = recordedFolder;
         }
         var unmanaged = Path.Combine(game, "StreamingAssets", "SNUnmanagedData");
-        string[] roots;
-        if (!string.IsNullOrEmpty(worldFolder))
+        string root;
+        if (worldFolder != null)
         {
-            if (worldFolder != Path.GetFileName(worldFolder))
-                throw new InvalidDataException("Invalid terrain world folder in metadata.");
-            var selected = Path.Combine(unmanaged, worldFolder);
-            if (!Directory.Exists(Path.Combine(selected, "CompiledOctreesCache")))
-                throw new InvalidDataException($"Selected terrain world {worldFolder} has no CompiledOctreesCache.");
-            roots = new[] { selected };
+            root = Path.Combine(unmanaged, worldFolder);
+            if (!Directory.Exists(Path.Combine(root, "CompiledOctreesCache")))
+                throw new InvalidDataException($"Expected terrain world {worldFolder} in the selected installation.");
         }
         else
         {
-            roots = Directory.GetDirectories(unmanaged)
+            // Legacy metadata without a game id: only an unambiguous
+            // sole world is acceptable.
+            var roots = Directory.GetDirectories(unmanaged)
                 .Where(p => Directory.Exists(Path.Combine(p, "CompiledOctreesCache"))).ToArray();
             if (roots.Length != 1) throw new InvalidDataException("Expected one terrain world in the selected installation.");
+            root = roots[0];
         }
-        cache = Path.Combine(roots[0], "CompiledOctreesCache");
+        cache = Path.Combine(root, "CompiledOctreesCache");
         // index.txt is escaped text in this shipped world, rather than ordinary physical lines.
-        var lines = File.ReadAllText(Path.Combine(roots[0], "index.txt")).Replace("\\r\\n", "\n").Split('\n');
+        var lines = File.ReadAllText(Path.Combine(root, "index.txt")).Replace("\\r\\n", "\n").Split('\n');
+        if (lines.Length < 5) throw new InvalidDataException("Unsupported terrain tree/batch dimensions.");
         dims = lines[2].Split(' ', StringSplitOptions.RemoveEmptyEntries).Select(int.Parse).ToArray();
-        // World dimensions come from the index; only the mesher's
-        // tree size (32) and batch shape (5x5x5 trees) are fixed.
-        if (dims.Length != 3 || dims.Any(v => v <= 0) || lines[3].Trim() != "32" || lines[4].Trim() != "5 5 5") throw new InvalidDataException("Unsupported terrain tree/batch dimensions.");
-        using var meta = JsonDocument.Parse(File.ReadAllText(metadata));
+        // World dimensions come from the index; only the structural
+        // 32-metre tree and 5x5x5 batch this adapter meshes are fixed.
+        if (dims.Length != 3 || dims.Any(d => d <= 0 || d > 4096) || lines[3].Trim() != "32" || lines[4].Trim() != "5 5 5") throw new InvalidDataException("Unsupported terrain tree/batch dimensions.");
         var o = meta.RootElement.GetProperty("origin"); origin = new(o[0].GetSingle(), o[1].GetSingle(), o[2].GetSingle());
         types = Enumerable.Range(0, 256).Select(_ => new VoxelandBlockType()).ToArray();
         ws.rws = new Voxeland.RasterWorkspace();
@@ -145,10 +166,11 @@ internal sealed class Terrain : IVoxeland, IVoxelandChunk
         if (File.Exists(file))
         {
             // Parse the whole file from one read instead of a BinaryReader
-            // call per tree. The record layout and validation are unchanged:
-            // out-of-world trees have no record in the file, every present
-            // tree is a little-endian node count followed by 4-byte nodes,
-            // and no trailing bytes are allowed.
+            // call per tree. Out-of-world trees have no record in the
+            // file; every present tree is a little-endian node count
+            // followed by 4-byte nodes. A count of zero is an air tree,
+            // versions newer than 4 keep the same layout, and trailing
+            // bytes are ignored, matching the game's reader.
             byte[] raw = File.ReadAllBytes(file);
             if (raw.Length < 4) throw new EndOfStreamException($"Truncated terrain batch: {file}");
             int version = BinaryPrimitives.ReadInt32LittleEndian(raw);
@@ -317,6 +339,14 @@ internal sealed class Terrain : IVoxeland, IVoxelandChunk
         return compared;
     }
     // Binary stream stores world-space triangles and per-vertex normal Y; no OBJ axis conversion.
+    // Mesher adapter divergences from a live game frame, none of
+    // which are provably geometry-neutral from decompiled code:
+    // LOD0 always, meshRes 32, tree offset x32, faceCreator null,
+    // blank VoxelandBlockType[256] material metadata, meshMins and
+    // meshMaxs -1, BuildMesh(false, int.MaxValue), grass disabled,
+    // and Solid() threshold density >= 126 (type when density is 0).
+    // Scanner Terrain inherits the simplified stored-mesh limits of
+    // the game's scanner export rather than these.
     long WriteTree(BinaryWriter writer, int x, int y, int z)
     {
         offsetX = x * 32; offsetY = y * 32; offsetZ = z * 32;
@@ -585,22 +615,6 @@ internal sealed class Terrain : IVoxeland, IVoxelandChunk
             foreach (var requested in files)
                 if (!File.Exists(requested)) throw new FileNotFoundException($"Requested terrain batch is missing: {requested}");
         }
-        else
-        {
-            // Census: batches the world index implies but the cache
-            // lacks are meshed as air; say how many instead of
-            // silently producing holes.
-            var present = new HashSet<string>(files.Select(Path.GetFileName)!);
-            int expected = 0, missing = 0;
-            for (int bx = 0; bx * 5 < terrain.dims[0]; bx++)
-            for (int by = 0; by * 5 < terrain.dims[1]; by++)
-            for (int bz = 0; bz * 5 < terrain.dims[2]; bz++)
-            {
-                expected++;
-                if (!present.Contains($"compiled-batch-{bx}-{by}-{bz}.optoctrees")) missing++;
-            }
-            if (missing > 0) Console.Error.WriteLine($"Terrain batches missing: {missing} of {expected} (meshed as air)");
-        }
         // Batch coordinates are the detail-tile identity
         // (batch-x-y-z), shared across every shard. Validate the whole
         // set before sharding: a non-canonical name (leading zeros, a
@@ -624,6 +638,31 @@ internal sealed class Terrain : IVoxeland, IVoxelandChunk
                 throw new InvalidDataException($"Terrain batch outside the world: {name}");
             if (!seenBatches.Add((xyz[0], xyz[1], xyz[2])))
                 throw new InvalidDataException($"Duplicate terrain batch: {name}");
+        }
+        if (selector == null && (shard == null || shard.StartsWith("--shard=0/", StringComparison.Ordinal)))
+        {
+            // Completeness census: missing batch files mesh as air,
+            // so name the gap instead of silently holing the world.
+            // A warning, not a failure: edge batches may legitimately
+            // be absent, and only calibration can say which.
+            var present = new HashSet<(int, int, int)>(seenBatches);
+            var missing = new List<string>();
+            for (int bx = 0; bx * 5 < terrain.dims[0]; bx++)
+                for (int by = 0; by * 5 < terrain.dims[1]; by++)
+                    for (int bz = 0; bz * 5 < terrain.dims[2]; bz++)
+                        if (!present.Contains((bx, by, bz)))
+                            missing.Add($"compiled-batch-{bx}-{by}-{bz}.optoctrees");
+            int expected = (terrain.dims[0] + 4) / 5 * ((terrain.dims[1] + 4) / 5) * ((terrain.dims[2] + 4) / 5);
+            Console.Error.WriteLine(JsonSerializer.Serialize(new
+            {
+                terrain_census = new
+                {
+                    expected_batches = expected,
+                    found_batches = files.Length,
+                    missing_batches = missing.Count,
+                    missing_sample = missing.Take(20).ToArray(),
+                }
+            }));
         }
         if (shard != null)
         {
