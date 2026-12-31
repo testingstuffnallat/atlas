@@ -244,6 +244,7 @@ impl Dashboard {
                             self.floorplan_version,
                             base,
                             &mut self.shared_floorplan,
+                            "base-sharing-floorplan",
                         );
                     }
                     // Mode switch, not a checkbox; replacing is
@@ -366,6 +367,7 @@ pub(super) fn base_floorplan(
     floorplan_version: u64,
     plan: &Value,
     state: &mut crate::base_floorplan::FloorplanState,
+    resize_id: &str,
 ) {
     if let Err(error) = crate::companion_model::validate_base_value(plan) {
         ui.colored_label(crate::ui_polish::RED(), error);
@@ -414,18 +416,21 @@ pub(super) fn base_floorplan(
         attachments.extend(disabled);
     }
     let suspended = 0;
-    let height = crate::base_floorplan::total_height(ui, 220.0);
-    crate::base_floorplan::show(
-        ui,
-        catalog,
-        &placements,
-        &attachments,
-        &free_placements,
-        state,
-        height,
-        floorplan_version,
-        suspended,
-    );
+    let default_height = crate::base_floorplan::total_height(ui, 220.0);
+    let min_height = crate::base_floorplan::total_height(ui, 120.0);
+    crate::ui_polish::resizable_height(ui, resize_id, default_height, min_height, |ui, height| {
+        crate::base_floorplan::show(
+            ui,
+            catalog,
+            &placements,
+            &attachments,
+            &free_placements,
+            state,
+            height,
+            floorplan_version,
+            suspended,
+        );
+    });
 }
 #[cfg(test)]
 mod tests {

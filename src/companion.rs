@@ -1120,6 +1120,7 @@ impl Dashboard {
             self.floorplan_version,
             plan,
             &mut self.saved_floorplan,
+            "saved-bases-floorplan",
         );
         if let Some(warnings) = base["warnings"].as_array()
             && !warnings.is_empty()

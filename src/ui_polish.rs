@@ -4676,6 +4676,56 @@ pub fn collapsing_section_state<R>(
     (result, header.clicked())
 }
 
+/// Content with a user-dragged height: divider below, persisted in
+/// egui memory, double-click resets to the default height.
+pub fn resizable_height<R>(
+    ui: &mut egui::Ui,
+    id: &str,
+    default_height: f32,
+    min_height: f32,
+    content: impl FnOnce(&mut egui::Ui, f32) -> R,
+) -> R {
+    const MAX_HEIGHT: f32 = 100_000.;
+    let height_id = ui.make_persistent_id(("resizable-height-user-height", id));
+    let height = ui
+        .ctx()
+        .data_mut(|data| data.get_persisted::<f32>(height_id))
+        .filter(|height| height.is_finite())
+        .unwrap_or(default_height)
+        .clamp(min_height, MAX_HEIGHT);
+    let result = content(ui, height);
+    let (rect, divider) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 8.),
+        egui::Sense::click_and_drag(),
+    );
+    let hovered = divider.hovered() || divider.dragged();
+    let separator = ui.style().visuals.widgets.noninteractive.bg_stroke;
+    ui.painter().line_segment(
+        [
+            egui::pos2(rect.left(), rect.center().y),
+            egui::pos2(rect.right(), rect.center().y),
+        ],
+        if hovered {
+            egui::Stroke::new(2.5_f32, ACCENT())
+        } else {
+            separator
+        },
+    );
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+    if divider.dragged() {
+        let height = (height + divider.drag_delta().y).clamp(min_height, MAX_HEIGHT);
+        ui.ctx()
+            .data_mut(|data| data.insert_persisted(height_id, height));
+    }
+    if divider.double_clicked() {
+        ui.ctx().data_mut(|data| data.remove::<f32>(height_id));
+    }
+    divider.hover_text_once("Drag to resize; double-click to reset");
+    result
+}
+
 /// A collapsible section whose body height the user can drag-resize.
 /// Until the user drags the divider, the body auto-fits its *full*
 /// content height however long the content is: there is no internal
@@ -6283,6 +6333,59 @@ mod tests {
         assert!(output.shapes.iter().any(|shape| {
             matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text().contains("load a save first"))
         }));
+    }
+
+    #[test]
+    fn resizable_height_divider_drag_persists_height() {
+        let ctx = egui::Context::default();
+        let marker_pos = std::cell::Cell::new(0f32);
+        let seen_height = std::cell::Cell::new(0f32);
+        let render = |events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(360., 1000.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        resizable_height(ui, "test-floorplan", 220., 120., |ui, height| {
+                            seen_height.set(height);
+                            ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), height),
+                                egui::Sense::hover(),
+                            );
+                        });
+                        marker_pos.set(ui.label("below").rect.top());
+                    });
+                },
+            )
+        };
+        render(vec![]);
+        assert_eq!(seen_height.get(), 220.);
+        let before = marker_pos.get();
+        let start = egui::pos2(180., before - 6.);
+        let end = start + egui::vec2(0., 100.);
+        render(vec![egui::Event::PointerMoved(start)]);
+        render(vec![egui::Event::PointerButton {
+            pos: start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        render(vec![egui::Event::PointerMoved(end)]);
+        render(vec![egui::Event::PointerButton {
+            pos: end,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        render(vec![]);
+        assert!(seen_height.get() > 280., "height {}", seen_height.get());
+        assert!(marker_pos.get() > before + 60.);
     }
 
     #[test]
