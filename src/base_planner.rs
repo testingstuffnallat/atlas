@@ -311,6 +311,8 @@ pub struct Planner {
     history: edit::History,
     derived: std::cell::RefCell<DerivedCache>,
     loaded: bool,
+    left_panel: crate::ui_polish::HideablePanel,
+    right_panel: crate::ui_polish::HideablePanel,
 }
 impl Planner {
     pub fn new(root: PathBuf, state_dir: PathBuf) -> Self {
@@ -388,6 +390,12 @@ impl Planner {
             history: edit::History::default(),
             derived: Default::default(),
             loaded: false,
+            left_panel: crate::ui_polish::HideablePanel::new(
+                crate::ui_polish::LIST_SIDEBAR.default,
+            ),
+            right_panel: crate::ui_polish::HideablePanel::new(
+                crate::ui_polish::INSPECTOR_SIDEBAR.default,
+            ),
         };
         if load {
             app.reload();
@@ -3345,18 +3353,44 @@ impl Planner {
     fn sidebars(&mut self, ctx: &egui::Context) -> bool {
         let mut import = false;
         let window = crate::ui_polish::window_width(ctx);
-        egui::SidePanel::left("base-options")
-            .default_width(crate::ui_polish::LIST_SIDEBAR.responsive_default(window, 0.42))
-            .width_range(crate::ui_polish::LIST_SIDEBAR.responsive_range(window, 0.42))
-            .show(ctx, |ui| {
+        let mut left_panel = self.left_panel;
+        left_panel
+            .adopt_default_width(crate::ui_polish::LIST_SIDEBAR.responsive_default(window, 0.42));
+        crate::ui_polish::hideable_side_panel(
+            ctx,
+            egui::Id::new("base-options"),
+            crate::ui_polish::PanelSide::Left,
+            &mut left_panel,
+            crate::ui_polish::LIST_SIDEBAR.responsive_range(window, 0.42),
+            "Show Options Panel",
+            |ui| {
                 import = crate::ui_polish::sidebar_scroll_pill(ui, "base-left", false, |ui| {
                     self.left(ui)
                 });
-            });
+            },
+        );
+        self.left_panel = left_panel;
+        let mut right_panel = self.right_panel;
+        right_panel.adopt_default_width(
+            crate::ui_polish::INSPECTOR_SIDEBAR.responsive_default(window, 0.42),
+        );
         if window < 980. {
             // Narrow window: the requirements inspector collapses
             // to a bottom strip so the canvas keeps usable width
-            // instead of two sidebars squeezing it to nothing.
+            // instead of two sidebars squeezing it to nothing. A
+            // panel hidden in the wide layout stays hidden here,
+            // reopening from the same edge arrow tab.
+            if crate::ui_polish::hideable_panel_edge_tab(
+                ctx,
+                egui::Id::new("base-requirements"),
+                crate::ui_polish::PanelSide::Right,
+                &mut right_panel,
+                crate::ui_polish::INSPECTOR_SIDEBAR.responsive_range(window, 0.42),
+                "Show Requirements Panel",
+            ) {
+                self.right_panel = right_panel;
+                return import;
+            }
             egui::TopBottomPanel::bottom("base-requirements-bottom")
                 .default_height(220.)
                 .height_range(120.0..=420.0)
@@ -3365,13 +3399,19 @@ impl Planner {
                     crate::ui_polish::central_scroll(ui, "base-right-bottom", |ui| self.right(ui));
                 });
         } else {
-            egui::SidePanel::right("base-requirements")
-                .default_width(crate::ui_polish::INSPECTOR_SIDEBAR.responsive_default(window, 0.42))
-                .width_range(crate::ui_polish::INSPECTOR_SIDEBAR.responsive_range(window, 0.42))
-                .show(ctx, |ui| {
+            crate::ui_polish::hideable_side_panel(
+                ctx,
+                egui::Id::new("base-requirements"),
+                crate::ui_polish::PanelSide::Right,
+                &mut right_panel,
+                crate::ui_polish::INSPECTOR_SIDEBAR.responsive_range(window, 0.42),
+                "Show Requirements Panel",
+                |ui| {
                     crate::ui_polish::sidebar_scroll(ui, "base-right", |ui| self.right(ui));
-                });
+                },
+            );
         }
+        self.right_panel = right_panel;
         import
     }
     pub fn ui(&mut self, ctx: &egui::Context, frame: &eframe::Frame) -> bool {
@@ -4225,15 +4265,16 @@ mod tests {
         crate::apply_atlas_theme(&ctx, 26.);
         draw(&mut app, &ctx, vec![]);
         draw(&mut app, &ctx, vec![]);
-        // Dragging past the minimum stops at the shared sidebar
-        // floor, not at the content width: no snap-back and no
-        // unpainted gap beside the canvas.
+        // Dragging past the minimum (but not past the hide
+        // threshold) stops at the shared sidebar floor, not at
+        // the content width: no snap-back and no unpainted gap
+        // beside the canvas.
         let left = panel(&ctx, "base-options");
         drag(
             &mut app,
             &ctx,
             egui::pos2(left.right(), 200.),
-            egui::pos2(100., 200.),
+            egui::pos2(120., 200.),
         );
         let left = panel(&ctx, "base-options");
         assert!(
@@ -4245,7 +4286,7 @@ mod tests {
             &mut app,
             &ctx,
             egui::pos2(right.left(), 200.),
-            egui::pos2(1400. - 100., 200.),
+            egui::pos2(1400. - 160., 200.),
         );
         let right = panel(&ctx, "base-requirements");
         assert!(
@@ -4264,7 +4305,7 @@ mod tests {
             &mut app,
             &ctx,
             egui::pos2(400., 200.),
-            egui::pos2(100., 200.),
+            egui::pos2(120., 200.),
         );
         drag(
             &mut app,
@@ -4277,7 +4318,7 @@ mod tests {
             &mut app,
             &ctx,
             egui::pos2(1400. - 480., 200.),
-            egui::pos2(1400. - 100., 200.),
+            egui::pos2(1400. - 160., 200.),
         );
         // The chosen widths persist through redraws and changes in reading size.
         crate::apply_atlas_theme(&ctx, 18.);

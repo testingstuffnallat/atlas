@@ -43,7 +43,7 @@ class DetectionTests(unittest.TestCase):
             self.assertEqual(found, {"subnautica": sn, "below-zero": bz})
             self.assertTrue(
                 all(
-                    path.name in ("Subnautica", "SubnauticaZero")
+                    path.name in ("Subnautica", "SubnauticaZero", "Subnautica Expansion")
                     for path in searched
                 )
             )
@@ -109,6 +109,51 @@ class DetectionTests(unittest.TestCase):
             libraries = r.steam_libraries(home=home, platform="darwin")
             self.assertIn(steamapps, libraries)
             self.assertIn(other / "steamapps", libraries)
+
+    def test_epic_then_discord_after_steam(self):
+        with tempfile.TemporaryDirectory() as t:
+            home = Path(t)
+            # No Steam install; valid Below Zero in both Epic and
+            # Discord defaults (Windows layout via env roots).
+            epic = home / "Program Files" / "Epic Games"
+            bz = make_windows_game(epic, "SubnauticaBelowZero", "SubnauticaZero_Data")
+            local = home / "AppData" / "Local"
+            make_windows_game(
+                local / "DiscordGames", "Subnautica Below Zero", "SubnauticaZero_Data"
+            )
+            make_windows_game(
+                home / "Desktop", "Subnautica", "Subnautica_Data"
+            )
+            with mock.patch.dict(
+                r.os.environ,
+                {
+                    "ProgramFiles": str(home / "Program Files"),
+                    "LOCALAPPDATA": str(local),
+                },
+                clear=False,
+            ):
+                r.os.environ.pop("ProgramFiles(x86)", None)
+                r.os.environ.pop("USERPROFILE", None)
+                found, searched = r.detect_managed(
+                    [home / "Steam" / "steamapps"], home=home, platform="win32"
+                )
+            self.assertEqual(found, {"below-zero": bz})
+            self.assertFalse(any("Desktop" in str(path) for path in searched))
+            epic_at = next(
+                i for i, path in enumerate(searched) if "Epic Games" in str(path)
+            )
+            discord_at = next(
+                i for i, path in enumerate(searched) if "DiscordGames" in str(path)
+            )
+            # Searched is per game (Subnautica, then Below Zero);
+            # compare within the Below Zero segment.
+            steam_at = max(
+                i
+                for i, path in enumerate(searched)
+                if "steamapps" in str(path) and i < epic_at
+            )
+            self.assertLess(steam_at, epic_at)
+            self.assertLess(epic_at, discord_at)
 
     def test_override_accepts_managed_or_install_root(self):
         with tempfile.TemporaryDirectory() as t:

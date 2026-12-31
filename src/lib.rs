@@ -60,8 +60,6 @@ pub struct Capabilities {
     /// Where textures were always the default, an empty unversioned
     /// set was a deliberate choice and is respected.
     pub migrate_empty_texture_selection: bool,
-    /// Default macOS Steam install path relative to the home folder.
-    pub mac_steam_app: Option<&'static str>,
     /// Preferred executable names, most specific first.
     pub executables: [&'static str; 2],
     /// Imported files only this game produces; other games must not
@@ -87,7 +85,6 @@ impl Capabilities {
         default_map_profile: "",
         default_map_textures: false,
         migrate_empty_texture_selection: false,
-        mac_steam_app: None,
         executables: ["", ""],
         exclusive_files: &[],
     };
@@ -170,7 +167,6 @@ impl Game {
                 default_map_profile: "full-1m",
                 default_map_textures: true,
                 migrate_empty_texture_selection: false,
-                mac_steam_app: None,
                 executables: ["Subnautica.exe", "SubnauticaZero.exe"],
                 exclusive_files: &[
                     "lifepod-start-mask.bin",
@@ -197,9 +193,6 @@ impl Game {
                 default_map_profile: "full-1m",
                 default_map_textures: true,
                 migrate_empty_texture_selection: true,
-                mac_steam_app: Some(
-                    "Library/Application Support/Steam/steamapps/common/SubnauticaZero/SubnauticaZero.app",
-                ),
                 executables: ["SubnauticaZero.exe", "Subnautica.exe"],
                 exclusive_files: &[],
             },

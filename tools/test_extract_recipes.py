@@ -118,6 +118,41 @@ public class CraftTree {
         self.assertEqual(items["Other"]["menu_paths"], [["Fabricator", "Water"]])
         self.assertEqual(items["CutUpgrade"]["menu_paths"], [])
 
+    def test_delegated_and_parameterised_schemes(self):
+        # Below Zero shapes: the Seatruck fabricator delegates to
+        # the Fabricator scheme under the same tree id, and the
+        # Precursor part fabricators pass the crafted TechType as
+        # the scheme argument.
+        items = run(CATEGORIES, craft_tree="""
+public class CraftTree {
+    private static CraftNode FabricatorScheme() {
+        return new CraftNode("Root").AddNode(
+            new CraftNode("Upgrade", TreeAction.Craft, TechType.Upgrade));
+    }
+    private static CraftNode SeaTruckFabricatorScheme() {
+        return FabricatorScheme();
+    }
+    private static CraftNode PrecursorPart(TechType techType) {
+        return new CraftNode("Root").AddNode(
+            new CraftNode(techType.AsString(), TreeAction.Craft, techType));
+    }
+    public static void Initialize() {
+        fabricator = new CraftTree("Fabricator", FabricatorScheme());
+        seatruckFabricator = new CraftTree("Fabricator", SeaTruckFabricatorScheme());
+        precursorPart1 = new CraftTree("Precursor", PrecursorPart(TechType.Other));
+    }
+}
+""")
+        self.assertEqual(
+            items["Upgrade"]["menus"], ["Fabricator", "SeatruckFabricator"]
+        )
+        self.assertEqual(
+            items["Upgrade"]["menu_paths"],
+            [["Fabricator"], ["Seatruck Fabricator"]],
+        )
+        self.assertEqual(items["Other"]["menus"], ["Precursor"])
+        self.assertEqual(items["Other"]["menu_paths"], [["Precursor"]])
+
     def test_no_trees_omits_menus_field(self):
         items = run(CATEGORIES)
         self.assertNotIn("menus", items["Upgrade"])

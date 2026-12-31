@@ -107,6 +107,7 @@ pub struct Events {
     list_cache: Option<ListCache>,
     badge_save: Option<std::sync::Arc<serde_json::Value>>,
     badges: std::sync::Arc<Vec<Vec<(String, egui::Color32)>>>,
+    panel: crate::ui_polish::HideablePanel,
 }
 impl Events {
     #[cfg(test)]
@@ -135,6 +136,7 @@ impl Events {
             list_cache: None,
             badge_save: None,
             badges: std::sync::Arc::new(Vec::new()),
+            panel: crate::ui_polish::HideablePanel::new(crate::ui_polish::LIST_SIDEBAR.default),
         };
         if load {
             result.reload();
@@ -399,16 +401,20 @@ impl Events {
             .unwrap_or_default();
         let badges = self.badges.clone();
         let document = self.document.as_ref().unwrap();
-        egui::SidePanel::left("events_sidebar")
-            .default_width(
-                crate::ui_polish::LIST_SIDEBAR
-                    .responsive_default(crate::ui_polish::window_width(ctx), 0.45),
-            )
-            .width_range(
-                crate::ui_polish::LIST_SIDEBAR
-                    .responsive_range(crate::ui_polish::window_width(ctx), 0.45),
-            )
-            .show(ctx, |ui| {
+        let mut panel = self.panel;
+        panel.adopt_default_width(
+            crate::ui_polish::LIST_SIDEBAR
+                .responsive_default(crate::ui_polish::window_width(ctx), 0.45),
+        );
+        crate::ui_polish::hideable_side_panel(
+            ctx,
+            egui::Id::new("events_sidebar"),
+            crate::ui_polish::PanelSide::Left,
+            &mut panel,
+            crate::ui_polish::LIST_SIDEBAR
+                .responsive_range(crate::ui_polish::window_width(ctx), 0.45),
+            "Show Events Panel",
+            |ui| {
                 // Pin the content to the panel width the user chose:
                 // unpinned, the search hint, category headers and
                 // badge rows report a minimum width at large text
@@ -555,7 +561,9 @@ impl Events {
                         }
                     },
                 );
-            });
+            },
+        );
+        self.panel = panel;
         if self.playing_entry != self.selected {
             self.player.stop();
             self.playing_entry = self.selected;

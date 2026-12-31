@@ -231,6 +231,7 @@ impl Evidence {
             }
         }
 
+        let mut recipe_use_edges: Vec<(String, String)> = Vec::new();
         if let Some(recipes) = recipes.and_then(Value::as_array) {
             let tech_by_recipe: BTreeMap<&str, &str> = recipes
                 .iter()
@@ -241,7 +242,11 @@ impl Evidence {
                 else {
                     continue;
                 };
-                let legacy = recipe["legacy"].as_bool().unwrap_or(false);
+                // Blacklisted is a legacy signal on its own, even
+                // when an import's legacy flag was narrowed by a
+                // station-menu listing.
+                let legacy = recipe["legacy"].as_bool().unwrap_or(false)
+                    || recipe["blacklisted"].as_bool().unwrap_or(false);
                 let ingredients = recipe["ingredients"].as_array();
                 if legacy {
                     evidence.legacy_recipe_techs.insert(tech.to_owned());
@@ -258,9 +263,7 @@ impl Evidence {
                             .as_str()
                             .and_then(|id| tech_by_recipe.get(id))
                         {
-                            evidence
-                                .current_recipe_uses
-                                .insert((*ingredient_tech).to_owned());
+                            recipe_use_edges.push((tech.to_owned(), (*ingredient_tech).to_owned()));
                         }
                     }
                 }
@@ -320,6 +323,33 @@ impl Evidence {
             }
         }
 
+        // Ingredient use only routes an item when the using recipe
+        // is itself routed. Cut recipes using each other must not
+        // rescue each other, so uses are a fixpoint from routed
+        // seeds, recomputed once blueprint/staged seeds are known.
+        let routed_uses = |evidence: &Evidence| {
+            let mut routed: BTreeSet<String> = evidence
+                .sourced_techs
+                .union(&evidence.reachable_blueprint_techs)
+                .chain(evidence.staged_techs.iter())
+                .cloned()
+                .collect();
+            let mut uses = BTreeSet::new();
+            loop {
+                let mut progressed = false;
+                for (user, ingredient) in &recipe_use_edges {
+                    if routed.contains(user) && uses.insert(ingredient.clone()) {
+                        routed.insert(ingredient.clone());
+                        progressed = true;
+                    }
+                }
+                if !progressed {
+                    break;
+                }
+            }
+            uses
+        };
+        evidence.current_recipe_uses = routed_uses(&evidence);
         if let Some(planning) = planning {
             for tech in planning["default_blueprints"]
                 .as_array()
@@ -434,6 +464,7 @@ impl Evidence {
         {
             evidence.staged_techs = evidence.constructor_techs.clone();
         }
+        evidence.current_recipe_uses = routed_uses(&evidence);
         evidence
     }
 
@@ -447,6 +478,19 @@ impl Evidence {
             || self.current_recipe_uses.contains(tech)
             || self.sourced_techs.contains(tech)
             || self.blueprint_techs.contains(tech)
+    }
+
+    /// Route strong enough to override a legacy/blacklist signal:
+    /// a field-guide source, a reachable blueprint, use by a routed
+    /// recipe. A current recipe for the same TechType does not
+    /// rescue a legacy duplicate row of it. World
+    /// placement, the recipe itself, and an unreachable blueprint
+    /// record (fragment counts in tech info) do not override it:
+    /// cut content keeps all three.
+    fn has_strong_route(&self, tech: &str) -> bool {
+        self.sourced_techs.contains(tech)
+            || self.reachable_blueprint_techs.contains(tech)
+            || self.current_recipe_uses.contains(tech)
     }
 
     /// A resource with a scanner/prefab record but no recovered normal
@@ -468,7 +512,7 @@ impl Evidence {
         self.complete
             && ((self.legacy_recipe_techs.contains(tech)
                 && !self.current_recipe_techs.contains(tech)
-                && !self.has_positive_route(tech))
+                && !self.has_strong_route(tech))
                 || (self.raw_recipe_techs.contains(tech) && self.resource_is_unobtainable(tech)))
     }
 
@@ -495,7 +539,7 @@ impl Evidence {
         }
         if self.legacy_recipe_techs.contains(tech)
             && !self.current_recipe_techs.contains(tech)
-            && !self.has_positive_route(tech)
+            && !self.has_strong_route(tech)
         {
             return true;
         }
@@ -548,7 +592,7 @@ impl Evidence {
         if !self.complete || tech.is_empty() {
             return false;
         }
-        if legacy && !self.has_positive_route(tech) {
+        if legacy && !self.has_strong_route(tech) {
             return true;
         }
         if has_ingredients {
@@ -1834,6 +1878,32 @@ mod tests {
         // A legacy recipe with no positive route stays unused.
         assert!(evidence.tech_is_unused("OldThing"));
         assert!(evidence.recipe_is_unused("OldThing", true, true));
+    }
+
+    #[test]
+    fn cut_recipes_using_each_other_do_not_rescue_each_other() {
+        let mut values = valid_values();
+        let recipes = values[2].as_array_mut().unwrap();
+        recipes.push(serde_json::json!(
+            {"id": "cut_a", "name": "Cut A", "tech_type": "CutA", "category": "Crafted items",
+             "legacy": false, "blacklisted": true,
+             "ingredients": [{"item": "cut_b", "quantity": 1}]}
+        ));
+        recipes.push(serde_json::json!(
+            {"id": "cut_b", "name": "Cut B", "tech_type": "CutB", "category": "Crafted items",
+             "legacy": false, "blacklisted": true,
+             "ingredients": [{"item": "orphan", "quantity": 1}]}
+        ));
+        values[4]["tech_ids"]["CutA"] = serde_json::json!(12);
+        values[4]["tech_ids"]["CutB"] = serde_json::json!(13);
+        values[4]["names"]["CutA"] = serde_json::json!("Cut A");
+        values[4]["names"]["CutB"] = serde_json::json!("Cut B");
+        let evidence = evidence_from(&values);
+        assert!(evidence.complete);
+        assert!(evidence.recipe_is_unused("CutA", true, true));
+        assert!(evidence.recipe_is_unused("CutB", true, true));
+        assert!(evidence.tech_is_unused("CutA"));
+        assert!(evidence.material_is_unused("CutB"));
     }
 
     #[test]

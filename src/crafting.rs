@@ -5,10 +5,22 @@ use eframe::egui::{self, RichText};
 use std::{path::PathBuf, sync::Arc};
 mod cache;
 use crate::ui_polish::{ACCENT, GOLD, MUTED};
-#[derive(Default)]
 struct CategoryNode {
     children: std::collections::BTreeMap<String, CategoryNode>,
     items: Vec<Arc<Item>>,
+    /// Earliest authored/menu order of any item in this subtree:
+    /// subcategory order follows the game's menu order (Fabricator
+    /// and Builder Tool included), not the alphabet.
+    order: u64,
+}
+impl Default for CategoryNode {
+    fn default() -> Self {
+        Self {
+            children: Default::default(),
+            items: Vec::new(),
+            order: u64::MAX,
+        }
+    }
 }
 // Imported CraftTree hierarchy first, category fallback for older
 // imports. Shared with Blueprints grouping.
@@ -83,6 +95,23 @@ pub struct Crafting {
     confirm_reset: bool,
     confirm_clear_checklist: bool,
     category_closed: std::collections::BTreeSet<String>,
+    panel: crate::ui_polish::HideablePanel,
+}
+/// Top level follows progression order (Legacy above Raw
+/// Materials, Raw Materials last); subcategories follow the
+/// game's menu order via each subtree's earliest item.
+fn sorted_category_children(tree: &CategoryNode, top_level: bool) -> Vec<(&String, &CategoryNode)> {
+    let mut children: Vec<(&String, &CategoryNode)> = tree.children.iter().collect();
+    children.sort_by(|(a, node_a), (b, node_b)| {
+        let rank = if top_level {
+            crate::crafting_model::category_rank(a).cmp(&crate::crafting_model::category_rank(b))
+        } else {
+            std::cmp::Ordering::Equal
+        };
+        rank.then_with(|| node_a.order.cmp(&node_b.order))
+            .then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
+    });
+    children
 }
 fn item_label(item: &Item) -> String {
     if item.tech_type.trim().is_empty() {
@@ -172,6 +201,7 @@ impl Crafting {
             confirm_reset: false,
             confirm_clear_checklist: false,
             category_closed: Default::default(),
+            panel: crate::ui_polish::HideablePanel::new(400.0),
         };
         if load {
             app.reload();
@@ -449,7 +479,8 @@ impl Crafting {
         path: &str,
         searching: bool,
     ) {
-        for (name, child) in &tree.children {
+        let children = sorted_category_children(tree, path == "categories");
+        for (name, child) in children {
             let path = format!("{path}/{name}");
             // Closed-set model: searching forces groups open without
             // touching the set, so clearing restores them exactly.
@@ -1031,12 +1062,19 @@ impl Crafting {
         }
         let mut import_icons = false;
         self.refresh_stock();
-        egui::SidePanel::left("catalog")
-            // Wider than the list token: rows carry a quantity stepper.
-            .default_width(400.0_f32.min(crate::ui_polish::window_width(ctx) * 0.5))
-            .width_range(crate::ui_polish::LIST_SIDEBAR.min..=(crate::ui_polish::window_width(ctx) * 0.55).clamp(crate::ui_polish::LIST_SIDEBAR.min, 650.0))
-            .resizable(true)
-            .show(ctx, |ui| {
+        // Wider than the list token: rows carry a quantity stepper.
+        let mut panel = self.panel;
+        panel.adopt_default_width(400.0_f32.min(crate::ui_polish::window_width(ctx) * 0.5));
+        crate::ui_polish::hideable_side_panel(
+            ctx,
+            egui::Id::new("catalog"),
+            crate::ui_polish::PanelSide::Left,
+            &mut panel,
+            crate::ui_polish::LIST_SIDEBAR.min
+                ..=(crate::ui_polish::window_width(ctx) * 0.55)
+                    .clamp(crate::ui_polish::LIST_SIDEBAR.min, 650.0),
+            "Show Crafting Panel",
+            |ui| {
                 crate::ui_polish::sidebar_scroll_pill(ui, "crafting-sidebar-scroll", false, |ui| {
                     crate::ui_polish::resizable_section_state(
                         ui,
@@ -1111,15 +1149,10 @@ impl Crafting {
                                 ui.selectable_value(&mut self.categories, false, "All Items");
                                 ui.selectable_value(&mut self.categories, true, "By Category");
                             });
-                            crate::ui_polish::search_field(
-                                ui,
-                                &mut self.search,
-                                "Search items or categories…",
-                            );
                             ui.checkbox(&mut self.selected_only, "Show Selected Only");
                             if ui
                                 .checkbox(&mut self.show_legacy, "Show Legacy Recipes")
-                                    .hover_text_once("Unused recipes: legacy and unobtainable items.")
+                                .hover_text_once("Unused recipes: legacy and unobtainable items.")
                                 .changed()
                                 && !self.show_legacy
                             {
@@ -1161,6 +1194,11 @@ impl Crafting {
                         true,
                         None,
                         |ui| {
+                            crate::ui_polish::search_field(
+                                ui,
+                                &mut self.search,
+                                "Search items or categories…",
+                            );
                             if items.is_empty() {
                                 crate::ui_polish::empty_state(ui, "No matching items.");
                             }
@@ -1205,7 +1243,9 @@ impl Crafting {
                         },
                     );
                 });
-            });
+            },
+        );
+        self.panel = panel;
         egui::CentralPanel::default().show(ctx, |ui| {
             crate::ui_polish::page_header(ui, "Crafting");
             let use_stock = crate::game_profile::capabilities().save_files
@@ -1967,6 +2007,99 @@ mod tests {
         assert_eq!(
             category_path(&item("Interior Module", "cut"), true),
             ["Legacy Recipes", "Interior Module"]
+        );
+    }
+    #[test]
+    fn category_order_is_progression_with_legacy_above_raw() {
+        let node = |order: u64| CategoryNode {
+            order,
+            ..Default::default()
+        };
+        let mut tree = CategoryNode::default();
+        for (index, name) in [
+            "Raw Materials",
+            "Scanner Room",
+            "Legacy Recipes",
+            "Builder Tool",
+            "Neptune Launch Platform",
+            "Alan Parts",
+            "Seatruck Fabricator",
+            "Cyclops Fabricator",
+            "Mobile Vehicle Bay",
+            "Vehicle Upgrade Console",
+            "Modification Station",
+            "Fabricator",
+            "Other",
+            "Centrifuge",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            tree.children.insert(name.into(), node(index as u64));
+        }
+        let names: Vec<&str> = sorted_category_children(&tree, true)
+            .into_iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "Fabricator",
+                "Modification Station",
+                "Vehicle Upgrade Console",
+                "Mobile Vehicle Bay",
+                // Same progression slot: earliest item first.
+                "Seatruck Fabricator",
+                "Cyclops Fabricator",
+                "Neptune Launch Platform",
+                "Alan Parts",
+                "Builder Tool",
+                "Scanner Room",
+                // Unknown categories: after Scanner Room,
+                // before Legacy, by earliest item.
+                "Other",
+                "Centrifuge",
+                "Legacy Recipes",
+                "Raw Materials",
+            ]
+        );
+        // Subcategories follow menu order, not the alphabet:
+        // Fabricator's Resources, Survival, Personal, Machines.
+        let mut fabricator = CategoryNode::default();
+        for (name, order) in [
+            ("Machines", 90),
+            ("Personal", 50),
+            ("Survival", 30),
+            ("Resources", 0),
+        ] {
+            fabricator.children.insert(name.into(), node(order));
+        }
+        let names: Vec<&str> = sorted_category_children(&fabricator, false)
+            .into_iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(names, ["Resources", "Survival", "Personal", "Machines"]);
+    }
+    #[test]
+    fn search_bar_sits_above_expand_collapse_all() {
+        let source = include_str!("crafting.rs");
+        let items = source
+            .find("\"crafting-items\"")
+            .expect("items section present");
+        let search = source[items..]
+            .find("Search items or categories")
+            .expect("search field in items section")
+            + items;
+        let expand = source[items..]
+            .find("expand_collapse_all_enabled")
+            .expect("expand/collapse in items section")
+            + items;
+        assert!(search < expand, "search must render above Expand All");
+        // And it no longer lives in Options.
+        let options = source.find("\"crafting-options\"").unwrap();
+        assert!(
+            !source[options..items].contains("Search items or categories"),
+            "search field must not remain in Options"
         );
     }
     #[test]

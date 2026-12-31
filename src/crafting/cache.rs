@@ -35,12 +35,13 @@ impl BrowseIndex {
     pub(super) fn new(catalog: &Catalog, evidence: &crate::reachability::Evidence) -> Self {
         let mut index = Self::default();
         for item in catalog.items.values() {
+            let legacy_signal = item.legacy || item.blacklisted;
             let unused = evidence.recipe_is_unused(
                 &item.tech_type,
-                item.legacy,
+                legacy_signal,
                 !item.ingredients.is_empty(),
             );
-            let legacy_group = unused || (item.legacy && !evidence.is_complete());
+            let legacy_group = unused || (legacy_signal && !evidence.is_complete());
             if legacy_group {
                 index.legacy_group.insert(item.id.clone());
             }
@@ -117,9 +118,9 @@ impl BrowseIndex {
             let selected = key.selected.contains(&item.id);
             // Show Legacy Recipes adds the legacy group to the
             // full list; Show Only Unused lists exactly that
-            // group, so a selected current row never leaks in.
-            // Without either, a selected legacy row stays visible.
-            if (!self.legacy_group.contains(&item.id) || legacy || selected || only_unused)
+            // group. Without either, legacy rows do not show at
+            // all, selected or not.
+            if (!self.legacy_group.contains(&item.id) || legacy || only_unused)
                 && (!only_unused || self.legacy_group.contains(&item.id))
                 && (!selected_only || selected)
                 && self.text[&item.id]
@@ -127,9 +128,15 @@ impl BrowseIndex {
                     .any(|text| text.contains(&key.query))
             {
                 result.items.push(item.clone());
+                // Menu order first (the game's station menus),
+                // authored CraftData order for Builder pieces and
+                // other menu-less items.
+                let order = item.menu_index.or(item.authored_index).unwrap_or(u64::MAX);
                 let mut branch = &mut result.tree;
+                branch.order = branch.order.min(order);
                 for part in category_path(item, self.legacy_group.contains(&item.id)) {
                     branch = branch.children.entry(part.into()).or_default();
+                    branch.order = branch.order.min(order);
                 }
                 branch.items.push(item.clone());
             }
@@ -287,5 +294,41 @@ mod tests {
         );
         let selected_only = incomplete.filter(&p, "".into(), true, true, true);
         assert!(selected_only.items.is_empty());
+    }
+
+    #[test]
+    fn blacklisted_rows_hide_without_show_legacy_even_when_selected() {
+        let c = Catalog::parse(
+            r#"[{"id":"a","name":"A","tech_type":"A","category":"Tools","ingredients":[{"item":"raw","quantity":1}]},{"id":"raw","name":"Raw","tech_type":"Raw","category":"Raw materials"},{"id":"black","name":"Black","tech_type":"Black","category":"Crafted items","blacklisted":true,"station_craftable":true,"ingredients":[{"item":"raw","quantity":1}]}]"#,
+        )
+        .unwrap();
+        let evidence = crate::reachability::Evidence::complete_for_test(&["Raw"], &[], &[], &["A"]);
+        let mut index = BrowseIndex::new(&c, &evidence);
+        assert!(index.is_legacy_group("black"));
+        let mut plan = Plan::default();
+        plan.selected.insert("black".into(), 1);
+        let hidden = index.filter(&plan, "".into(), false, false, false);
+        assert!(!hidden.items.iter().any(|item| item.id == "black"));
+        let shown = index.filter(&plan, "".into(), true, false, false);
+        assert!(shown.items.iter().any(|item| item.id == "black"));
+        assert!(shown.tree.children.contains_key("Legacy Recipes"));
+        assert!(
+            !shown
+                .tree
+                .children
+                .get("Fabricator")
+                .is_some_and(|fabricator| fabricator
+                    .children
+                    .values()
+                    .any(|node| node.items.iter().any(|item| item.id == "black")))
+        );
+        let only = index.filter(&plan, "".into(), false, false, true);
+        assert_eq!(
+            only.items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["black"]
+        );
     }
 }

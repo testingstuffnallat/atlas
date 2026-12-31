@@ -218,6 +218,7 @@ pub struct Dashboard {
     /// "Enable Show Only Unused" option is on: list only those
     /// unregistered commands.
     show_only_unregistered_commands: bool,
+    nav_panel: crate::ui_polish::HideablePanel,
 }
 /// Finite world total line for a Renewables card. Always shown:
 /// a zero placement count and an unavailable count are different
@@ -311,6 +312,7 @@ impl Default for Dashboard {
             shared_floorplan_key: String::new(),
             show_unregistered_commands: false,
             show_only_unregistered_commands: false,
+            nav_panel: crate::ui_polish::HideablePanel::new(crate::ui_polish::NAV_SIDEBAR.default),
         }
     }
 }
@@ -442,18 +444,27 @@ impl Dashboard {
             + crate::ui_polish::SPACE_LG
             + crate::ui_polish::SCROLLBAR_INSET;
         let window = crate::ui_polish::window_width(ctx);
-        egui::SidePanel::left("planning_navigation")
-            .default_width(
-                auto_fit
-                    .clamp(
-                        crate::ui_polish::NAV_SIDEBAR.min,
-                        crate::ui_polish::NAV_SIDEBAR.max,
-                    )
-                    .min(window * 0.34),
-            )
-            .width_range(crate::ui_polish::NAV_SIDEBAR.responsive_range(window, 0.34))
-            .resizable(true)
-            .show(ctx, |ui| {
+        let mut panel = self.nav_panel;
+        panel.adopt_default_width(
+            auto_fit
+                .clamp(
+                    crate::ui_polish::NAV_SIDEBAR.min,
+                    crate::ui_polish::NAV_SIDEBAR.max,
+                )
+                .min(window * 0.34),
+        );
+        // Navigation minimum is only 128pt: a longer drag past it
+        // (96pt, raw-width threshold 32pt) avoids accidental hiding
+        // while narrowing to the minimum.
+        crate::ui_polish::hideable_side_panel_drag(
+            ctx,
+            egui::Id::new("planning_navigation"),
+            crate::ui_polish::PanelSide::Left,
+            &mut panel,
+            crate::ui_polish::NAV_SIDEBAR.responsive_range(window, 0.34),
+            96.0,
+            "Show Tools Panel",
+            |ui| {
                 crate::ui_polish::sidebar_scroll_pill(ui, "planning-navigation", false, |ui| {
                     for (title, id, views) in [
                         (
@@ -515,7 +526,9 @@ impl Dashboard {
                             });
                     }
                 });
-            });
+            },
+        );
+        self.nav_panel = panel;
     }
     pub fn add_site(&mut self, position: [f32; 3]) {
         self.sites.push(Site {

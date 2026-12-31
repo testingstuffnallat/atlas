@@ -608,6 +608,10 @@ pub(crate) struct DistributionApp {
     /// Hide the floating game switcher on every screen. Off by
     /// default; global appearance preference.
     pub(crate) hide_game_switcher: bool,
+    /// Trim Map Edge appearance setting. Mirrors the loaded map's
+    /// flag so Settings can change it before a map loads; stored
+    /// under the existing `trim_map_edge` preference key.
+    pub(crate) trim_map_edge: bool,
     /// Preferences exactly as loaded, so saving can preserve keys this
     /// build does not know about instead of dropping them.
     pub(crate) preferences: serde_json::Value,
@@ -1153,6 +1157,7 @@ impl DistributionApp {
             list_entry_scale,
             show_temperature: preferences["show_temperature"].as_bool().unwrap_or(false),
             hide_game_switcher,
+            trim_map_edge: trim_map_edge_preference(&preferences),
             display: serde_json::from_value(preferences["display"].clone()).unwrap_or_default(),
             preferences,
             unfinished,
@@ -1259,10 +1264,12 @@ impl DistributionApp {
         // loaded. Writing defaults for a failed load used to reset a
         // stored false to true; leaving the keys out of `known` keeps
         // whatever was loaded (merged_preferences preserves them).
+        // Trim Map Edge is an Appearance setting initialised from
+        // the stored value, so writing it always is exact, map or not.
+        known["trim_map_edge"] = serde_json::json!(self.trim_map_edge);
         if let Some(atlas) = &self.atlas {
             known["render_floating_island"] = serde_json::json!(atlas.render_floating_island);
             known["terrain_lod"] = serde_json::json!(atlas.terrain_lod);
-            known["trim_map_edge"] = serde_json::json!(atlas.trim_map_edge);
             known["show_markers"] = serde_json::json!(atlas.show_markers);
             known["map_view"] = serde_json::json!(MapViewState::capture(atlas));
         }
@@ -2148,6 +2155,16 @@ impl DistributionApp {
                             .changed()
                         {
                             game_profile::set_switcher_hidden(self.hide_game_switcher);
+                            self.save_preferences();
+                        }
+                        if ui
+                            .checkbox(&mut self.trim_map_edge, "Trim Map Edge")
+                            .hover_text_once("Cut off terrain texture and mesh outside the world, crater or void edge.")
+                            .changed()
+                        {
+                            if let Some(atlas) = &mut self.atlas {
+                                atlas.trim_map_edge = self.trim_map_edge;
+                            }
                             self.save_preferences();
                         }
                         crate::ui_polish::slider(

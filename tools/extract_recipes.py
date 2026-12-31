@@ -256,17 +256,44 @@ def extract(tech_data, enum_path, craft_data, language, craft_tree=None):
                 depth -= 1
             position += 1
         schemes[match[1]] = tree_code[match.end() : position]
-    for menu, scheme in re.findall(
-        r'new CraftTree\(\s*"([^"]+)"\s*,\s*(\w+)\s*\(\s*\)\s*\)',
+    for menu, scheme, argument in re.findall(
+        r'new CraftTree\(\s*"([^"]+)"\s*,\s*(\w+)\s*\(\s*(?:TechType\.(\w+)\s*)?\)\s*\)',
         tree_code,
     ):
         body = schemes.get(scheme, "")
+        # A scheme can delegate wholesale to another (Below
+        # Zero's Seatruck fabricator returns the Fabricator
+        # scheme): follow it, keeping this station's identity so
+        # its items are not silently only Fabricator items.
+        seen_schemes = {scheme}
+        while True:
+            delegate = re.fullmatch(
+                r"\s*return\s+(\w+)\s*\(\s*\)\s*;\s*\}?\s*", body
+            )
+            if not delegate or delegate[1] in seen_schemes:
+                break
+            seen_schemes.add(delegate[1])
+            body = schemes.get(delegate[1], "")
+        if scheme == "SeaTruckFabricatorScheme":
+            # The tree id is plain "Fabricator"; the station is
+            # the Seatruck fabricator module.
+            menu = "SeatruckFabricator"
         for tech in re.findall(r"TreeAction\.Craft\s*,\s*TechType\.(\w+)", body):
             add_menu(tech, menu)
         root_match = re.search(r"return\s+(new\s+CraftNode\s*\()", body)
         if root_match:
             root, _ = parse_craft_node(body, root_match.start(1))
             record_menu_path(menu, root)
+        if argument:
+            # Parameterised scheme (Below Zero's Precursor part
+            # fabricators): the crafted TechType is the argument,
+            # named nowhere in the scheme body as a literal.
+            add_menu(argument, menu)
+            paths = menu_paths.setdefault(argument, [])
+            path = [display_label(menu)]
+            if path not in paths:
+                paths.append(path)
+            menu_index.setdefault(argument, len(menu_index))
     if not menus:
         # Blank strings too: a section scan must not be unbalanced
         # by brackets inside a literal.
@@ -467,13 +494,16 @@ def extract(tech_data, enum_path, craft_data, language, craft_tree=None):
                 linked_item_ids=[ident(child) for child in recipe["linked"]]
                 if recipe
                 else [],
-                # Grouped, blacklisted and station-craftable are
-                # independent in game data: most grouped techs are
-                # Builder pieces, not legacy. Legacy means
-                # blacklisted outside the editor with no station
-                # menu keeping it current.
+                # Legacy means no CraftData category, or on the
+                # blacklist. A station-menu listing does not keep a
+                # blacklisted recipe current: cut recipes stay in
+                # CraftTree schemes after their unlock route is
+                # removed, and treating them as current let them
+                # rescue each other as ingredient uses. Grouped is
+                # separate: most grouped techs are Builder pieces
+                # with a category, and stay current.
                 legacy=bool(
-                    recipe and name in blacklist and name not in menus
+                    recipe and (name not in categories or name in blacklist)
                 ),
                 blacklisted=name in blacklist,
                 grouped=name in groups,

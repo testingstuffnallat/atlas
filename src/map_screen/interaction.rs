@@ -587,8 +587,6 @@ impl Atlas {
                                             crate::ui_polish::badge_wrapped(ui, "No Terrain Textures", crate::ui_polish::GOLD());
                                         }
                                     });
-                                    ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut self.trim_map_edge, "Trim Map Edge"))
-                                        .hover_text_once("Cut off terrain texture and mesh outside the world, crater or void edge.");
                                     toggles_changed |= ui.add_enabled(self.mesh_available, egui::Checkbox::new(&mut self.terrain_lod, "Terrain LOD"))
                                         .hover_text_once("Distance-based level of detail. Turn off to load and render every tile at the selected import’s full detail in both maps. This can use substantially more memory and take longer to load.")
                                         .changed();
@@ -617,7 +615,7 @@ impl Atlas {
                                     crate::ui_polish::checkbox_top(ui, &mut self.show_compass, "Show Compass");
                                     crate::ui_polish::checkbox_top(ui, &mut self.show_scale_bar, "Show Scale Bar");
                                     if self.meta.capabilities().floating_island { ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut self.render_floating_island, "Render Floating Island")); }
-                                    if ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut self.only_current_layer, "Only Show Objects in Current Layer")).changed() { self.reset_map_selection(); }
+                                    if ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut self.only_current_layer, "Current Layer Only")).changed() { self.reset_map_selection(); }
                                 });
                                 crate::ui_polish::collapsing_header(ui, "Overlays").id_salt("map-overlays").show(ui, |ui| {
                                     let mut biome_highlights = self.biome_highlights;

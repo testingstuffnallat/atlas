@@ -426,6 +426,31 @@ def discover(folder, document, bank_events=()):
 
 
 # Use native FMOD from the selected local installation; platform-specific library names vary.
+def mac_install_apps(home):
+    """Installed game apps in auto-discovery order: Steam (default
+    root and registered libraries), then Epic, then Discord default
+    locations. No Desktop or other user folders are scanned."""
+    steam = home / "Library/Application Support/Steam/steamapps"
+    libraries = [steam]
+    for config in (steam / "libraryfolders.vdf", steam.parent / "config/libraryfolders.vdf"):
+        if config.is_file():
+            for value in re.findall(
+                r'"path"\s+"([^"\n]+)"', config.read_text(encoding="utf-8-sig")
+            ):
+                libraries.append(Path(value.replace("\\\\", "\\")) / "steamapps")
+    apps = []
+    for directory in dict.fromkeys(libraries):
+        apps.extend(sorted(directory.glob("common/*/*.app")))
+    for root in (
+        Path("/Users/Shared/Epic Games"),
+        home / "Library/Application Support/Epic Games",
+        home / "Games/Heroic",
+        Path("/Applications/DiscordGames"),
+    ):
+        apps.extend(sorted(root.glob("*/*.app")))
+    return list(dict.fromkeys(apps))
+
+
 def library(game):
     game = game.resolve()
     if sys.platform == "darwin":
@@ -450,26 +475,17 @@ def library(game):
         # A copied Data folder lacks the app's Plugins directory. Reuse a local
         # installation only when its managed FMOD binding is byte-identical.
         binding = game / "Managed/FMODUnity.dll"
-        steam = Path.home() / "Library/Application Support/Steam/steamapps"
-        libraries = [steam]
-        config = steam / "libraryfolders.vdf"
-        if config.is_file():
-            for value in re.findall(
-                r'"path"\s+"([^"\n]+)"', config.read_text(encoding="utf-8-sig")
-            ):
-                libraries.append(Path(value.replace("\\\\", "\\")) / "steamapps")
         if binding.is_file():
             digest = hashlib.sha256(binding.read_bytes()).digest()
-            for directory in dict.fromkeys(libraries):
-                for app in sorted(directory.glob("common/*/*.app")):
-                    other = app / "Contents/Resources/Data/Managed/FMODUnity.dll"
-                    if (
-                        other.is_file()
-                        and hashlib.sha256(other.read_bytes()).digest() == digest
-                    ):
-                        found = candidates(app / "Contents/Plugins")
-                        if len(found) == 1:
-                            return found[0]
+            for app in mac_install_apps(Path.home()):
+                other = app / "Contents/Resources/Data/Managed/FMODUnity.dll"
+                if (
+                    other.is_file()
+                    and hashlib.sha256(other.read_bytes()).digest() == digest
+                ):
+                    found = candidates(app / "Contents/Plugins")
+                    if len(found) == 1:
+                        return found[0]
     else:
         name = "fmodstudio.dll" if sys.platform == "win32" else "libfmodstudio.so"
         candidates = sorted(p for p in (game / "Plugins").rglob(name) if p.is_file())

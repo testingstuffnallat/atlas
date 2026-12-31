@@ -7,8 +7,10 @@ TerrainProbe source changes, run this from anywhere:
 
     python3 distribution/republish_terrain_probe.py
 
-It finds the Subnautica and SubnauticaZero Steam installs (exact game folder
-names only, so other Unity games are never picked up), builds both profiles
+It finds the Subnautica and SubnauticaZero installs, checking Steam
+(default roots and registered libraries), then Epic, then Discord
+default locations, exact game folder names only so other Unity games
+are never picked up. It builds both profiles
 with the .NET SDK, and verifies each output folder contains only the three
 authored TerrainProbe files. Game assemblies are compile-time references
 only and are never copied into published/.
@@ -28,9 +30,9 @@ REPO = Path(__file__).resolve().parents[1]
 PROJECT = REPO / "importer" / "TerrainProbe"
 PUBLISHED = PROJECT / "published"
 
-# Exact Steam install folder names. Matching these (and only these) is what
-# keeps other Unity games out: a neighbouring game with its own Managed
-# folder is never considered.
+# Exact install folder names per launcher. Matching these (and only
+# these) is what keeps other Unity games out: a neighbouring game with
+# its own Managed folder is never considered.
 GAMES = {
     "subnautica": {
         "label": "Subnautica",
@@ -113,11 +115,17 @@ def steam_roots(home: Path | None = None, platform: str | None = None) -> list[P
                 roots.append(Path(os.environ[env]) / "Steam")
         roots.append(Path("C:/Program Files (x86)/Steam"))
         return roots
-    return [
+    roots = []
+    if os.environ.get("XDG_DATA_HOME"):
+        roots.append(Path(os.environ["XDG_DATA_HOME"]) / "Steam")
+    roots += [
         home / ".local" / "share" / "Steam",
         home / ".steam" / "steam",
+        home / ".steam" / "root",
         home / ".var" / "app" / "com.valvesoftware.Steam" / ".local" / "share" / "Steam",
+        home / "snap" / "steam" / "common" / ".local" / "share" / "Steam",
     ]
+    return list(dict.fromkeys(roots))
 
 
 def parse_libraryfolders(vdf_text: str) -> list[Path]:
@@ -153,19 +161,88 @@ def steam_libraries(
     return list(dict.fromkeys(libraries))
 
 
+def install_folder_names(game_key: str, launcher: str) -> tuple[str, ...]:
+    """Exact install folder names a launcher uses for one game."""
+    if game_key == "subnautica":
+        return ("Subnautica",)
+    if launcher == "steam":
+        return ("SubnauticaZero", "Subnautica Expansion")
+    if launcher == "epic":
+        return ("SubnauticaBelowZero", "Subnautica Below Zero", "SubnauticaZero")
+    return ("Subnautica Below Zero", "SubnauticaBelowZero", "SubnauticaZero")
+
+
+def epic_roots(home: Path, platform: str) -> list[Path]:
+    """Default Epic folders directly containing game folders.
+
+    Linux has no official Epic launcher, so the Heroic client's
+    default (~/Games/Heroic, and its Flatpak variant) stands in;
+    Heroic's macOS default is the same folder.
+    """
+    if platform == "darwin":
+        return [
+            Path("/Users/Shared/Epic Games"),
+            home / "Library" / "Application Support" / "Epic Games",
+            home / "Games" / "Heroic",
+        ]
+    if platform == "win32":
+        roots = []
+        for env in ("ProgramFiles", "ProgramFiles(x86)"):
+            if os.environ.get(env):
+                roots.append(Path(os.environ[env]) / "Epic Games")
+        return roots
+    return [
+        home / "Games" / "Heroic",
+        home / ".var" / "app" / "com.heroicgameslauncher.hgl" / "Games" / "Heroic",
+    ]
+
+
+def discord_roots(home: Path, platform: str) -> list[Path]:
+    r"""Default Discord store folders. The Discord store shipped on
+    Windows (%LOCALAPPDATA%\DiscordGames) and macOS
+    (/Applications/DiscordGames); it had no Linux default."""
+    if platform == "darwin":
+        return [Path("/Applications/DiscordGames")]
+    if platform == "win32":
+        roots = []
+        if os.environ.get("LOCALAPPDATA"):
+            roots.append(Path(os.environ["LOCALAPPDATA"]) / "DiscordGames")
+        if os.environ.get("USERPROFILE"):
+            roots.append(
+                Path(os.environ["USERPROFILE"]) / "AppData" / "Local" / "DiscordGames"
+            )
+        return list(dict.fromkeys(roots))
+    return []
+
+
 def detect_managed(
     libraries: list[Path],
+    home: Path | None = None,
+    platform: str | None = None,
 ) -> tuple[dict[str, Path], list[Path]]:
-    """Find each game's Managed folder under steamapps/common/<exact name>.
+    """Find each game's Managed folder, Steam then Epic then Discord.
 
-    Returns (found, searched_game_roots). Only the exact Subnautica and
-    SubnauticaZero folders are ever looked inside.
+    `libraries` are steamapps directories (defaults plus registered
+    libraries). Epic and Discord default locations are only checked
+    when `home`/`platform` are given, so tests stay deterministic.
+    Returns (found, searched_game_roots). Only the exact install
+    folder names for each launcher are ever looked inside.
     """
     found: dict[str, Path] = {}
     searched: list[Path] = []
     for key, game in GAMES.items():
+        candidates: list[Path] = []
         for library in libraries:
-            root = library / "common" / game["folder"]
+            for name in install_folder_names(key, "steam"):
+                candidates.append(library / "common" / name)
+        if home is not None and platform is not None:
+            for root in epic_roots(home, platform):
+                for name in install_folder_names(key, "epic"):
+                    candidates.append(root / name)
+            for root in discord_roots(home, platform):
+                for name in install_folder_names(key, "discord"):
+                    candidates.append(root / name)
+        for root in dict.fromkeys(candidates):
             searched.append(root)
             managed = find_managed_in(root, game)
             if managed is not None:
@@ -315,7 +392,7 @@ def main(argv: list[str] | None = None) -> int:
         extra = root if root.name == "steamapps" else root / "steamapps"
         libraries.insert(0, extra)
 
-    found, searched = detect_managed(libraries)
+    found, searched = detect_managed(libraries, home=Path.home(), platform=sys.platform)
     overrides = {
         "subnautica": args.subnautica_managed,
         "below-zero": args.below_zero_managed,
@@ -333,7 +410,7 @@ def main(argv: list[str] | None = None) -> int:
         ]
         lines += [f"  {path}" for path in searched]
         lines.append(
-            "Install the game in Steam, or pass --subnautica-managed / "
+            "Install the game in Steam, Epic or Discord, or pass --subnautica-managed / "
             "--below-zero-managed with the game's Managed folder."
         )
         raise SystemExit("\n".join(lines))

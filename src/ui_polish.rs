@@ -622,6 +622,14 @@ pub struct HideablePanel {
 }
 
 impl HideablePanel {
+    /// Adopt a measured/responsive default before persisted state
+    /// loads; a persisted width/hidden state still wins.
+    pub fn adopt_default_width(&mut self, width: f32) {
+        if !self.persisted_loaded {
+            self.width = width;
+            self.restore_width = width;
+        }
+    }
     pub fn new(default_width: f32) -> Self {
         Self {
             open: true,
@@ -649,6 +657,33 @@ pub fn hideable_side_panel<R>(
     reopen_tooltip: &str,
     content: impl FnOnce(&mut egui::Ui) -> R,
 ) -> Option<R> {
+    hideable_side_panel_drag(
+        ctx,
+        id,
+        side,
+        state,
+        range,
+        PANEL_HIDE_DRAG,
+        reopen_tooltip,
+        content,
+    )
+}
+
+/// `hideable_side_panel` with a panel-specific drag distance past
+/// the minimum. Panels whose minimum is small use a longer drag
+/// (a lower raw-width threshold) so narrowing them to the minimum
+/// cannot overshoot into hiding by accident.
+#[allow(clippy::too_many_arguments)]
+pub fn hideable_side_panel_drag<R>(
+    ctx: &egui::Context,
+    id: egui::Id,
+    side: PanelSide,
+    state: &mut HideablePanel,
+    range: std::ops::RangeInclusive<f32>,
+    hide_drag: f32,
+    reopen_tooltip: &str,
+    content: impl FnOnce(&mut egui::Ui) -> R,
+) -> Option<R> {
     // Dragged width and hidden state persist like every other
     // panel (split panels and resizable sections use egui
     // persisted data keyed by panel id).
@@ -667,7 +702,16 @@ pub fn hideable_side_panel<R>(
         }
     }
     let before = (state.open, state.width, state.restore_width);
-    let result = hideable_side_panel_inner(ctx, id, side, state, range, reopen_tooltip, content);
+    let result = hideable_side_panel_inner(
+        ctx,
+        id,
+        side,
+        state,
+        range,
+        hide_drag,
+        reopen_tooltip,
+        content,
+    );
     let after = (state.open, state.width, state.restore_width);
     if after != before {
         ctx.data_mut(|data| data.insert_persisted(persist_id, after));
@@ -675,12 +719,14 @@ pub fn hideable_side_panel<R>(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hideable_side_panel_inner<R>(
     ctx: &egui::Context,
     id: egui::Id,
     side: PanelSide,
     state: &mut HideablePanel,
     range: std::ops::RangeInclusive<f32>,
+    hide_drag: f32,
     reopen_tooltip: &str,
     content: impl FnOnce(&mut egui::Ui) -> R,
 ) -> Option<R> {
@@ -746,7 +792,7 @@ fn hideable_side_panel_inner<R>(
             PanelSide::Left => handle.drag_delta().x,
             PanelSide::Right => -handle.drag_delta().x,
         };
-        if *raw < *range.start() - PANEL_HIDE_DRAG {
+        if *raw < *range.start() - hide_drag {
             state.open = false;
             state.width = state.restore_width;
             state.drag_raw_width = None;
@@ -761,6 +807,43 @@ fn hideable_side_panel_inner<R>(
         state.restore_width = state.width;
     }
     Some(response.inner)
+}
+
+/// Edge arrow tab alone, for a hidden panel whose content is
+/// currently laid out elsewhere (Base Planning's narrow-window
+/// bottom strip). Returns true while the panel stays hidden.
+pub fn hideable_panel_edge_tab(
+    ctx: &egui::Context,
+    id: egui::Id,
+    side: PanelSide,
+    state: &mut HideablePanel,
+    range: std::ops::RangeInclusive<f32>,
+    reopen_tooltip: &str,
+) -> bool {
+    let persist_id = egui::Id::new((id, "hideable-panel-state"));
+    if !state.persisted_loaded {
+        state.persisted_loaded = true;
+        if let Some((open, width, restore_width)) = ctx
+            .data_mut(|data| data.get_persisted::<(bool, f32, f32)>(persist_id))
+            .filter(|(_, width, restore)| {
+                width.is_finite() && *width > 0.0 && restore.is_finite() && *restore > 0.0
+            })
+        {
+            state.open = open;
+            state.width = width.clamp(*range.start(), *range.end());
+            state.restore_width = restore_width.clamp(*range.start(), *range.end());
+        }
+    }
+    if state.open {
+        return false;
+    }
+    edge_arrow_tab(ctx, id, side, state, &range, reopen_tooltip);
+    if state.open {
+        ctx.data_mut(|data| {
+            data.insert_persisted(persist_id, (state.open, state.width, state.restore_width))
+        });
+    }
+    !state.open
 }
 
 /// Arrow-tab rect: compact fixed height, centred a quarter of

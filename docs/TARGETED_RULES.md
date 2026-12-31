@@ -237,9 +237,13 @@ code.
   no CraftData category or on the blacklist, so cut recipes that
   keep their category were missed; no item names are listed. Show
   Legacy Recipes adds that legacy group to the full list and Show
-  Only Unused lists exactly that group; a selected legacy row
-  stays visible with neither on, and a selected current row never
-  leaks into Show Only Unused. With incomplete evidence nothing is
+  Only Unused lists exactly that group; with neither on, legacy
+  rows do not show at all, selected or not, and a selected current
+  row never leaks into Show Only Unused. Ingredient use only
+  routes an item when the using recipe is itself routed, so cut
+  recipes using each other do not rescue each other, and a
+  blacklist signal is not overridden by world placement, the
+  recipe itself, or an unreachable blueprint record. With incomplete evidence nothing is
   classified by absence, and only the extractor legacy flag hides
   a row.
 - STATIC bodies: a PDA body that is exactly `STATIC` is placeholder

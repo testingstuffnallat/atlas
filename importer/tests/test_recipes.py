@@ -66,7 +66,7 @@ class RecipesTests(unittest.TestCase):
         self.assertEqual(len(visible), len(set(visible)))
         self.assertEqual(
             next(item for item in result if item["id"] == "old")["name"],
-            "Made (Old)",
+            "Made (Old, legacy)",
         )
 
     def test_below_zero_shaped_categories_are_not_legacy(self):
@@ -97,6 +97,27 @@ class RecipesTests(unittest.TestCase):
         self.assertEqual(by["cured_fish"]["category"], "Cured Food")
         self.assertFalse(by["cured_fish"]["legacy"])
         self.assertTrue(by["old"]["legacy"])
+
+    def test_blacklisted_in_menu_and_uncategorised_are_legacy(self):
+        # A station-menu listing does not keep a blacklisted recipe
+        # current, and a recipe with no CraftData category is legacy.
+        result = self.extract(
+            [
+                dict(techType=2, ingredients=[dict(techType=1, amount=1)]),
+                dict(techType=4, ingredients=[dict(techType=1, amount=1)]),
+                dict(techType=3, ingredients=[dict(techType=1, amount=1)]),
+            ],
+            "private static readonly HashSet<TechType> blacklist = "
+            "new HashSet<TechType> { TechType.Old };\n"
+            "{ TechType.Made, TechCategory.Resources }, "
+            "{ TechType.Old, TechCategory.Resources },\n"
+            "CraftTree.Type.Fabricator { TechType.Old, TechType.Made };\n",
+        )
+        by = {item["id"]: item for item in result}
+        self.assertTrue(by["old"]["legacy"])
+        self.assertTrue(by["old"]["blacklisted"])
+        self.assertTrue(by["cycle"]["legacy"])
+        self.assertFalse(by["made"]["legacy"])
 
     def test_duplicate_entries_and_missing_categories_fail(self):
         with self.assertRaisesRegex(ValueError, "Duplicate"):

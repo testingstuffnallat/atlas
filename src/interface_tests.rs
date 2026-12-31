@@ -208,6 +208,22 @@ fn settings_appearance_and_theme_come_first() {
     assert!(theme < checkbox, "Theme precedes Appearance checkboxes");
 }
 #[test]
+fn trim_map_edge_lives_in_settings_appearance_not_map_options() {
+    let app = include_str!("app.rs");
+    let appearance = app.find("\"settings-appearance\"").unwrap();
+    let storage = app.find("\"settings-storage\"").unwrap();
+    let trim = app.find("\"Trim Map Edge\"").unwrap();
+    assert!(
+        appearance < trim && trim < storage,
+        "Trim Map Edge is in Settings Appearance"
+    );
+    let interaction = include_str!("map_screen/interaction.rs");
+    assert!(
+        !interaction.contains("\"Trim Map Edge\""),
+        "Trim Map Edge is not a Map option"
+    );
+}
+#[test]
 fn settings_menus_group_checkboxes_before_buttons_and_selectors() {
     // Settings ordering rule: Theme first overall (above), and
     // within each menu checkboxes are grouped together before
@@ -224,7 +240,11 @@ fn settings_menus_group_checkboxes_before_buttons_and_selectors() {
     for (section, checkboxes, later) in [
         (
             "\"settings-appearance\"",
-            &["\"Wrap List Entry Text\"", "\"Hide Game Switcher\""][..],
+            &[
+                "\"Wrap List Entry Text\"",
+                "\"Hide Game Switcher\"",
+                "\"Trim Map Edge\"",
+            ][..],
             &[
                 "\"Map Marker Size\"",
                 "\"List Entry Size\"",
@@ -394,6 +414,7 @@ fn settings_debug_shows_depth_map_settings_button() {
         list_entry_scale: 1.0,
         show_temperature: false,
         hide_game_switcher: false,
+        trim_map_edge: false,
         preferences: Default::default(),
         display: Default::default(),
         unfinished: Default::default(),
@@ -908,6 +929,7 @@ fn top_tabs_switch_screens_and_preserve_map_state() {
         list_entry_scale: 1.0,
         show_temperature: false,
         hide_game_switcher: false,
+        trim_map_edge: false,
         preferences: Default::default(),
         display: Default::default(),
         unfinished: Unfinished {
@@ -1834,6 +1856,11 @@ fn guardrail_02_drag_below_minimum_stops_at_floor_for_each_sidebar() {
 fn guardrail_03_production_side_panels_use_shared_sidebar_tokens() {
     let mut failures = Vec::new();
     for (file, source) in production_sources() {
+        // The shared hideable-panel component owns the one raw
+        // SidePanel; every tab routes its main panels through it.
+        if file == "src/ui_polish.rs" {
+            continue;
+        }
         for (index, _) in source.match_indices("SidePanel::") {
             let window = &source[index..source.len().min(index + 700)];
             let show = window.find(".show").unwrap_or(window.len());
@@ -1852,6 +1879,40 @@ fn guardrail_03_production_side_panels_use_shared_sidebar_tokens() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn main_side_panels_are_hideable_in_every_tab() {
+    // Every tab's main left/right panels use the shared hideable
+    // component; nested Tools splits stay resizable_split_panel.
+    for (file, tooltip) in [
+        ("src/map_screen/interaction.rs", "Show Display Panel"),
+        ("src/crafting.rs", "Show Crafting Panel"),
+        ("src/base_planner.rs", "Show Options Panel"),
+        ("src/base_planner.rs", "Show Requirements Panel"),
+        ("src/companion.rs", "Show Tools Panel"),
+        ("src/encyclopedia.rs", "Show Encyclopedia Panel"),
+        ("src/events.rs", "Show Events Panel"),
+    ] {
+        let source =
+            std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file))
+                .unwrap();
+        assert!(
+            source.contains("hideable_side_panel") && source.contains(tooltip),
+            "{file} missing hideable main panel {tooltip}"
+        );
+    }
+    // Import Data, Saves and Settings have no main side panels.
+    for file in ["src/setup.rs", "src/saves.rs", "src/app.rs"] {
+        let source =
+            std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file))
+                .unwrap();
+        let production = source.split("#[cfg(test)]").next().unwrap();
+        assert!(
+            !production.contains("SidePanel::"),
+            "{file} gained a main side panel; make it hideable"
+        );
+    }
 }
 
 #[test]

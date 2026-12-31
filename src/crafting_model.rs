@@ -63,6 +63,50 @@ fn one() -> u64 {
     1
 }
 
+/// Station display names. Imported menu labels use the game's
+/// internal tree names in places (SeamothUpgrades, Workbench,
+/// Constructor, MapRoom, Precursor); the category shown is the
+/// station's in-game name. Alan Parts is the chosen label for
+/// Below Zero's Precursor part fabricators, which have no
+/// station name of their own.
+pub fn canonical_category(name: &str) -> &str {
+    match name {
+        "Seamoth Upgrades" | "Seamoth upgrades" | "SeamothUpgrades" => "Vehicle Upgrade Console",
+        "Workbench" => "Modification Station",
+        "Constructor" | "Mobile vehicle bay" => "Mobile Vehicle Bay",
+        "MapRoom" | "Map Room" => "Scanner Room",
+        "Builder" => "Builder Tool",
+        "Precursor" | "Precursor Body Parts" => "Alan Parts",
+        "SeaTruck Fabricator" => "Seatruck Fabricator",
+        "Legacy" => "Legacy Recipes",
+        other => other,
+    }
+}
+
+/// Top-level Crafting category order: progression order, not
+/// alphabetical. Everyday personal crafting, vehicle crafting,
+/// late-game vehicle and endgame stations, base infrastructure,
+/// then the non-station buckets with Legacy above Raw Materials.
+/// Below Zero's Seatruck Fabricator takes the Cyclops Fabricator
+/// slot and Alan Parts the Neptune slot. Unknown categories
+/// (including Other) sit after Scanner Room and before Legacy,
+/// ordered by their first item's authored/menu order, then name.
+pub fn category_rank(name: &str) -> u8 {
+    match canonical_category(name) {
+        "Fabricator" => 0,
+        "Modification Station" => 1,
+        "Vehicle Upgrade Console" => 2,
+        "Mobile Vehicle Bay" => 3,
+        "Cyclops Fabricator" | "Seatruck Fabricator" => 4,
+        "Neptune Launch Platform" | "Alan Parts" => 5,
+        "Builder Tool" => 6,
+        "Scanner Room" => 7,
+        "Legacy Recipes" => 9,
+        "Raw Materials" => 10,
+        _ => 8,
+    }
+}
+
 /// Fallback Crafting/Blueprints category mapping for imports made
 /// before CraftTree menu paths were recorded. New imports prefer
 /// the imported menu path; this table only fills missing or
@@ -88,6 +132,8 @@ pub fn category_path<'a>(category: &'a str, id: &str, legacy_group: bool) -> Vec
         }
         "Base Piece" | "Base Room" | "Base Wall" => vec!["Builder Tool", "Base Pieces"],
         "Misc" | "Misc Hullplates" => vec!["Builder Tool", "Miscellaneous"],
+        "Food And Drinks" => vec!["Fabricator", "Survival"],
+        "Precursor Body Parts" => vec!["Alan Parts"],
         "Workbench" => vec!["Modification Station"],
         "Vehicle Upgrades" => vec!["Vehicle Upgrade Console"],
         "Map Room Upgrades" => vec!["Scanner Room"],
@@ -110,13 +156,33 @@ pub fn item_category_path(item: &Item, legacy_group: bool) -> Vec<&str> {
         return vec!["Legacy Recipes", &item.category];
     }
     if let Some(path) = item.menu_paths.iter().find(|path| path.len() > 1) {
-        return path.iter().map(String::as_str).collect();
+        return path
+            .iter()
+            .enumerate()
+            .map(|(index, part)| {
+                if index == 0 {
+                    canonical_category(part)
+                } else {
+                    part.as_str()
+                }
+            })
+            .collect();
     }
     let fallback = category_path(&item.category, &item.id, false);
     if fallback.first() == Some(&"Other")
         && let Some(path) = item.menu_paths.iter().find(|path| !path.is_empty())
     {
-        return path.iter().map(String::as_str).collect();
+        return path
+            .iter()
+            .enumerate()
+            .map(|(index, part)| {
+                if index == 0 {
+                    canonical_category(part)
+                } else {
+                    part.as_str()
+                }
+            })
+            .collect();
     }
     fallback
 }
@@ -808,6 +874,64 @@ mod tests {
         assert_eq!(
             construction_label_with_paths("New Category", "x", false, &paths),
             "New Station: New Group"
+        );
+    }
+    #[test]
+    fn station_names_and_progression_ranks() {
+        // Imported internal tree names display as the station's
+        // in-game name, on Crafting and Blueprints alike.
+        let paths = vec![vec!["Seamoth Upgrades".into(), "Common Modules".into()]];
+        assert_eq!(
+            construction_label_with_paths("Vehicle Upgrades", "x", false, &paths),
+            "Vehicle Upgrade Console: Common Modules"
+        );
+        let paths = vec![vec!["Constructor".into(), "Rocket".into()]];
+        assert_eq!(
+            construction_label_with_paths("Constructor", "rocket_base", false, &paths),
+            "Mobile Vehicle Bay: Rocket"
+        );
+        // Neptune platform item in the bay, stages on the platform.
+        assert_eq!(
+            category_path("Constructor", "rocket_base", false),
+            ["Mobile Vehicle Bay"]
+        );
+        assert_eq!(
+            category_path("Constructor", "rocket_stage", false),
+            ["Neptune Launch Platform"]
+        );
+        // Below Zero Alan parts and food/drinks fallback.
+        assert_eq!(
+            category_path("Precursor Body Parts", "organs", false),
+            ["Alan Parts"]
+        );
+        assert_eq!(
+            category_path("Food And Drinks", "water", false),
+            ["Fabricator", "Survival"]
+        );
+        assert_eq!(canonical_category("Precursor"), "Alan Parts");
+        // Progression ranks, Legacy above Raw Materials last.
+        let order = [
+            "Fabricator",
+            "Modification Station",
+            "Vehicle Upgrade Console",
+            "Mobile Vehicle Bay",
+            "Cyclops Fabricator",
+            "Neptune Launch Platform",
+            "Builder Tool",
+            "Scanner Room",
+            "Other",
+            "Legacy Recipes",
+            "Raw Materials",
+        ];
+        let ranks: Vec<u8> = order.iter().map(|name| category_rank(name)).collect();
+        assert!(ranks.windows(2).all(|pair| pair[0] < pair[1]), "{ranks:?}");
+        assert_eq!(
+            category_rank("Seatruck Fabricator"),
+            category_rank("Cyclops Fabricator")
+        );
+        assert_eq!(
+            category_rank("Alan Parts"),
+            category_rank("Neptune Launch Platform")
         );
     }
     fn catalog() -> Catalog {

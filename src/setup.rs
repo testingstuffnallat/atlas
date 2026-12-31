@@ -697,50 +697,235 @@ pub fn dataset_readiness(data: &Path, game: crate::game_profile::Game) -> Datase
 }
 
 /// Existing game folder for Setup prefill. Saved and recorded paths
-/// win; otherwise only a validated installation in a standard
-/// location is offered, never a guessed empty or wrong-game path.
-/// Standard install locations checked on a fresh run. Every
-/// candidate is validated by `normalize_game_for`, so a wrong
-/// guess (for example an Epic folder name) is harmless. Pure so
-/// Windows paths can be simulated in tests on any platform.
+/// win; otherwise only a validated installation in a launcher's
+/// default location is offered, never a guessed empty or
+/// wrong-game path.
+///
+/// Auto-discovery order is Steam, then Epic, then Discord. Only
+/// each launcher's default install directories (and their per-OS
+/// variants) are checked, plus Steam libraries registered in
+/// `libraryfolders.vdf`. Desktop, home and other user folders are
+/// never scanned. Every candidate is validated by
+/// `normalize_game_for`, so a wrong folder-name guess is harmless.
+/// Pure so every platform's paths can be simulated in tests.
+// Variants are constructed per target OS and in tests for all three.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiscoveryPlatform {
+    MacOs,
+    Windows,
+    Linux,
+}
+
+impl DiscoveryPlatform {
+    fn current() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self::MacOs
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Self::Windows
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            Self::Linux
+        }
+    }
+}
+
+/// Environment roots auto-discovery may build default paths from.
+#[derive(Clone, Copy, Default)]
+struct DiscoveryEnv<'a> {
+    home: Option<&'a Path>,
+    user_profile: Option<&'a Path>,
+    local_app_data: Option<&'a Path>,
+    program_files: Option<&'a Path>,
+    program_files_x86: Option<&'a Path>,
+    xdg_data_home: Option<&'a Path>,
+}
+
+/// Install folder names each launcher uses for a game, most
+/// specific first. Steam's Below Zero folder was historically
+/// "Subnautica Expansion"; Epic and Discord use the spaced or
+/// concatenated title. Validation rejects any wrong guess.
+fn install_folder_names(
+    profile: crate::game_profile::Game,
+    launcher: &str,
+) -> &'static [&'static str] {
+    use crate::game_profile::Game;
+    match (profile, launcher) {
+        (Game::Subnautica, _) => &["Subnautica"],
+        (Game::BelowZero, "steam") => &["SubnauticaZero", "Subnautica Expansion"],
+        (Game::BelowZero, "epic") => &[
+            "SubnauticaBelowZero",
+            "Subnautica Below Zero",
+            "SubnauticaZero",
+        ],
+        (Game::BelowZero, _) => &[
+            "Subnautica Below Zero",
+            "SubnauticaBelowZero",
+            "SubnauticaZero",
+        ],
+    }
+}
+
+/// Default Steam roots for a platform. Registered libraries from
+/// `libraryfolders.vdf` are added by the caller, after these.
+fn steam_roots(platform: DiscoveryPlatform, env: DiscoveryEnv) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    match platform {
+        DiscoveryPlatform::MacOs => {
+            if let Some(home) = env.home {
+                roots.push(home.join("Library/Application Support/Steam"));
+            }
+        }
+        DiscoveryPlatform::Windows => {
+            for root in [env.program_files_x86, env.program_files]
+                .into_iter()
+                .flatten()
+            {
+                roots.push(root.join("Steam"));
+            }
+        }
+        DiscoveryPlatform::Linux => {
+            if let Some(data) = env.xdg_data_home {
+                roots.push(data.join("Steam"));
+            }
+            if let Some(home) = env.home {
+                for relative in [
+                    ".local/share/Steam",
+                    ".steam/steam",
+                    ".steam/root",
+                    ".var/app/com.valvesoftware.Steam/.local/share/Steam",
+                    "snap/steam/common/.local/share/Steam",
+                ] {
+                    roots.push(home.join(relative));
+                }
+            }
+        }
+    }
+    roots
+}
+
+/// Default Epic roots: folders directly containing game folders.
+/// Linux has no official Epic launcher, so the Heroic client's
+/// default (`~/Games/Heroic`, and its Flatpak variant) stands in;
+/// Heroic's macOS default is the same folder.
+fn epic_roots(platform: DiscoveryPlatform, env: DiscoveryEnv) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    match platform {
+        DiscoveryPlatform::MacOs => {
+            roots.push(PathBuf::from("/Users/Shared/Epic Games"));
+            if let Some(home) = env.home {
+                roots.push(home.join("Library/Application Support/Epic Games"));
+                roots.push(home.join("Games/Heroic"));
+            }
+        }
+        DiscoveryPlatform::Windows => {
+            for root in [env.program_files, env.program_files_x86]
+                .into_iter()
+                .flatten()
+            {
+                roots.push(root.join("Epic Games"));
+            }
+        }
+        DiscoveryPlatform::Linux => {
+            if let Some(home) = env.home {
+                roots.push(home.join("Games/Heroic"));
+                roots.push(home.join(".var/app/com.heroicgameslauncher.hgl/Games/Heroic"));
+            }
+        }
+    }
+    roots
+}
+
+/// Default Discord store roots. The Discord store shipped on
+/// Windows (`%LOCALAPPDATA%\DiscordGames`) and macOS
+/// (`/Applications/DiscordGames`); it had no Linux default.
+fn discord_roots(platform: DiscoveryPlatform, env: DiscoveryEnv) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    match platform {
+        DiscoveryPlatform::MacOs => roots.push(PathBuf::from("/Applications/DiscordGames")),
+        DiscoveryPlatform::Windows => {
+            if let Some(local) = env.local_app_data {
+                roots.push(local.join("DiscordGames"));
+            }
+            if let Some(profile) = env.user_profile {
+                roots.push(profile.join("AppData/Local/DiscordGames"));
+            }
+        }
+        DiscoveryPlatform::Linux => {}
+    }
+    roots
+}
+
 fn standard_install_candidates(
-    install: &str,
-    home: Option<&Path>,
-    user_profile: Option<&Path>,
-    program_files_x86: Option<&Path>,
-    program_files: Option<&Path>,
+    profile: crate::game_profile::Game,
+    platform: DiscoveryPlatform,
+    env: DiscoveryEnv,
     steam_libraries: &[PathBuf],
 ) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(home) = home {
-        candidates.push(home.join("Desktop").join(install));
-        candidates.push(
-            home.join("Library/Application Support/Steam/steamapps/common")
-                .join(install),
-        );
-    }
-    if let Some(profile) = user_profile {
-        candidates.push(profile.join("Desktop").join(install));
-    }
-    for root in [program_files_x86, program_files].into_iter().flatten() {
-        candidates.push(root.join("Steam/steamapps/common").join(install));
-        candidates.push(root.join("Epic Games").join(install));
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut push = |candidate: PathBuf| {
+        // Dedupe on the separator-normalised form: the same Windows
+        // folder built from LOCALAPPDATA and from USERPROFILE must
+        // appear once, on any host running these tests.
+        let key = candidate.display().to_string().replace('\\', "/");
+        if !candidates
+            .iter()
+            .any(|existing| existing.display().to_string().replace('\\', "/") == key)
+        {
+            candidates.push(candidate);
+        }
+    };
+    // Steam first: default roots, then registered libraries.
+    for root in steam_roots(platform, env) {
+        for name in install_folder_names(profile, "steam") {
+            push(root.join("steamapps/common").join(name));
+        }
     }
     for library in steam_libraries {
-        candidates.push(library.join("steamapps/common").join(install));
+        for name in install_folder_names(profile, "steam") {
+            push(library.join("steamapps/common").join(name));
+        }
+    }
+    // Then Epic, then Discord. On macOS the game folder contains
+    // the `.app` bundle, which `normalize_game_for` resolves.
+    for root in epic_roots(platform, env) {
+        for name in install_folder_names(profile, "epic") {
+            push(root.join(name));
+        }
+    }
+    for root in discord_roots(platform, env) {
+        for name in install_folder_names(profile, "discord") {
+            push(root.join(name));
+        }
     }
     candidates
 }
 
-/// Library roots from Steam's `libraryfolders.vdf` `"path"` rows.
+/// Library roots from Steam's `libraryfolders.vdf`: modern
+/// `"path"` rows, plus the legacy numeric rows naming a Steam
+/// library folder.
 fn steam_library_paths(vdf: &str) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for line in vdf.lines() {
         let mut fields = line.split('"').filter(|field| !field.trim().is_empty());
-        if fields.next().is_some_and(|key| key.trim() == "path")
-            && let Some(value) = fields.next()
+        let Some(key) = fields.next().map(str::trim) else {
+            continue;
+        };
+        let Some(value) = fields.next() else {
+            continue;
+        };
+        if key == "path"
+            || (key.bytes().all(|byte| byte.is_ascii_digit())
+                && value.to_lowercase().contains("steam"))
         {
-            paths.push(PathBuf::from(value.replace("\\\\", "\\")));
+            let path = PathBuf::from(value.replace("\\\\", "\\"));
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
         }
     }
     paths
@@ -771,33 +956,44 @@ pub(crate) fn existing_game_folder(profile: crate::game_profile::Game) -> String
     {
         candidates.push(source);
     }
-    let install = match profile {
-        crate::game_profile::Game::Subnautica => "Subnautica",
-        crate::game_profile::Game::BelowZero => "SubnauticaZero",
+    let platform = DiscoveryPlatform::current();
+    let home = env_path("HOME");
+    let user_profile = env_path("USERPROFILE");
+    let local_app_data = env_path("LOCALAPPDATA");
+    let program_files = env_path("ProgramFiles");
+    let program_files_x86 = env_path("ProgramFiles(x86)");
+    let xdg_data_home = env_path("XDG_DATA_HOME");
+    let env = DiscoveryEnv {
+        home: home.as_deref(),
+        user_profile: user_profile.as_deref(),
+        local_app_data: local_app_data.as_deref(),
+        program_files: program_files.as_deref(),
+        program_files_x86: program_files_x86.as_deref(),
+        xdg_data_home: xdg_data_home.as_deref(),
     };
-    let env_path = |name: &str| std::env::var_os(name).map(PathBuf::from);
-    // Extra Steam libraries from libraryfolders.vdf, when present.
+    // Steam libraries registered in libraryfolders.vdf, read from
+    // each default Steam root that has one.
     let mut steam_libraries: Vec<PathBuf> = Vec::new();
-    for root in [env_path("ProgramFiles(x86)"), env_path("ProgramFiles")]
-        .into_iter()
-        .flatten()
-    {
-        let vdf = root.join("Steam/steamapps/libraryfolders.vdf");
-        if let Ok(text) = std::fs::read_to_string(&vdf) {
-            steam_libraries.extend(steam_library_paths(&text));
+    for root in steam_roots(platform, env) {
+        for vdf in [
+            root.join("steamapps/libraryfolders.vdf"),
+            root.join("config/libraryfolders.vdf"),
+        ] {
+            if let Ok(text) = std::fs::read_to_string(&vdf) {
+                for library in steam_library_paths(&text) {
+                    if !steam_libraries.contains(&library) {
+                        steam_libraries.push(library);
+                    }
+                }
+            }
         }
     }
     candidates.extend(standard_install_candidates(
-        install,
-        env_path("HOME").as_deref(),
-        env_path("USERPROFILE").as_deref(),
-        env_path("ProgramFiles(x86)").as_deref(),
-        env_path("ProgramFiles").as_deref(),
+        profile,
+        platform,
+        env,
         &steam_libraries,
     ));
-    if let (Some(home), Some(relative)) = (env_path("HOME"), profile.capabilities().mac_steam_app) {
-        candidates.push(home.join(relative));
-    }
     candidates
         .into_iter()
         .find(|candidate| normalize_game_for(profile, candidate).is_ok())
@@ -4036,35 +4232,178 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    #[test]
-    fn windows_install_candidates_cover_steam_epic_and_desktop() {
-        let candidates = standard_install_candidates(
-            "SubnauticaZero",
-            None,
-            Some(Path::new(r"C:\Users\maddy")),
-            Some(Path::new(r"C:\Program Files (x86)")),
-            Some(Path::new(r"C:\Program Files")),
-            &[PathBuf::from(r"D:\SteamLibrary")],
-        );
-        let shown: Vec<String> = candidates
+    fn shown(candidates: &[PathBuf]) -> Vec<String> {
+        candidates
             .iter()
             .map(|path| path.display().to_string().replace('\\', "/"))
-            .collect();
-        for expected in [
-            "C:/Users/maddy/Desktop/SubnauticaZero",
-            "C:/Program Files (x86)/Steam/steamapps/common/SubnauticaZero",
-            "C:/Program Files (x86)/Epic Games/SubnauticaZero",
-            "C:/Program Files/Steam/steamapps/common/SubnauticaZero",
-            "D:/SteamLibrary/steamapps/common/SubnauticaZero",
-        ] {
-            assert!(
-                shown.iter().any(|path| path == expected),
-                "{expected}: {shown:?}"
-            );
-        }
-        let libraries =
-            steam_library_paths("\"path\"\t\t\"D:\\\\SteamLibrary\"\n\"label\"\t\t\"x\"");
-        assert_eq!(libraries, vec![PathBuf::from(r"D:\SteamLibrary")]);
+            .collect()
+    }
+
+    #[test]
+    fn windows_candidates_are_steam_then_epic_then_discord() {
+        let candidates = standard_install_candidates(
+            crate::game_profile::Game::BelowZero,
+            DiscoveryPlatform::Windows,
+            DiscoveryEnv {
+                user_profile: Some(Path::new(r"C:\Users\maddy")),
+                local_app_data: Some(Path::new(r"C:\Users\maddy\AppData\Local")),
+                program_files: Some(Path::new(r"C:\Program Files")),
+                program_files_x86: Some(Path::new(r"C:\Program Files (x86)")),
+                ..DiscoveryEnv::default()
+            },
+            &[PathBuf::from(r"D:\SteamLibrary")],
+        );
+        let shown = shown(&candidates);
+        // Exact order: Steam defaults, registered Steam library,
+        // Epic, Discord. No Desktop or other user folder anywhere.
+        assert_eq!(
+            shown,
+            [
+                "C:/Program Files (x86)/Steam/steamapps/common/SubnauticaZero",
+                "C:/Program Files (x86)/Steam/steamapps/common/Subnautica Expansion",
+                "C:/Program Files/Steam/steamapps/common/SubnauticaZero",
+                "C:/Program Files/Steam/steamapps/common/Subnautica Expansion",
+                "D:/SteamLibrary/steamapps/common/SubnauticaZero",
+                "D:/SteamLibrary/steamapps/common/Subnautica Expansion",
+                "C:/Program Files/Epic Games/SubnauticaBelowZero",
+                "C:/Program Files/Epic Games/Subnautica Below Zero",
+                "C:/Program Files/Epic Games/SubnauticaZero",
+                "C:/Program Files (x86)/Epic Games/SubnauticaBelowZero",
+                "C:/Program Files (x86)/Epic Games/Subnautica Below Zero",
+                "C:/Program Files (x86)/Epic Games/SubnauticaZero",
+                "C:/Users/maddy/AppData/Local/DiscordGames/Subnautica Below Zero",
+                "C:/Users/maddy/AppData/Local/DiscordGames/SubnauticaBelowZero",
+                "C:/Users/maddy/AppData/Local/DiscordGames/SubnauticaZero",
+            ]
+        );
+        assert!(!shown.iter().any(|path| path.contains("Desktop")));
+        let libraries = steam_library_paths(
+            "\"path\"\t\t\"D:\\\\SteamLibrary\"\n\"label\"\t\t\"x\"\n\"1\"\t\t\"E:\\\\SteamLibrary\"\n\"2\"\t\t\"F:\\\\Games\"",
+        );
+        assert_eq!(
+            libraries,
+            vec![
+                PathBuf::from(r"D:\SteamLibrary"),
+                PathBuf::from(r"E:\SteamLibrary")
+            ]
+        );
+    }
+
+    #[test]
+    fn macos_and_linux_candidates_use_launcher_defaults_only() {
+        let home = Path::new("/Users/maddy");
+        let mac = shown(&standard_install_candidates(
+            crate::game_profile::Game::Subnautica,
+            DiscoveryPlatform::MacOs,
+            DiscoveryEnv {
+                home: Some(home),
+                ..DiscoveryEnv::default()
+            },
+            &[],
+        ));
+        assert_eq!(
+            mac,
+            [
+                "/Users/maddy/Library/Application Support/Steam/steamapps/common/Subnautica",
+                "/Users/Shared/Epic Games/Subnautica",
+                "/Users/maddy/Library/Application Support/Epic Games/Subnautica",
+                "/Users/maddy/Games/Heroic/Subnautica",
+                "/Applications/DiscordGames/Subnautica",
+            ]
+        );
+        let linux_home = Path::new("/home/maddy");
+        let linux = shown(&standard_install_candidates(
+            crate::game_profile::Game::BelowZero,
+            DiscoveryPlatform::Linux,
+            DiscoveryEnv {
+                home: Some(linux_home),
+                xdg_data_home: Some(Path::new("/home/maddy/.local/share")),
+                ..DiscoveryEnv::default()
+            },
+            &[],
+        ));
+        // Steam defaults (XDG duplicate deduplicated), then Epic
+        // via Heroic defaults; Discord had no Linux store default.
+        assert_eq!(
+            linux,
+            [
+                "/home/maddy/.local/share/Steam/steamapps/common/SubnauticaZero",
+                "/home/maddy/.local/share/Steam/steamapps/common/Subnautica Expansion",
+                "/home/maddy/.steam/steam/steamapps/common/SubnauticaZero",
+                "/home/maddy/.steam/steam/steamapps/common/Subnautica Expansion",
+                "/home/maddy/.steam/root/steamapps/common/SubnauticaZero",
+                "/home/maddy/.steam/root/steamapps/common/Subnautica Expansion",
+                "/home/maddy/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/SubnauticaZero",
+                "/home/maddy/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Subnautica Expansion",
+                "/home/maddy/snap/steam/common/.local/share/Steam/steamapps/common/SubnauticaZero",
+                "/home/maddy/snap/steam/common/.local/share/Steam/steamapps/common/Subnautica Expansion",
+                "/home/maddy/Games/Heroic/SubnauticaBelowZero",
+                "/home/maddy/Games/Heroic/Subnautica Below Zero",
+                "/home/maddy/Games/Heroic/SubnauticaZero",
+                "/home/maddy/.var/app/com.heroicgameslauncher.hgl/Games/Heroic/SubnauticaBelowZero",
+                "/home/maddy/.var/app/com.heroicgameslauncher.hgl/Games/Heroic/Subnautica Below Zero",
+                "/home/maddy/.var/app/com.heroicgameslauncher.hgl/Games/Heroic/SubnauticaZero",
+            ]
+        );
+        assert!(!linux.iter().any(|path| path.contains("Desktop")));
+    }
+
+    #[test]
+    fn discovery_picks_first_valid_install_and_skips_decoys() {
+        // Fake Windows layout under a temp root: a wrong-game decoy
+        // in Steam, valid Below Zero in Epic and Discord. Epic wins.
+        let root = std::env::temp_dir().join(format!("atlas-discovery-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let make_install = |folder: &Path, world: &str| {
+            let data = folder.join("SubnauticaZero_Data");
+            std::fs::create_dir_all(data.join("Managed")).unwrap();
+            std::fs::create_dir_all(data.join("StreamingAssets/SNUnmanagedData").join(world))
+                .unwrap();
+            std::fs::write(data.join("Managed/Assembly-CSharp.dll"), []).unwrap();
+            std::fs::write(data.join("StreamingAssets/SNUnmanagedData/prefabs.db"), []).unwrap();
+            std::fs::write(
+                data.join("StreamingAssets/SNUnmanagedData")
+                    .join(world)
+                    .join("biomeMap.bin"),
+                [],
+            )
+            .unwrap();
+        };
+        let program_files = root.join("Program Files");
+        let local = root.join("Local");
+        make_install(
+            &program_files.join("Steam/steamapps/common/SubnauticaZero"),
+            "Build18",
+        );
+        make_install(
+            &program_files.join("Epic Games/SubnauticaBelowZero"),
+            "Expansion",
+        );
+        make_install(
+            &local.join("DiscordGames/Subnautica Below Zero"),
+            "Expansion",
+        );
+        let candidates = standard_install_candidates(
+            crate::game_profile::Game::BelowZero,
+            DiscoveryPlatform::Windows,
+            DiscoveryEnv {
+                local_app_data: Some(&local),
+                program_files: Some(&program_files),
+                ..DiscoveryEnv::default()
+            },
+            &[],
+        );
+        let picked = candidates
+            .iter()
+            .find(|candidate| {
+                normalize_game_for(crate::game_profile::Game::BelowZero, candidate).is_ok()
+            })
+            .unwrap();
+        assert_eq!(
+            picked,
+            &program_files.join("Epic Games/SubnauticaBelowZero")
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -4598,6 +4937,7 @@ mod tests {
                 "blueprint-rules",
                 "encyclopedia-entries",
                 "event-entries",
+                "audio",
             ] {
                 assert!(setup.setup_sections.contains(key), "{key}");
             }
@@ -4630,6 +4970,36 @@ mod tests {
         assert!(setup.setup_sections.contains("pda-signal-icons"));
         assert!(!setup.setup_sections.contains("recipes"));
         assert!(!setup.setup_sections.contains("event-entries"));
+        assert!(!setup.setup_sections.contains("audio"));
+    }
+
+    #[test]
+    fn basic_setup_imports_events_by_default() {
+        // Fresh Basic cards are all on, Events included, at every
+        // preset and for both games; the registry defaults agree.
+        for game in [
+            crate::game_profile::Game::Subnautica,
+            crate::game_profile::Game::BelowZero,
+        ] {
+            let defaults = crate::data_manager::default_setup_sections(game);
+            for key in crate::data_manager::EVENTS_KEYS {
+                assert!(defaults.contains(key), "{key} default");
+                assert!(crate::data_manager::setup_part_default(key), "{key}");
+            }
+            for preset in [BasicPreset::Low, BasicPreset::Standard, BasicPreset::High] {
+                let mut setup = Setup::first_import_for(game, None);
+                setup.basic_preset = preset;
+                setup.basic_cards = [true; 5];
+                setup.apply_basic_selection();
+                for key in crate::data_manager::EVENTS_KEYS {
+                    assert!(
+                        setup.setup_sections.contains(key),
+                        "{key} in Basic {preset:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(BASIC_DATA_CARDS[4].0, "Events");
     }
 
     #[test]

@@ -1824,7 +1824,7 @@ impl Viewer {
                             pair.0.is_some(),
                             egui::Checkbox::new(
                                 &mut self.export_options.only_current_layer,
-                                "Only Show Objects in Current Layer",
+                                "Current Layer Only",
                             ),
                         );
                     });

@@ -122,6 +122,7 @@ pub struct Encyclopedia {
     fit: bool,
     details_status: Option<String>,
     loaded: bool,
+    panel: crate::ui_polish::HideablePanel,
 }
 impl Encyclopedia {
     #[cfg(test)]
@@ -159,6 +160,7 @@ impl Encyclopedia {
             fit: true,
             details_status: None,
             loaded: false,
+            panel: crate::ui_polish::HideablePanel::new(crate::ui_polish::LIST_SIDEBAR.default),
         };
         if load {
             result.reload();
@@ -397,10 +399,20 @@ impl Encyclopedia {
         }
         let previous_selection = self.selected;
         let matches = self.search_results(&query);
-        egui::SidePanel::left("encyclopedia_sidebar")
-            .default_width(crate::ui_polish::LIST_SIDEBAR.responsive_default(crate::ui_polish::window_width(ctx), 0.45))
-            .width_range(crate::ui_polish::LIST_SIDEBAR.responsive_range(crate::ui_polish::window_width(ctx), 0.45))
-            .show(ctx, |ui| {
+        let mut panel = self.panel;
+        panel.adopt_default_width(
+            crate::ui_polish::LIST_SIDEBAR
+                .responsive_default(crate::ui_polish::window_width(ctx), 0.45),
+        );
+        crate::ui_polish::hideable_side_panel(
+            ctx,
+            egui::Id::new("encyclopedia_sidebar"),
+            crate::ui_polish::PanelSide::Left,
+            &mut panel,
+            crate::ui_polish::LIST_SIDEBAR
+                .responsive_range(crate::ui_polish::window_width(ctx), 0.45),
+            "Show Encyclopedia Panel",
+            |ui| {
                 // Outer scroll so neither section is stranded off-panel
                 // in a short window; left panel gets no pill clearance.
                 crate::ui_polish::sidebar_scroll_pill(
@@ -517,7 +529,9 @@ impl Encyclopedia {
                         );
                     },
                 );
-            });
+            },
+        );
+        self.panel = panel;
         if self.selected != previous_selection {
             self.player.stop();
             self.enlarged = false;
