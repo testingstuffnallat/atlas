@@ -593,7 +593,15 @@ fn validate_files_with_catalog(
         catalog.len() == ids.len() && ids.iter().all(|id| catalog.contains_key(*id)),
         "Catalogue does not match imported object identifiers",
     )?;
-    for (name, fields) in [
+    // Capabilities describe exactly the imported map object types.
+    // Entity identifiers are a superset: Item Properties also merges
+    // prefab classId -> TechType identities for inventory-only
+    // prefabs (seeds and other items that never appear as map object
+    // types) so save inventories can resolve them. Every map object
+    // id must still be present, and extra entries are shape-checked
+    // below like the rest; requiring exact equality here made a
+    // correct Item Properties reimport break map loading.
+    for (name, fields, exact) in [
         (
             "object-capabilities.json",
             &[
@@ -609,12 +617,18 @@ fn validate_files_with_catalog(
                 "Scenery",
                 "Technical",
             ][..],
+            true,
         ),
-        ("entity-identifiers.json", &["tech_name", "tech_id"][..]),
+        (
+            "entity-identifiers.json",
+            &["tech_name", "tech_id"][..],
+            false,
+        ),
     ] {
         let entries: BTreeMap<String, Value> = json(files, name)?;
         fail(
-            entries.len() == ids.len() && ids.iter().all(|id| entries.contains_key(*id)),
+            (!exact || entries.len() == ids.len())
+                && ids.iter().all(|id| entries.contains_key(*id)),
             format!("{name} does not match imported object identifiers"),
         )?;
         for value in entries.values() {
@@ -1062,6 +1076,54 @@ mod tests {
         std::fs::write(root.join("biomes.bin"), vec![0; PIXELS]).unwrap();
         assert!(validate_directory(&root).is_ok());
         std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn entity_identifiers_may_carry_extra_prefab_identities() {
+        // Item Properties merges prefab identities for inventory-only
+        // prefabs that are not map object types; that superset must
+        // load, while a missing map object id still fails and
+        // capabilities stay exact.
+        let mut files = fixture();
+        let mut identifiers: Value =
+            serde_json::from_slice(&files["entity-identifiers.json"]).unwrap();
+        identifiers["seed-prefab"] = serde_json::json!({
+            "tech_name": "FixtureSeed",
+            "tech_id": null,
+            "prefab_id": "seed-prefab",
+            "source": "prefab_data"
+        });
+        files.insert(
+            "entity-identifiers.json".into(),
+            serde_json::to_vec(&identifiers).unwrap().into_boxed_slice(),
+        );
+        validate_files(&files).unwrap();
+
+        identifiers.as_object_mut().unwrap().remove("fixture");
+        files.insert(
+            "entity-identifiers.json".into(),
+            serde_json::to_vec(&identifiers).unwrap().into_boxed_slice(),
+        );
+        assert!(
+            validate_files(&files)
+                .unwrap_err()
+                .contains("entity-identifiers.json does not match")
+        );
+
+        let mut files = fixture();
+        let mut capabilities: Value =
+            serde_json::from_slice(&files["object-capabilities.json"]).unwrap();
+        capabilities["seed-prefab"] = capabilities["fixture"].clone();
+        files.insert(
+            "object-capabilities.json".into(),
+            serde_json::to_vec(&capabilities)
+                .unwrap()
+                .into_boxed_slice(),
+        );
+        assert!(
+            validate_files(&files)
+                .unwrap_err()
+                .contains("object-capabilities.json does not match")
+        );
     }
     #[test]
     fn below_zero_cache_does_not_require_original_game_overlay_files() {
