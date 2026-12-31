@@ -46,6 +46,24 @@ class BundleTests(unittest.TestCase):
             )
             self.assertEqual(refs, {"CAB-a": ["CAB-b"]})
 
+    def test_view_matches_full_internal_prefab_path_and_clears_stale_primary(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            cache = BundleCache(root, root, root / "tool", "dotnet", root, None)
+            cache.entries = {
+                "one": (
+                    [(1, "Target", "GameObject", "CAB-a", None)],
+                    {},
+                    {},
+                    {"assets/world/target.prefab": "CAB-a"},
+                )
+            }
+            view = root / "view"
+            cache.view(["one"], view, "Assets/World/Target.prefab")
+            self.assertEqual((view / "primary-source").read_text(), "CAB-a")
+            cache.view(["one"], view, "Assets/World/Missing.prefab")
+            self.assertFalse((view / "primary-source").exists())
+
     def test_texture_exports_are_filtered_and_resume_without_tool_launch(self):
         with tempfile.TemporaryDirectory() as t:
             root = Path(t)

@@ -572,16 +572,27 @@ class BundleCache:
             meshes.update(geometry)
             links.update(refs)
         ensure_dir(folder, parents=True, exist_ok=True)
-        primary = next(
-            (
-                src
-                for path, src in containers.items()
-                if prefab and path.endswith("/" + prefab.lower())
-            ),
-            None,
-        )
+        primary = None
+        if prefab:
+            wanted = str(prefab).replace("\\", "/").strip("/").lower()
+            exact = []
+            suffix = []
+            for path, src in containers.items():
+                candidate = str(path).replace("\\", "/").strip("/").lower()
+                if candidate == wanted:
+                    exact.append(src)
+                elif candidate.endswith("/" + wanted) or wanted.endswith(
+                    "/" + candidate
+                ):
+                    suffix.append(src)
+            matches = exact or suffix
+            if len(set(matches)) == 1:
+                primary = matches[0]
+        marker = folder / "primary-source"
         if primary:
-            (folder / "primary-source").write_text(primary, encoding="utf-8")
+            marker.write_text(primary, encoding="utf-8")
+        elif marker.is_file():
+            marker.unlink()
         (folder / "render-state.json").write_text(
             json.dumps({primary: self.render_states.get(primary, {})}), encoding="utf-8"
         )

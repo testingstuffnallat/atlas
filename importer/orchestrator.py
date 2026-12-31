@@ -871,12 +871,14 @@ def run_import(plan: dict, registry: Registry) -> dict:
     )
     progress.emit_progress()
 
-    # Old data is untouched until a v2 import succeeds: when the
-    # dataset is not already v2, build into a sibling staging dataset
-    # and swap only after every selected script has published.
-    # Results staged into that dataset are "staged", not
-    # "published": no Imported semantics and no failure clearing
-    # until the swap (and composed view) actually lands.
+    # Old data is untouched until a v2 import succeeds: for a legacy
+    # dataset, build into a sibling staging dataset and swap only
+    # after every selected script has published. Results staged into
+    # that dataset are "staged", not "published": no Imported
+    # semantics and no failure clearing until the swap (and composed
+    # view) actually lands. A missing/fresh dataset has no old data
+    # to protect, so successful sections publish individually and a
+    # sibling failure does not discard the whole import.
     gate = dataset.gate(output, game_id)
     if gate in ("repair", "future"):
         raise ValueError(
@@ -885,10 +887,12 @@ def run_import(plan: dict, registry: Registry) -> dict:
         )
     staging_dataset = None
     work_output = output
-    if gate != "ready":
+    if gate == "legacy":
         staging_dataset = output.with_name(output.name + f".v2-{uuid.uuid4().hex}")
         staging_dataset.mkdir(parents=True)
         work_output = staging_dataset
+    elif gate == "missing":
+        output.mkdir(parents=True, exist_ok=True)
     work_plan = dict(plan, output=str(work_output))
     context = ImportContext(work_plan)
     semaphores = {

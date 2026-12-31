@@ -878,6 +878,37 @@ class OrchestratorTests(unittest.TestCase):
             event.get("event") == "section-failed" for event in events
         ))
 
+    def test_fresh_dataset_publishes_success_despite_sibling_failure(self):
+        fresh = Path(self.tmp.name) / "fresh"
+        (fresh / "map-artifacts").mkdir(parents=True)
+        result, events = self.run_import_events(
+            self.plan(
+                output=str(fresh),
+                sections=["recipes", "blueprint-rules"],
+            ),
+            failing={"section:blueprint-rules"},
+        )
+        self.assertEqual(result["failed_sections"], ["blueprint-rules"])
+        self.assertEqual(dataset.gate(fresh, "subnautica"), "ready")
+        self.assertTrue((fresh / "sections/recipes/section.json").is_file())
+        self.assertTrue((fresh / "recipes.json").is_file())
+        self.assertFalse((fresh / "sections/blueprint-rules").exists())
+        self.assertEqual(
+            [p.name for p in Path(self.tmp.name).glob("fresh.v2-*")], []
+        )
+        recipe_statuses = [
+            event["status"]
+            for event in events
+            if event.get("event") == "section-result"
+            and event.get("key") == "recipes"
+        ]
+        self.assertEqual(recipe_statuses, ["published"])
+        failures = json.loads(
+            (Path(self.tmp.name) / "import-failures.json").read_text()
+        )
+        self.assertIn("boom", failures["blueprint-rules"]["message"])
+        self.assertNotIn("recipes", failures)
+
     def test_staged_success_discarded_after_sibling_failure_keeps_failure(self):
         legacy = Path(self.tmp.name) / "legacy"
         legacy.mkdir()
