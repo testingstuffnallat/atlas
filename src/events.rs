@@ -9,7 +9,10 @@ use std::{
 #[derive(Deserialize)]
 pub(crate) struct Document {
     schema_version: u32,
+    /// Legacy import marker. Trigger, delay and effects are
+    /// shown for every import; this no longer gates them.
     #[serde(default)]
+    #[allow(dead_code)]
     presentation_version: u32,
     #[serde(default)]
     media_version: u32,
@@ -644,31 +647,29 @@ impl Events {
                             }
                         });
                     }
-                    if document.presentation_version >= 2 {
-                        if !event.trigger.starts_with("Alternative routes")
-                            && event.trigger != "Serialized story condition:"
-                        {
-                            section(ui, "Trigger", &event.trigger);
-                        }
-                        if let Some(delay) = event.delay_seconds {
-                            ui.label(format!("Delay: {}", crate::format::duration_seconds(delay)));
-                            ui.add_space(crate::ui_polish::SPACE_SM);
-                        }
-                        if !event.effects.is_empty() {
-                            crate::ui_polish::card(ui, |ui| {
-                                ui.strong("Effects");
-                                for (i, effect) in event.effects.iter().enumerate() {
-                                    if i > 0 {
-                                        ui.separator();
-                                    }
-                                    ui.add(
-                                        egui::Label::new(friendly_effect(effect, &document.events))
-                                            .wrap()
-                                            .halign(egui::Align::Min),
-                                    );
+                    if !event.trigger.starts_with("Alternative routes")
+                        && event.trigger != "Serialized story condition:"
+                    {
+                        section(ui, "Trigger", &event.trigger);
+                    }
+                    if let Some(delay) = event.delay_seconds {
+                        ui.label(format!("Delay: {}", crate::format::duration_seconds(delay)));
+                        ui.add_space(crate::ui_polish::SPACE_SM);
+                    }
+                    if !event.effects.is_empty() {
+                        crate::ui_polish::card(ui, |ui| {
+                            ui.strong("Effects");
+                            for (i, effect) in event.effects.iter().enumerate() {
+                                if i > 0 {
+                                    ui.separator();
                                 }
-                            });
-                        }
+                                ui.add(
+                                    egui::Label::new(friendly_effect(effect, &document.events))
+                                        .wrap()
+                                        .halign(egui::Align::Min),
+                                );
+                            }
+                        });
                     }
                     crate::ui_polish::resizable_section_state(
                         ui,
@@ -690,7 +691,8 @@ impl Events {
                                     1 => "Radio",
                                     2 => "Encyclopedia",
                                     3 => "Story",
-                                    4 => "Call",
+                                    // SN GoalType has no 4; do not
+                                    // invent a name for it.
                                     _ => "Unknown",
                                 };
                                 ui.add(
@@ -877,16 +879,20 @@ fn event_badge(save: &serde_json::Value, id: &str) -> (String, egui::Color32) {
         "Not Tracked" => ("Unknown", crate::ui_polish::MUTED()),
         _ => ("Not Recorded", crate::ui_polish::RED()),
     };
+    // Keep the status word beside the countdown: Queued and
+    // Scheduled are different states and the badge must not
+    // collapse them into a bare timer.
     let text = crate::saves::scheduled_remaining(save, id)
         .map(|seconds| {
             let seconds = seconds.ceil() as u64;
-            if seconds >= 3600 {
+            let countdown = if seconds >= 3600 {
                 format!("{}h {:02}m", seconds / 3600, seconds % 3600 / 60)
             } else if seconds >= 60 {
                 format!("{}m {:02}s", seconds / 60, seconds % 60)
             } else {
                 format!("{seconds}s")
-            }
+            };
+            format!("{label} \u{2013} {countdown}")
         })
         .unwrap_or_else(|| label.to_owned());
     (text, color)

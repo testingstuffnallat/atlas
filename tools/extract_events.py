@@ -152,10 +152,9 @@ def extract(dump, pda, language, tech_enum, code, output):
         if kind in KINDS:
             return KINDS[kind]
         # No serialized goalType recovered for this key yet. A
-        # Radio-prefixed key is the remaining name evidence;
-        # anything else falls back to Story Goals rather than
-        # claiming a PDA/Radio/Encyclopedia type it may not have.
-        return "Radio" if key.startswith("Radio") else "Story Goals"
+        # key prefix is not type evidence, so the category stays
+        # Unknown rather than claiming a type it may not have.
+        return "Unknown"
 
     def record(key, kind=None):
         if not isinstance(key, str) or not key.strip():

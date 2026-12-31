@@ -190,7 +190,16 @@ impl Dashboard {
                         category: event_bucket(e),
                         obtained: save.map(|_| {
                             let lower = id.to_lowercase();
-                            (category != "Radio" && completed.contains(&lower))
+                            // Radio goals complete via OnPlay<key>;
+                            // the goal key itself completing only
+                            // queues the message. Use the imported
+                            // goal_type when present, category only
+                            // as the older-import fallback.
+                            let is_radio = match e["goal_type"].as_i64() {
+                                Some(goal_type) => goal_type == 1,
+                                None => category == "Radio",
+                            };
+                            (!is_radio && completed.contains(&lower))
                                 || completed.contains(&format!("onplay{lower}"))
                                 || pda_log.contains(&lower)
                         }),
