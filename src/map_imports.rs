@@ -167,8 +167,7 @@ pub fn plan_estimate(
             artifacts.push(artifact.clone());
         }
     }
-    let selections: Vec<crate::import_registry::ArtifactSelection> =
-        artifacts.iter().map(artifact_selection).collect();
+    let selections = plan_selections_from_artifacts(&artifacts);
     crate::estimates::aggregate_for_with_resolution(
         game,
         &[],
@@ -176,6 +175,37 @@ pub fn plan_estimate(
         &Default::default(),
         mesh_depth_resolution,
     )
+}
+
+/// Artifact selections a plan estimate charges for (missing
+/// prerequisites + requested/regenerated, ready ones excluded).
+pub(crate) fn plan_selections(
+    plan: &map_artifacts::ImportPlan,
+    statuses: &Statuses,
+    action: &str,
+) -> Vec<crate::import_registry::ArtifactSelection> {
+    if action == "delete" {
+        return Vec::new();
+    }
+    let mut artifacts: Vec<ArtifactRef> = plan.prerequisites.clone();
+    for artifact in plan.requested.iter().chain(&plan.regenerate) {
+        if artifact.kind == ArtifactKind::MeshDepth && !plan.requested.contains(artifact) {
+            continue;
+        }
+        if action == "import" && statuses.ready(artifact) {
+            continue;
+        }
+        if !artifacts.contains(artifact) {
+            artifacts.push(artifact.clone());
+        }
+    }
+    plan_selections_from_artifacts(&artifacts)
+}
+
+fn plan_selections_from_artifacts(
+    artifacts: &[ArtifactRef],
+) -> Vec<crate::import_registry::ArtifactSelection> {
+    artifacts.iter().map(artifact_selection).collect()
 }
 
 pub(crate) fn artifact_selection(

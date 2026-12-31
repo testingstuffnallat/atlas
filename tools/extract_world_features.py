@@ -475,9 +475,20 @@ def run(args):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for key in ["game", "data", "work", "output", "assetstudio", "dotnet"]:
-        p.add_argument("--" + key, type=Path, required=True)
+        p.add_argument("--" + key, type=Path, required=False)
     p.add_argument("--only", choices=("alien-arch-links", "brine-pools"))
-    run(p.parse_args())
+    p.add_argument("--split-from", type=Path)
+    args = p.parse_args()
+    if args.split_from:
+        if not args.only or not args.output:
+            p.error("--split-from needs --only and --output")
+        result = json.loads(args.split_from.read_text(encoding="utf-8-sig"))
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(split_document(result, args.only), indent=2) + "\n", encoding="utf-8")
+        return
+    if not all((args.game, args.data, args.work, args.output, args.assetstudio, args.dotnet)):
+        p.error("game, data, work, output, assetstudio and dotnet are required")
+    run(args)
 
 
 if __name__ == "__main__":

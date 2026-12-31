@@ -1182,7 +1182,32 @@ class Registry:
                 total_bytes += estimate["bytes"]
             if not estimate or estimate.get("seconds") is None:
                 unknown = True
-        seconds = simulate_schedule_seconds(nodes)
+        # Split-extractor siblings share one combined run when at
+        # least two are selected; charge the longest sibling once.
+        groups = [
+            {"blueprint-rules", "scanner-rules", "temperature-rules", "fuel-power-rules"},
+            {"food-rules", "garden-rules", "renewable-rules"},
+            {"encyclopedia-statistics", "encyclopedia-acquisition", "encyclopedia-game-reference"},
+            {"alien-arch-links", "brine-pools"},
+            {"builder-catalogue", "placement-rules", "builder-models"},
+        ]
+        schedule_nodes = [dict(node) for node in nodes]
+        for group in groups:
+            siblings = [
+                node for node in schedule_nodes
+                if node["kind"] == "section" and node["section"] in group
+            ]
+            if len(siblings) >= 2:
+                longest = max(
+                    siblings,
+                    key=lambda node: float((node.get("estimate") or {}).get("seconds") or 0),
+                )
+                for node in siblings:
+                    if node is not longest:
+                        node["estimate"] = {
+                            **(node.get("estimate") or {}), "seconds": 0,
+                        }
+        seconds = simulate_schedule_seconds(schedule_nodes)
         return {"bytes": total_bytes, "seconds": seconds, "unknown": unknown}
 
 

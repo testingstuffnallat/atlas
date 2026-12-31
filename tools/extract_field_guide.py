@@ -1022,10 +1022,20 @@ def extract(context, code, output, tech_data=None, only=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("context", "code", "output"):
-        parser.add_argument("--" + name, type=Path, required=True)
+        parser.add_argument("--" + name, type=Path, required=False)
     parser.add_argument("--tech-data", type=Path)
     parser.add_argument("--only", choices=FIELD_GUIDE_PARTS)
+    parser.add_argument("--split-from", type=Path)
     args = parser.parse_args()
+    if args.split_from:
+        if not args.only or not args.output:
+            parser.error("--split-from needs --only and --output")
+        result = json.loads(args.split_from.read_text(encoding="utf-8-sig"))
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(split_document(result, args.only), ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        return
+    if not all((args.context, args.code, args.output)):
+        parser.error("--context, --code and --output are required")
     result = extract(
         args.context, args.code, args.output, args.tech_data, only=args.only
     )

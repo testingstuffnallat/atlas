@@ -2004,13 +2004,6 @@ impl Setup {
                 let Some((_, plan)) = self.artifact_plan() else {
                     return (0., 0., true);
                 };
-                let (artifact_bytes, artifact_seconds, unknown) = crate::map_imports::plan_estimate(
-                    self.profile,
-                    &plan,
-                    &statuses,
-                    "import",
-                    self.mesh_depth_resolution,
-                );
                 let sections: Vec<String> = self.setup_sections.iter().cloned().collect();
                 let section_statuses = crate::data_manager::section_statuses_cached(
                     self.profile,
@@ -2025,22 +2018,26 @@ impl Setup {
                     })
                     .cloned()
                     .collect();
-                let (section_bytes, section_seconds, section_unknown) =
-                    crate::estimates::aggregate_for(
+                // One combined DAG estimate for sections+artifacts
+                // (shared intermediates and resource caps counted
+                // once), plus bootstrap when a download is needed.
+                let selections =
+                    crate::map_imports::plan_selections(&plan, &statuses, "import");
+                let (bytes, seconds, unknown) =
+                    crate::estimates::aggregate_for_with_resolution(
                         self.profile,
                         &sections,
-                        &[],
+                        &selections,
                         &imported_current,
+                        self.mesh_depth_resolution,
                     );
-                // Bootstrap counts only when a tool download is
-                // actually needed.
                 let tools_ready = app_dir().join("tools/tool-config.json").is_file();
-                let (_, _, bootstrap_unknown) =
+                let (bootstrap_bytes, bootstrap_seconds, bootstrap_unknown) =
                     crate::estimates::bootstrap(self.download && !tools_ready);
                 (
-                    artifact_bytes + section_bytes,
-                    artifact_seconds.max(section_seconds),
-                    unknown || section_unknown || bootstrap_unknown,
+                    bytes + bootstrap_bytes,
+                    seconds + bootstrap_seconds,
+                    unknown || bootstrap_unknown,
                 )
             }
             ImportMode::Section(key) => {

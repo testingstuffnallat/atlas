@@ -860,7 +860,7 @@ pub fn estimate_with_resolution(
     // lib.registry.simulate_schedule_seconds: priority is longest
     // downstream path, caps cpu 4 / assetstudio 2 / terrain 1 / io 1.
     let seconds = {
-        let durations: BTreeMap<String, f64> = nodes
+        let mut durations: BTreeMap<String, f64> = nodes
             .iter()
             .map(|(id, (estimate, _, _, _))| {
                 (
@@ -872,6 +872,39 @@ pub fn estimate_with_resolution(
                 )
             })
             .collect();
+        // Split-extractor siblings share one combined run when at
+        // least two are selected; charge the longest sibling once
+        // (mirrors lib.registry.estimate).
+        for group in [
+            &["blueprint-rules", "scanner-rules", "temperature-rules", "fuel-power-rules"][..],
+            &["food-rules", "garden-rules", "renewable-rules"][..],
+            &[
+                "encyclopedia-statistics",
+                "encyclopedia-acquisition",
+                "encyclopedia-game-reference",
+            ][..],
+            &["alien-arch-links", "brine-pools"][..],
+            &["builder-catalogue", "placement-rules", "builder-models"][..],
+        ] {
+            let siblings: Vec<String> = nodes
+                .iter()
+                .filter(|(_, (_, _, section_key, _))| {
+                    section_key.as_deref().is_some_and(|key| group.contains(&key))
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            if siblings.len() >= 2 {
+                let longest = siblings
+                    .iter()
+                    .max_by(|a, b| durations[*a].partial_cmp(&durations[*b]).unwrap())
+                    .cloned();
+                for sibling in siblings {
+                    if Some(&sibling) != longest.as_ref() {
+                        durations.insert(sibling, 0.0);
+                    }
+                }
+            }
+        }
         let mut dependents: BTreeMap<String, Vec<String>> =
             nodes.keys().map(|id| (id.clone(), Vec::new())).collect();
         for (id, (_, dependencies, _, _)) in &nodes {
@@ -1619,5 +1652,46 @@ mod tests {
         assert_eq!(bytes, 5_154_180_950.0);
         assert_eq!(seconds, 400.0);
         assert!(!unknown);
+    }
+
+    #[test]
+    fn ui_key_lists_match_registry() {
+        // data_manager key lists are UI groupings of registry
+        // checkboxes/cards; they must never drift from the registry.
+        let checkbox = |id: &str| {
+            registry()
+                .checkboxes
+                .iter()
+                .find(|row| row.id == id)
+                .unwrap()
+                .sections
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(checkbox("map-objects"), crate::data_manager::MAP_OBJECTS_KEYS);
+        assert_eq!(checkbox("map-overlays"), crate::data_manager::MAP_OVERLAYS_KEYS);
+        assert_eq!(checkbox("crafting"), crate::data_manager::CRAFTING_KEYS);
+        assert_eq!(checkbox("base-planning"), crate::data_manager::BASE_KEYS);
+        assert_eq!(checkbox("tools"), crate::data_manager::TOOLS_KEYS);
+        assert_eq!(checkbox("encyclopedia"), crate::data_manager::ENCYCLOPEDIA_KEYS);
+        assert_eq!(checkbox("events"), crate::data_manager::EVENTS_KEYS);
+        assert_eq!(checkbox("unfinished"), crate::data_manager::UNFINISHED_KEYS);
+        for (card, keys) in [
+            ("crafting", &crate::data_manager::CRAFTING_KEYS[..]),
+            ("base-planning", &crate::data_manager::BASE_KEYS[..]),
+            ("tools", &crate::data_manager::TOOLS_KEYS[..]),
+            ("encyclopedia", &crate::data_manager::ENCYCLOPEDIA_KEYS[..]),
+            ("events", &crate::data_manager::EVENTS_KEYS[..]),
+        ] {
+            assert_eq!(
+                basic_card_sections(card)
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                keys,
+                "{card}"
+            );
+        }
     }
 }

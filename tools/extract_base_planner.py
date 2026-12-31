@@ -3337,7 +3337,8 @@ def extract(args):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ["game", "output", "work", "assetstudio", "schema-probe"]:
-        p.add_argument("--" + name, type=Path, required=True)
+        p.add_argument("--" + name, type=Path, required=False)
+    p.add_argument("--split-from", type=Path)
     p.add_argument("--data", type=Path)
     p.add_argument("--events", type=Path)
     p.add_argument("--dotnet", default="dotnet")
@@ -3345,7 +3346,18 @@ def main():
     p.add_argument("--catalog-only", action="store_true")
     p.add_argument("--only", choices=BASE_PLANNER_PARTS)
     p.add_argument("--wait-file", type=Path)
-    extract(p.parse_args())
+    args = p.parse_args()
+    if args.split_from:
+        if args.only not in ("builder-catalogue", "placement-rules") or not args.output:
+            p.error("--split-from needs --only builder-catalogue|placement-rules and --output")
+        result = json.loads(args.split_from.read_text(encoding="utf-8-sig"))
+        filename = "builder-catalogue.json" if args.only == "builder-catalogue" else "placement-rules.json"
+        args.output.mkdir(parents=True, exist_ok=True)
+        (args.output / filename).write_text(json.dumps(split_document(result, args.only), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return
+    if not all((args.game, args.output, args.work, args.assetstudio, args.schema_probe)):
+        p.error("game, output, work, assetstudio and schema-probe are required")
+    extract(args)
 
 
 if __name__ == "__main__":

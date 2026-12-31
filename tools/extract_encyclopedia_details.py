@@ -909,11 +909,21 @@ def main():
         "code",
         "output",
     ]:
-        p.add_argument("--" + name, type=Path, required=True)
+        p.add_argument("--" + name, type=Path, required=False)
     for name in ["metadata", "tech-info", "recipes", "events", "overlay-sites"]:
         p.add_argument("--" + name, type=Path)
     p.add_argument("--only", choices=DETAILS_PARTS)
+    p.add_argument("--split-from", type=Path)
     a = p.parse_args()
+    if a.split_from:
+        if not a.only or not a.output:
+            p.error("--split-from needs --only and --output")
+        document = json.loads(a.split_from.read_text(encoding="utf-8-sig"))
+        a.output.parent.mkdir(parents=True, exist_ok=True)
+        a.output.write_text(json.dumps(split_document(document, a.only), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return
+    if not all((a.encyclopedia, a.pda, a.enum, a.tech_data, a.prefab_data, a.code, a.output)):
+        p.error("encyclopedia, pda, enum, tech-data, prefab-data, code and output are required")
     status("Joining Encyclopedia statistics and unlock conditions", 0.05)
     doc = build(
         a.encyclopedia,

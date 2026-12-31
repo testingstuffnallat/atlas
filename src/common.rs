@@ -105,6 +105,12 @@ pub(crate) fn concise_failure_message(message: &str) -> String {
     if message.contains("assembly architecture is not compatible") {
         return "Game Schema failed: .NET architecture incompatible".into();
     }
+    if message.contains("-1073741502")
+        || message.contains("3221225794")
+        || message.to_lowercase().contains("0xc0000142")
+    {
+        return "Import failed: Windows helper startup failed (DLL initialisation)".into();
+    }
     if message.contains("filename, directory name, or volume label syntax is incorrect") {
         return "AssetStudio export failed: invalid Windows path syntax".into();
     }

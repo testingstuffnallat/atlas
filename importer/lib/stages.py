@@ -72,6 +72,37 @@ def _state(context, name: str) -> set:
         return context.__dict__.setdefault(name, set())
 
 
+# Split-extractor sections share one combined document per job when
+# at least two siblings are selected: the multi-purpose extractor
+# runs once into an intermediate, each section slices its own part
+# with --split-from. A single selected sibling keeps its --only run
+# (and its own validation) exactly as before.
+_COMBINED_GROUPS = {
+    "planning": {"blueprint-rules", "scanner-rules", "temperature-rules", "fuel-power-rules"},
+    "field-guide": {"food-rules", "garden-rules", "renewable-rules"},
+    "details": {"encyclopedia-statistics", "encyclopedia-acquisition", "encyclopedia-game-reference"},
+    "world-features": {"alien-arch-links", "brine-pools"},
+    "base-planner": {"builder-catalogue", "placement-rules", "builder-models"},
+}
+
+
+def _use_combined(context, group: str) -> bool:
+    selected = set(context.plan.get("_expanded_sections") or [])
+    return len(selected & _COMBINED_GROUPS[group]) >= 2
+
+
+def _combined_document(context, group: str, produce) -> Path:
+    with context.locks["combined-document"]:
+        cached = context.combined_documents.get(group)
+        if cached is not None:
+            return cached
+        folder = context.scratch / "intermediates" / f"combined-{group}"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = produce(folder)
+        context.combined_documents[group] = path
+        return path
+
+
 def _language(importer) -> Path:
     return importer.game / "StreamingAssets/SNUnmanagedData/LanguageFiles/English.json"
 
@@ -284,7 +315,7 @@ def _planning_tool(context, only, output):
         "--output", output,
         "--context", _data(context),
         "--tech-data", importer.build / "work/field-guide-techdata/TechData.txt",
-        "--only", only,
+        *(["--only", only] if only else []),
     )
 
 
@@ -292,7 +323,18 @@ def _ensure_blueprint_evidence(context):
     with context.locks["blueprint-evidence"]:
         if "blueprint-evidence" in _state(context, "_context_state"):
             return
-        _planning_tool(context, "blueprint-rules", _data(context) / "blueprint-rules.json")
+        if _use_combined(context, "planning"):
+            combined = _combined_document(
+                context, "planning",
+                lambda folder: (_planning_tool(context, None, folder / "combined.json"), folder / "combined.json")[1],
+            )
+            _imp(context).tool(
+                "extract_planning.py", "--split-from", combined,
+                "--only", "blueprint-rules",
+                "--output", _data(context) / "blueprint-rules.json",
+            )
+        else:
+            _planning_tool(context, "blueprint-rules", _data(context) / "blueprint-rules.json")
         _state(context, "_context_state").add("blueprint-evidence")
 
 
@@ -791,7 +833,17 @@ def extract_event_audio(context, node):
 
 def _planning_section(context, node, only, filename):
     staging = context.staging(node["id"])
-    _planning_tool(context, only, staging / filename)
+    if _use_combined(context, "planning"):
+        combined = _combined_document(
+            context, "planning",
+            lambda folder: (_planning_tool(context, None, folder / "combined.json"), folder / "combined.json")[1],
+        )
+        _imp(context).tool(
+            "extract_planning.py", "--split-from", combined,
+            "--only", only, "--output", staging / filename,
+        )
+    else:
+        _planning_tool(context, only, staging / filename)
     _copy(staging / filename, _data(context) / filename)
     if only == "blueprint-rules":
         _state(context, "_context_state").add("blueprint-evidence")
@@ -935,12 +987,27 @@ def _field_guide_section(context, node, only, filename):
     extract_prefab_data(context, node)
     _ensure_blueprint_evidence(context)
     staging = context.staging(node["id"])
-    importer.tool(
-        "extract_field_guide.py",
-        "--context", _data(context), "--code", importer.build / "evidence",
-        "--tech-data", importer.build / "work/field-guide-techdata/TechData.txt",
-        "--output", staging / filename, "--only", only,
-    )
+    if _use_combined(context, "field-guide"):
+        def produce(folder):
+            importer.tool(
+                "extract_field_guide.py",
+                "--context", _data(context), "--code", importer.build / "evidence",
+                "--tech-data", importer.build / "work/field-guide-techdata/TechData.txt",
+                "--output", folder / "combined.json",
+            )
+            return folder / "combined.json"
+        combined = _combined_document(context, "field-guide", produce)
+        importer.tool(
+            "extract_field_guide.py", "--split-from", combined,
+            "--only", only, "--output", staging / filename,
+        )
+    else:
+        importer.tool(
+            "extract_field_guide.py",
+            "--context", _data(context), "--code", importer.build / "evidence",
+            "--tech-data", importer.build / "work/field-guide-techdata/TechData.txt",
+            "--output", staging / filename, "--only", only,
+        )
     return staging
 
 
@@ -992,7 +1059,7 @@ def _details_section(context, node, only, filename, extra=()):
     prepare_details_context(context, node)
     staging = context.staging(node["id"])
     data = _data(context)
-    importer.tool(
+    arguments = [
         "extract_encyclopedia_details.py",
         "--encyclopedia", data / "encyclopedia.json",
         "--pda", importer.build / "work/main-scene/PDAData.txt",
@@ -1005,8 +1072,18 @@ def _details_section(context, node, only, filename, extra=()):
         "--recipes", data / "recipes.json",
         "--events", data / "events.json",
         "--overlay-sites", data / "overlay-sites.json",
-        "--output", staging / filename, "--only", only,
-    )
+    ]
+    if _use_combined(context, "details"):
+        def produce(folder):
+            importer.tool(*arguments, "--output", folder / "combined.json")
+            return folder / "combined.json"
+        combined = _combined_document(context, "details", produce)
+        importer.tool(
+            "extract_encyclopedia_details.py", "--split-from", combined,
+            "--only", only, "--output", staging / filename,
+        )
+    else:
+        importer.tool(*arguments, "--output", staging / filename, "--only", only)
     for name in extra:
         _copy(data / name, staging / name)
     return staging
@@ -1043,7 +1120,7 @@ def _base_planner_tool(context, node, only, staging):
         "--dotnet", importer.args.dotnet,
         "--schema-probe", importer.schema_probe_path(),
         "--model-cache", importer.model_cache_path(),
-        "--only", only,
+        *(["--only", only] if only else []),
     ]
     if importer.profile.events_before_planning and (data / "events.json").is_file():
         arguments += ["--events", data / "events.json"]
@@ -1051,22 +1128,36 @@ def _base_planner_tool(context, node, only, staging):
         importer.tool(*arguments)
 
 
-def extract_builder_catalogue(context, node):
+def _base_planner_section(context, node, only):
     staging = context.staging(node["id"])
-    _base_planner_tool(context, node, "builder-catalogue", staging)
+    if not _use_combined(context, "base-planner"):
+        _base_planner_tool(context, node, only, staging)
+        return staging
+    def produce(folder):
+        _base_planner_tool(context, node, None, folder)
+        return folder
+    combined = _combined_document(context, "base-planner", produce)
+    if only == "builder-models":
+        _copy(combined / "base-planner-models", staging / "base-planner-models")
+    else:
+        _imp(context).tool(
+            "extract_base_planner.py",
+            "--split-from", combined / "base-planner.json",
+            "--only", only, "--output", staging,
+        )
     return staging
+
+
+def extract_builder_catalogue(context, node):
+    return _base_planner_section(context, node, "builder-catalogue")
 
 
 def extract_placement_rules(context, node):
-    staging = context.staging(node["id"])
-    _base_planner_tool(context, node, "placement-rules", staging)
-    return staging
+    return _base_planner_section(context, node, "placement-rules")
 
 
 def extract_builder_models(context, node):
-    staging = context.staging(node["id"])
-    _base_planner_tool(context, node, "builder-models", staging)
-    return staging
+    return _base_planner_section(context, node, "builder-models")
 
 
 # ---------------------------------------------------------------- unfinished
@@ -1075,14 +1166,31 @@ def _world_feature_section(context, node, only, filename):
     importer = _imp(context)
     prepare_world_feature_census(context, node)
     staging = context.staging(node["id"])
-    importer.tool(
-        "extract_world_features.py",
-        "--game", importer.game, "--data", _data(context),
-        "--work", importer.build / "work/world-features",
-        "--output", staging / filename,
-        "--assetstudio", importer.args.assetstudio,
-        "--dotnet", importer.args.dotnet, "--only", only,
-    )
+    if _use_combined(context, "world-features"):
+        def produce(folder):
+            importer.tool(
+                "extract_world_features.py",
+                "--game", importer.game, "--data", _data(context),
+                "--work", importer.build / "work/world-features",
+                "--output", folder / "combined.json",
+                "--assetstudio", importer.args.assetstudio,
+                "--dotnet", importer.args.dotnet,
+            )
+            return folder / "combined.json"
+        combined = _combined_document(context, "world-features", produce)
+        importer.tool(
+            "extract_world_features.py", "--split-from", combined,
+            "--only", only, "--output", staging / filename,
+        )
+    else:
+        importer.tool(
+            "extract_world_features.py",
+            "--game", importer.game, "--data", _data(context),
+            "--work", importer.build / "work/world-features",
+            "--output", staging / filename,
+            "--assetstudio", importer.args.assetstudio,
+            "--dotnet", importer.args.dotnet, "--only", only,
+        )
     return staging
 
 

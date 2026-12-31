@@ -339,7 +339,9 @@ class Progress:
                 overall = min(0.99, elapsed / (elapsed + remaining))
             else:
                 overall = 0.0
-            overall = max(self._overall, overall)
+            # Not monotonic-pinned: when a node overruns its
+            # estimate, remaining grows and overall honestly moves
+            # back instead of sticking at 99% for the real wait.
             self._overall = overall
             running = [
                 node for node in self.nodes if self.state[node["id"]] == "running"
@@ -473,23 +475,7 @@ def artifact_failure_key(entry: dict) -> str:
     return f"map-artifact:{kind}:{identity}"
 
 
-def concise_failure_message(message, label=None):
-    text = str(message or "")
-    if "assembly architecture is not compatible" in text:
-        return f"{label or 'Game Schema'} failed: .NET architecture incompatible"
-    if "filename, directory name, or volume label syntax is incorrect" in text:
-        return f"{label or 'AssetStudio'} export failed: invalid Windows path syntax"
-    if "-1073741502" in text or "3221225794" in text or "0xc0000142" in text.lower():
-        return f"{label or 'Import'} failed: Windows helper startup failed (DLL initialisation)"
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    line = next((line for line in lines if not line.startswith(("COMMAND ", "Traceback", 'File "'))), "")
-    line = re.sub(r"\s+See\s+(?:[A-Za-z]:\\|/|\\\\)\S+.*$", "", line)
-    line = re.sub(r"(?<![\w/])(?:[A-Za-z]:\\|\\\\[^\s]+\\|/[^\s]+/)[^\s:'\"]+", "<path>", line)
-    if "Also Required data failed to import:" in line:
-        line = "Required data failed to import"
-    if len(line) > 240:
-        line = line[:237].rstrip() + "..."
-    return line or f"{label or 'Import'} failed"
+concise_failure_message = fs_ops.concise_failure_message
 
 
 def _bounded_failure_message(message: str) -> str:
@@ -966,7 +952,7 @@ def run_import(plan: dict, registry: Registry) -> dict:
         work_output = staging_dataset
     elif gate == "missing":
         output.mkdir(parents=True, exist_ok=True)
-    work_plan = dict(plan, output=str(work_output))
+    work_plan = dict(plan, output=str(work_output), _expanded_sections=expanded["sections"])
     context = ImportContext(work_plan)
     semaphores = {
         name: threading.Semaphore(cap) for name, cap in RESOURCE_CAPS.items()

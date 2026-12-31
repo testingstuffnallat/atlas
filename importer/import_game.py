@@ -226,23 +226,7 @@ def plain_tool_label(name: str) -> str:
         words = words[1:]
     return " ".join(word.capitalize() for word in words if word) or "Import Data"
 
-def concise_failure_message(message, label=None):
-    text = str(message or "")
-    if "assembly architecture is not compatible" in text:
-        return f"{label or 'Game Schema'} failed: .NET architecture incompatible"
-    if "filename, directory name, or volume label syntax is incorrect" in text:
-        return f"{label or 'AssetStudio'} export failed: invalid Windows path syntax"
-    if "-1073741502" in text or "3221225794" in text or "0xc0000142" in text.lower():
-        return f"{label or 'Import'} failed: Windows helper startup failed (DLL initialisation)"
-    # First meaningful line only; full command/log/traceback stays in log.
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    line = next((line for line in lines if not line.startswith(("COMMAND ", "Traceback", 'File "'))), "")
-    line = re.sub(r"\s+See\s+(?:[A-Za-z]:\\|/|\\\\)\S+.*$", "", line)
-    line = re.sub(r"(?<![\w/])(?:[A-Za-z]:\\|\\\\[^\s]+\\|/[^\s]+/)[^\s:'\"]+", "<path>", line)
-    line = re.sub(r"Also Required data failed to import:.*", "Required data failed to import", line)
-    if len(line) > 240:
-        line = line[:237].rstrip() + "..."
-    return line or f"{label or 'Import'} failed"
+concise_failure_message = fs_ops.concise_failure_message
 
 
 def child_failure_detail(text):

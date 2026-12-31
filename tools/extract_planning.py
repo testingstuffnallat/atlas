@@ -30,6 +30,14 @@ PLANNING_PARTS = {
 }
 
 
+
+def split_document(result, only):
+    return {
+        "schema_version": 1,
+        **{field: result[field] for field in PLANNING_PARTS[only] if field in result},
+    }
+
+
 def extract(evidence, dump, language, output, context=None, tech_data=None, only=None):
     def code(name):
         path = evidence / (name + ".cs")
@@ -381,10 +389,7 @@ def extract(evidence, dump, language, output, context=None, tech_data=None, only
         ).hexdigest(),
     )
     if only is not None:
-        result = {
-            "schema_version": 1,
-            **{field: result[field] for field in PLANNING_PARTS[only] if field in result},
-        }
+        result = split_document(result, only)
     # Missing serialized rules are explicit; never invent temperatures or curve values.
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(
@@ -398,11 +403,24 @@ def extract(evidence, dump, language, output, context=None, tech_data=None, only
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("evidence", "dump", "language", "output"):
-        p.add_argument("--" + name, type=Path, required=True)
+        p.add_argument("--" + name, type=Path, required=False)
     p.add_argument("--context", type=Path, action="append")
     p.add_argument("--tech-data", type=Path)
     p.add_argument("--only", choices=sorted(PLANNING_PARTS))
+    p.add_argument("--split-from", type=Path)
     a = p.parse_args()
+    if a.split_from:
+        if not a.only or not a.output:
+            p.error("--split-from needs --only and --output")
+        result = json.loads(a.split_from.read_text(encoding="utf-8-sig"))
+        a.output.parent.mkdir(parents=True, exist_ok=True)
+        a.output.write_text(
+            json.dumps(split_document(result, a.only), ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        return
+    if not all((a.evidence, a.dump, a.language, a.output)):
+        p.error("--evidence, --dump, --language and --output are required")
     extract(a.evidence, a.dump, a.language, a.output, a.context, a.tech_data, only=a.only)
 
 

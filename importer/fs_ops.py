@@ -5,16 +5,46 @@ operations the format-v2 pipeline actually uses (atomic-ish copies,
 deferred deletion, scratch cleanup, exclusive locks).
 """
 
+import errno
 import json
+import re
+import shutil
+import uuid
 import os
 import threading
 import time
 from pathlib import Path
 
 
+def concise_failure_message(message, label=None):
+    """One concise failure line; full detail stays in the log.
+
+    Single implementation for orchestrator and importer (Rust
+    src/common.rs mirrors it).
+    """
+    text = str(message or "")
+    if "assembly architecture is not compatible" in text:
+        return f"{label or 'Game Schema'} failed: .NET architecture incompatible"
+    if "filename, directory name, or volume label syntax is incorrect" in text:
+        return f"{label or 'AssetStudio'} export failed: invalid Windows path syntax"
+    if "-1073741502" in text or "3221225794" in text or "0xc0000142" in text.lower():
+        return f"{label or 'Import'} failed: Windows helper startup failed (DLL initialisation)"
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    line = next(
+        (line for line in lines if not line.startswith(("COMMAND ", "Traceback", 'File "'))),
+        "",
+    )
+    line = re.sub(r"\s+See\s+(?:[A-Za-z]:\\|/|\\\\)\S+.*$", "", line)
+    line = re.sub(r"(?<![\w/])(?:[A-Za-z]:\\|\\\\[^\s]+\\|/[^\s]+/)[^\s:'\"]+", "<path>", line)
+    line = re.sub(r"Also Required data failed to import:.*", "Required data failed to import", line)
+    if len(line) > 240:
+        line = line[:237].rstrip() + "..."
+    return line or f"{label or 'Import'} failed"
+
+
 def replace_with_retry(source, target):
-    """Rename with a bounded retry for transient Windows
-    PermissionError (antivirus/open handles); final failure raises."""
+    """Rename with Windows retry and cross-device copy fallback."""
+    source, target = Path(source), Path(target)
     for attempt in range(10):
         try:
             os.replace(source, target)
@@ -23,6 +53,30 @@ def replace_with_retry(source, target):
             if attempt == 9:
                 raise
             time.sleep(0.2 * (attempt + 1))
+        except OSError as error:
+            if error.errno != errno.EXDEV:
+                raise
+            break
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(target.name + f".copy-{uuid.uuid4().hex}")
+    try:
+        if source.is_dir() and not source.is_symlink():
+            shutil.copytree(source, temporary, symlinks=True)
+            if target.is_dir() and not target.is_symlink():
+                shutil.rmtree(target)
+            elif target.exists() or target.is_symlink():
+                target.unlink()
+            os.replace(temporary, target)
+            shutil.rmtree(source)
+        else:
+            shutil.copy2(source, temporary)
+            os.replace(temporary, target)
+            source.unlink()
+    finally:
+        if temporary.is_dir() and not temporary.is_symlink():
+            shutil.rmtree(temporary, ignore_errors=True)
+        elif temporary.exists():
+            temporary.unlink(missing_ok=True)
 
 
 def _parallel(items, work, progress=None, workers=None):
