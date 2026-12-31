@@ -191,6 +191,10 @@ pub(crate) struct Options {
     pub(crate) test_area: TestArea,
     /// Detailed depth-map shading, shared with the web map.
     pub(crate) depth: crate::maps::DepthParams,
+    /// Non-Colour-Depth parameters restored when Colour Depth is
+    /// turned off. Desktop Classic until another preset or custom
+    /// value is the one Colour Depth replaced.
+    pub(crate) depth_previous: crate::maps::DepthParams,
 }
 
 pub(crate) fn options_path(app_dir: &Path) -> PathBuf {
@@ -252,6 +256,9 @@ mod tests {
             options.depth.preset(),
             crate::maps::DepthPreset::DesktopClassic
         );
+        // The parameters Colour Depth restores start at Desktop
+        // Classic, and only there.
+        assert_eq!(options.depth_previous, crate::maps::DepthParams::default());
         assert_eq!(
             options.log_path(Path::new("/atlas")),
             Path::new("/atlas/atlas-runtime.log")
@@ -292,6 +299,19 @@ mod tests {
         assert_eq!(
             saved_custom.depth.preset(),
             crate::maps::DepthPreset::Custom
+        );
+        // A recorded previous preset round-trips, so turning Colour
+        // Depth off after a restart restores it, not Desktop Classic.
+        let saved_previous: Options = serde_json::from_value(serde_json::json!({
+            "depth": crate::maps::DepthPreset::ColourDepth.params(),
+            "depth_previous": custom
+        }))
+        .unwrap();
+        assert_eq!(saved_previous.depth_previous, custom);
+        assert_eq!(
+            serde_json::from_str::<Options>(&serde_json::to_string(&saved_previous).unwrap())
+                .unwrap(),
+            saved_previous
         );
         assert!(!partial.prefer_ids);
         let full: Options = serde_json::from_str(

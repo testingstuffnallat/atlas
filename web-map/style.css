@@ -128,8 +128,8 @@ label:has(input:disabled) { color: var(--muted); cursor: default; }
 #scale-bar span { display: block; height: 2px; background: var(--text); width: 100px; }
 /* Colour Depth legend bar: gradient from ramp max Coord Y (left)
    to min (right), centred at the bottom of the map like desktop.
-   Shown only while the desktop Depth Colouring legend is active
-   and Depth Map is on; stops arrive with the depth poll. */
+   Shown only while Colour Depth and Depth Map are on; stops
+   arrive with the depth poll. */
 #depth-legend {
   position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%);
   width: min(360px, 45%); min-width: 160px; z-index: 3;

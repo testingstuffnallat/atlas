@@ -48,6 +48,17 @@ pub(super) struct Options {
     /// percentile and void controls cannot affect a mesh export
     /// equally and are retained here for the frozen record.
     depth_params: maps::DepthParams,
+    /// Colour Depth for this export, mutually exclusive with the
+    /// export's Biome Map option. Kept in step with
+    /// `depth_params.depth_colouring` by the dialog toggles.
+    colour_depth: bool,
+    /// Non-Colour-Depth parameters the export restores when its
+    /// Colour Depth is turned off or its Biome Map is turned on.
+    previous_depth_params: maps::DepthParams,
+    /// The dialog's Biome Map or Colour Depth toggle was used, so
+    /// starting the export keeps the dialog's depth parameters
+    /// instead of refreshing them from the shared desktop state.
+    depth_params_edited: bool,
     /// Mesh Depth height source, frozen with its sidecar identity
     /// when queued. The worker revalidates the signature and fails
     /// rather than silently shading a different source.
@@ -281,6 +292,9 @@ impl Default for Options {
             depth: true,
             biome_shading: 1.0,
             depth_params: maps::DepthParams::default(),
+            colour_depth: false,
+            previous_depth_params: maps::DepthParams::default(),
+            depth_params_edited: false,
             mesh_depth: false,
             mesh_depth_key: String::new(),
             mesh_depth_resolution: 0,
@@ -307,6 +321,32 @@ impl Options {
             crate::map_artifacts::grid_id_for(&self.profile),
             crate::map_artifacts::option(&self.profile).map(|_| self.profile.clone()),
         )
+    }
+    /// The export's Biome Map, Colour Depth and depth parameters
+    /// as one state, with the same transitions as the desktop map.
+    /// Dialog toggles change only this export, never the desktop.
+    fn colour_depth_state(&self) -> maps::ColourDepthState {
+        maps::ColourDepthState::new(self.biome, self.depth_params, self.previous_depth_params)
+    }
+    fn apply_colour_depth_state(&mut self, state: maps::ColourDepthState) {
+        self.biome = state.biome_map;
+        self.depth_params = state.params;
+        self.colour_depth = state.colour_depth();
+        self.previous_depth_params = state.previous;
+        self.depth_params_edited = true;
+    }
+    fn set_biome(&mut self, enabled: bool) {
+        let mut state = self.colour_depth_state();
+        state.set_biome_map(enabled);
+        self.apply_colour_depth_state(state);
+    }
+    fn set_colour_depth(&mut self, enabled: bool) {
+        let mut state = self.colour_depth_state();
+        state.set_colour_depth(enabled);
+        self.apply_colour_depth_state(state);
+        if enabled {
+            self.depth = true;
+        }
     }
     /// Whether any object-render option is on. The export worker uses
     /// this to re-enable object renders for the frozen configuration,
@@ -337,6 +377,12 @@ impl Options {
         if self.grids.is_none() {
             self.biome = false;
             self.depth = false;
+            // No grid raster means no Colour Depth in the frozen
+            // export; restore the previous parameters with it.
+            if self.colour_depth {
+                self.depth_params = maps::ColourDepthState::restorable(self.previous_depth_params);
+            }
+            self.colour_depth = false;
             self.borders = false;
             self.trim_map_edge = false;
             self.floating_island = false;
@@ -828,6 +874,7 @@ pub fn run_export_worker(path: Option<PathBuf>) -> eframe::Result {
         },
         Box::new(move |cc| {
             assets::load_directory(&config.core).map_err(std::io::Error::other)?;
+            maps::set_previous_depth_params(config.options.previous_depth_params);
             maps::set_depth_params(config.options.depth_params);
             maps::set_biome_shading(config.options.biome_shading);
             let mut atlas = Atlas::from_context(&cc.egui_ctx);
@@ -850,7 +897,7 @@ pub fn run_export_worker(path: Option<PathBuf>) -> eframe::Result {
             atlas.small_caves = !atlas.layer.is_major();
             atlas.cave_step = config.cave;
             atlas.cave_height = config.height;
-            atlas.biome_map = config.biome && atlas.grids_available;
+            atlas.biome_map = config.biome && !config.options.colour_depth && atlas.grids_available;
             atlas.depth_view = config.depth && atlas.grids_available;
             atlas.terrain_colours = config.options.texture && atlas.terrain_textures_available;
             atlas.biome_borders = config.options.borders;
@@ -1796,6 +1843,9 @@ impl Viewer {
             biome: atlas.biome_map_effective(),
             depth: atlas.depth_view_effective(),
             depth_params: maps::depth_params(),
+            colour_depth: atlas.colour_depth(),
+            previous_depth_params: maps::previous_depth_params(),
+            depth_params_edited: false,
             biome_shading: maps::biome_shading(),
             borders: atlas.grids_available && atlas.biome_borders,
             exploded: atlas.aurora_exploded,
@@ -2016,8 +2066,15 @@ impl Viewer {
                         ui.weak("No Terrain Selected");
                     }
                     ui.horizontal_wrapped(|ui| {
-                        ui.add_enabled(pair.0.is_some(), egui::Checkbox::new(&mut self.export_options.biome, "Biome Map"));
+                        let mut biome = self.export_options.biome;
+                        if ui.add_enabled(pair.0.is_some(), egui::Checkbox::new(&mut biome, "Biome Map")).changed() {
+                            self.export_options.set_biome(biome);
+                        }
                         ui.add_enabled(pair.0.is_some(), egui::Checkbox::new(&mut self.export_options.depth, "Depth Map"));
+                        let mut colour_depth = self.export_options.colour_depth;
+                        if ui.add_enabled(pair.0.is_some(), egui::Checkbox::new(&mut colour_depth, "Colour Depth")).changed() {
+                            self.export_options.set_colour_depth(colour_depth);
+                        }
                         if atlas.mesh_depth_enabled
                             && ui.add_enabled(pair.0.is_some() && pair.1.is_some() && mesh_depth_resolution.is_some(), egui::Checkbox::new(&mut self.export_options.mesh_depth, "Mesh Depth"))
                                 .hover_text_once("Shade surface depth from the Mesh Depth sidecar with the frozen depth settings. Surface only; Terrain Textures cannot combine with it.")
@@ -2286,7 +2343,17 @@ impl Viewer {
             return false;
         }
         if let Some(mut path) = start {
-            self.export_options.depth_params = maps::depth_params();
+            // Refresh the frozen depth state from the desktop only
+            // when the dialog's Biome Map and Colour Depth toggles
+            // were not used; a dialog choice stays frozen as made.
+            if !self.export_options.depth_params_edited {
+                self.export_options.depth_params = maps::depth_params();
+                self.export_options.colour_depth = maps::colour_depth_enabled();
+                self.export_options.previous_depth_params = maps::previous_depth_params();
+                if self.export_options.colour_depth {
+                    self.export_options.biome = false;
+                }
+            }
             let core = assets::loaded_directory().unwrap_or(&self.root);
             let (export_grids, export_mesh) = self.export_options.pair();
             self.export_options.grids = export_grids.clone();
@@ -3790,6 +3857,44 @@ mod tests {
         assert!(glsl.contains(&format!("{:.6}", 239.0 / 255.0)));
         assert!(glsl.contains(&format!("{:.6}", 184.0 / 255.0)));
         assert!(glsl.contains(&format!("{:.6}", 52.0 / 255.0)));
+    }
+    #[test]
+    fn export_colour_depth_and_biome_map_are_mutually_exclusive() {
+        // Guardrail: the export dialog toggles follow the desktop
+        // transitions on the export's frozen state only, restoring
+        // the previous parameters rather than Desktop Classic.
+        let reference = maps::DepthPreset::Reference.params();
+        let mut options = Options {
+            biome: true,
+            depth: false,
+            depth_params: reference,
+            previous_depth_params: maps::DepthParams::default(),
+            ..Default::default()
+        };
+        options.set_colour_depth(true);
+        assert!(options.colour_depth && !options.biome && options.depth);
+        assert_eq!(
+            options.depth_params,
+            maps::DepthPreset::ColourDepth.params()
+        );
+        assert_eq!(options.previous_depth_params, reference);
+        assert!(options.depth_params_edited);
+        // Enabling Biome Map restores the previous parameters.
+        options.set_biome(true);
+        assert!(options.biome && !options.colour_depth);
+        assert_eq!(options.depth_params, reference);
+        // Disabling Colour Depth restores them too, Biome Map off.
+        options.set_colour_depth(true);
+        options.set_colour_depth(false);
+        assert!(!options.biome && !options.colour_depth);
+        assert_eq!(options.depth_params, reference);
+        assert_eq!(options.previous_depth_params, reference);
+        // No grid raster in the frozen export: Colour Depth is
+        // cleared and the previous parameters restored with it.
+        options.set_colour_depth(true);
+        let gated = options.gated(true, crate::Game::Subnautica.capabilities(), true);
+        assert!(!gated.colour_depth && !gated.biome && !gated.depth);
+        assert_eq!(gated.depth_params, reference);
     }
     #[test]
     fn object_render_options_gate_without_losing_dialog_state() {

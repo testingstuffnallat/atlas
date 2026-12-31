@@ -852,7 +852,10 @@ impl Atlas {
             profile_cache: None,
             layer: MapLayer::Surface,
             depth_view: true,
-            biome_map: true,
+            // Colour Depth persists in the shared depth parameters
+            // and is mutually exclusive with Biome Map, so a map
+            // never loads with both on.
+            biome_map: !maps::colour_depth_enabled(),
             terrain_colours: false,
             terrain_lod: true,
             trim_map_edge: false,
@@ -1317,6 +1320,37 @@ impl Atlas {
     /// has its own sidecar gate).
     pub(crate) fn depth_view_effective(&self) -> bool {
         self.depth_view && self.grids_available
+    }
+    /// Colour Depth is the shared applied depth state, so the Map
+    /// Options checkbox, Debug Depth Map Settings, global search,
+    /// the web map and exports all read the same value.
+    pub(crate) fn colour_depth(&self) -> bool {
+        maps::colour_depth_enabled()
+    }
+    /// Biome Map and Colour Depth are mutually exclusive. Enabling
+    /// Biome Map while Colour Depth is on restores the previous
+    /// depth parameters; disabling Biome Map changes nothing else.
+    pub(crate) fn set_biome_map(&mut self, enabled: bool) {
+        let mut state = maps::ColourDepthState::shared(self.biome_map);
+        state.set_biome_map(enabled);
+        self.biome_map = state.biome_map;
+        state.commit_shared();
+        self.dirty = true;
+    }
+    /// Enabling Colour Depth applies the Colour Depth preset,
+    /// remembers the parameters it replaced, turns Biome Map off
+    /// and turns Depth Map on so the ramp is the displayed shading.
+    /// Disabling it restores the previous parameters and leaves
+    /// Biome Map and Depth Map as they are.
+    pub(crate) fn set_colour_depth(&mut self, enabled: bool) {
+        let mut state = maps::ColourDepthState::shared(self.biome_map);
+        state.set_colour_depth(enabled);
+        self.biome_map = state.biome_map;
+        if enabled {
+            self.depth_view = true;
+        }
+        state.commit_shared();
+        self.dirty = true;
     }
     pub(crate) fn clear_mesh_depth_cache(&mut self) {
         self.mesh_discovery_stamp = None;

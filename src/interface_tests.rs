@@ -224,10 +224,12 @@ fn trim_map_edge_lives_in_settings_appearance_not_map_options() {
     );
 }
 #[test]
-fn colour_depth_controls_live_only_in_debug_depth_window() {
-    // Colour Depth is a Debug Depth Map Settings preset with its
-    // extra controls in that floating window only: no main-facing
-    // Map Options, Settings or web control for it.
+fn colour_depth_toggle_sits_under_depth_map_and_debug_controls_stay_in_debug() {
+    // Guardrail: Colour Depth is a main Map Options checkbox
+    // directly beneath Depth Map, with the same order in the web
+    // options, export dialog and global search actions, while the
+    // detailed Depth Colouring controls stay in the Debug Depth
+    // Map Settings window only.
     let app = include_str!("app.rs");
     let window = app
         .split("fn depth_debug_window")
@@ -252,15 +254,47 @@ fn colour_depth_controls_live_only_in_debug_depth_window() {
         );
     }
     let interaction = include_str!("map_screen/interaction.rs");
-    for label in [
-        "\"Depth Colouring\"",
-        "\"Colour Depth\"",
-        "\"Depth Legend\"",
-    ] {
+    for label in ["\"Depth Colouring\"", "\"Depth Legend\""] {
         assert!(!interaction.contains(label), "{label} not a Map option");
     }
+    // Biome Map, Depth Map, Colour Depth, in that order, on every
+    // surface that offers the toggles.
+    for (surface, source, labels) in [
+        (
+            "Map Options",
+            interaction,
+            ["\"Biome Map\"", "\"Depth Map\"", "\"Colour Depth\""],
+        ),
+        (
+            "export dialog",
+            include_str!("map3d/export.rs"),
+            ["\"Biome Map\"", "\"Depth Map\"", "\"Colour Depth\""],
+        ),
+        (
+            "global search",
+            include_str!("global_search_actions.rs"),
+            ["\"Biome Map\"", "\"Depth Map\"", "\"Colour Depth\""],
+        ),
+        (
+            "web options",
+            include_str!("../web-map/index.html"),
+            ["Biome Map", "Depth Map", "Colour Depth"],
+        ),
+    ] {
+        let positions: Vec<_> = labels
+            .iter()
+            .map(|label| {
+                source
+                    .find(label)
+                    .unwrap_or_else(|| panic!("{label} in {surface}"))
+            })
+            .collect();
+        assert!(
+            positions.windows(2).all(|pair| pair[0] < pair[1]),
+            "{surface} toggle order: {positions:?}"
+        );
+    }
     assert!(!include_str!("../web-map/index.html").contains("Depth Colouring"));
-    assert!(!include_str!("../web-map/index.html").contains("Colour Depth"));
 }
 #[test]
 fn settings_menus_group_checkboxes_before_buttons_and_selectors() {

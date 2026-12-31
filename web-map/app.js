@@ -127,6 +127,7 @@ const state = {
   scannerTarget: "",
   scannerTargets: [],
   preferIds: false,
+  desktopColourDepth: null,
   depthLegend: null,
   entityProperties: new Map(),
   slotCountsByBiomeMask: new Map(),
@@ -197,10 +198,27 @@ function applyPreferIds(payload) {
   const selected = state.scannerTargets.find((target) => target.tech === state.scannerTarget);
   if (selected) $("scanner-target").value = scannerTargetLabel(selected);
 }
-// Colour Depth legend bar, mirroring desktop: the desktop Debug
-// Depth Map Settings own Depth Colouring; the page only receives
-// the legend stops while it is active and draws the same scale
-// while Depth Map is on. No web control changes it.
+// Colour Depth and Biome Map are mutually exclusive here as on
+// desktop. The page toggles are page-local, like Biome Map and
+// Depth Map: enabling Colour Depth bakes the Colour Depth preset
+// and disabling it, or enabling Biome Map, bakes the previous
+// parameters again, without changing desktop state. When the
+// desktop Colour Depth state itself changes, the page follows it.
+function applyColourDepth(payload) {
+  if (!payload || typeof payload.colour_depth !== "boolean") return false;
+  if (payload.colour_depth === state.desktopColourDepth) return false;
+  state.desktopColourDepth = payload.colour_depth;
+  $("mode-colour-depth").checked = payload.colour_depth;
+  if (payload.colour_depth) {
+    $("mode-biome").checked = false;
+    $("mode-depth").checked = true;
+  }
+  updateDepthLegend();
+  return true;
+}
+// Colour Depth legend bar, mirroring desktop: the page receives
+// the legend stops for the colour parameters it would bake and
+// draws the same scale while Colour Depth and Depth Map are on.
 function applyDepthLegend(payload) {
   if (!payload || !("depth_legend" in payload)) return;
   const legend = payload.depth_legend;
@@ -219,7 +237,7 @@ function depthLegendLabel(y) {
 function updateDepthLegend() {
   const box = $("depth-legend");
   const legend = state.depthLegend;
-  if (!legend || !$("mode-depth").checked) {
+  if (!legend || !$("mode-depth").checked || !$("mode-colour-depth").checked) {
     box.hidden = true;
     return;
   }
@@ -489,7 +507,15 @@ function updateTerrainLodControl() {
   $("layer-resolution").disabled = !$("opt-terrain-lod").checked;
 }
 function layerImageMode() {
-  if ($("mode-depth").checked) return $("mode-biome").checked ? "depth" : "neutral";
+  if ($("mode-depth").checked) {
+    if ($("mode-colour-depth").checked) return "colour";
+    // Colour Depth off on the page while it is on on the desktop
+    // restores the previous parameters for this page's bake.
+    if (state.desktopColourDepth) {
+      return $("mode-biome").checked ? "previous-depth" : "previous-neutral";
+    }
+    return $("mode-biome").checked ? "depth" : "neutral";
+  }
   return $("mode-biome").checked ? "biome" : null;
 }
 async function loadLayerImage() {
@@ -2600,10 +2626,29 @@ $("layer-slider").addEventListener("input", (event) => {
   const layer = state.meta?.layers[Number(event.target.value)];
   if (layer) setLayer(layer.id);
 });
-for (const id of ["mode-biome", "mode-depth", "layer-resolution", "opt-floating-island",
-                  "opt-trim-map-edge"]) {
+for (const id of ["layer-resolution", "opt-floating-island", "opt-trim-map-edge"]) {
   $(id).addEventListener("change", () => { loadLayerImage(); scheduleSaveView(); });
 }
+$("mode-biome").addEventListener("change", () => {
+  if ($("mode-biome").checked) $("mode-colour-depth").checked = false;
+  updateDepthLegend();
+  loadLayerImage();
+  scheduleSaveView();
+});
+$("mode-depth").addEventListener("change", () => {
+  updateDepthLegend();
+  loadLayerImage();
+  scheduleSaveView();
+});
+$("mode-colour-depth").addEventListener("change", () => {
+  if ($("mode-colour-depth").checked) {
+    $("mode-biome").checked = false;
+    $("mode-depth").checked = true;
+  }
+  updateDepthLegend();
+  loadLayerImage();
+  scheduleSaveView();
+});
 $("opt-terrain-lod").addEventListener("change", () => {
   updateTerrainLodControl();
   loadLayerImage();
@@ -2886,17 +2931,19 @@ window.addEventListener("beforeunload", saveView);
 init();
 
 // Depth Map Settings live on desktop only. The web map polls the
-// shared applied-state version so desktop Refresh changes rebake
-// the layer here without exposing settings controls or payloads.
+// shared applied-state version so desktop changes rebake the
+// layer here without exposing settings controls or payloads.
 let depthSyncing = false;
 async function loadDepthVersion() {
   try {
     const payload = await fetchJson("api/depth.json");
     applyPreferIds(payload);
+    const colourChanged = applyColourDepth(payload);
     applyDepthLegend(payload);
     depthVersion = payload.version;
-    // The layer may have loaded before the version was known.
-    if (state.image && layerDepthVersion !== `${depthVersion}`) {
+    // The layer may have loaded before the version and desktop
+    // Colour Depth state were known.
+    if (state.image && (colourChanged || layerDepthVersion !== `${depthVersion}`)) {
       await loadLayerImage();
     }
   } catch (error) {
@@ -2909,8 +2956,9 @@ async function pollDepthVersion() {
   try {
     const payload = await fetchJson("api/depth.json");
     applyPreferIds(payload);
+    const colourChanged = applyColourDepth(payload);
     applyDepthLegend(payload);
-    if (payload.version === depthVersion) {
+    if (payload.version === depthVersion && !colourChanged) {
       return;
     }
     depthVersion = payload.version;

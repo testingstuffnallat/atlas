@@ -2127,6 +2127,17 @@ impl DistributionApp {
         }
         self.crafting.save();
         self.base_planner.checkpoint_if_resumed();
+        // A Colour Depth or Biome Map toggle in the final frame
+        // writes shared state before the next sync; persist it so
+        // a game switch keeps the applied and previous depth
+        // parameters.
+        let shared = maps::depth_params();
+        let shared_previous = maps::previous_depth_params();
+        if shared != self.debug.depth || shared_previous != self.debug.depth_previous {
+            self.debug.depth = shared;
+            self.debug.depth_previous = shared_previous;
+            self.debug.save(&setup::app_dir());
+        }
         self.save_preferences();
         persistence::report_errors();
     }
@@ -2783,29 +2794,56 @@ impl DistributionApp {
             }
         }
     }
-    /// Manual Refresh is the only desktop path that applies pending
-    /// depth edits, persists them, syncs shared state and rerenders.
+    /// Manual Refresh is the only path that applies pending Debug
+    /// depth edits. Applying a colour value turns Colour Depth on
+    /// and Biome Map off, remembering the parameters it replaced;
+    /// applying a non-colour preset or custom value turns Colour
+    /// Depth off, keeps that explicit choice, leaves Biome Map as
+    /// it is, and records it as the previous parameters.
     fn apply_depth_params(&mut self, ctx: &egui::Context, params: maps::DepthParams) {
-        let params = params.sanitized();
-        let changed = self.debug.depth != params;
+        let biome_map = self.atlas.as_ref().is_some_and(|atlas| atlas.biome_map);
+        let mut state =
+            maps::ColourDepthState::new(biome_map, self.debug.depth, self.debug.depth_previous);
+        state.apply_params(params);
+        let params = state.params;
+        let changed = self.debug.depth != params || self.debug.depth_previous != state.previous;
         if changed {
             self.debug.depth = params;
+            self.debug.depth_previous = state.previous;
             self.debug.save(&setup::app_dir());
         }
+        let shared_previous_changed = maps::set_previous_depth_params(state.previous);
         let shared_changed = maps::set_depth_params(params);
+        if let Some(atlas) = &mut self.atlas {
+            atlas.biome_map = state.biome_map;
+            if params.depth_colouring {
+                atlas.depth_view = true;
+            }
+            atlas.dirty = true;
+        }
         self.depth_pending = Some(params);
-        if changed || shared_changed {
+        if changed || shared_changed || shared_previous_changed {
             self.rerender_depth(ctx, params);
         }
     }
     fn sync_depth_params(&mut self, ctx: &egui::Context) {
-        // Web Refresh writes the same shared state. Adopt it once,
-        // preserving any separate unapplied desktop edits.
+        // The Map Options and global search Colour Depth and Biome
+        // Map toggles write the shared state. Adopt it once,
+        // persisting the applied and previous parameters and
+        // preserving any separate unapplied Debug edits.
         let shared = maps::depth_params();
-        if shared != self.debug.depth {
+        let shared_previous = maps::previous_depth_params();
+        if shared != self.debug.depth || shared_previous != self.debug.depth_previous {
             let previous = self.debug.depth;
             self.debug.depth = shared;
+            self.debug.depth_previous = shared_previous;
             self.debug.save(&setup::app_dir());
+            if let Some(atlas) = &mut self.atlas {
+                if shared.depth_colouring {
+                    atlas.biome_map = false;
+                }
+                atlas.dirty = true;
+            }
             if self.depth_pending.is_none_or(|pending| pending == previous) {
                 self.depth_pending = Some(shared);
             }
@@ -3673,6 +3711,17 @@ impl eframe::App for DistributionApp {
         }
         self.crafting.save();
         self.base_planner.checkpoint_if_resumed();
+        // A Colour Depth or Biome Map toggle in the final frame
+        // writes shared state before the next sync; persist it so
+        // quit and restart keep the applied and previous depth
+        // parameters.
+        let shared = maps::depth_params();
+        let shared_previous = maps::previous_depth_params();
+        if shared != self.debug.depth || shared_previous != self.debug.depth_previous {
+            self.debug.depth = shared;
+            self.debug.depth_previous = shared_previous;
+            self.debug.save(&setup::app_dir());
+        }
         self.save_preferences();
         persistence::report_errors();
     }

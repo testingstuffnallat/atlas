@@ -1141,13 +1141,27 @@ impl Data {
         island: bool,
         trim: bool,
     ) -> Result<Arc<Vec<u8>>, String> {
-        if !matches!(mode, "biome" | "depth" | "neutral") || !IMAGE_SIDES.contains(&side) {
+        if !matches!(
+            mode,
+            "biome" | "depth" | "neutral" | "colour" | "previous-depth" | "previous-neutral"
+        ) || !IMAGE_SIDES.contains(&side)
+        {
             return Err("Unknown layer image mode".into());
         }
         let file = layer.storage_file().ok_or("Layer has no raster")?;
         let island =
             island || layer != MapLayer::Surface || !self.meta.capabilities().floating_island;
-        let params = crate::maps::depth_params();
+        // The page's Colour Depth toggle is page-local: "colour"
+        // bakes the Colour Depth preset, or the applied custom
+        // colour parameters while desktop Colour Depth is on, with
+        // Biome Map off. Turning it off, or Biome Map on, while
+        // desktop Colour Depth is on bakes the previous parameters
+        // the desktop would restore. Desktop state never changes.
+        let params = if matches!(mode, "previous-depth" | "previous-neutral") {
+            crate::maps::previous_depth_params()
+        } else {
+            crate::maps::depth_params()
+        };
         let version = crate::maps::depth_version();
         // Mesh Depth and Biome Mesh are desktop-only exclusions.
         // The web map always shades from the height grid and draws
@@ -1157,7 +1171,7 @@ impl Data {
         // included), so it is part of every key; the shared
         // version also bumps, which is what the page polls.
         let shading = crate::maps::biome_shading();
-        let key = if matches!(mode, "depth" | "neutral") {
+        let key = if mode != "biome" {
             format!(
                 "{}/{mode}/{side}/{island}/{trim}/{version}/{}/{shading}",
                 layer.id(),
@@ -1582,6 +1596,24 @@ fn bake_png_with(
 ) -> Result<Vec<u8>, String> {
     let biome_shading = crate::maps::sanitize_biome_shading(biome_shading);
     let params = params.sanitized();
+    // Colour Depth is Depth Map with Biome Map off: the pure ramp,
+    // from the applied colour parameters or the Colour Depth
+    // preset. The previous modes bake the parameters Colour Depth
+    // replaced, with Biome Map on or off; the caller passes those
+    // parameters in.
+    let (mode, params) = match mode {
+        "colour" => (
+            "neutral",
+            if params.depth_colouring {
+                params
+            } else {
+                crate::maps::DepthPreset::ColourDepth.params()
+            },
+        ),
+        "previous-depth" => ("depth", params),
+        "previous-neutral" => ("neutral", params),
+        mode => (mode, params),
+    };
     if meta.width == 0
         || meta.height == 0
         || !meta.world_size.is_finite()
@@ -1884,17 +1916,29 @@ fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
 
 /// Depth state polled by the page. Depth Map Settings and Mesh
 /// Depth are desktop-only, so this carries only the shared applied
-/// depth version, Prefer IDs and, while Depth Colouring's legend
-/// is active, the legend bar's stops so the page can draw the
-/// same scale; no other parameters, presets or Mesh Depth state
-/// are served to the browser.
+/// depth version, Prefer IDs, whether desktop Colour Depth is on,
+/// and the Colour Depth legend bar's stops for the colour
+/// parameters the page would bake, so the page can draw the same
+/// scale while its Colour Depth and Depth Map toggles are on; no
+/// other parameters, presets or Mesh Depth state are served to
+/// the browser. The page's own toggles stay page-local, as its
+/// Biome Map and Depth Map toggles always have, and the server
+/// stays read-only.
 fn depth_payload() -> Vec<u8> {
     let params = crate::maps::depth_params();
-    let legend = crate::maps::depth_legend_active(params).then(|| {
+    // The colour bake uses the applied parameters while desktop
+    // Colour Depth is on, custom values included, and the Colour
+    // Depth preset when the page turns Colour Depth on itself.
+    let colour_params = if params.depth_colouring {
+        params
+    } else {
+        crate::maps::DepthPreset::ColourDepth.params()
+    };
+    let legend = crate::maps::depth_legend_active(colour_params).then(|| {
         serde_json::json!({
-            "min_y": params.depth_colour_min_y,
-            "max_y": params.depth_colour_max_y,
-            "stops": crate::maps::depth_colour_legend_stops(params)
+            "min_y": colour_params.depth_colour_min_y,
+            "max_y": colour_params.depth_colour_max_y,
+            "stops": crate::maps::depth_colour_legend_stops(colour_params)
                 .into_iter()
                 .map(|(y, rgb)| serde_json::json!([y, rgb]))
                 .collect::<Vec<_>>(),
@@ -1905,6 +1949,7 @@ fn depth_payload() -> Vec<u8> {
         // Polled with the depth version so toggling Prefer IDs on the
         // desktop relabels an already-open web map without a reload.
         "prefer_ids": crate::identifiers::prefer_ids(),
+        "colour_depth": params.depth_colouring,
         "depth_legend": legend,
     }))
     .unwrap_or_default()
@@ -2007,7 +2052,7 @@ fn route(data: &Data, path: &str, query: &str) -> Response {
             }
         }
         _ => {
-            // /api/layer/{id}/{biome|depth|neutral}.png,
+            // /api/layer/{id}/{biome|depth|neutral|colour|previous-depth|previous-neutral}.png,
             // /api/layer/{id}/borders.json and
             // /api/layer/{id}/highlight/{region}.png
             let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
@@ -2085,7 +2130,15 @@ fn route(data: &Data, path: &str, query: &str) -> Response {
                 };
                 if let Some(layer) = MapLayer::from_id(parts[2])
                     && layer.is_major()
-                    && matches!(mode, "biome" | "depth" | "neutral")
+                    && matches!(
+                        mode,
+                        "biome"
+                            | "depth"
+                            | "neutral"
+                            | "colour"
+                            | "previous-depth"
+                            | "previous-neutral"
+                    )
                     && let Some(side) = side
                     && let Some(island) = island
                     && let Some(trim) = trim
@@ -3144,7 +3197,7 @@ mod tests {
                 .keys()
                 .map(String::as_str)
                 .collect::<BTreeSet<_>>(),
-            BTreeSet::from(["version", "prefer_ids", "depth_legend"]),
+            BTreeSet::from(["version", "prefer_ids", "colour_depth", "depth_legend"]),
             "web depth payload must not expose desktop settings"
         );
         assert!(payload["version"].is_u64());
@@ -3157,7 +3210,8 @@ mod tests {
         assert!(!APP_JS.contains("depth-debug"));
         assert!(!APP_JS.contains("depth-presets"));
         // The web map is read-only and Mesh Depth is desktop-only:
-        // no POST, toggle, payload handling or depth parameters.
+        // no POST or depth parameters. Its Biome Map, Depth Map
+        // and Colour Depth toggles are page-local bake choices.
         assert_eq!(APP_JS.matches("method: \"POST\"").count(), 0);
         assert!(!APP_JS.contains("meshDepth"));
         assert!(!APP_JS.contains("mesh_depth"));
@@ -3171,12 +3225,25 @@ mod tests {
         // when the desktop debug option toggles.
         assert!(payload["prefer_ids"].is_boolean());
         assert!(APP_JS.contains("applyPreferIds(payload)"));
-        // Colour Depth legend stops ride the same poll only while
-        // active; the page draws the bar but has no control for it.
+        // Colour Depth rides the same poll: the desktop state, so
+        // the page follows it, and the legend stops for the colour
+        // bake. The page checkbox sits beneath Depth Map, and its
+        // handlers keep Biome Map and Colour Depth exclusive.
+        assert!(payload["colour_depth"].is_boolean());
         assert!(payload["depth_legend"].is_null() || payload["depth_legend"].is_object());
+        assert!(APP_JS.contains("applyColourDepth(payload)"));
         assert!(APP_JS.contains("applyDepthLegend(payload)"));
         assert!(INDEX_HTML.contains("id=\"depth-legend\""));
         assert!(STYLE_CSS.contains("#depth-legend-bar"));
+        let biome = INDEX_HTML.find("id=\"mode-biome\"").unwrap();
+        let depth = INDEX_HTML.find("id=\"mode-depth\"").unwrap();
+        let colour = INDEX_HTML.find("id=\"mode-colour-depth\"").unwrap();
+        assert!(biome < depth && depth < colour, "web toggle order");
+        assert!(APP_JS.contains("$(\"mode-colour-depth\").checked = false"));
+        assert!(APP_JS.contains("$(\"mode-biome\").checked = false"));
+        assert!(APP_JS.contains("return \"colour\""));
+        assert!(APP_JS.contains("\"previous-depth\""));
+        assert!(APP_JS.contains("\"previous-neutral\""));
         assert!(!APP_JS.contains("objects, sites"));
         assert!(!APP_JS.contains("sites`"));
         // Picking shares the cached selection with drawing; a
@@ -3294,6 +3361,35 @@ mod tests {
             .unwrap(),
         );
         assert_ne!(&flat[0..4], &[0, 0, 127, 255]);
+        // Page-local Colour Depth from a non-colour desktop state
+        // bakes the Colour Depth preset with Biome Map off, and
+        // the previous modes bake the restored parameters with
+        // Biome Map on or off, exactly as the plain modes do.
+        let reference = crate::maps::DepthPreset::Reference.params();
+        let bake = |mode: &str, bake_params: crate::maps::DepthParams| {
+            bake_png_with(
+                &meta,
+                &BTreeMap::new(),
+                &meta.biomes,
+                MapLayer::Surface,
+                mode,
+                1024,
+                &biomes,
+                &depth,
+                None,
+                bake_params,
+                false,
+                1.0,
+            )
+            .unwrap()
+        };
+        assert_eq!(bake("colour", reference), bake("neutral", params));
+        assert_eq!(bake("colour", params), bake("neutral", params));
+        assert_eq!(bake("previous-depth", reference), bake("depth", reference));
+        assert_eq!(
+            bake("previous-neutral", reference),
+            bake("neutral", reference)
+        );
     }
     #[test]
     fn layer_resolution_scales_bake_step() {

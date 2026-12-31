@@ -577,8 +577,17 @@ impl Atlas {
                                     self.reset_map_selection();
                                 }
                                 crate::ui_polish::collapsing_header(ui, "Options").show(ui, |ui| {
-                                    let mut toggles_changed = ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut self.biome_map, "Biome Map")).changed();
+                                    let mut biome_map = self.biome_map;
+                                    let mut toggles_changed = ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut biome_map, "Biome Map")).changed();
+                                    if toggles_changed {
+                                        self.set_biome_map(biome_map);
+                                    }
                                     toggles_changed |= ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut self.depth_view, "Depth Map")).changed();
+                                    let mut colour_depth = self.colour_depth();
+                                    if ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut colour_depth, "Colour Depth")).changed() {
+                                        self.set_colour_depth(colour_depth);
+                                        toggles_changed = true;
+                                    }
                                     if self.mesh_depth_enabled {
                                         self.refresh_mesh_depth();
                                         if ui.add_enabled(self.grids_available && self.mesh_available, egui::Checkbox::new(&mut self.mesh_depth_use, "Mesh Depth"))
@@ -621,6 +630,7 @@ impl Atlas {
                                                 "layer": self.layer.index(),
                                                 "depth_view": self.depth_view,
                                                 "biome_map": self.biome_map,
+                                                "colour_depth": self.colour_depth(),
                                                 "terrain_colours": self.terrain_colours,
                                                 "terrain_textures_available": available,
                                                 "terrain_lod": self.terrain_lod,

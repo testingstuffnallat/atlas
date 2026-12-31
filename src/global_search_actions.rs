@@ -21,6 +21,7 @@ pub(crate) enum ToggleId {
     // Map options and overlays.
     BiomeMap,
     DepthMap,
+    ColourDepth,
     MeshDepthUse,
     BiomeMeshUse,
     TerrainTextures,
@@ -302,6 +303,7 @@ pub(crate) fn toggle_state(app: &DistributionApp, id: &ToggleId) -> Option<bool>
     Some(match id {
         BiomeMap => map(&|a| a.biome_map)?,
         DepthMap => map(&|a| a.depth_view)?,
+        ColourDepth => map(&|a| a.colour_depth())?,
         MeshDepthUse => map(&|a| a.mesh_depth_use)?,
         BiomeMeshUse => map(&|a| a.biome_mesh_use)?,
         TerrainTextures => map(&|a| a.terrain_colours)?,
@@ -441,8 +443,15 @@ fn flip_toggle(app: &mut DistributionApp, ctx: &egui::Context, id: &ToggleId) {
         };
     }
     match id {
-        BiomeMap => map_flip!(|a: &mut crate::map_screen::Atlas| a.biome_map = !a.biome_map),
+        BiomeMap => map_flip!(|a: &mut crate::map_screen::Atlas| {
+            let enabled = !a.biome_map;
+            a.set_biome_map(enabled);
+        }),
         DepthMap => map_flip!(|a: &mut crate::map_screen::Atlas| a.depth_view = !a.depth_view),
+        ColourDepth => map_flip!(|a: &mut crate::map_screen::Atlas| {
+            let enabled = !a.colour_depth();
+            a.set_colour_depth(enabled);
+        }),
         MeshDepthUse => {
             map_flip!(|a: &mut crate::map_screen::Atlas| a.mesh_depth_use = !a.mesh_depth_use)
         }
@@ -1266,6 +1275,14 @@ pub(crate) fn action_entries(app: &mut DistributionApp, ctx: &egui::Context) -> 
         if grids {
             push_toggle(&mut entries, app, T::BiomeMap, "Biome Map", &options, false);
             push_toggle(&mut entries, app, T::DepthMap, "Depth Map", &options, false);
+            push_toggle(
+                &mut entries,
+                app,
+                T::ColourDepth,
+                "Colour Depth",
+                &options,
+                false,
+            );
         }
         if app.unfinished.mesh_depth && mesh {
             push_toggle(

@@ -540,8 +540,10 @@ pub(crate) struct DepthParams {
     pub(crate) invert_depth: bool,
     pub(crate) neutral: bool,
     /// Colour Depth mode: shade an absolute Coord Y colour ramp
-    /// instead of grey/biome pigment alone. Only the Debug Depth
-    /// Map Settings window exposes this and the controls below.
+    /// instead of grey/biome pigment alone. The Map Options Colour
+    /// Depth toggle applies the Colour Depth preset; the Debug
+    /// Depth Map Settings window exposes this flag and the ramp
+    /// controls below for custom values.
     pub(crate) depth_colouring: bool,
     /// Ramp endpoints in Coord Y. The authored stops below are
     /// remapped proportionally between these endpoints, so the
@@ -1022,6 +1024,124 @@ pub(crate) fn set_depth_params(params: DepthParams) -> bool {
     *current = Some(params);
     DEPTH_VERSION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     true
+}
+
+/// The non-Colour-Depth parameters restored when Colour Depth is
+/// turned off, shared and persisted like the applied parameters.
+/// Desktop Classic is only the initial default, for a fresh install
+/// or a state with no recorded previous parameters.
+static PREVIOUS_DEPTH_PARAMS: std::sync::RwLock<Option<DepthParams>> = std::sync::RwLock::new(None);
+pub(crate) fn previous_depth_params() -> DepthParams {
+    PREVIOUS_DEPTH_PARAMS
+        .read()
+        .map(|v| v.unwrap_or_default())
+        .unwrap_or_default()
+}
+/// Returns true when the value changed. Bumps the shared depth
+/// version so an open web map rebakes any previous-parameter layer.
+pub(crate) fn set_previous_depth_params(params: DepthParams) -> bool {
+    let params = ColourDepthState::restorable(params);
+    let Ok(mut current) = PREVIOUS_DEPTH_PARAMS.write() else {
+        return false;
+    };
+    if *current == Some(params) {
+        return false;
+    }
+    *current = Some(params);
+    DEPTH_VERSION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    true
+}
+/// Whether Colour Depth is on: the applied depth parameters carry
+/// Depth Colouring, whether from the Colour Depth preset or a
+/// custom Debug Depth Map Settings value.
+pub(crate) fn colour_depth_enabled() -> bool {
+    depth_params().depth_colouring
+}
+
+/// Biome Map, Colour Depth and the depth parameters as one state,
+/// so every surface applies the same transitions. Colour Depth and
+/// Biome Map are mutually exclusive: enabling either disables the
+/// other. Enabling Colour Depth applies the Colour Depth preset
+/// and remembers the parameters it replaced; disabling Colour
+/// Depth, or enabling Biome Map, restores those previous
+/// parameters, which are preserved across toggles.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ColourDepthState {
+    pub(crate) biome_map: bool,
+    pub(crate) params: DepthParams,
+    pub(crate) previous: DepthParams,
+}
+impl ColourDepthState {
+    pub(crate) fn new(biome_map: bool, params: DepthParams, previous: DepthParams) -> Self {
+        let params = params.sanitized();
+        Self {
+            // Colour Depth wins over a stored or default Biome Map,
+            // so no surface can load with both on.
+            biome_map: biome_map && !params.depth_colouring,
+            params,
+            previous: Self::restorable(previous),
+        }
+    }
+    /// The shared desktop state for one map's Biome Map toggle.
+    pub(crate) fn shared(biome_map: bool) -> Self {
+        Self::new(biome_map, depth_params(), previous_depth_params())
+    }
+    /// Previous parameters must restore a non-colour state; a
+    /// colour value recorded there falls back to Desktop Classic,
+    /// the initial default.
+    pub(crate) fn restorable(params: DepthParams) -> DepthParams {
+        let params = params.sanitized();
+        if params.depth_colouring {
+            DepthParams::default()
+        } else {
+            params
+        }
+    }
+    pub(crate) fn colour_depth(self) -> bool {
+        self.params.depth_colouring
+    }
+    pub(crate) fn set_colour_depth(&mut self, enabled: bool) {
+        if enabled {
+            if !self.colour_depth() {
+                self.previous = self.params;
+                self.params = DepthPreset::ColourDepth.params();
+            }
+            self.biome_map = false;
+        } else if self.colour_depth() {
+            self.params = self.previous;
+        }
+    }
+    pub(crate) fn set_biome_map(&mut self, enabled: bool) {
+        if enabled && self.colour_depth() {
+            self.params = self.previous;
+        }
+        self.biome_map = enabled;
+    }
+    /// Adopt parameters applied outside the toggles, from Debug
+    /// Depth Map Settings Refresh. A colour value turns Colour
+    /// Depth on and Biome Map off, remembering the non-colour
+    /// parameters it replaced; colour tweaks while it is already on
+    /// keep that memory. A non-colour value turns Colour Depth off
+    /// without restoring anything over the explicit choice, leaves
+    /// Biome Map as it is, and becomes the previous parameters the
+    /// next Colour Depth cycle restores.
+    pub(crate) fn apply_params(&mut self, params: DepthParams) {
+        let params = params.sanitized();
+        if params.depth_colouring {
+            if !self.colour_depth() {
+                self.previous = self.params;
+            }
+            self.biome_map = false;
+        } else {
+            self.previous = params;
+        }
+        self.params = params;
+    }
+    /// Write the shared desktop parameters and previous parameters.
+    pub(crate) fn commit_shared(self) {
+        set_previous_depth_params(self.previous);
+        set_depth_params(self.params);
+    }
 }
 
 /// Biome Shading strength, 0..=1: how strongly biome colour is
@@ -3376,6 +3496,91 @@ mod tests {
         assert!(!partial.depth_colouring);
         assert_eq!(partial.depth_colour_min_y, -1500.0);
         assert_eq!(partial.depth_colour_max_y, 150.0);
+    }
+    #[test]
+    fn colour_depth_and_biome_map_are_mutually_exclusive_and_restore_previous() {
+        // Guardrail: every surface drives this one state, so
+        // enabling either toggle disables the other, enabling
+        // Colour Depth applies its preset, and disabling Colour
+        // Depth or enabling Biome Map restores the previous
+        // parameters, never a forced Desktop Classic.
+        let reference = DepthPreset::Reference.params();
+        let mut custom = DepthPreset::Soft.params();
+        custom.ambient_fill += 0.01;
+        let mut state = ColourDepthState::new(true, custom, DepthParams::default());
+        state.set_colour_depth(true);
+        assert!(state.colour_depth());
+        assert!(!state.biome_map);
+        assert_eq!(state.params, DepthPreset::ColourDepth.params());
+        assert_eq!(state.previous, custom);
+        // Disabling restores the custom previous parameters and
+        // leaves Biome Map off; the previous value is preserved
+        // across the next cycle.
+        state.set_colour_depth(false);
+        assert!(!state.colour_depth());
+        assert!(!state.biome_map);
+        assert_eq!(state.params, custom);
+        assert_eq!(state.previous, custom);
+        state.set_colour_depth(true);
+        state.set_biome_map(true);
+        assert!(state.biome_map);
+        assert!(!state.colour_depth());
+        assert_eq!(state.params, custom);
+        // Disabling Biome Map alone changes no parameters.
+        state.set_biome_map(false);
+        assert_eq!(state.params, custom);
+        // A non-colour preset applied in Debug while Colour Depth
+        // is on is kept, Biome Map stays off, and it becomes the
+        // previous parameters for the next cycle.
+        state.set_colour_depth(true);
+        state.apply_params(reference);
+        assert!(!state.colour_depth());
+        assert!(!state.biome_map);
+        assert_eq!(state.params, reference);
+        assert_eq!(state.previous, reference);
+        state.set_colour_depth(true);
+        state.set_colour_depth(false);
+        assert_eq!(state.params, reference);
+        // Colour tweaks applied in Debug while Colour Depth is on
+        // keep it on and preserve the previous parameters; turning
+        // Colour Depth off then restores them.
+        state.set_colour_depth(true);
+        let mut tweaked = DepthPreset::ColourDepth.params();
+        tweaked.depth_colour_min_y = -1000.0;
+        state.apply_params(tweaked);
+        assert!(state.colour_depth());
+        assert!(!state.biome_map);
+        assert_eq!(state.params, tweaked);
+        assert_eq!(state.previous, reference);
+        state.set_colour_depth(false);
+        assert_eq!(state.params, reference);
+        // A custom colour value applied in Debug from a non-colour
+        // state turns Colour Depth on and remembers what it
+        // replaced; unchecking Depth Colouring there keeps the
+        // explicit custom value as the new previous parameters.
+        state.set_biome_map(true);
+        state.apply_params(tweaked);
+        assert!(state.colour_depth());
+        assert!(!state.biome_map);
+        assert_eq!(state.previous, reference);
+        let mut uncoloured = tweaked;
+        uncoloured.depth_colouring = false;
+        state.apply_params(uncoloured);
+        assert!(!state.colour_depth());
+        assert!(!state.biome_map);
+        assert_eq!(state.params, uncoloured);
+        assert_eq!(state.previous, uncoloured);
+        // Loaded state can never hold both on, and a colour value
+        // recorded as previous falls back to Desktop Classic, the
+        // initial default only.
+        let loaded = ColourDepthState::new(
+            true,
+            DepthPreset::ColourDepth.params(),
+            DepthPreset::ColourDepth.params(),
+        );
+        assert!(loaded.colour_depth());
+        assert!(!loaded.biome_map);
+        assert_eq!(loaded.previous, DepthParams::default());
     }
     #[test]
     fn biome_map_tints_every_preset_without_changing_preset_values() {

@@ -41,7 +41,12 @@ the imported data, as on desktop.
 With Biome Map and Depth Map both on, biome tinting applies over
 every depth preset, including neutral Reference and Flat Depth,
 matching desktop; turning Biome Map off returns the preset's
-neutral grey depth shading.
+neutral grey depth shading. Colour Depth sits beneath Depth Map
+and is mutually exclusive with Biome Map, as on desktop: enabling
+it bakes the Colour Depth preset, and disabling it or enabling
+Biome Map bakes the previous depth parameters again. The page
+toggles are page-local and never change desktop state, and the
+page follows the desktop Colour Depth state when that changes.
 
 Mesh Depth and Biome Mesh are desktop-only: the web map always shades
 depth from the height grid and draws the biome raster, even when those
