@@ -1056,6 +1056,10 @@ def extract_signals(objects, labels, stored, save_map, coverage, equipment_objec
     unknown = 0
 
     def add(record):
+        if not record.get("guid"):
+            record.pop("guid", None)
+        if record.get("owner_id") is None:
+            record.pop("owner_id", None)
         guid = record.get("guid") or ""
         if guid and guid in seen_guids:
             return
@@ -1338,7 +1342,9 @@ def extract_structures(objects, labels, contents):
                 "scale": transform["scale"],
                 "parent_id": obj.get("parent") or None,
                 "owner_id": owner_id(obj, objects, labels),
-                "inventory": contents.get(uid, []),
+                # Contents are emitted once, on the structure's
+                # map object; duplicating the name list here
+                # doubled that part of the snapshot.
                 "modules": _module_records(obj, objects, labels),
             }
         )
@@ -1499,13 +1505,15 @@ def read_save(folder, data_dir=None):
                 player_items = children
             if label == "Equipment":
                 equipment_objects = children
-            result["inventories"][label] = [
+            names = [
                 labels.get(obj["class_id"], {}).get(
                     "name", obj["class_id"] or "Unknown item"
                 )
                 for obj in children
                 if "Pickupable" in obj["components"]
             ]
+            if names:
+                result["inventories"][label] = names
     equipment_by_id = {o.get("id"): o for o in equipment_objects if o.get("id")}
     result["equipment"] = [
         {
@@ -1677,30 +1685,52 @@ def read_save(folder, data_dir=None):
                 else "unknown"
             )
             transform = world_transform(obj, object_index) or {}
-            result["map_objects"].append(
-                {
-                    "id": uid,
-                    "class_id": obj["class_id"],
-                    "name": name,
-                    "category": "Loaded Slots"
-                    if obj.get("source") == "cache"
-                    else kind,
-                    "object_kind": kind,
-                    "position": position,
-                    "inventory": own_inventory,
-                    "inventory_status": inventory_status,
-                    "parent_id": obj.get("parent") or None,
-                    "tech": meta.get("tech") or "",
-                    "prefab": meta.get("prefab") or "",
-                    "rotation": transform.get("rotation"),
-                    "scale": transform.get("scale"),
-                    "active": _is_active_in_hierarchy(obj, object_index),
-                    "owner_id": owner_id(obj, object_index, labels),
-                    "stored": uid in stored,
-                    "attached": _attached(obj),
-                    "components": sorted(comp),
-                }
-            )
+            # Omit default/empty fields: a large save emits
+            # hundreds of thousands of these records, and the
+            # snapshot is retained as a parsed JSON value, so
+            # every repeated key costs real memory. Consumers
+            # treat absence as the default. Only the
+            # constructable markers are read from components.
+            record = {
+                "id": uid,
+                "class_id": obj["class_id"],
+                "name": name,
+                "category": "Loaded Slots"
+                if obj.get("source") == "cache"
+                else kind,
+                "position": position,
+            }
+            if kind:
+                record["object_kind"] = kind
+            if own_inventory:
+                record["inventory"] = own_inventory
+            if inventory_status != "available":
+                record["inventory_status"] = inventory_status
+            if obj.get("parent"):
+                record["parent_id"] = obj["parent"]
+            if meta.get("tech"):
+                record["tech"] = meta["tech"]
+            if meta.get("prefab"):
+                record["prefab"] = meta["prefab"]
+            if transform.get("rotation") is not None:
+                record["rotation"] = transform["rotation"]
+            if transform.get("scale") is not None:
+                record["scale"] = transform["scale"]
+            if not _is_active_in_hierarchy(obj, object_index):
+                record["active"] = False
+            owner = owner_id(obj, object_index, labels)
+            if owner:
+                record["owner_id"] = owner
+            if _attached(obj):
+                record["attached"] = True
+            constructable = [
+                name
+                for name in ("Constructable", "ConstructableBase")
+                if name in comp
+            ]
+            if constructable:
+                record["components"] = constructable
+            result["map_objects"].append(record)
     if (
         data_dir
         and (Path(data_dir) / "aurora-hazards.json").is_file()
@@ -1724,11 +1754,13 @@ def read_save(folder, data_dir=None):
         or coverage.get("cells_cache_missing_batch_columns")
         or not result.get("base_plans_available", True)
     )
+    if len(result["map_objects"]) + len(result["slots"]) > 600000:
+        raise ValueError("Save has too many saved objects for Atlas")
     if coverage["partial"]:
         for marker in result["map_objects"]:
-            if marker["inventory_status"] == "available":
+            if "inventory_status" not in marker:
                 marker["inventory_status"] = (
-                    "partial" if marker["inventory"] else "unknown"
+                    "partial" if marker.get("inventory") else "unknown"
                 )
     scanner = fields(one(saved, 9, b""), allow_nonfinite=True)
     result["scanned_tech"] = numbers(scanner.get(4, []))

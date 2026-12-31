@@ -2513,11 +2513,12 @@ impl Atlas {
                         inventory_rows(ui, items);
                     }
                 }
-            } else if let Some(items) = object["inventory"].as_array()
-                && (!items.is_empty()
-                    || object["category"].as_str() == Some("Storage")
-                    || object["object_kind"].as_str() == Some("Storage"))
+            } else if object["inventory"].as_array().is_some_and(|items| !items.is_empty())
+                || object["category"].as_str() == Some("Storage")
+                || object["object_kind"].as_str() == Some("Storage")
             {
+                let empty: Vec<serde_json::Value> = Vec::new();
+                let items = object["inventory"].as_array().unwrap_or(&empty);
                 ui.strong("Inventory");
                 if matches!(
                     object["inventory_status"].as_str(),

@@ -508,6 +508,24 @@ class ReaderSemanticsTests(unittest.TestCase):
             self.assertEqual(value["coverage"]["duplicate_records"], 1)
             self.assertTrue(value["coverage"]["partial"])
 
+    def test_snapshot_omits_default_map_object_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            fixture(folder)
+            locker = record(field(1, 1)) + saved_object(
+                "locker", "locker-class", extra={"StorageContainer": b""}
+            )
+            write_cells(folder, locker)
+            marker = next(
+                o for o in reader.read_save(folder)["map_objects"]
+                if o["id"] == "locker"
+            )
+            for absent in ("inventory", "inventory_status", "active",
+                           "stored", "attached", "components", "tech",
+                           "prefab", "parent_id", "owner_id"):
+                self.assertNotIn(absent, marker)
+            self.assertEqual(marker["object_kind"], "Storage")
+
     def test_base_ping_present_in_save_is_kept(self):
         base = _obj("base", components={
             "Base": {}, "PingInstance": _ping("base-guid"),

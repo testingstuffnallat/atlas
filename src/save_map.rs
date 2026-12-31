@@ -229,6 +229,7 @@ pub(crate) struct SaveObject {
     pub(crate) stored: bool,
     pub(crate) attached: bool,
     pub(crate) components: Vec<String>,
+    pub(crate) inventory: Vec<String>,
     pub(crate) layer: MapLayer,
 }
 
@@ -327,6 +328,7 @@ impl Cache {
                 stored: object["stored"].as_bool().unwrap_or(false),
                 attached: object["attached"].as_bool().unwrap_or(false),
                 components: string_list(&object["components"]),
+                inventory: string_list(&object["inventory"]),
                 layer: layer_for(position),
             });
         }
@@ -413,7 +415,16 @@ impl Cache {
                 scale: scale(&structure["scale"]),
                 parent_id: id_string(&structure["parent_id"]),
                 owner_id: id_string(&structure["owner_id"]),
-                inventory: string_list(&structure["inventory"]),
+                // Contents live on the structure's map object;
+                // the duplicated structure list is only a
+                // fallback for older snapshots.
+                inventory: self
+                    .objects
+                    .iter()
+                    .find(|object| object.id == id_string(&structure["id"]).unwrap_or_default())
+                    .map(|object| object.inventory.clone())
+                    .filter(|inventory| !inventory.is_empty())
+                    .unwrap_or_else(|| string_list(&structure["inventory"])),
                 modules: module_list(&structure["modules"]),
                 layer: layer_for(position),
                 plan: None,
