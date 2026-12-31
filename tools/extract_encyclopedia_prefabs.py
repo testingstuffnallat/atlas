@@ -825,6 +825,19 @@ def _parsed_obj(path):
     return hit
 
 
+def _owner_path_id(document):
+    if not isinstance(document, dict):
+        return None
+    pointer = document.get("m_GameObject")
+    if not isinstance(pointer, dict):
+        return None
+    try:
+        path_id = int(pointer.get("m_PathID") or 0)
+    except (TypeError, ValueError):
+        return None
+    return path_id or None
+
+
 def build_model(
     folder,
     meshes,
@@ -862,6 +875,7 @@ def build_model(
             continue
         if kind not in (
             "Transform",
+            "RectTransform",
             "GameObject",
             "MeshFilter",
             "SkinnedMeshRenderer",
@@ -874,15 +888,30 @@ def build_model(
             continue
         if kind == "GameObject":
             names[ident] = d.get("m_Name", "")
-        elif kind == "Transform":
+        elif kind in ("Transform", "RectTransform"):
+            go = _owner_path_id(d)
+            if go is None:
+                # Stripped/external dependency records have no owner
+                # pointer and cannot be placed in this hierarchy.
+                continue
             transforms[ident] = d
-            go = int(d["m_GameObject"]["m_PathID"])
             go_transform[go] = ident
-            parents[ident] = int(d["m_Father"]["m_PathID"])
+            father = d.get("m_Father")
+            try:
+                parents[ident] = int(
+                    father.get("m_PathID") or 0
+                ) if isinstance(father, dict) else 0
+            except (TypeError, ValueError):
+                parents[ident] = 0
         if kind in ("MeshRenderer", "SkinnedMeshRenderer"):
-            renderers[int(d["m_GameObject"]["m_PathID"])] = d
-        if kind in ("MeshFilter", "SkinnedMeshRenderer") and d.get("m_Mesh", {}).get(
-            "m_PathID"
+            go = _owner_path_id(d)
+            if go is not None:
+                renderers[go] = d
+        if (
+            kind in ("MeshFilter", "SkinnedMeshRenderer")
+            and _owner_path_id(d) is not None
+            and isinstance(d.get("m_Mesh"), dict)
+            and d["m_Mesh"].get("m_PathID")
         ):
             components.append(d)
     root_transform = go_transform.get(root)
@@ -937,13 +966,15 @@ def build_model(
         return material_visibility[key]
 
     def renderer_active(component):
-        go = int(component["m_GameObject"]["m_PathID"])
+        go = _owner_path_id(component)
+        if go is None:
+            return False
         renderer = renderers.get(go, {})
         if state.get(str(renderer.get("m_PathID")), {}).get("enabled") is False:
             return False
         tid = go_transform.get(go)
         while tid and tid != root_transform:
-            object_id = str(transforms[tid]["m_GameObject"]["m_PathID"])
+            object_id = str(_owner_path_id(transforms[tid]))
             if (active_overrides or {}).get(
                 object_id, state.get(object_id, {}).get("active")
             ) is False:
@@ -954,7 +985,7 @@ def build_model(
     best_lod = {}
     component_info = []
     for component in components:
-        tid = go_transform.get(int(component["m_GameObject"]["m_PathID"]))
+        tid = go_transform.get(_owner_path_id(component))
         transform = resolve(tid) if tid is not None else None
         info = None
         if transform is not None and renderer_active(component):
@@ -979,7 +1010,7 @@ def build_model(
         tid, transform, key, level = info
         if level != best_lod[key]:
             continue
-        go = int(d["m_GameObject"]["m_PathID"])
+        go = _owner_path_id(d)
         fileid = d["m_Mesh"].get("m_FileID", 0)
         mesh_source = source if fileid == 0 else (links or {}).get((source, fileid))
         meshid = int(d["m_Mesh"]["m_PathID"])

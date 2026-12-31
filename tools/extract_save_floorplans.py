@@ -780,7 +780,7 @@ class Extractor:
         ensure_dir(output.parent, parents=True, exist_ok=True)
         result = build_model(
             view.folder, view.folder, view.name(root) or label, -1,
-            output, view.links, root_override=root,
+            output, view.links, root_override=(root[1], root[0]),
         )
         if not result:
             return np.empty((0, 3, 3), dtype=np.float64)

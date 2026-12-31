@@ -399,6 +399,50 @@ class ReferenceTests(unittest.TestCase):
             )
             self.assertEqual(again.read_bytes(), raw)
 
+    def test_model_skips_stripped_records_and_uses_rect_transform(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            dump, meshes = self.fixture(root)
+            # Root hierarchy node is a RectTransform in this variant.
+            rows = (dump / "assets.xml").read_text().replace(
+                "<Type>Transform</Type>", "<Type>RectTransform</Type>"
+            )
+            extra_records = [
+                (5, "Renderer", "MeshRenderer", {
+                    "m_GameObject": {"m_PathID": 1},
+                    "m_Materials": [{"m_FileID": 0, "m_PathID": 6}],
+                }),
+                (6, "Hull", "Material", {
+                    "m_Name": "Hull", "m_Shader": {"Name": "Standard"},
+                }),
+                (8, "StrippedTransform", "Transform", {"m_PathID": 8}),
+                (9, "StrippedRenderer", "MeshRenderer", {"m_PathID": 9}),
+                (10, "StrippedFilter", "MeshFilter", {
+                    "m_PathID": 10,
+                    "m_Mesh": {"m_FileID": 0, "m_PathID": 4},
+                }),
+            ]
+            extra = ""
+            for ident, name, kind, doc in extra_records:
+                (dump / f"{ident}.txt").write_text(json.dumps(doc))
+                extra += (
+                    f"<Asset><Name>{name}</Name><Type>{kind}</Type>"
+                    f"<PathID>{ident}</PathID><Source>owned</Source></Asset>"
+                )
+            (dump / "assets.xml").write_text(
+                rows.replace("</Assets>", extra + "</Assets>")
+            )
+            out = root / "model.bin"
+            self.assertTrue(
+                build_model(
+                    dump, meshes, "Synthetic", 99, out,
+                    root_override=(1, "owned"),
+                )
+            )
+            self.assertEqual(
+                struct.unpack_from("<II", out.read_bytes(), 8), (3, 3)
+            )
+
     def test_external_mesh_pointer_is_not_joined_by_pathid(self):
         with tempfile.TemporaryDirectory() as t:
             root = Path(t)

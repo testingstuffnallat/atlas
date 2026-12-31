@@ -1,4 +1,5 @@
 import json
+import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -142,6 +143,36 @@ class SaveFloorplanTests(unittest.TestCase):
             extractor = bare_extractor()
             with self.assertRaisesRegex(ValueError, "Missing Transform for Missing root"):
                 extractor.geometry(view, ("test.bundle", 404), "Missing")
+
+    def test_model_triangles_passes_root_override_path_id_first(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            view = write_view(root, [
+                (1, "Seamoth", "GameObject", game_object("Seamoth")),
+                (11, "", "Transform", transform(1)),
+            ])
+            extractor = bare_extractor()
+            extractor.work = root / "work"
+            captured = {}
+            original = m.build_model
+            def fake_build_model(folder, meshes, tech, numeric, output,
+                                 links=None, root_override=None):
+                captured["root_override"] = root_override
+                output.write_bytes(
+                    b"ATLAS3D1" + struct.pack("<II", 3, 3) + b"\0" * 24
+                    + struct.pack("<18f", *([0.0] * 18))
+                    + struct.pack("<3I", 0, 1, 2)
+                )
+                return True
+            m.build_model = fake_build_model
+            try:
+                triangles = extractor.model_triangles(
+                    view, ("test.bundle", 1), "Seamoth"
+                )
+            finally:
+                m.build_model = original
+            self.assertEqual(captured["root_override"], (1, "test.bundle"))
+            self.assertEqual(triangles.shape, (1, 3, 3))
 
     def test_root_selection_requires_exactly_one_class_id(self):
         with tempfile.TemporaryDirectory() as tmp:
