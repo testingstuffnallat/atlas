@@ -2127,7 +2127,8 @@ pub fn rotation_count(piece: &Piece) -> u8 {
         "Room" | "Foundation" | "Observatory" | "Connector" => 1,
         "Moonpool" | "MoonpoolRotated" | "MapRoom" | "MapRoomRotated" | "LargeRoom"
         | "LargeRoomRotated" | "ControlRoom" | "ControlRoomRotated" => 2,
-        "Corridor" => 4,
+        "Corridor" | "WallFoundationN" | "WallFoundationW" | "WallFoundationS"
+        | "WallFoundationE" => 4,
         _ => {
             if piece
                 .extra

@@ -1805,6 +1805,7 @@ def _extract(args):
         "BaseControlRoom": "ControlRoom",
         "BaseRechargePlatform": "RechargePlatform",
         "BaseMoonpoolExpansion": "MoonpoolExpansion",
+        "BaseWallFoundation": "WallFoundationN",
     }
     cells = {
         "BaseRoom": "Room",
@@ -1817,6 +1818,7 @@ def _extract(args):
         "BaseControlRoom": "ControlRoom",
         "BaseRechargePlatform": "RechargePlatform",
         "BaseMoonpoolExpansion": "MoonpoolExpansionE",
+        "BaseWallFoundation": "WallFoundationN",
     }
     for t in main_piece:
         if "Corridor" in t:

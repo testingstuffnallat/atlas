@@ -81,6 +81,41 @@ class SavedBasePlansTests(unittest.TestCase):
         self.assertIn(("BasePartitionDoor", cell * 4 + 2), attachments)
         self.assertEqual(result["unsupported_count"], 0)
 
+    def test_below_zero_cell_types_reconstruct(self):
+        # RechargePlatform, ControlRoom (both rotations) and
+        # WallFoundationN/W/S/E were previously dropped as
+        # unsupported, taking their faces with them.
+        expected = {
+            10: ("BaseRechargePlatform", 0),
+            11: ("BaseControlRoom", 0),
+            12: ("BaseControlRoom", 1),
+            13: ("BaseWallFoundation", 0),
+            14: ("BaseWallFoundation", 3),
+            15: ("BaseWallFoundation", 2),
+            16: ("BaseWallFoundation", 1),
+        }
+        for kind, (tech, yaw) in expected.items():
+            result = extract_base_plans([fixture(kind=kind)], {})[0]
+            placements = result["plan"]["placements"]
+            self.assertEqual(len(placements), 1, kind)
+            self.assertEqual(placements[0]["tech"], tech, kind)
+            self.assertEqual(placements[0]["yaw"], yaw, kind)
+            self.assertEqual(result["unsupported_count"], 0, kind)
+
+    def test_control_room_faces_decode_to_wall_slots(self):
+        # West face of the west cell and East face of the east cell,
+        # mirroring the scanner room slots.
+        obj = fixture(kind=11)
+        set_face(obj, (3, 1, 3), (0, 0, 1), 3, 2)
+        set_face(obj, (3, 1, 3), (2, 0, 1), 2, 2)
+        result = extract_base_plans([obj], {})[0]
+        attachments = {
+            (a["tech"], a["wall_slot"]) for a in result["plan"]["attachments"]
+        }
+        self.assertIn(("BaseWindow", 0), attachments)
+        self.assertIn(("BaseWindow", 1), attachments)
+        self.assertEqual(result["unsupported_count"], 0)
+
     def test_corridor_side_top_bottom_wall_slots(self):
         # Directions: North 0, South 1, East 2, West 3, Above 4, Below 5.
         self.assertEqual(_sb_wall_slot("BaseCorridorI", (0, 0, 0), 2), 2)

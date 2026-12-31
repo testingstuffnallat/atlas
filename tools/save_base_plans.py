@@ -30,6 +30,13 @@ _SB_KINDS = {
     7: ("BaseMoonpool", (4, 1, 3)),
     8: ("BaseMapRoom", (3, 1, 3)),
     9: ("BaseMapRoom", (3, 1, 3)),
+    10: ("BaseRechargePlatform", (2, 1, 2)),
+    11: ("BaseControlRoom", (3, 1, 3)),
+    12: ("BaseControlRoom", (3, 1, 3)),
+    13: ("BaseWallFoundation", (2, 1, 1)),
+    14: ("BaseWallFoundation", (1, 1, 2)),
+    15: ("BaseWallFoundation", (2, 1, 1)),
+    16: ("BaseWallFoundation", (1, 1, 2)),
     17: ("BaseLargeRoom", (6, 1, 3)),
     18: ("BaseLargeRoom", (3, 1, 6)),
     19: ("BaseMoonpool", (3, 1, 4)),
@@ -97,6 +104,7 @@ _SB_WALLS = {
         ((4, 0, 2), 0),
     ],
     "BaseMapRoom": [((0, 0, 1), 3), ((2, 0, 1), 2)],
+    "BaseControlRoom": [((0, 0, 1), 3), ((2, 0, 1), 2)],
 }
 
 
@@ -730,9 +738,20 @@ def extract_base_plans(objects, labels):
                     dims = (1, 1, 1)
                 elif kind in _SB_KINDS:
                     tech, dims = _SB_KINDS[kind]
-                    if kind == 9:
+                    if kind in (9, 12):
                         yaw = 1
                         shift = (0, 0, 2)
+                    elif kind in (13, 14, 15, 16):
+                        # WallFoundationN/W/S/E: one catalogue piece
+                        # rotated to each saved orientation. The
+                        # canonical mesh facing is unproven without a
+                        # Below Zero save to check against.
+                        yaw, shift = {
+                            13: (0, (0, 0, 0)),
+                            14: (3, (0, 0, 0)),
+                            15: (2, (1, 0, 0)),
+                            16: (1, (0, 0, 1)),
+                        }[kind]
                     elif kind in (18, 19):
                         yaw = 3
                         shift = (2, 0, 0)
