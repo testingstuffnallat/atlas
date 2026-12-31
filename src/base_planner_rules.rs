@@ -575,11 +575,23 @@ pub fn normalize_piece(piece: &mut Piece) {
 
     // These authored corridor shapes have removable top/bottom inserts. Earlier
     // imports exposed only horizontal sockets, making vertical tubes impossible.
+    // Base.CanConnectToCell: a glass I corridor accepts a connector below
+    // it (its Below socket) but not above it; L shapes accept neither.
+    if piece.key() == "BaseCorridorGlassI" {
+        piece
+            .connectors
+            .retain(|c| !(c.kind == "connection" && c.normal == [0, 1, 0]));
+    }
     if matches!(
         piece.key(),
-        "BaseCorridorI" | "BaseCorridorT" | "BaseCorridorX"
+        "BaseCorridorI" | "BaseCorridorT" | "BaseCorridorX" | "BaseCorridorGlassI"
     ) {
-        for sign in [-1, 1] {
+        let signs: &[i32] = if piece.key() == "BaseCorridorGlassI" {
+            &[-1]
+        } else {
+            &[-1, 1]
+        };
+        for &sign in signs {
             let normal = [0, sign, 0];
             if !piece.connectors.iter().any(|c| c.normal == normal) {
                 piece.connectors.push(Connector {
@@ -1077,7 +1089,7 @@ pub fn validate(
         }
         if matches!(
             piece.cell_type.as_str(),
-            "Moonpool" | "MoonpoolRotated" | "Observatory"
+            "Moonpool" | "MoonpoolRotated" | "Observatory" | "MapRoom" | "MapRoomRotated"
         ) && cells.iter().any(|c| {
             other_cells
                 .iter()
@@ -1087,13 +1099,38 @@ pub fn validate(
         }
         if matches!(
             p.cell_type.as_str(),
-            "Moonpool" | "MoonpoolRotated" | "Observatory"
+            "Moonpool" | "MoonpoolRotated" | "Observatory" | "MapRoom" | "MapRoomRotated"
         ) && cells.iter().any(|c| {
             other_cells
                 .iter()
                 .any(|o| c[0] == o[0] && c[2] == o[2] && (c[1] - o[1]).abs() == 1)
         }) {
             return Err(format!("Blocks the clearance of {}", p.name));
+        }
+        // BaseAddCorridorGhost rejects a corridor with a room-type cell
+        // directly above or below; apply it in both placement orders.
+        let room_type = |kind: &str| {
+            matches!(
+                kind,
+                "Room"
+                    | "Observatory"
+                    | "Moonpool"
+                    | "MoonpoolRotated"
+                    | "MapRoom"
+                    | "MapRoomRotated"
+                    | "LargeRoom"
+                    | "LargeRoomRotated"
+            )
+        };
+        if ((piece.cell_type == "Corridor" && room_type(&p.cell_type))
+            || (p.cell_type == "Corridor" && room_type(&piece.cell_type)))
+            && cells.iter().any(|c| {
+                other_cells
+                    .iter()
+                    .any(|o| c[0] == o[0] && c[2] == o[2] && (c[1] - o[1]).abs() == 1)
+            })
+        {
+            return Err("A corridor cannot sit directly above or below a room".into());
         }
         for a in piece
             .collision_bounds
@@ -1504,6 +1541,20 @@ pub fn interior_allowed(
             } else if blocked.contains(&slot) {
                 return Err("This wall is used by a base connection".into());
             }
+            if component.is_hatch()
+                && owner.cell_type == "Corridor"
+                && let Some(wall) = owner.walls.get(slot)
+            {
+                let root = grid(parent.position);
+                let normal = local_cell(wall.normal, parent.yaw);
+                let adjacent: [i32; 3] = std::array::from_fn(|i| root[i] + normal[i]);
+                if placed.iter().filter(|p| p.id != parent_id).any(|p| {
+                    find_piece(pieces, &p.tech)
+                        .is_some_and(|pc| occupied_cells(pc, p).contains(&adjacent))
+                }) {
+                    return Err("A corridor hatch needs empty space outside it".into());
+                }
+            }
             if entries.iter().any(|a| {
                 a.wall_slot == Some(slot)
                     && find_piece(pieces, &a.tech).is_some_and(|p| {
@@ -1532,12 +1583,13 @@ pub fn interior_allowed(
             let cells = component_cells(owner, component, slot);
             if entries.iter().any(|a| {
                 find_piece(pieces, &a.tech).is_some_and(|p| {
-                    matches!(
+                    (matches!(
                         p.occupancy.as_str(),
                         "center" | "ladder" | "partition" | "partition_door"
-                    ) && component_cells(owner, p, a.wall_slot.unwrap_or(0))
-                        .iter()
-                        .any(|c| cells.contains(c))
+                    ) || p.key() == "BaseFiltrationMachine")
+                        && component_cells(owner, p, a.wall_slot.unwrap_or(0))
+                            .iter()
+                            .any(|c| cells.contains(c))
                 })
             }) {
                 return Err("The central module position is occupied".into());
@@ -1676,12 +1728,13 @@ pub fn interior_allowed(
             let cells = component_cells(owner, component, slot);
             if entries.iter().any(|a| {
                 find_piece(pieces, &a.tech).is_some_and(|p| {
-                    matches!(
+                    (matches!(
                         p.occupancy.as_str(),
                         "center" | "ladder" | "partition" | "partition_door"
-                    ) && component_cells(owner, p, a.wall_slot.unwrap_or(0))
-                        .iter()
-                        .any(|c| cells.contains(c))
+                    ) || p.key() == "BaseFiltrationMachine")
+                        && component_cells(owner, p, a.wall_slot.unwrap_or(0))
+                            .iter()
+                            .any(|c| cells.contains(c))
                 })
             }) {
                 return Err("An interior module blocks the ladder".into());
@@ -1725,7 +1778,7 @@ pub fn interior_allowed(
             find_piece(pieces, &a.tech).is_some_and(|p| {
                 matches!(
                     p.occupancy.as_str(),
-                    "ladder" | "partition" | "partition_door"
+                    "center" | "ladder" | "partition" | "partition_door"
                 ) && component_cells(owner, p, a.wall_slot.unwrap_or(0))
                     .iter()
                     .any(|c| cells.contains(c))
@@ -1990,9 +2043,8 @@ pub fn rotation_count(piece: &Piece) -> u8 {
 /// Large rooms expose four center cells; multipurpose rooms expose one. These
 /// are module locations, not a volume estimate from the room's bounding box.
 pub fn center_count(piece: &Piece) -> usize {
-    if piece.center_slots > 0 {
-        return piece.center_slots;
-    }
+    // Older imports wrote center_slots=1 for every non-large piece;
+    // only rooms have centre module cells (Base.CanSetModule).
     match piece.cell_type.as_str() {
         "Room" => 1,
         "LargeRoom" | "LargeRoomRotated" => 4,
@@ -2452,7 +2504,7 @@ pub fn validate_with_attachments(
                     return Err("Remove the glass roof before stacking another room".into());
                 }
             }
-            if !matches!(component.occupancy.as_str(), "wall" | "console") {
+            if !matches!(component.occupancy.as_str(), "wall" | "console" | "ladder") {
                 continue;
             }
             let Some(slot) = attachment.wall_slot else {
@@ -2467,6 +2519,66 @@ pub fn validate_with_attachments(
                     && c.cell == wall.cell
                     && c.normal == wall.normal
             });
+            // BaseGhost.IsBlockingHatch: no new cell in front of a
+            // hatch, including diagonal room walls and corridor
+            // top/bottom hatches that have no connection socket.
+            if component.is_hatch()
+                && let Some(slot) = attachment.wall_slot
+                && let Some(wall) = owner.walls.get(slot)
+            {
+                let face_cell = match wall.cell {
+                    Some(cell) => {
+                        let root = grid(parent.position);
+                        let local = local_cell(cell, parent.yaw);
+                        std::array::from_fn(|i| root[i] + local[i])
+                    }
+                    None => match occupied_cells(owner, parent).into_iter().next() {
+                        Some(cell) => cell,
+                        None => continue,
+                    },
+                };
+                let normal = local_cell(wall.normal, parent.yaw);
+                let front: [i32; 3] = std::array::from_fn(|i| face_cell[i] + normal[i]);
+                if occupied_cells(piece, &next).contains(&front) {
+                    return Err("This piece would block a hatch".into());
+                }
+            }
+            // Base.CanConnectToCell: a connector needs the corridor
+            // face it joins to be Solid or Hole, so a fitted hatch,
+            // window or ladder on that top/bottom face blocks it.
+            if piece.cell_type == "Connector" && owner.cell_type == "Corridor" {
+                let candidate_cells = occupied_cells(piece, &next);
+                let owner_cells = occupied_cells(owner, parent);
+                let vertical = candidate_cells.iter().any(|c| {
+                    owner_cells
+                        .iter()
+                        .any(|o| c[0] == o[0] && c[2] == o[2] && (c[1] - o[1]).abs() == 1)
+                });
+                if vertical {
+                    let toward = if candidate_cells
+                        .iter()
+                        .any(|c| owner_cells.iter().any(|o| c[1] > o[1]))
+                    {
+                        1
+                    } else {
+                        -1
+                    };
+                    let fitted = component.occupancy == "ladder"
+                        || (matches!(component.occupancy.as_str(), "wall" | "console")
+                            && attachment
+                                .wall_slot
+                                .and_then(|slot| owner.walls.get(slot))
+                                .is_some_and(|wall| {
+                                    local_cell(wall.normal, parent.yaw) == [0, toward, 0]
+                                }));
+                    if fitted {
+                        return Err(format!(
+                            "Remove {} from the connecting face first",
+                            component.name
+                        ));
+                    }
+                }
+            }
             let Some(socket) = socket else { continue };
             let point = world(socket.position, parent);
             if piece
@@ -3731,5 +3843,182 @@ mod tests {
         both.push(attached(3, "BasePartitionDoor", doorway));
         assert!(interior_allowed(&pieces, &placed, &both, 1, &door, Some(doorway)).is_err());
         assert!(interior_allowed(&pieces, &placed, &both, 1, &partition, Some(north + 3)).is_err());
+    }
+    #[test]
+    fn scanner_room_and_corridor_vertical_clearance_both_orders() {
+        let map = cell_piece("BaseMapRoom", "MapRoom", [3, 1, 3]);
+        let corridor = cell_piece("BaseCorridorI", "Corridor", [1, 1, 1]);
+        let foundation = cell_piece("BaseFoundation", "Foundation", [2, 1, 2]);
+        let pieces = vec![room(), map.clone(), corridor.clone(), foundation.clone()];
+        let above = Candidate {
+            position: [0.0, CELL_SIZE[1], 0.0],
+            ..Default::default()
+        };
+        // Scanner room needs empty cells above and below its footprint.
+        assert!(validate(&map, &pieces, &[at(1, "BaseRoom", [0.0; 3])], &above).is_err());
+        assert!(validate(&room(), &pieces, &[at(1, "BaseMapRoom", [0.0; 3])], &above).is_err());
+        assert!(validate(&map, &pieces, &[at(1, "BaseFoundation", [0.0; 3])], &above).is_err());
+        // Corridor directly above or below a room, either order.
+        assert!(validate(&corridor, &pieces, &[at(1, "BaseRoom", [0.0; 3])], &above).is_err());
+        assert!(
+            validate(
+                &corridor,
+                &pieces,
+                &[at(1, "BaseRoom", [0.0, CELL_SIZE[1], 0.0])],
+                &Candidate::default()
+            )
+            .is_err()
+        );
+        assert!(
+            validate(
+                &room(),
+                &pieces,
+                &[at(1, "BaseCorridorI", [0.0; 3])],
+                &above
+            )
+            .is_err()
+        );
+        // A corridor over a foundation stays legal.
+        assert!(
+            validate(
+                &corridor,
+                &pieces,
+                &[at(1, "BaseFoundation", [0.0; 3])],
+                &above
+            )
+            .is_ok()
+        );
+    }
+    #[test]
+    fn hatch_front_and_connector_face_occupancy_are_checked() {
+        let mut hatch = component("BaseHatch", "wall");
+        hatch
+            .extra
+            .insert("face_type".into(), serde_json::json!("Hatch"));
+        let corridor = cell_piece("BaseCorridorI", "Corridor", [1, 1, 1]);
+        let pieces = vec![room(), corridor.clone(), hatch.clone()];
+        // Diagonal room hatch (slot 1, cell (2,0,0) facing south):
+        // a cell in front of it seals the hatch.
+        let placed = vec![at(1, "BaseRoom", [0.0; 3])];
+        let attachments = vec![attached(2, "BaseHatch", 1)];
+        let front = Candidate {
+            position: [10.0, 0.0, -5.0],
+            ..Default::default()
+        };
+        assert!(
+            validate_with_attachments(&corridor, &pieces, &placed, &attachments, &front).is_err()
+        );
+        let beside = Candidate {
+            position: [15.0, 0.0, -5.0],
+            ..Default::default()
+        };
+        assert!(
+            validate_with_attachments(&corridor, &pieces, &placed, &attachments, &beside).is_ok()
+        );
+        // Corridor top hatch blocks a cell above; a fitted top window
+        // blocks a vertical connector joining that face.
+        let mut corridor_top = corridor.clone();
+        corridor_top.walls = vec![Connector {
+            position: [0.0, CELL_SIZE[1] * 0.5, 0.0],
+            normal: [0, 1, 0],
+            kind: "wall".into(),
+            ..Default::default()
+        }];
+        corridor_top.connectors = vec![Connector {
+            position: [0.0, CELL_SIZE[1] * 0.5, 0.0],
+            normal: [0, 1, 0],
+            kind: "connection".into(),
+            ..Default::default()
+        }];
+        let mut connector = cell_piece("BaseConnector", "Connector", [1, 1, 1]);
+        connector.connectors = vec![Connector {
+            position: [0.0, -CELL_SIZE[1] * 0.5, 0.0],
+            normal: [0, -1, 0],
+            kind: "connection".into(),
+            ..Default::default()
+        }];
+        let window = component("BaseWindow", "wall");
+        let pieces = vec![
+            corridor_top,
+            corridor.clone(),
+            connector.clone(),
+            hatch,
+            window,
+        ];
+        let placed = vec![at(1, "BaseCorridorI", [0.0; 3])];
+        let above = Candidate {
+            position: [0.0, CELL_SIZE[1], 0.0],
+            ..Default::default()
+        };
+        assert!(
+            validate_with_attachments(
+                &corridor,
+                &pieces,
+                &placed,
+                &[attached(2, "BaseHatch", 0)],
+                &above
+            )
+            .is_err()
+        );
+        assert!(
+            validate_with_attachments(
+                &connector,
+                &pieces,
+                &placed,
+                &[attached(2, "BaseWindow", 0)],
+                &above
+            )
+            .is_err()
+        );
+        assert!(validate_with_attachments(&connector, &pieces, &placed, &[], &above).is_ok());
+    }
+    #[test]
+    fn glass_i_connector_socket_is_below_only_and_center_slots_are_rooms_only() {
+        let mut glass = cell_piece("BaseCorridorGlassI", "Corridor", [1, 1, 1]);
+        normalize_piece(&mut glass);
+        let normals: Vec<_> = glass.connectors.iter().map(|c| c.normal).collect();
+        assert_eq!(normals, vec![[0, -1, 0]]);
+        let mut corridor = cell_piece("BaseCorridorI", "Corridor", [1, 1, 1]);
+        corridor.center_slots = 1;
+        assert_eq!(center_count(&corridor), 0);
+        let mut moonpool = cell_piece("BaseMoonpool", "Moonpool", [4, 1, 3]);
+        moonpool.center_slots = 1;
+        assert_eq!(center_count(&moonpool), 0);
+        assert_eq!(center_count(&room()), 1);
+    }
+    #[test]
+    fn ladder_and_filtration_conflict_in_both_orders() {
+        let mut filtration = component("BaseFiltrationMachine", "wall");
+        filtration.allowed_on = vec!["Room".into()];
+        let mut ladder = component("BaseLadder", "ladder");
+        ladder.allowed_on = vec!["Room".into()];
+        let pieces = vec![room(), filtration.clone(), ladder.clone()];
+        let placed = vec![
+            at(1, "BaseRoom", [0.0; 3]),
+            at(2, "BaseRoom", [0.0, CELL_SIZE[1], 0.0]),
+        ];
+        // Filtration wall slot 2 and ladder slot 1 share cell (1,0,0).
+        assert!(
+            interior_allowed(
+                &pieces,
+                &placed,
+                &[attached(3, "BaseFiltrationMachine", 2)],
+                1,
+                &ladder,
+                Some(1)
+            )
+            .is_err()
+        );
+        assert!(
+            interior_allowed(
+                &pieces,
+                &placed,
+                &[attached(3, "BaseLadder", 1)],
+                1,
+                &filtration,
+                Some(2)
+            )
+            .is_err()
+        );
     }
 }

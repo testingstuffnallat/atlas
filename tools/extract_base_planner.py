@@ -2578,14 +2578,16 @@ def _extract(args):
             if w.get("kind") == "connection"
             and (cell != "Room" or w.get("rotation", 0) % 90 == 0)
         ]
-        if tech in ("BaseCorridorI", "BaseCorridorT", "BaseCorridorX"):
+        # Base.CanConnectToCell: glass I accepts a connector below it
+        # only; L shapes accept neither direction.
+        if tech in ("BaseCorridorI", "BaseCorridorT", "BaseCorridorX", "BaseCorridorGlassI"):
             connections += [
                 dict(
                     position=[0, sign * size[1] * 0.5, 0],
                     normal=[0, sign, 0],
                     kind="connection",
                 )
-                for sign in (-1, 1)
+                for sign in ((-1,) if tech == "BaseCorridorGlassI" else (-1, 1))
             ]
         geometry = []
         main = main_piece.get(tech)
@@ -3172,7 +3174,7 @@ def _extract(args):
             connectors=connections,
             walls=walls,
             wall_slots=len(walls),
-            center_slots=4 if cell == "LargeRoom" else 1,
+            center_slots=4 if cell == "LargeRoom" else 1 if cell == "Room" else 0,
             cell_type=cell,
             kind=kind,
             occupancy=occupancy,
