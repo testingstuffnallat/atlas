@@ -1315,9 +1315,13 @@ def extract(
         if name not in scene_values:
             scene_values.append(name)
     by_command = {}
-    # Registration spelling is what a player types, so a handler whose
-    # name differs only in case from a registered command merges into
-    # the registered spelling rather than listing both.
+    # A handler whose name differs only in case from a registered
+    # command merges into the registered spelling rather than
+    # listing both. The handler spelling is kept separately as
+    # typed_name: DevConsole lookup is case-insensitive, but
+    # dispatch builds the handler method name from the typed
+    # casing verbatim, so only the handler's exact casing works
+    # (disablepoolPurge registered, disablepoolpurge handler).
     registered_spelling = {}
     for registration in evidence.get("registrations", []):
         command = str(registration.get("command", "")).strip()
@@ -1346,12 +1350,17 @@ def extract(
     }
 
     for handler in evidence.get("handlers", []):
-        command = canonical(str(handler.get("command", "")).strip())
+        typed = str(handler.get("command", "")).strip()
+        command = canonical(typed)
         if not command:
             continue
         entry = by_command.setdefault(
             command, {"name": command, "parameters": [], "sources": []}
         )
+        if typed and typed != command:
+            spellings = entry.setdefault("_typed_spellings", [])
+            if typed not in spellings:
+                spellings.append(typed)
         source = f"{handler.get('type', '')}.{handler.get('method', '')}"
         if source not in entry["sources"]:
             entry["sources"].append(source)
@@ -1442,7 +1451,12 @@ def extract(
     commands = []
     for command in sorted(by_command, key=str.casefold):
         entry = by_command[command]
-        entry["usage"] = _usage(command, entry["parameters"])
+        spellings = entry.pop("_typed_spellings", [])
+        if len(spellings) == 1:
+            entry["typed_name"] = spellings[0]
+        entry["usage"] = _usage(
+            entry.get("typed_name", command), entry["parameters"]
+        )
         commands.append(entry)
     enums = evidence.get("enums") or {}
     result = {

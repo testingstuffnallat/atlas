@@ -28,6 +28,12 @@ pub struct CommandParameter {
 #[derive(Clone, Default, serde::Deserialize)]
 pub struct Command {
     pub name: String,
+    /// Exact casing that reaches the handler, when it differs
+    /// from the registered name. DevConsole lookup is
+    /// case-insensitive but dispatch builds the handler method
+    /// name from the typed casing verbatim.
+    #[serde(default)]
+    pub typed_name: Option<String>,
     #[serde(default)]
     pub parameters: Vec<CommandParameter>,
     #[serde(default)]
@@ -381,7 +387,10 @@ fn command_visible(unavailable: bool, show_unregistered: bool, only_unregistered
 /// imports that carry no usage text. Optional arguments are
 /// bracketed; unknown names and types stay marked unknown.
 fn synthesised_usage(command: &Command) -> String {
-    let mut usage = command.name.clone();
+    let mut usage = command
+        .typed_name
+        .clone()
+        .unwrap_or_else(|| command.name.clone());
     for parameter in &command.parameters {
         let name = if parameter.name.trim().is_empty() {
             "Unknown Argument"
@@ -483,6 +492,9 @@ impl Dashboard {
             return;
         }
         self.search(ui, "Search commands…");
+        ui.weak(
+            "Type command names in the exact casing shown. Other casing can silently do nothing while still counting as console use; arguments are lowercased unless the command keeps argument case.",
+        );
         ui.horizontal_wrapped(|ui| {
             if ui
                 .checkbox(&mut self.show_unregistered_commands, "Show Unregistered")
@@ -596,6 +608,11 @@ impl Dashboard {
                             return;
                         };
                         crate::ui_polish::heading(ui, &command.name);
+                        if let Some(typed) = &command.typed_name
+                            && typed != &command.name
+                        {
+                            ui.colored_label(GOLD(), format!("Type Exactly: {typed}"));
+                        }
                         if let Some(description) = command_description(&command.name) {
                             ui.label(description);
                         }
@@ -604,6 +621,14 @@ impl Dashboard {
                             // parameters, not read from the game.
                             let usage = if command.usage.trim().is_empty() {
                                 synthesised_usage(&command)
+                            } else if let Some(typed) = &command.typed_name {
+                                // Older imports built usage from
+                                // the registered spelling; swap in
+                                // the casing that actually works.
+                                match command.usage.split_once(' ') {
+                                    Some((_, rest)) => format!("{typed} {rest}"),
+                                    None => typed.clone(),
+                                }
                             } else {
                                 command.usage.clone()
                             };
