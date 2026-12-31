@@ -1073,6 +1073,7 @@ def run_import(plan: dict, registry: Registry) -> dict:
                     if node["kind"] == "section":
                         section = registry.sections[node["section"]]
                         context.copy_to_build_data(Path(staging), section["files"])
+                        context.importer.verify_source_unchanged()
                         with context.locks["publish"]:
                             dataset.ensure_root_manifest(
                                 work_output, game_id, context.source_fingerprint,
@@ -1086,6 +1087,7 @@ def run_import(plan: dict, registry: Registry) -> dict:
                                 runtime_fingerprint=_runtime_fingerprint(context),
                             )
                     else:
+                        context.importer.verify_source_unchanged()
                         with context.locks["publish"]:
                             dataset.ensure_root_manifest(
                                 work_output, game_id, context.source_fingerprint,

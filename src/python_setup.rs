@@ -466,6 +466,12 @@ fn normalize_architecture(machine: &str, platform_name: Option<&str>) -> Option<
 }
 
 fn expected_architecture() -> Option<&'static str> {
+    // Native Windows ARM64 has no private Python, but an x64
+    // interpreter and the x64 helpers run emulated, so accept x64
+    // there instead of making the build unable to import at all.
+    if std::env::consts::OS == "windows" && std::env::consts::ARCH == "aarch64" {
+        return Some("x64");
+    }
     match std::env::consts::ARCH {
         "x86_64" => Some("x64"),
         "aarch64" => Some("arm64"),

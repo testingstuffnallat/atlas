@@ -4,6 +4,9 @@ using System.Text.Json;
 using ICSharpCode.Decompiler;
 using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.TypeSystem;
+// Evidence writes are atomic: a partial/killed run never leaves a
+// truncated file that reuse-by-existence would trust.
+void WriteAtomic(string path,string contents){var full=Path.GetFullPath(path);Directory.CreateDirectory(Path.GetDirectoryName(full)!);var temp=full+".tmp-"+Guid.NewGuid().ToString("N");File.WriteAllText(temp,contents);File.Move(temp,full,true);}
 // Optional model dependency inspection uses the user's downloaded AssetStudio runtime.
 // Reflection keeps that tool and its dependencies out of the distributed schema reader.
 if(args.Length>=4 && args[0]=="--scene-transforms") {
@@ -26,7 +29,7 @@ if(args.Length>=4 && args[0]=="--scene-transforms") {
   }
   result[name]=new {externals=external,objects=records};
  }
- File.WriteAllText(args[2],JsonSerializer.Serialize(result));managerType.GetMethod("Clear")!.Invoke(manager,null);return;
+ WriteAtomic(args[2],JsonSerializer.Serialize(result));managerType.GetMethod("Clear")!.Invoke(manager,null);return;
 }
 if(args.Length==3 && args[0]=="--console-commands") {
  // Console commands are discovered from the assembly itself, never a
@@ -308,7 +311,7 @@ if(args.Length==3 && args[0]=="--console-commands") {
    }
   } catch(Exception error) { failures.Add(new {type="AddressablesUtility",error=error.Message}); }
  }
- File.WriteAllText(args[2],JsonSerializer.Serialize(new {handlers=records,registrations,failures,enums,enum_values=commandEnumValues,field_initializers=commandFieldInitializers,scenes}));
+ WriteAtomic(args[2],JsonSerializer.Serialize(new {handlers=records,registrations,failures,enums,enum_values=commandEnumValues,field_initializers=commandFieldInitializers,scenes}));
  Console.WriteLine($"Found {records.Length} console command handlers and {registrations.Count} registrations.");
  return;
 }
@@ -335,14 +338,14 @@ if(args.Length==4 && args[0]=="--decompile-types") {
    var matches=batchTypes.Where(t=>t.FullName.Replace('/','+')==name||t.FullName==name).ToList();
    if(matches.Count==0) matches=batchTypes.Where(t=>t.Name==name).ToList();
    if(matches.Count!=1) throw new ArgumentException(matches.Count==0?"Game type not found: "+name:"Ambiguous game type: "+name+" (candidates: "+string.Join(", ",matches.Select(t=>t.FullName.Replace('/','+')))+")");
-   File.WriteAllText(Path.Combine(args[3],safeName+".cs"),inspect.DecompileTypeAsString(new FullTypeName(matches[0].FullName.Replace('/','+'))));
+   WriteAtomic(Path.Combine(args[3],safeName+".cs"),inspect.DecompileTypeAsString(new FullTypeName(matches[0].FullName.Replace('/','+'))));
   } catch(Exception error) {
    failures.Add(new {type=name,error=error.Message});
    Console.Error.WriteLine("Decompile failed for "+name+": "+error.Message);
   }
  }
  if(failures.Count>0) {
-  File.WriteAllText(Path.Combine(args[3],"decompile-failures.json"),JsonSerializer.Serialize(failures));
+  WriteAtomic(Path.Combine(args[3],"decompile-failures.json"),JsonSerializer.Serialize(failures));
   Environment.ExitCode=1;
  }
  return;
@@ -356,7 +359,7 @@ if(args.Length==4 && args[0]=="--decompile-type") {
  var singleMatches=singleTypes.Where(t=>t.FullName.Replace('/','+')==args[2]||t.FullName==args[2]).ToList();
  if(singleMatches.Count==0) singleMatches=singleTypes.Where(t=>t.Name==args[2]).ToList();
  if(singleMatches.Count!=1) throw new ArgumentException(singleMatches.Count==0?"Game type not found: "+args[2]:"Ambiguous game type: "+args[2]+" (candidates: "+string.Join(", ",singleMatches.Select(t=>t.FullName.Replace('/','+')))+")");
- File.WriteAllText(args[3],inspect.DecompileTypeAsString(new FullTypeName(singleMatches[0].FullName.Replace('/','+'))));return;
+ WriteAtomic(args[3],inspect.DecompileTypeAsString(new FullTypeName(singleMatches[0].FullName.Replace('/','+'))));return;
 }
 if(args.Length>=4 && (args[0]=="--asset-references" || args[0]=="--model-render-state" || args[0]=="--model-physics-state" || args[0]=="--model-skin-state")) {
  var tool=Path.GetFullPath(args[1]);var folder=Path.GetDirectoryName(tool)!;
@@ -404,7 +407,7 @@ if(args.Length>=4 && (args[0]=="--asset-references" || args[0]=="--model-render-
    }
    skinResult[name]=records;
   }
-  File.WriteAllText(args[2],JsonSerializer.Serialize(skinResult,new JsonSerializerOptions{IncludeFields=true}));type.GetMethod("Clear")!.Invoke(manager,null);return;
+  WriteAtomic(args[2],JsonSerializer.Serialize(skinResult,new JsonSerializerOptions{IncludeFields=true}));type.GetMethod("Clear")!.Invoke(manager,null);return;
  }
  if(args[0] is "--model-render-state" or "--model-physics-state") {
   var physics=args[0]=="--model-physics-state";
@@ -468,11 +471,11 @@ if(args.Length>=4 && (args[0]=="--asset-references" || args[0]=="--model-render-
    }
    states[name]=records;
   }
-  File.WriteAllText(args[2],JsonSerializer.Serialize(states));type.GetMethod("Clear")!.Invoke(manager,null);return;
+  WriteAtomic(args[2],JsonSerializer.Serialize(states));type.GetMethod("Clear")!.Invoke(manager,null);return;
  }
  var result=new Dictionary<string,string[]>();
  foreach(var file in files){var ft=file!.GetType();var name=(string)ft.GetField("fileName")!.GetValue(file)!;var externals=(System.Collections.IEnumerable)ft.GetField("m_Externals")!.GetValue(file)!;var paths=new List<string>();foreach(var external in externals)paths.Add((string)external!.GetType().GetField("fileName")!.GetValue(external)!);result[name]=paths.ToArray();}
- File.WriteAllText(args[2],JsonSerializer.Serialize(result));type.GetMethod("Clear")!.Invoke(manager,null);return;
+ WriteAtomic(args[2],JsonSerializer.Serialize(result));type.GetMethod("Clear")!.Invoke(manager,null);return;
 }
 if (args.Length < 2 || args.Length > 3) throw new ArgumentException("SchemaProbe <Managed/Assembly-CSharp.dll> <output evidence directory> [comma-separated additional types]");
 var input = Path.GetFullPath(args[0]); var output = Path.GetFullPath(args[1]); Directory.CreateDirectory(output);
@@ -482,15 +485,15 @@ IEnumerable<TypeDefinition> Types(IEnumerable<TypeDefinition> roots) { foreach (
 var types = Types(assembly.MainModule.Types).ToList();
 foreach (var name in new[] { "TechType", "BiomeType" }) {
  var t = types.Single(t => t.Name == name && t.IsEnum);
- File.WriteAllText(Path.Combine(output, name + ".cs"), "public enum " + name + "\n{\n" + string.Join("\n",t.Fields.Where(f=>f.HasConstant).Select(f=>"    " + f.Name + " = " + Convert.ToInt64(f.Constant) + ",")) + "\n}\n");
+ WriteAtomic(Path.Combine(output, name + ".cs"), "public enum " + name + "\n{\n" + string.Join("\n",t.Fields.Where(f=>f.HasConstant).Select(f=>"    " + f.Name + " = " + Convert.ToInt64(f.Constant) + ",")) + "\n}\n");
 }
 bool Has(TypeDefinition t, string marker, HashSet<string>? seen=null) { seen ??= new(); if (!seen.Add(t.FullName)) return false; if (t.Name == marker || t.Interfaces.Any(i=>i.InterfaceType.Name == marker)) return true; try { return t.BaseType != null && Has(t.BaseType.Resolve(),marker,seen); } catch { return false; } }
 var hierarchy = new Dictionary<string,string[]>();
 foreach (var marker in new[] { "IHandTarget", "Pickupable", "Creature", "Plantable", "IObstacle", "Constructable", "Base" }) hierarchy[marker] = types.Where(t=>Has(t,marker)).Select(t=>t.Name).Distinct().OrderBy(n=>n).ToArray();
-File.WriteAllText(Path.Combine(output,"object-component-hierarchy.json"), JsonSerializer.Serialize(hierarchy));
+WriteAtomic(Path.Combine(output,"object-component-hierarchy.json"), JsonSerializer.Serialize(hierarchy));
 var settings = new DecompilerSettings { ThrowOnAssemblyResolveErrors = false };
 var decompiler = new CSharpDecompiler(input, settings);
-File.WriteAllText(Path.Combine(output,"hazards-CrashedShipExploder.cs"), decompiler.DecompileTypeAsString(new FullTypeName("CrashedShipExploder")));
+WriteAtomic(Path.Combine(output,"hazards-CrashedShipExploder.cs"), decompiler.DecompileTypeAsString(new FullTypeName("CrashedShipExploder")));
 var extra = new[] { "CraftData", "CraftTree" }.Concat(args.Length == 3 ? args[2].Split(',', StringSplitOptions.RemoveEmptyEntries) : Array.Empty<string>()).Distinct();
 foreach (var name in extra) {
  var type = types.SingleOrDefault(t => t.FullName.Replace('/', '+') == name || t.FullName == name || t.Name == name);
@@ -499,7 +502,7 @@ foreach (var name in extra) {
  if (type == null && name == "CraftTree") continue;
  if (type == null) throw new ArgumentException("Game type not found: " + name);
  var safeName = string.Concat(name.Select(c => char.IsLetterOrDigit(c) || c == '_' || c == '.' ? c : '_'));
- File.WriteAllText(Path.Combine(output, safeName + ".cs"), decompiler.DecompileTypeAsString(new FullTypeName(type.FullName.Replace('/', '+'))));
+ WriteAtomic(Path.Combine(output, safeName + ".cs"), decompiler.DecompileTypeAsString(new FullTypeName(type.FullName.Replace('/', '+'))));
 }
 // Resolve literal encyclopedia grants directly from IL. A bounded straight-line
 // argument window avoids matching unrelated strings elsewhere in a method.
@@ -517,7 +520,7 @@ foreach (var t in types) foreach (var method in t.Methods.Where(m=>m.HasBody)) {
   }
  }
 }
-File.WriteAllText(Path.Combine(output,"encyclopedia-code.json"),JsonSerializer.Serialize(new {grants}));
+WriteAtomic(Path.Combine(output,"encyclopedia-code.json"),JsonSerializer.Serialize(new {grants}));
 Console.WriteLine("Generated enum, interaction hierarchy, crafting and requested code evidence from selected game.");
 
 uint? headerVersion = null;
@@ -527,4 +530,4 @@ foreach (var bindingPath in Directory.EnumerateFiles(Path.GetDirectoryName(input
  if (version != null) { headerVersion = Convert.ToUInt32(version.Constant); break; }
 }
 if (headerVersion == null) throw new ArgumentException("Selected game has no FMOD binding version.");
-File.WriteAllText(Path.Combine(output, "fmod-binding.json"), JsonSerializer.Serialize(new { header_version = headerVersion.Value }));
+WriteAtomic(Path.Combine(output, "fmod-binding.json"), JsonSerializer.Serialize(new { header_version = headerVersion.Value }));

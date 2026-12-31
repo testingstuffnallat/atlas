@@ -1322,10 +1322,16 @@ fn run_command_once(
     let mut force_attempts = 0usize;
     let mut last_force: Option<std::time::Instant> = None;
     let mut force_exhausted_logged = false;
+    // Inactivity deadline: the orchestrator emits progress at
+    // least every 15 s while alive, so 30 minutes of silence means
+    // a hung helper, not a slow import. Distinct from cancel.
+    let mut last_activity = std::time::Instant::now();
+    let mut timed_out = false;
     let status = loop {
         let mut progressed = false;
         while let Ok(line) = lines_rx.try_recv() {
             progressed = true;
+            last_activity = std::time::Instant::now();
             output_bytes = output_bytes.saturating_add(line.len());
             if output_bytes <= MAX_HELPER_OUTPUT_BYTES {
                 forward_line(line, tx, &mut events, started, log);
@@ -1343,6 +1349,7 @@ fn run_command_once(
         }
         while let Ok(line) = errors_rx.try_recv() {
             progressed = true;
+            last_activity = std::time::Instant::now();
             output_bytes = output_bytes.saturating_add(line.len());
             if output_bytes <= MAX_HELPER_OUTPUT_BYTES {
                 if errors.len() >= MAX_RETAINED_ERRORS {
@@ -1392,6 +1399,20 @@ fn run_command_once(
                 break status;
             }
             Ok(None) => {
+                if !timed_out
+                    && last_activity.elapsed() > std::time::Duration::from_secs(1800)
+                {
+                    timed_out = true;
+                    send_log(
+                        tx,
+                        log,
+                        format!(
+                            "{} [Atlas: import tool produced no output for 30 minutes; stopping it]",
+                            crate::format::elapsed_clock(started.elapsed())
+                        ),
+                    );
+                    crate::process::terminate_tree(&mut child, false);
+                }
                 if cancelled.load(Ordering::Acquire) {
                     let since = *cancel_since.get_or_insert_with(std::time::Instant::now);
                     // The cancel file gives tools a grace period to stop
@@ -1438,6 +1459,13 @@ fn run_command_once(
             log,
             format!("{} {line}", crate::format::elapsed_clock(started.elapsed())),
         );
+    }
+    if timed_out {
+        return Err(Box::new(CommandFailure {
+            message: "Import tool produced no output for 30 minutes and was stopped. Reimport to retry.".into(),
+            events: events.into_iter().collect(),
+            transient_startup: false,
+        }));
     }
     if cancelled.load(Ordering::Acquire) {
         return Err(Box::new(CommandFailure {

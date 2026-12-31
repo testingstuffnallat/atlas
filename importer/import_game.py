@@ -1244,6 +1244,22 @@ class Importer:
             dirs_exist_ok=True,
             ignore=shutil.ignore_patterns("__pycache__", "test_*"),
         )
+        # Prune tools a previous Atlas version shipped but this one
+        # removed: a stale extractor must not stay runnable.
+        shipped = {
+            path.relative_to(APP / "tools")
+            for path in (APP / "tools").rglob("*")
+            if path.is_file() and not path.name.startswith("test_")
+        }
+        for path in sorted((self.build / "tools").rglob("*"), reverse=True):
+            relative = path.relative_to(self.build / "tools")
+            if path.is_file() and relative not in shipped:
+                path.unlink(missing_ok=True)
+            elif path.is_dir() and "__pycache__" not in relative.parts:
+                try:
+                    path.rmdir()
+                except OSError:
+                    pass
         self.env = dict(
             fs_ops.normalize_env(dict(os.environ)),
             ATLAS_GAME_ROOT=str(self.game),
@@ -1251,7 +1267,7 @@ class Importer:
             ATLAS_DOTNET=str(fs_ops.normalize_windows_path(args.dotnet)) if args.dotnet else "",
             ATLAS_CATALOG_CACHE=str(self.scratch / "addressables-catalog-cache.json"),
             ATLAS_MODEL_CACHE=str(self.build / "work/model-cache"),
-            DOTNET_ROLL_FORWARD="Major",
+            DOTNET_ROLL_FORWARD="Minor",
             PYTHONUNBUFFERED="1",
             PYTHONUTF8="1",
             PYTHONIOENCODING="utf-8",
@@ -1325,14 +1341,33 @@ class Importer:
             raise ImportCancelled("Import cancelled; last complete dataset retained.")
 
 
+    def verify_source_unchanged(self):
+        """Fail loud if the game changed under a running import.
+
+        Source groups are fingerprinted once at start; a Steam
+        update/verify landing mid-import would otherwise mix
+        generations across sections with no detection. Called
+        before publish (orchestrator) and before schema reuse.
+        """
+        now = time.monotonic()
+        if now - getattr(self, "_source_checked_at", 0) < 60:
+            return
+        self._source_checked_at = now
+        current = _source_groups(self.game, self.bundles, self.identity)
+        if current != self.source_groups:
+            raise RuntimeError(
+                "Game files changed during import; reimport to use one game version"
+            )
+
     def _log_marker(self, message):
         """Elapsed-timestamped marker in the raw import.log, so the raw
         log can be lined up against the UI log and per-command durations
         read straight off it. Best effort: markers never fail an import."""
         try:
-            with self.log.open("a", encoding="utf8") as log:
-                elapsed = format_elapsed(time.monotonic() - _import_started)
-                log.write(f"[{elapsed}] {message}\n")
+            with self.__dict__.setdefault("_log_lock", threading.Lock()):
+                with self.log.open("a", encoding="utf8") as log:
+                    elapsed = format_elapsed(time.monotonic() - _import_started)
+                    log.write(f"[{elapsed}] {message}\n")
         except (OSError, AttributeError):
             pass
 
@@ -1407,7 +1442,35 @@ class Importer:
         last_notice = started
         activity = label or self.stage
         emit(stage=self.stage, message="Starting " + activity, progress=None)
-        with self.log.open("a", encoding="utf8") as log:
+        # Per-child log: parallel children never share a relay or a
+        # failure tail, so progress/failure attribution is exact.
+        # Merged into import.log at exit under a lock.
+        child_log_dir = self.scratch / "child-logs"
+        child_log_dir.mkdir(parents=True, exist_ok=True)
+        child_log_path = child_log_dir / f"{uuid.uuid4().hex}.log"
+        try:
+            inactivity_limit = float(
+                os.environ.get("ATLAS_IMPORT_CHILD_INACTIVITY_SECONDS", "1800")
+            )
+        except ValueError:
+            inactivity_limit = 1800.0
+        if inactivity_limit <= 0:
+            inactivity_limit = 1800.0
+        last_output_at = started
+        last_output_size = 0
+
+        def merge_child_log():
+            try:
+                data = child_log_path.read_bytes()
+            except OSError:
+                return
+            if not data:
+                return
+            with self.__dict__.setdefault("_log_lock", threading.Lock()):
+                with self.log.open("ab") as shared:
+                    shared.write(data)
+            child_log_path.unlink(missing_ok=True)
+        with child_log_path.open("a", encoding="utf8") as log:
             elapsed = format_elapsed(time.monotonic() - _import_started)
             log.write(
                 f"\n[{elapsed}] COMMAND " + repr([str(v) for v in command]) + "\n"
@@ -1427,16 +1490,24 @@ class Importer:
                 )
             else:
                 kw["start_new_session"] = True
-            progress_position = self.log.stat().st_size
-            child_log_start = progress_position
+            progress_position = 0
+            child_log_start = 0
             progress_buffer = ""
             process = fs_ops.popen_child([str(v) for v in command], **kw)
 
             def relay():
                 nonlocal progress_position, progress_buffer, last_notice, activity
+                nonlocal last_output_at, last_output_size
+                try:
+                    size = child_log_path.stat().st_size
+                except OSError:
+                    size = last_output_size
+                if size != last_output_size:
+                    last_output_size = size
+                    last_output_at = time.monotonic()
                 # Use the current operation's real completed/total counts. A coarse outer
                 # step index is not a percentage of expensive work inside that operation.
-                with self.log.open(encoding="utf8", errors="replace") as reader:
+                with child_log_path.open(encoding="utf8", errors="replace") as reader:
                     reader.seek(progress_position)
                     progress_buffer += reader.read()
                     progress_position = reader.tell()
@@ -1525,30 +1596,42 @@ class Importer:
                         message=message,
                         progress=None,
                     )
-            while process.poll() is None:
-                if self.cancelled():
+            def terminate():
+                if os.name == "nt":
+                    fs_ops.run_child(
+                        ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                        stdout=log,
+                        stderr=log,
+                    )
+                else:
+                    try:
+                        os.killpg(process.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
                     if os.name == "nt":
-                        fs_ops.run_child(
-                            ["taskkill", "/F", "/T", "/PID", str(process.pid)],
-                            stdout=log,
-                            stderr=log,
-                        )
+                        process.kill()
                     else:
                         try:
-                            os.killpg(process.pid, signal.SIGTERM)
+                            os.killpg(process.pid, signal.SIGKILL)
                         except ProcessLookupError:
                             pass
-                    try:
-                        process.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        if os.name == "nt":
-                            process.kill()
-                        else:
-                            try:
-                                os.killpg(process.pid, signal.SIGKILL)
-                            except ProcessLookupError:
-                                pass
-                        process.wait()
+                    process.wait()
+
+            while process.poll() is None:
+                if time.monotonic() - last_output_at > inactivity_limit:
+                    terminate()
+                    merge_child_log()
+                    raise RuntimeError(
+                        f"{activity} produced no output for "
+                        f"{int(inactivity_limit // 60)} minutes and was stopped; "
+                        "reimport to retry"
+                    )
+                if self.cancelled():
+                    terminate()
+                    merge_child_log()
                     raise ImportCancelled(
                         "Import cancelled; last complete dataset retained."
                     )
@@ -1572,7 +1655,7 @@ class Importer:
                 # tail: parallel sections can flood megabytes of
                 # progress after this child's traceback, which used to
                 # push the exception out of a fixed-size tail.
-                with self.log.open("rb") as reader:
+                with child_log_path.open("rb") as reader:
                     reader.seek(child_log_start)
                     tail = reader.read(16 * 1024 * 1024).decode(
                         "utf-8-sig", errors="replace"
@@ -1593,7 +1676,9 @@ class Importer:
                 error = RuntimeError(message)
                 error.child_returncode = process.returncode
                 error.child_elapsed = time.monotonic() - started
+                merge_child_log()
                 raise error
+        merge_child_log()
         duration = time.monotonic() - started
         self._log_marker(
             f"Finished {label or self.stage} in {format_duration(duration)}"
@@ -1814,19 +1899,27 @@ class Importer:
         )
         marker = evidence / "schema-types.json"
         done = []
+        recorded_hashes = {}
         if marker.is_file():
             try:
                 recorded = json.loads(marker.read_text(encoding="utf-8-sig"))
                 if recorded.get("assembly") == fingerprint:
                     done = recorded.get("types", [])
+                    recorded_hashes = recorded.get("hashes") or {}
             except (ValueError, OSError):
                 done = []
         required = ["TechType.cs", "CraftData.cs", "fmod-binding.json"] + [
             "".join(c if c.isalnum() or c in "_." else "_" for c in name) + ".cs"
             for name in requested
         ]
+        def evidence_hash(name):
+            path = evidence / name
+            return cache_key.file_digest(path, use_memo=False) if path.is_file() else None
+
         if set(requested) <= set(done) and all(
-            (evidence / name).is_file() for name in required
+            recorded_hashes.get(name) is not None
+            and recorded_hashes.get(name) == evidence_hash(name)
+            for name in required
         ):
             emit(
                 stage=self.stage,
@@ -1840,16 +1933,37 @@ class Importer:
                 "SchemaProbe.dll is missing. Use the release package or build importer/SchemaProbe with the documented release tooling."
             )
         union = list(dict.fromkeys([*done, *requested]))
-        self.run(
-            [self.args.dotnet, helper, assembly, evidence]
-            + ([",".join(union)] if union else []),
-            label="Reading game enum, recipe and story schemas",
-        )
-        fs_ops.ensure_dir(evidence, parents=True, exist_ok=True)
-        marker.write_text(
-            json.dumps({"assembly": fingerprint, "types": union}) + "\n",
+        # Probe into staging, then swap files in: a partial run
+        # never overwrites good evidence with truncated files.
+        staging = evidence.with_name(f"evidence-staging-{uuid.uuid4().hex}")
+        staging.mkdir(parents=True)
+        try:
+            self.run(
+                [self.args.dotnet, helper, assembly, staging]
+                + ([",".join(union)] if union else []),
+                label="Reading game enum, recipe and story schemas",
+            )
+            missing = [name for name in required if not (staging / name).is_file()]
+            if missing:
+                raise RuntimeError(
+                    "Game schema evidence is incomplete: " + ", ".join(missing)
+                )
+            fs_ops.ensure_dir(evidence, parents=True, exist_ok=True)
+            for path in sorted(staging.iterdir()):
+                if path.is_file():
+                    os.replace(path, evidence / path.name)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        hashes = {name: evidence_hash(name) for name in required}
+        temporary = marker.with_name(marker.name + f".tmp-{uuid.uuid4().hex}")
+        temporary.write_text(
+            json.dumps(
+                {"assembly": fingerprint, "types": union, "hashes": hashes}
+            )
+            + "\n",
             encoding="utf-8",
         )
+        os.replace(temporary, marker)
 
     def reference_main(self):
         if not self.profile.pointer_reference:

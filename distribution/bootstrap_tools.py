@@ -306,11 +306,20 @@ def write_helper_stamp(published_dir, source_files):
         return
     stamp = Path(published_dir) / HELPER_STAMP_NAME
     stamp.parent.mkdir(parents=True, exist_ok=True)
+    # Hash the helper files themselves: a stamp alone must not make
+    # a corrupted/replaced helper trustworthy.
+    helper_hashes = {}
+    for path in sorted(Path(published_dir).rglob("*")):
+        if path.is_file() and path.name != HELPER_STAMP_NAME:
+            helper_hashes[path.relative_to(published_dir).as_posix()] = (
+                hashlib.sha256(path.read_bytes()).hexdigest()
+            )
     stamp.write_text(
         json.dumps(
             {
                 "source_sha256": helper_source_digest(source_files),
                 "sources": [p.name for p in source_files],
+                "helper_sha256": helper_hashes,
             },
             indent=2,
         )
@@ -341,10 +350,26 @@ def helper_stale(helper_files, source_files, stamp_dir=None):
     stamp = stamp_dir / HELPER_STAMP_NAME
     if stamp.is_file():
         try:
-            recorded = read_json_capped(stamp)["source_sha256"]
+            document = read_json_capped(stamp)
+            recorded = document["source_sha256"]
+            helper_hashes = document.get("helper_sha256")
         except (ValueError, KeyError, TypeError):
             return True
-        return recorded != helper_source_digest(source_files)
+        if recorded != helper_source_digest(source_files):
+            return True
+        if not isinstance(helper_hashes, dict) or not helper_hashes:
+            return True
+        for helper in helper_files:
+            try:
+                relative = helper.relative_to(stamp_dir).as_posix()
+            except ValueError:
+                return True
+            expected = helper_hashes.get(relative)
+            if expected is None:
+                return True
+            if hashlib.sha256(helper.read_bytes()).hexdigest() != expected:
+                return True
+        return False
     newest_source = max(p.stat().st_mtime for p in source_files)
     oldest_helper = min(p.stat().st_mtime for p in helper_files)
     return newest_source > oldest_helper
@@ -1308,7 +1333,7 @@ def check_python_base(python, source="automatic"):
         "'version':list(sys.version_info[:3]),"
         "'bits':struct.calcsize('P')*8,"
         "'machine':platform.machine(),"
-        "'platform':sysconfig.get_platform(),"
+        "'platform':sysconfig.get_platform(),'libc':list(platform.libc_ver()),'mac':platform.mac_ver()[0],"
         "'executable':sys.executable,"
         "'openssl':ssl.OPENSSL_VERSION,"
         "'ensurepip':ensurepip.version(),"
@@ -1387,6 +1412,34 @@ def check_python_base(python, source="automatic"):
             source,
             python,
         )
+    # Pinned wheels need a modern glibc/macOS; classify early with
+    # the platform named instead of a generic pip failure later.
+    libc_name, libc_version = (info.get("libc") or ["", ""])[:2]
+    if libc_name == "glibc" and libc_version:
+        try:
+            glibc = tuple(int(part) for part in str(libc_version).split(".")[:2])
+        except ValueError:
+            glibc = ()
+        if glibc and glibc < (2, 28):
+            raise _python_base_error(
+                f"The selected Python needs glibc 2.28 or newer for the "
+                f"pinned packages; this system has glibc {libc_version}.",
+                source,
+                python,
+            )
+    mac_version = str(info.get("mac") or "")
+    if mac_version:
+        try:
+            mac = tuple(int(part) for part in mac_version.split(".")[:2])
+        except ValueError:
+            mac = ()
+        if mac and mac < (10, 13):
+            raise _python_base_error(
+                f"The selected Python needs macOS 10.13 or newer for the "
+                f"pinned packages; this system has macOS {mac_version}.",
+                source,
+                python,
+            )
     if architecture is None:
         raise _python_base_error(
             f"The selected Python architecture is unsupported: "
@@ -1541,8 +1594,10 @@ def prepare_python(value, cache, permit_downloads, reporter, source="automatic")
                 "Enable downloads or reconnect, then try again."
             )
         raise base_error
-    if value and python_ready(base):
-        return base
+    # Always the pinned venv when downloads are permitted: a system
+    # Python that happens to have the packages still carries
+    # site-packages beyond the probed versions. Offline reuse of a
+    # ready selected Python stays below.
     if _reusable_python_env(venv, executable, base, base_info, source):
         return str(normalize_windows_path(executable.absolute()))
     if python_ready(base) and not permit_downloads:
@@ -2139,6 +2194,30 @@ def dotnet_runtime_majors(dotnet, reporter, cache):
     return majors
 
 
+def _find_assetstudio(root):
+    """Exact AssetStudio layout: direct, or one unambiguous nested copy.
+
+    A first-rglob match can pick a stale nested copy; multiple
+    candidates at the shallowest depth fail loud instead.
+    """
+    root = Path(root)
+    direct = root / "AssetStudioModCLI.dll"
+    if direct.is_file():
+        return direct
+    candidates = sorted(root.rglob("AssetStudioModCLI.dll"))
+    if not candidates:
+        return None
+    shallowest = min(len(path.relative_to(root).parts) for path in candidates)
+    shallow = [
+        path for path in candidates if len(path.relative_to(root).parts) == shallowest
+    ]
+    if len(shallow) != 1:
+        raise SetupError(
+            "Multiple AssetStudio copies found; select the exact portable CLI folder."
+        )
+    return shallow[0]
+
+
 def _prepare_locked(args, reporter, cache):
     host = rid()
     reporter.emit("tools", "Checking Local Extraction Tools")
@@ -2224,14 +2303,10 @@ def _prepare_locked(args, reporter, cache):
     )
     asset = normalize_windows_path(normalize_windows_path(args.assetstudio).expanduser().resolve()) if args.assetstudio else None
     if asset and asset.is_dir():
-        asset = next(asset.rglob("AssetStudioModCLI.dll"), None)
+        asset = _find_assetstudio(asset)
     target = cache / ("assetstudio-" + CATALOG["assetstudio"]["version"])
-    if asset is None:
-        asset = (
-            next(target.rglob("AssetStudioModCLI.dll"), None)
-            if target.exists()
-            else None
-        )
+    if asset is None and target.exists():
+        asset = _find_assetstudio(target)
     if asset is None or not asset.is_file():
         if not args.download_tools:
             raise SetupError(
