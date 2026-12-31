@@ -2426,6 +2426,16 @@ impl Atlas {
             if !signal.visible {
                 crate::ui_polish::badge(ui, "Hidden in PDA", crate::ui_polish::GOLD());
             }
+            // displayPingInManager=false only removes the PDA
+            // manager-tab row; the ping itself still draws, so
+            // this is a badge, not a visibility gate.
+            if !signal.display_in_manager {
+                crate::ui_polish::badge(
+                    ui,
+                    "Not in PDA Manager",
+                    crate::ui_polish::MUTED(),
+                );
+            }
             crate::ui_polish::coordinates(ui, signal.position);
             if ui.button("Copy Coordinates").clicked() {
                 let [x, y, z] = signal.position;
