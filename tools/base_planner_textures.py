@@ -27,38 +27,53 @@ def planner_material(material):
     preview does not execute reflection/refraction or mask-shader code, so retain
     the original policy and use tint opacity for actual glass panes only. Decals,
     gratings, holograms and other non-glass material policies remain unchanged.
+    Panes are two-sided in preview: a dump omitting _Cull would otherwise
+    default to back-face culling and hide single-plane room panes from
+    inside. Tint alpha above the preview cap is not opacity (the native
+    shader derives it from fresnel/reflection terms), so cap it while
+    preserving the authored value in source_policy.
     """
     name = str(material.get("material_name", "")).lower()
+    shader = str(material.get("shader_name", "")).lower()
     glass = (
         (
-            "glass" in name
-            and not any(excluded in name for excluded in ("waterfix", "frame", "decal"))
+            ("glass" in name or "glass" in shader)
+            and not any(
+                excluded in name for excluded in ("waterfix", "frame", "decal")
+            )
+            and "waterfix" not in shader
         )
         or name.endswith("hatch_cover_02_alpha")
     ) and not material.get("hidden", False)
     if not glass:
         return material
     result = copy.deepcopy(material)
-    if glass:
-        fields = (
-            "alpha_mode",
-            "cutoff",
-            "blend_src",
-            "blend_dst",
-            "depth_write",
-            "premultiply",
-        )
-        result["source_policy"] = {
-            field: result[field] for field in fields if field in result
-        }
-        result.update(
-            alpha_mode=2,
-            blend_src=5,
-            blend_dst=10,
-            depth_write=False,
-            premultiply=False,
-            preview_policy="Tint-opacity glass; native reflection/refraction shader not executed",
-        )
+    fields = (
+        "alpha_mode",
+        "cutoff",
+        "blend_src",
+        "blend_dst",
+        "depth_write",
+        "premultiply",
+        "cull_mode",
+    )
+    result["source_policy"] = {
+        field: result[field] for field in fields if field in result
+    }
+    color = list(result.get("color", [1.0, 1.0, 1.0, 1.0]))
+    if len(color) == 4 and color[3] > 0.4:
+        result["source_policy"]["color_alpha"] = color[3]
+        color[3] = 0.4
+        result["color"] = color
+    result.update(
+        alpha_mode=2,
+        blend_src=5,
+        blend_dst=10,
+        depth_write=False,
+        premultiply=False,
+        cull_mode=0,
+        preview_policy="Tint-opacity glass; native reflection/refraction shader not executed",
+    )
     return result
 
 

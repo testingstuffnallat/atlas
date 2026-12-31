@@ -76,6 +76,26 @@ class PlannerTextureTests(unittest.TestCase):
         self.assertEqual(preview["color"][3], 0.1)
         self.assertEqual(preview["source_policy"]["blend_src"], 1)
         self.assertNotIn("source_policy", glass)
+        # Two-sided pane, and authored alpha 1 is capped preview
+        # opacity with the source value retained.
+        self.assertEqual(preview["cull_mode"], 0)
+        opaque = planner_material(
+            dict(glass, color=[1, 1, 1, 1], cull_mode=2)
+        )
+        self.assertEqual(opaque["color"][3], 0.4)
+        self.assertEqual(opaque["source_policy"]["color_alpha"], 1)
+        self.assertEqual(opaque["source_policy"]["cull_mode"], 2)
+        # Shader-identified glass counts; frames and waterfix do not.
+        self.assertEqual(
+            planner_material(
+                dict(material_name="pane", shader_name="UWE/Glass")
+            )["cull_mode"],
+            0,
+        )
+        self.assertNotIn(
+            "cull_mode",
+            planner_material(dict(material_name="Base_window_glass_frame")),
+        )
 
     def test_blended_glass_does_not_use_stale_cutout_flag(self):
         glass = dict(

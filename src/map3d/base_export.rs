@@ -5,7 +5,7 @@
 //! converts each instance rotation to the equivalent glTF rotation. Unique
 //! meshes, materials and PNG textures are shared between instances.
 
-use super::planner::{Instance, planner_material_policy};
+use super::planner::{Instance, glass_preview_alpha, planner_material_policy, preview_glass};
 use super::*;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -226,10 +226,27 @@ pub(crate) fn write_glb(
         if policy.hidden {
             return Ok(None);
         }
+        // Glass exports as tint only, matching the planner: its
+        // albedo texture is a shared interior atlas on room panes
+        // and would paint an opaque panel across the opening.
+        let glass = preview_glass(
+            &material.material_name,
+            &material.shader_name,
+            policy.hidden,
+        );
+        let mut color = material.color;
+        if glass {
+            color[3] = glass_preview_alpha(color[3]);
+        }
+        let texture_name = if glass {
+            None
+        } else {
+            material.texture.as_ref()
+        };
         let key = format!(
             "{:?}|{:?}|{}|{}|{}|{}",
-            material.texture,
-            material.color.map(f32::to_bits),
+            texture_name,
+            color.map(f32::to_bits),
             policy.alpha_mode,
             policy.cutoff.to_bits(),
             policy.cull_mode,
@@ -238,7 +255,7 @@ pub(crate) fn write_glb(
         if let Some(index) = material_index.get(&key) {
             return Ok(Some(*index));
         }
-        let texture = if let Some(texture_name) = &material.texture {
+        let texture = if let Some(texture_name) = texture_name {
             if let Some(index) = texture_index.get(texture_name) {
                 Some(*index)
             } else {
@@ -263,10 +280,10 @@ pub(crate) fn write_glb(
         };
         let mut pbr = json!({
             "baseColorFactor": [
-                material.color[0].clamp(0., 4.),
-                material.color[1].clamp(0., 4.),
-                material.color[2].clamp(0., 4.),
-                material.color[3].clamp(0., 1.),
+                color[0].clamp(0., 4.),
+                color[1].clamp(0., 4.),
+                color[2].clamp(0., 4.),
+                color[3].clamp(0., 1.),
             ],
             "metallicFactor": 0.0,
             "roughnessFactor": 1.0,
@@ -592,11 +609,12 @@ mod tests {
                         "cull_mode": 2
                     },
                     {
-                        "texture": null,
+                        "texture": "glass.png",
                         "color": [1.,1.,1.,1.],
-                        "material_name": "WaterFix",
-                        "shader_name": "WaterFix",
-                        "hidden": true
+                        "material_name": "Wall",
+                        "shader_name": "Opaque",
+                        "alpha_mode": 0,
+                        "cull_mode": 2
                     }
                 ],
                 "batches": [
@@ -664,9 +682,23 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            1
+            2
         );
         assert_eq!(document["materials"][0]["alphaMode"], "BLEND");
+        // Glass is double-sided tint only: no atlas texture, and
+        // the wall material still shares the exported image.
+        assert_eq!(document["materials"][0]["doubleSided"], true);
+        assert!(
+            document["materials"][0]["pbrMetallicRoughness"]
+                .get("baseColorTexture")
+                .is_none()
+        );
+        assert_eq!(document["materials"][1]["doubleSided"], false);
+        assert!(
+            document["materials"][1]["pbrMetallicRoughness"]
+                .get("baseColorTexture")
+                .is_some()
+        );
         assert_eq!(document["images"][0]["mimeType"], "image/png");
 
         let binary_at = 20 + json_len + 8;
