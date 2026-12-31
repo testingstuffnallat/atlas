@@ -28,6 +28,7 @@ from pathlib import Path
 import numpy as np
 
 from addressables_catalog import Reader, load_game
+from bundle_index import bundle_index
 from dump_parse import jsonc
 from extract_encyclopedia_prefabs import (
     build_model,
@@ -656,6 +657,7 @@ class Extractor:
         )
         self.views = {}
         self.gaps = []
+        self._cab_index = None
         self.ping_prefabs = {}
         self.ping_components = {}
 
@@ -779,7 +781,14 @@ class Extractor:
             return view, (source, path_id)
         bundle = Path(str(source)).name
         if not (bundle_dir(self.game) / bundle).is_file():
-            raise ValueError(f"Missing {label} prefab bundle: {bundle}")
+            # External references can name the serialized file
+            # inside a bundle (CAB-…) rather than the bundle file.
+            if self._cab_index is None:
+                self._cab_index = bundle_index(bundle_dir(self.game))
+            carrier = self._cab_index.get(bundle)
+            if carrier is None:
+                raise ValueError(f"Missing {label} prefab bundle: {bundle}")
+            bundle = carrier.name
         single = self.view_for([bundle], label=label)
         root = (bundle, path_id)
         # Source values in a view may be fuller than the bundle name.

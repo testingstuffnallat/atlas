@@ -386,6 +386,12 @@ impl Snapshot {
             .iter()
             .map(|name| size(&artifacts_root.join(name)))
             .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+        // Terrain card total excludes the shared Texture Palette,
+        // which is listed in the Map card above it.
+        let terrain = ["grids", "meshes", "mappings"]
+            .iter()
+            .map(|name| size(&artifacts_root.join(name)))
+            .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
         let mesh_depth = size(&artifacts_root.join("mesh-depth"));
         let mut row_keys: Vec<String> = vec![
             "all".into(),
@@ -435,6 +441,7 @@ impl Snapshot {
             }
             totals.insert(key, total);
         }
+        totals.insert("terrain".into(), terrain);
         Self {
             game,
             root: root.to_path_buf(),
@@ -1378,18 +1385,42 @@ impl Manager {
                 }
                 // Terrain settings in their own card, below Map
                 // options, matching Advanced Setup.
+                let mut terrain_open = *self.group_open("terrain", true);
                 crate::ui_polish::card_compact(ui, |ui| {
-                    ui.strong("Terrain");
-                    if let Some(request) = crate::map_imports::panel(
-                        ui,
-                        game,
-                        root,
-                        self.is_busy(),
-                        mesh_depth_enabled,
-                    ) {
+                    let mut toggle = false;
+                    let terrain_bytes = self.cached_status(game, root, "terrain").1;
+                    let header = ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        toggle = triangle_toggle(ui, terrain_open);
+                        ui.strong("Terrain");
+                        if terrain_bytes > 0 {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Min),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(amount(terrain_bytes))
+                                            .color(crate::ui_polish::MUTED()),
+                                    );
+                                },
+                            );
+                        }
+                    });
+                    if toggle || header_row_clicked(ui, header.response.rect, &[]) {
+                        terrain_open = !terrain_open;
+                    }
+                    if terrain_open
+                        && let Some(request) = crate::map_imports::panel(
+                            ui,
+                            game,
+                            root,
+                            self.is_busy(),
+                            mesh_depth_enabled,
+                        )
+                    {
                         action = Some(Action::Profile(request));
                     }
                 });
+                *self.group_open("terrain", true) = terrain_open;
                 // One full-width column of cards, in reading order.
                 let left = |manager: &mut Self, ui: &mut egui::Ui| {
                     let mut action = None;
