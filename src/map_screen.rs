@@ -2528,11 +2528,33 @@ impl Atlas {
                 .and_then(|v| v.get(i))
         {
             crate::ui_polish::heading(ui, "Loaded Spawn Slot");
+            let allowed: Vec<&str> = slot["allowed_types"]
+                .as_array()
+                .map(|values| values.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            let biome = slot["biome"]
+                .as_u64()
+                .and_then(|id| self.meta.slot_biomes.get(&id.to_string()))
+                .map(|name| {
+                    identifiers::preferred_label(
+                        name,
+                        slot["biome"].as_u64().map(|id| id.to_string()).as_deref(),
+                        None,
+                    )
+                })
+                .unwrap_or_else(|| "Unknown".into());
             ui.label(format!(
-                "Slot Type {}, Biome {}",
-                slot["slot_type"].as_str().unwrap_or("Unknown"),
-                slot["biome"].as_str().unwrap_or("Unknown")
+                "Allowed {}, Biome {}",
+                if allowed.is_empty() {
+                    "Unknown".into()
+                } else {
+                    allowed.join(", ")
+                },
+                biome
             ));
+            if let Some(density) = slot["density"].as_f64() {
+                ui.label(format!("Density {density}"));
+            }
             return;
         }
         let Some(pick) = self.pick else {

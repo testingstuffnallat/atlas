@@ -14,6 +14,10 @@ from pathlib import Path
 LIMIT = 64 * 1024 * 1024
 
 
+
+# EntitySlot.Type ordinals; EntitySlotData flags are 1 << ordinal.
+SLOT_TYPE_NAMES = ("Small", "Medium", "Large", "Tall", "Creature")
+
 def varint(data, pos):
     """Read one protobuf base-128 integer and return (value, next_offset)."""
     value = 0
@@ -1498,27 +1502,46 @@ def read_save(folder, data_dir=None):
                 "current_radius": finite_value(one(leak, 2, 0), 0),
                 "fixed": bool(one(leak, 3, 0)),
             }
-        if "EntitySlotsPlaceholder" in comp:
+        # Both slot components spawn from Start(), so an inactive
+        # hierarchy or disabled component never spawns.
+        slot_active = _is_active_in_hierarchy(obj, object_index)
+        enabled = obj.get("component_enabled", {})
+        if slot_active and enabled.get("EntitySlotsPlaceholder", True) \
+                and "EntitySlotsPlaceholder" in comp:
+            # EntitySlotData: field 2 biomeType, field 3 allowedTypes
+            # flags (Small 1, Medium 2, Large 4, Tall 8, Creature 16),
+            # field 4 density, field 5 localPosition.
             for index, raw_slot in enumerate(comp["EntitySlotsPlaceholder"].get(2, [])):
                 slot = fields(raw_slot, allow_nonfinite=True)
                 slot_pos = transform_point(obj, vector(one(slot, 5, b"")), object_index)
                 if slot_pos is not None:
+                    mask = one(slot, 3, 0)
                     result["slots"].append(
                         {
                             "id": f"{uid}:{index}",
                             "position": slot_pos,
-                            "slot_type": one(slot, 2, 0),
-                            "biome": one(slot, 3, 0),
+                            "allowed_types": [
+                                name
+                                for bit, name in enumerate(SLOT_TYPE_NAMES)
+                                if isinstance(mask, int) and mask & (1 << bit)
+                            ],
+                            "biome": one(slot, 2, 0),
                             "density": finite_value(one(slot, 4, 1), 0),
                         }
                     )
-        if "EntitySlot" in comp:
+        if slot_active and enabled.get("EntitySlot", True) and "EntitySlot" in comp:
+            # EntitySlot: field 2 allowedTypes list of Type ordinals,
+            # field 4 biomeType, field 7 density.
             slot = comp["EntitySlot"]
             result["slots"].append(
                 {
                     "id": uid,
                     "position": position,
-                    "slot_type": one(slot, 2, 0),
+                    "allowed_types": [
+                        SLOT_TYPE_NAMES[value]
+                        for value in slot.get(2, [])
+                        if isinstance(value, int) and 0 <= value < len(SLOT_TYPE_NAMES)
+                    ],
                     "biome": one(slot, 4, 0),
                     "density": finite_value(one(slot, 7, 1), 0),
                 }
