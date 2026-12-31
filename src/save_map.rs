@@ -120,6 +120,10 @@ pub(crate) struct GeometryEntry {
     pub(crate) deck: Option<String>,
     pub(crate) source_object_index: Option<usize>,
     pub(crate) missing_shape: bool,
+    /// Saved object carries a storage container (filtration
+    /// machine, alien containment, locker, ...). Its fallback
+    /// circle marker follows the Storage toggle.
+    pub(crate) storage: bool,
 }
 
 impl GeometryEntry {
@@ -179,6 +183,7 @@ pub(crate) struct Structure {
     pub(crate) piece_count: usize,
     pub(crate) interior_count: usize,
     pub(crate) entries: Vec<GeometryEntry>,
+    pub(crate) storage: bool,
     pub(crate) bounds_xz: [f32; 4],
     pub(crate) y_range: [f32; 2],
     pub(crate) missing_footprint: bool,
@@ -230,6 +235,37 @@ pub(crate) struct SaveObject {
     pub(crate) attached: bool,
     pub(crate) components: Vec<String>,
     pub(crate) layer: MapLayer,
+}
+
+impl SaveObject {
+    /// StorageContainer/ItemsContainer in the save reader, so
+    /// filtration machines and alien containments count too.
+    pub(crate) fn is_storage(&self) -> bool {
+        self.kind == "Storage" || self.category == "Storage"
+    }
+}
+
+/// Flag floor-plan entries whose saved object is storage, so
+/// their fallback circle can follow the Storage toggle. Plan
+/// entries carry no object link, so match by TechType, nearest
+/// first, one entry per storage object.
+fn mark_storage_entries(entries: &mut [GeometryEntry], objects: &[SaveObject]) {
+    let mut claimed = vec![false; entries.len()];
+    for object in objects.iter().filter(|object| object.is_storage()) {
+        let nearest = entries
+            .iter()
+            .enumerate()
+            .filter(|(index, entry)| !claimed[*index] && entry.tech == object.tech)
+            .min_by(|(_, a), (_, b)| {
+                distance(a.position, object.position)
+                    .total_cmp(&distance(b.position, object.position))
+            })
+            .map(|(index, _)| index);
+        if let Some(index) = nearest {
+            claimed[index] = true;
+            entries[index].storage = true;
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -385,6 +421,7 @@ impl Cache {
                 piece_count,
                 interior_count: 0,
                 entries: Vec::new(),
+                storage: false,
                 bounds_xz: [position[0], position[2], position[0], position[2]],
                 y_range: [position[1], position[1]],
                 missing_footprint: false,
@@ -437,6 +474,7 @@ impl Cache {
                 piece_count: 0,
                 interior_count: 0,
                 entries: Vec::new(),
+                storage: false,
                 bounds_xz: [position[0], position[2], position[0], position[2]],
                 y_range: [position[1], position[1]],
                 missing_footprint: false,
@@ -788,6 +826,7 @@ impl Cache {
                         deck: None,
                         source_object_index: Some(object.index),
                         missing_shape,
+                        storage: object.is_storage(),
                     };
                     entry.finish();
                     if class.interior() {
@@ -798,6 +837,9 @@ impl Cache {
                 }
             }
 
+            if let Some(owned) = objects_by_owner.get(&structure.id) {
+                mark_storage_entries(&mut structure.entries, owned);
+            }
             structure
                 .entries
                 .sort_by_key(|entry| entry.class.draw_order());
@@ -855,6 +897,7 @@ impl Cache {
                     deck: None,
                     source_object_index: Some(object.index),
                     missing_shape,
+                    storage: object.is_storage(),
                 };
                 entry.finish();
                 self.represented_objects.insert(object.index);
@@ -878,6 +921,7 @@ impl Cache {
                     piece_count: 1,
                     interior_count: 0,
                     entries: vec![entry],
+                    storage: object.is_storage(),
                     bounds_xz: [
                         object.position[0],
                         object.position[2],
@@ -1135,6 +1179,7 @@ fn world_entry(
         deck: None,
         source_object_index: None,
         missing_shape,
+        storage: false,
     };
     entry.finish();
     entry
@@ -1295,6 +1340,7 @@ fn imported_entry(
         deck,
         source_object_index: None,
         missing_shape,
+        storage: false,
     };
     entry.finish();
     entry
@@ -1980,6 +2026,62 @@ mod tests {
     }
 
     #[test]
+    fn storage_objects_flag_their_floorplan_entries() {
+        // Filtration machines and alien containments carry a
+        // storage container, so the save reader kinds them
+        // Storage; their plan entries must be flagged so the
+        // fallback circle follows the Storage toggle.
+        let entry = |tech: &str, x: f32| GeometryEntry {
+            name: tech.into(),
+            tech: tech.into(),
+            class: EntryClass::Interior,
+            polygons: Vec::new(),
+            triangles: Vec::new(),
+            position: [x, 0.0, 0.0],
+            y_range: [0.0, 0.0],
+            level: None,
+            deck: None,
+            source_object_index: None,
+            missing_shape: true,
+            storage: false,
+        };
+        let object = |tech: &str, kind: &str, x: f32| SaveObject {
+            index: 0,
+            id: String::new(),
+            parent_id: None,
+            owner_id: None,
+            tech: tech.into(),
+            name: String::new(),
+            category: kind.into(),
+            kind: kind.into(),
+            position: [x, 0.0, 0.0],
+            rotation: identity(),
+            scale: [1.0; 3],
+            active: true,
+            stored: false,
+            attached: false,
+            components: Vec::new(),
+            layer: MapLayer::Surface,
+        };
+        let mut entries = vec![
+            entry("BaseFiltrationMachine", 0.0),
+            entry("BaseWaterPark", 10.0),
+            entry("Chair", 20.0),
+        ];
+        mark_storage_entries(
+            &mut entries,
+            &[
+                object("BaseFiltrationMachine", "Storage", 0.1),
+                object("BaseWaterPark", "Storage", 9.9),
+                object("Chair", "Base / constructed", 20.0),
+            ],
+        );
+        assert!(entries[0].storage);
+        assert!(entries[1].storage);
+        assert!(!entries[2].storage);
+    }
+
+    #[test]
     fn floorplans_badge_ignores_standalone_constructables() {
         // Regression: a standalone Constructable (catalogue
         // footprint) counted as missing save-floorplans data, so
@@ -2026,6 +2128,7 @@ mod tests {
             piece_count: 0,
             interior_count: 0,
             entries: Vec::new(),
+            storage: false,
             bounds_xz: [100.0, 30.0, 100.0, 30.0],
             y_range: [-20.0, -20.0],
             missing_footprint: false,
@@ -2258,6 +2361,7 @@ mod tests {
             piece_count: 0,
             interior_count: 0,
             entries: Vec::new(),
+            storage: false,
             bounds_xz: [10.0, 20.0, 10.0, 20.0],
             y_range: [0.0, 0.0],
             missing_footprint: false,

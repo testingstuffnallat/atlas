@@ -2377,6 +2377,10 @@ impl Atlas {
             if structure.tech == "Sign" {
                 continue;
             }
+            // Storage-derived structures follow Storage.
+            if structure.storage && !self.save_storage {
+                continue;
+            }
             let min = screen(structure.bounds_xz[0], structure.bounds_xz[3]);
             let max = screen(structure.bounds_xz[2], structure.bounds_xz[1]);
             let bounds = egui::Rect::from_min_max(
@@ -2507,6 +2511,12 @@ impl Atlas {
                 // Signs have no floor-plan shape and get no
                 // fallback circle marker.
                 if entry.tech == "Sign" {
+                    continue;
+                }
+                // Storage fallback circles (filtration machine,
+                // alien containment, lockers) follow Storage;
+                // a real floor-plan shape still draws.
+                if entry.storage && entry.polygons.is_empty() && !self.save_storage {
                     continue;
                 }
                 if entry.class.interior() && lod != crate::save_map::Lod::Interior {
