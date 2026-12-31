@@ -275,6 +275,7 @@ pub struct Planner {
     pub(crate) show_ghost: bool,
     pub(crate) show_icons: bool,
     pub(crate) show_floor_plan: bool,
+    pub(crate) ordered_removal: bool,
     floorplan_state: crate::base_floorplan::FloorplanState,
     view_path: PathBuf,
     pub(crate) material_steps: bool,
@@ -325,11 +326,19 @@ impl Planner {
         // Plans remain in memory until the user explicitly saves one.
         let workspace_path = state_dir.join("planner-workspace.json");
         let view_path = state_dir.join("planner-view.json");
-        let show_floor_plan = std::fs::read(&view_path)
+        let view_options = std::fs::read(&view_path)
             .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+        let show_floor_plan = view_options
+            .as_ref()
             .and_then(|value| value["show_floor_plan"].as_bool())
             .unwrap_or(false);
+        // Ordered Removal defaults on: attached pieces must be
+        // removed first, as in game, until the user opts out.
+        let ordered_removal = view_options
+            .as_ref()
+            .and_then(|value| value["ordered_removal"].as_bool())
+            .unwrap_or(true);
         // Corrupt or invalid workspace is backed up and reported,
         // not silently replaced with an empty plan that
         // checkpointing then saves over.
@@ -358,6 +367,7 @@ impl Planner {
             show_ghost: true,
             show_icons: true,
             show_floor_plan,
+            ordered_removal,
             floorplan_state: Default::default(),
             view_path,
             material_steps: false,
@@ -870,6 +880,22 @@ impl Planner {
         }
     }
     fn remove_components(&mut self, ids: &BTreeSet<u64>) -> bool {
+        // Ordered Removal on keeps the game's attached-first
+        // requirement; off expands the set to everything that
+        // would block, recursively, so one removal (and one undo
+        // step) takes the piece and its attachments together.
+        let expanded;
+        let ids = if self.ordered_removal {
+            ids
+        } else {
+            expanded = rules::removal_cascade(
+                &self.data.pieces,
+                &self.plan.placements,
+                &self.plan.attachments,
+                ids,
+            );
+            &expanded
+        };
         if let Some(blocker) = rules::deconstruction_blocker(
             &self.data.pieces,
             &self.plan.placements,
@@ -903,8 +929,20 @@ impl Planner {
         self.plan
             .disabled_partitions
             .retain(|a| !ids.contains(&a.id) && !ids.contains(&a.parent_id));
-        self.selected_ids.retain(|id| !ids.contains(id));
-        if self.selected.is_some_and(|id| ids.contains(&id)) {
+        // Clear selection entries for everything that went,
+        // including cascaded attachments and free placements of a
+        // fully removed base, not just the requested ids.
+        let remaining: BTreeSet<u64> = self
+            .plan
+            .placements
+            .iter()
+            .map(|p| p.id)
+            .chain(self.plan.attachments.iter().map(|a| a.id))
+            .chain(self.plan.free_placements.iter().map(|item| item.id))
+            .chain(self.plan.disabled_partitions.iter().map(|a| a.id))
+            .collect();
+        self.selected_ids.retain(|id| remaining.contains(id));
+        if self.selected.is_some_and(|id| !remaining.contains(&id)) {
             self.selected = None;
         }
         self.dirty = true;
@@ -1019,12 +1057,22 @@ impl Planner {
     pub(crate) fn set_floorplan_show_interior(&mut self, value: bool) {
         self.floorplan_state.show_interior = value;
     }
-    pub(crate) fn set_show_floor_plan(&mut self, value: bool) {
-        self.show_floor_plan = value;
+    fn save_view_options(&self) {
         crate::persistence::save(
             &self.view_path,
-            &serde_json::json!({"show_floor_plan": self.show_floor_plan}),
+            &serde_json::json!({
+                "show_floor_plan": self.show_floor_plan,
+                "ordered_removal": self.ordered_removal,
+            }),
         );
+    }
+    pub(crate) fn set_show_floor_plan(&mut self, value: bool) {
+        self.show_floor_plan = value;
+        self.save_view_options();
+    }
+    pub(crate) fn set_ordered_removal(&mut self, value: bool) {
+        self.ordered_removal = value;
+        self.save_view_options();
     }
     pub(crate) fn rotate(&mut self) {
         self.rotate_selection();
@@ -2959,8 +3007,14 @@ impl Planner {
                         // stacked rooms too (lower ceiling, upper
                         // floor), with only the fitted ladder/tank
                         // cell opened above. Suppressing them when
-                        // stacked removed every ladder square.
-                        if roof && role == "roof"
+                        // stacked removed every ladder square. A
+                        // fitted glass dome is different: Base
+                        // BuildRoomGeometry/BuildLargeRoomGeometry
+                        // skip every Solid Above face when the dome
+                        // face is set, so the ceiling squares (and
+                        // the exterior roof) go, leaving the
+                        // interior glass shell and the dome itself.
+                        if roof && matches!(role, "roof" | "ceiling_cover")
                             || role == "roof" && above
                             || matches!(role, "exterior_floor" | "exterior_support") && below
                         {
@@ -3252,13 +3306,16 @@ impl Planner {
                     .checkbox(&mut self.show_floor_plan, "Show Floor Plan")
                     .changed()
                 {
-                    crate::persistence::save(
-                        &self.view_path,
-                        &serde_json::json!({"show_floor_plan": self.show_floor_plan}),
-                    );
+                    self.save_view_options();
                 }
                 ui.checkbox(&mut self.view.textures, "Base Textures");
                 ui.checkbox(&mut self.view.transparency, "Transparency");
+                if ui
+                    .checkbox(&mut self.ordered_removal, "Ordered Removal")
+                    .changed()
+                {
+                    self.save_view_options();
+                }
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Layer");
                     ui.add(egui::DragValue::new(&mut self.level).range(-100..=100));
@@ -4814,7 +4871,9 @@ mod tests {
             serde_json::json!([
                 {"mesh":"outer-top","role":"roof"},
                 {"mesh":"inside-top","role":"interior_roof"},
-                {"mesh":"inside-top-glass","role":"interior_roof_glass"}
+                {"mesh":"inside-top-glass","role":"interior_roof_glass"},
+                {"mesh":"ceiling-cover","role":"ceiling_cover","cell":[0,0,0]},
+                {"mesh":"floor-cover","role":"floor_cover","cell":[0,0,0]}
             ]),
         );
         let dome = Piece {
@@ -4837,6 +4896,7 @@ mod tests {
         };
         let plain = names(&app);
         assert!(plain.contains("outer-top") && plain.contains("inside-top"));
+        assert!(plain.contains("ceiling-cover") && plain.contains("floor-cover"));
         assert!(!plain.contains("inside-top-glass"));
         *app.plan.attachments = vec![Attachment {
             id: 2,
@@ -4848,6 +4908,68 @@ mod tests {
         let domed = names(&app);
         assert!(domed.contains("inside-top-glass") && domed.contains("dome"));
         assert!(!domed.contains("outer-top") && !domed.contains("inside-top"));
+        // Solid Above faces are skipped under a dome, so no
+        // ceiling squares float below it; floor squares stay.
+        assert!(!domed.contains("ceiling-cover") && domed.contains("floor-cover"));
+    }
+    #[test]
+    fn ordered_removal_defaults_on_and_cascades_when_off() {
+        let root = std::env::temp_dir().join(format!(
+            "atlas-planner-ordered-removal-fixture-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut app = Planner::new(root.clone(), root.clone());
+        app.data.pieces = vec![
+            Piece {
+                tech: "BaseRoom".into(),
+                cell_type: "Room".into(),
+                grid_cells: vec![[0, 0, 0]],
+                ..Default::default()
+            },
+            Piece {
+                tech: "BaseWindow".into(),
+                occupancy: "wall".into(),
+                ..Default::default()
+            },
+        ]
+        .into();
+        *app.plan.placements = vec![Placement {
+            id: 1,
+            tech: "BaseRoom".into(),
+            ..Default::default()
+        }];
+        *app.plan.attachments = vec![Attachment {
+            id: 2,
+            parent_id: 1,
+            tech: "BaseWindow".into(),
+            wall_slot: Some(0),
+            ..Default::default()
+        }];
+        app.selected = Some(1);
+        app.selected_ids = [1, 2].into();
+        // Default on: the window must go first.
+        assert!(app.ordered_removal);
+        assert!(!app.remove_components(&[1].into()));
+        assert_eq!(app.plan.placements.len(), 1);
+        assert_eq!(app.plan.attachments.len(), 1);
+        // Off: one removal takes room and window, clears the
+        // selection, and is a single undo/redo step.
+        app.set_ordered_removal(false);
+        app.set_show_floor_plan(true);
+        let before = app.plan.clone();
+        assert!(app.remove_components(&[1].into()));
+        app.record_edit(before);
+        assert!(app.plan.placements.is_empty() && app.plan.attachments.is_empty());
+        assert!(app.selected.is_none() && app.selected_ids.is_empty());
+        app.automation_history(false).unwrap();
+        assert_eq!(app.plan.placements.len(), 1);
+        assert_eq!(app.plan.attachments.len(), 1);
+        app.automation_history(true).unwrap();
+        assert!(app.plan.placements.is_empty() && app.plan.attachments.is_empty());
+        // Both view options persist together.
+        let reloaded = Planner::new(root.clone(), root);
+        assert!(!reloaded.ordered_removal && reloaded.show_floor_plan);
     }
     #[test]
     fn reactor_under_dome_and_stacked_room_covers() {

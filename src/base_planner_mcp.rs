@@ -391,28 +391,74 @@ impl Planner {
                     if !exists {
                         return Err(format!("Unknown component #{id}"));
                     }
-                    if let Ok(plan) = serde_json::from_value::<super::Plan>(value.clone())
-                        && let Some(blocker) = rules::deconstruction_blocker(
+                    // Same Ordered Removal option as the planner
+                    // UI: on keeps the attached-first blocker, off
+                    // cascades to attached/joining pieces.
+                    let mut removed: std::collections::BTreeSet<u64> =
+                        std::iter::once(id).collect();
+                    let mut removed_bases = std::collections::BTreeSet::new();
+                    if let Ok(plan) = serde_json::from_value::<super::Plan>(value.clone()) {
+                        if !self.ordered_removal {
+                            removed = rules::removal_cascade(
+                                &self.data.pieces,
+                                &plan.placements,
+                                &plan.attachments,
+                                &removed,
+                            );
+                        }
+                        if let Some(blocker) = rules::deconstruction_blocker(
                             &self.data.pieces,
                             &plan.placements,
                             &plan.attachments,
-                            &std::iter::once(id).collect(),
-                        )
-                    {
-                        return Err(blocker);
+                            &removed,
+                        ) {
+                            return Err(blocker);
+                        }
+                        removed_bases = plan
+                            .placements
+                            .iter()
+                            .filter(|p| removed.contains(&p.id))
+                            .map(|p| if p.base_id == 0 { p.id } else { p.base_id })
+                            .filter(|base_id| {
+                                !plan.placements.iter().any(|p| {
+                                    !removed.contains(&p.id)
+                                        && (p.base_id == *base_id || p.id == *base_id)
+                                })
+                            })
+                            .collect();
                     }
+                    let gone = |row: &Value| {
+                        row["id"]
+                            .as_u64()
+                            .is_some_and(|row_id| removed.contains(&row_id))
+                    };
                     value["placements"]
                         .as_array_mut()
                         .unwrap()
-                        .retain(|p| p["id"] != id);
-                    value["attachments"]
-                        .as_array_mut()
-                        .unwrap()
-                        .retain(|p| p["id"] != id && p["parent_id"] != id);
+                        .retain(|p| !gone(p));
+                    value["attachments"].as_array_mut().unwrap().retain(|p| {
+                        !gone(p)
+                            && !p["parent_id"]
+                                .as_u64()
+                                .is_some_and(|parent| removed.contains(&parent))
+                    });
+                    if let Some(rows) = value["disabled_partitions"].as_array_mut() {
+                        rows.retain(|p| {
+                            !gone(p)
+                                && !p["parent_id"]
+                                    .as_u64()
+                                    .is_some_and(|parent| removed.contains(&parent))
+                        });
+                    }
                     value["free_placements"]
                         .as_array_mut()
                         .unwrap()
-                        .retain(|p| p["id"] != id);
+                        .retain(|p| {
+                            !gone(p)
+                                && !p["base_id"]
+                                    .as_u64()
+                                    .is_some_and(|base| removed_bases.contains(&base))
+                        });
                 }
                 "update" => {
                     strict_keys(

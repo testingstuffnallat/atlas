@@ -836,6 +836,82 @@ fn local_cell(c: [i32; 3], yaw: u8) -> [i32; 3] {
     let p = rotate(c.map(|v| v as f32), yaw);
     p.map(|v| v as i32)
 }
+/// Cell a bulkhead joins from the other side, if its socket is known.
+fn bulkhead_front_cell(
+    pieces: &(impl PieceLookup + ?Sized),
+    placements: &[Placement],
+    attachment: &Attachment,
+) -> Option<[i32; 3]> {
+    if attachment.tech != "BaseBulkhead" {
+        return None;
+    }
+    let parent = placements.iter().find(|p| p.id == attachment.parent_id)?;
+    let owner = find_piece(pieces, &parent.tech)?;
+    let socket = owner.walls.get(attachment.wall_slot?)?;
+    let cell = socket.cell?;
+    let root = grid(parent.position);
+    let cell = local_cell(cell, parent.yaw);
+    let normal = local_cell(socket.normal, parent.yaw);
+    Some(std::array::from_fn(|i| root[i] + cell[i] + normal[i]))
+}
+/// Cells a ladder spans between, in world grid coordinates.
+fn ladder_span_cells(
+    pieces: &(impl PieceLookup + ?Sized),
+    placements: &[Placement],
+    attachment: &Attachment,
+) -> Vec<[i32; 3]> {
+    if attachment.tech != "BaseLadder" {
+        return Vec::new();
+    }
+    let Some(parent) = placements.iter().find(|p| p.id == attachment.parent_id) else {
+        return Vec::new();
+    };
+    let Some(owner) = find_piece(pieces, &parent.tech) else {
+        return Vec::new();
+    };
+    let Some(component) = find_piece(pieces, &attachment.tech) else {
+        return Vec::new();
+    };
+    let Some(slot) = attachment.wall_slot else {
+        return Vec::new();
+    };
+    let root = grid(parent.position);
+    component_cells(owner, component, slot)
+        .into_iter()
+        .map(|cell| {
+            let rotated = local_cell(cell, parent.yaw);
+            std::array::from_fn(|i| root[i] + rotated[i])
+        })
+        .collect()
+}
+fn is_foundation(piece: &Piece) -> bool {
+    piece.cell_type == "Foundation" || piece.cell_type.starts_with("WallFoundation")
+}
+/// Placements sitting directly above a foundation placement.
+fn placements_above_foundation<'a>(
+    pieces: &(impl PieceLookup + ?Sized),
+    placements: &'a [Placement],
+    foundation: &Placement,
+) -> Vec<&'a Placement> {
+    let Some(piece) = find_piece(pieces, &foundation.tech) else {
+        return Vec::new();
+    };
+    if !is_foundation(piece) {
+        return Vec::new();
+    }
+    let cells = occupied_cells(piece, foundation);
+    placements
+        .iter()
+        .filter(|other| other.id != foundation.id)
+        .filter(|other| {
+            find_piece(pieces, &other.tech).is_some_and(|other_piece| {
+                occupied_cells(other_piece, other)
+                    .iter()
+                    .any(|cell| cells.contains(&[cell[0], cell[1] - 1, cell[2]]))
+            })
+        })
+        .collect()
+}
 /// Game deconstruction legality for a removal set, as a short
 /// blocker label. BaseDeconstructable refuses a cell while faces or
 /// modules are attached to it, while a bulkhead joins it from the
@@ -859,80 +935,88 @@ pub fn deconstruction_blocker(
             .map(|piece| piece.display_label())
             .unwrap_or_else(|| tech.to_owned())
     };
+    let occupies = |cell: &[i32; 3]| {
+        removed.iter().any(|placement| {
+            find_piece(pieces, &placement.tech)
+                .is_some_and(|piece| occupied_cells(piece, placement).contains(cell))
+        })
+    };
     for attachment in attachments.iter().filter(|a| !ids.contains(&a.id)) {
-        if ids.contains(&attachment.parent_id) {
+        if ids.contains(&attachment.parent_id)
+            || bulkhead_front_cell(pieces, placements, attachment)
+                .is_some_and(|front| occupies(&front))
+            || ladder_span_cells(pieces, placements, attachment)
+                .iter()
+                .any(|cell| {
+                    occupies(&[cell[0], cell[1] + 1, cell[2]])
+                        || occupies(&[cell[0], cell[1] - 1, cell[2]])
+                })
+        {
             return Some(format!("Remove {} first", name_of(&attachment.tech)));
-        }
-        let Some(parent) = placements.iter().find(|p| p.id == attachment.parent_id) else {
-            continue;
-        };
-        let Some(owner) = find_piece(pieces, &parent.tech) else {
-            continue;
-        };
-        if attachment.tech == "BaseBulkhead"
-            && let Some(slot) = attachment.wall_slot
-            && let Some(socket) = owner.walls.get(slot)
-            && let Some(cell) = socket.cell
-        {
-            let root = grid(parent.position);
-            let cell = local_cell(cell, parent.yaw);
-            let normal = local_cell(socket.normal, parent.yaw);
-            let front: [i32; 3] = std::array::from_fn(|i| root[i] + cell[i] + normal[i]);
-            if removed.iter().any(|placement| {
-                find_piece(pieces, &placement.tech)
-                    .is_some_and(|piece| occupied_cells(piece, placement).contains(&front))
-            }) {
-                return Some(format!("Remove {} first", name_of(&attachment.tech)));
-            }
-        }
-        if attachment.tech == "BaseLadder"
-            && let Some(slot) = attachment.wall_slot
-            && let Some(component) = find_piece(pieces, &attachment.tech)
-        {
-            let root = grid(parent.position);
-            let cells: Vec<[i32; 3]> = component_cells(owner, component, slot)
-                .into_iter()
-                .map(|cell| {
-                    let rotated = local_cell(cell, parent.yaw);
-                    std::array::from_fn(|i| root[i] + rotated[i])
-                })
-                .collect();
-            if removed.iter().any(|placement| {
-                find_piece(pieces, &placement.tech).is_some_and(|piece| {
-                    let occupied = occupied_cells(piece, placement);
-                    cells.iter().any(|cell| {
-                        occupied.contains(&[cell[0], cell[1] + 1, cell[2]])
-                            || occupied.contains(&[cell[0], cell[1] - 1, cell[2]])
-                    })
-                })
-            }) {
-                return Some(format!("Remove {} first", name_of(&attachment.tech)));
-            }
         }
     }
     for placement in &removed {
-        let Some(piece) = find_piece(pieces, &placement.tech) else {
-            continue;
-        };
-        if piece.cell_type != "Foundation" && !piece.cell_type.starts_with("WallFoundation") {
-            continue;
-        }
-        let cells = occupied_cells(piece, placement);
-        let blocked = placements
+        if placements_above_foundation(pieces, placements, placement)
             .iter()
-            .filter(|other| !ids.contains(&other.id))
-            .any(|other| {
-                find_piece(pieces, &other.tech).is_some_and(|other_piece| {
-                    occupied_cells(other_piece, other)
-                        .iter()
-                        .any(|cell| cells.contains(&[cell[0], cell[1] - 1, cell[2]]))
-                })
-            });
-        if blocked {
+            .any(|other| !ids.contains(&other.id))
+        {
             return Some("Remove the piece above this foundation first".into());
         }
     }
     None
+}
+/// Removal set expanded to everything deconstruction order would
+/// require removing first, recursively: attachments fitted to a
+/// removed placement, a bulkhead joining it from the other side, a
+/// ladder spanning into it, and placements sitting above a removed
+/// foundation (with their own attachments and joiners in turn).
+/// Socket-connected neighbouring placements are not attached in
+/// this sense and stay, as they do under ordered removal.
+pub fn removal_cascade(
+    pieces: &(impl PieceLookup + ?Sized),
+    placements: &[Placement],
+    attachments: &[Attachment],
+    ids: &std::collections::BTreeSet<u64>,
+) -> std::collections::BTreeSet<u64> {
+    let mut expanded = ids.clone();
+    loop {
+        let removed: Vec<&Placement> = placements
+            .iter()
+            .filter(|p| expanded.contains(&p.id))
+            .collect();
+        let occupies = |cell: &[i32; 3]| {
+            removed.iter().any(|placement| {
+                find_piece(pieces, &placement.tech)
+                    .is_some_and(|piece| occupied_cells(piece, placement).contains(cell))
+            })
+        };
+        let mut added = false;
+        for attachment in attachments {
+            if expanded.contains(&attachment.id) {
+                continue;
+            }
+            if expanded.contains(&attachment.parent_id)
+                || bulkhead_front_cell(pieces, placements, attachment)
+                    .is_some_and(|front| occupies(&front))
+                || ladder_span_cells(pieces, placements, attachment)
+                    .iter()
+                    .any(|cell| {
+                        occupies(&[cell[0], cell[1] + 1, cell[2]])
+                            || occupies(&[cell[0], cell[1] - 1, cell[2]])
+                    })
+            {
+                added |= expanded.insert(attachment.id);
+            }
+        }
+        for placement in &removed {
+            for other in placements_above_foundation(pieces, placements, placement) {
+                added |= expanded.insert(other.id);
+            }
+        }
+        if !added {
+            return expanded;
+        }
+    }
 }
 
 pub fn occupied_cells(piece: &Piece, placement: &Placement) -> BTreeSet<[i32; 3]> {
@@ -3547,6 +3631,61 @@ mod tests {
                 .is_some_and(|blocker| blocker.contains("above this foundation"))
         );
         assert!(deconstruction_blocker(&pieces, &placed, &[], &[1, 3].into()).is_none());
+    }
+    #[test]
+    fn removal_cascade_expands_blockers_recursively() {
+        let mut foundation = cell_piece("BaseFoundation", "Foundation", [2, 1, 2]);
+        foundation.cell_type = "Foundation".into();
+        let pieces = vec![
+            room(),
+            foundation,
+            component("BaseHatch", "wall"),
+            component("BaseWindow", "wall"),
+            component("BaseBulkhead", "wall"),
+            component("BaseLadder", "ladder"),
+        ];
+        let placed = vec![
+            at(1, "BaseRoom", [0.; 3]),
+            at(2, "BaseRoom", [15., 0., 0.]),
+            at(3, "BaseFoundation", [0., -3.5, 0.]),
+            at(4, "BaseRoom", [0., 3.5, 0.]),
+        ];
+        let attachments = vec![
+            attached(10, "BaseHatch", 0),
+            attached(11, "BaseBulkhead", 0),
+            attached(12, "BaseLadder", 0),
+            Attachment {
+                id: 13,
+                parent_id: 2,
+                tech: "BaseWindow".into(),
+                wall_slot: Some(2),
+                ..Default::default()
+            },
+        ];
+        // Removing the far room cascades its window and the
+        // bulkhead joining it; the bulkhead's own room stays.
+        assert_eq!(
+            removal_cascade(&pieces, &placed, &attachments, &[2].into()),
+            [2, 11, 13].into()
+        );
+        // Removing the upper room cascades the ladder spanning
+        // into it; the lower room stays.
+        assert_eq!(
+            removal_cascade(&pieces, &placed, &attachments, &[4].into()),
+            [4, 12].into()
+        );
+        // Removing the foundation recurses through the room above
+        // to everything fitted to or joining that room, while the
+        // neighbouring and stacked rooms stay.
+        assert_eq!(
+            removal_cascade(&pieces, &placed, &attachments, &[3].into()),
+            [1, 3, 10, 11, 12].into()
+        );
+        // Every cascade is a legal ordered removal set.
+        for start in [2, 3, 4] {
+            let expanded = removal_cascade(&pieces, &placed, &attachments, &[start].into());
+            assert!(deconstruction_blocker(&pieces, &placed, &attachments, &expanded).is_none());
+        }
     }
     #[test]
     fn corridor_face_types_gate_side_top_and_bottom() {

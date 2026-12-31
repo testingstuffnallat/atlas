@@ -125,6 +125,7 @@ pub(crate) enum ToggleId {
     PlannerTransparency,
     PlannerMaterialSteps,
     PlannerAutoSlot,
+    PlannerOrderedRemoval,
     // Settings.
     WrapListEntries,
     HideGameSwitcher,
@@ -399,6 +400,7 @@ pub(crate) fn toggle_state(app: &DistributionApp, id: &ToggleId) -> Option<bool>
         PlannerTransparency => app.base_planner.view.transparency,
         PlannerMaterialSteps => app.base_planner.material_steps,
         PlannerAutoSlot => app.base_planner.auto_slot,
+        PlannerOrderedRemoval => app.base_planner.ordered_removal,
         WrapListEntries => app.wrap_list_entries,
         HideGameSwitcher => app.hide_game_switcher,
         TrimMapEdge => app.trim_map_edge,
@@ -712,6 +714,10 @@ fn flip_toggle(app: &mut DistributionApp, ctx: &egui::Context, id: &ToggleId) {
         }
         PlannerMaterialSteps => app.base_planner.material_steps = !app.base_planner.material_steps,
         PlannerAutoSlot => app.base_planner.auto_slot = !app.base_planner.auto_slot,
+        PlannerOrderedRemoval => {
+            let value = !app.base_planner.ordered_removal;
+            app.base_planner.set_ordered_removal(value);
+        }
         WrapListEntries => {
             app.wrap_list_entries = !app.wrap_list_entries;
             crate::ui_polish::set_list_entry_options(app.wrap_list_entries, app.list_entry_scale);
@@ -2178,6 +2184,14 @@ pub(crate) fn action_entries(app: &mut DistributionApp, ctx: &egui::Context) -> 
             app,
             T::PlannerAutoSlot,
             "Automatic Slot",
+            &path,
+            false,
+        );
+        push_toggle(
+            &mut entries,
+            app,
+            T::PlannerOrderedRemoval,
+            "Ordered Removal",
             &path,
             false,
         );

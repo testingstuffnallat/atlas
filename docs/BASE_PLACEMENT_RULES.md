@@ -50,7 +50,7 @@ Evidence was retained outside the repository under the task's private `atlas-loc
 
 ## Preview materials and controls
 
-Fog/flood/water-mask passes are omitted from planner geometry. Underwater `BaseSurfaceModel` branches are selected from their serialized references; hatches, windows and reinforcements use the parent-specific generator model. Glass material tint and opacity are previewed with standard alpha blending rather than executing the native reflection/refraction shader. Opaque frames retain authored culling and texture alpha is not treated as transparency. The transparency toggle applies to glass; decal cutouts remain enabled. Planner keys remain active after catalog/control clicks while actual text fields keep their editing keys.
+Fog/flood/water-mask passes are omitted from planner geometry. Underwater `BaseSurfaceModel` branches are selected from their serialized references; hatches, windows and reinforcements use the parent-specific generator model. Glass material tint and opacity are previewed with standard alpha blending rather than executing the native reflection/refraction shader; panes are two-sided and their albedo texture is not sampled. Opaque frames retain authored culling and texture alpha is not treated as transparency. The transparency toggle applies to glass; decal cutouts remain enabled. Planner keys remain active after catalog/control clicks while actual text fields keep their editing keys.
 
 ## Interior placement corrections
 
