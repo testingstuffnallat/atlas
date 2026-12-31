@@ -480,6 +480,16 @@ def _process_file(job):
 
 
 
+def merge_slots(slots, incoming, seen, stats):
+    """Append slots not already seen by uid, counting duplicates."""
+    for slot in incoming:
+        if slot[7] in seen:
+            stats["duplicate_slots"] += 1
+            continue
+        seen.add(slot[7])
+        slots.append(slot)
+
+
 def check_decode_complete(file_count, errors, placed_objects, slot_count):
     """Fail loudly instead of publishing a partial or empty map.
 
@@ -570,7 +580,12 @@ def run():
                 distribution_diagnostics["zero_count_rows"] += 1
             if d["probability"] <= 0:
                 distribution_diagnostics["zero_probability_rows"] += 1
-            if d["count"] > 0 and d["probability"] > 0:
+            # Count-zero entries consume roll weight and yield an
+            # empty slot in CSVEntitySpawner, so they stay as
+            # empty-mass competitors. Probability <= 0 entries are
+            # skipped before weighting in the game, so dropping
+            # those is exact.
+            if d["count"] >= 0 and d["probability"] > 0:
                 candidates[d["biome"]].append(
                     dict(
                         cid=cid,
@@ -639,12 +654,10 @@ def run():
     for result in results:
         stats.update(result["stats"])
         anchors.extend(result["anchors"])
-        for slot in result["slots"]:
-            if slot[-1] in seen_slots:
-                stats["duplicate_slots"] += 1
-                continue
-            seen_slots.add(slot[-1])
-            slots.append(slot)
+        # The same slot can be serialized in both BatchObjectsCache
+        # and CellsCache; points already dedup by uid, slots must too
+        # or every expected amount for that slot doubles.
+        merge_slots(slots, result["slots"], seen_slots, stats)
         atmosphere.extend(result.get("atmosphere", []))
         for cid, x, y, z, src, uid in result["points"]:
             if uid in seen:

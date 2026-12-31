@@ -653,29 +653,76 @@ pub fn unproject(screen: [f32; 2], center: [f32; 2], scale: f32) -> [f32; 2] {
         -screen[1] / scale + center[1],
     ]
 }
+/// Fragment state for `CSVEntitySpawner.GetPrefabForSlot(filterKnown: true)`:
+/// a complete fragment is removed and its weight is redistributed over the
+/// remaining fragments, conserving total fragment mass while any remain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FragmentState {
+    NotFragment,
+    Fragment,
+    CompleteFragment,
+}
 /// CSVEntitySpawner.GetPrefabForSlot divides each compatible weight by density,
 /// preserving an empty outcome below total 1 and normalizing above it. All
 /// competitors must be supplied, even if the caller only displays resources.
+/// Count-zero entries still consume roll weight and yield an empty slot, so
+/// they stay in the denominator; callers displaying contents filter them out.
+/// Spawn-restriction thinning is not modelled: these are unrestricted amounts.
 pub fn spawn_probabilities<'a>(
     candidates: &'a [Candidate],
     slot: &Slot,
 ) -> Vec<(&'a Candidate, f64)> {
+    spawn_probabilities_filtered(candidates, slot, |_| FragmentState::NotFragment)
+}
+pub fn spawn_probabilities_filtered<'a>(
+    candidates: &'a [Candidate],
+    slot: &Slot,
+    fragment_state: impl Fn(&Candidate) -> FragmentState,
+) -> Vec<(&'a Candidate, f64)> {
     if !slot.density.is_finite() || slot.density <= 0. {
         return vec![];
     }
-    let eligible = |c: &&Candidate| {
+    let compatible = |c: &&Candidate| {
         c.slot < 32 && slot.mask & (1u32 << c.slot) != 0 && c.weight.is_finite() && c.weight > 0.
+    };
+    let weight = |c: &Candidate| c.weight as f64 / slot.density as f64;
+    let removed: f64 = candidates
+        .iter()
+        .filter(compatible)
+        .filter(|c| fragment_state(c) == FragmentState::CompleteFragment)
+        .map(weight)
+        .sum();
+    let remaining_fragments: f64 = candidates
+        .iter()
+        .filter(compatible)
+        .filter(|c| fragment_state(c) == FragmentState::Fragment)
+        .map(weight)
+        .sum();
+    let boost = if removed > 0. && remaining_fragments > 0. {
+        (removed + remaining_fragments) / remaining_fragments
+    } else {
+        1.
+    };
+    let adjusted = |c: &Candidate| {
+        weight(c)
+            * if fragment_state(c) == FragmentState::Fragment {
+                boost
+            } else {
+                1.
+            }
     };
     let denominator = candidates
         .iter()
-        .filter(eligible)
-        .map(|c| c.weight as f64 / slot.density as f64)
+        .filter(compatible)
+        .filter(|c| fragment_state(c) != FragmentState::CompleteFragment)
+        .map(adjusted)
         .sum::<f64>()
         .max(1.);
     candidates
         .iter()
-        .filter(eligible)
-        .map(|c| (c, c.weight as f64 / slot.density as f64 / denominator))
+        .filter(compatible)
+        .filter(|c| fragment_state(c) != FragmentState::CompleteFragment)
+        .map(|c| (c, adjusted(c) / denominator))
         .collect()
 }
 pub fn expected_candidates<'a>(
@@ -687,9 +734,27 @@ pub fn expected_candidates<'a>(
         .map(|(c, p)| (c, p * c.count as f64))
         .collect()
 }
-// A slot is a possible spawn: compatibility does not imply the object exists in a save.
+pub fn expected_candidates_filtered<'a>(
+    candidates: &'a [Candidate],
+    slot: &Slot,
+    fragment_state: impl Fn(&Candidate) -> FragmentState,
+) -> Vec<(&'a Candidate, f64)> {
+    spawn_probabilities_filtered(candidates, slot, fragment_state)
+        .into_iter()
+        .map(|(c, p)| (c, p * c.count as f64))
+        .collect()
+}
+// A slot is a possible spawn: compatibility does not imply the object exists
+// in a save. Count-zero candidates can be picked but spawn nothing, so they
+// are not possible contents.
 pub fn eligible(candidate: &Candidate, slot: &Slot) -> bool {
-    slot.mask & (1 << candidate.slot) != 0 && slot.density > 0.0 && candidate.weight > 0.0
+    candidate.slot < 32
+        && candidate.count > 0
+        && slot.mask & (1u32 << candidate.slot) != 0
+        && slot.density.is_finite()
+        && slot.density > 0.0
+        && candidate.weight.is_finite()
+        && candidate.weight > 0.0
 }
 #[cfg(test)]
 mod tests {
@@ -834,6 +899,101 @@ mod tests {
         assert!(eligible(&c, &s));
         s.density = 0.0;
         assert!(!eligible(&c, &s));
+        // Out-of-range slot types must not shift-overflow, and a
+        // count-zero candidate is never a possible content.
+        s.density = 1.0;
+        let wide = Candidate { slot: 32, ..c };
+        assert!(!eligible(&wide, &s));
+        let empty = Candidate { count: 0, ..c };
+        assert!(!eligible(&empty, &s));
+    }
+    #[test]
+    fn kind_fallback_mirrors_catalog_order() {
+        let entity = |prefab: &str, tech: &str, name: &str| Entity {
+            id: "not-in-catalog".into(),
+            name: name.into(),
+            prefab: prefab.into(),
+            tech: tech.into(),
+        };
+        // Specific kinds win over the precursor theme.
+        assert_eq!(
+            kind(&entity("WorldEntities/Precursor/PDA/PrecursorPDA", "PDA", "PDA")),
+            Kind::PDA
+        );
+        assert_eq!(
+            kind(&entity("WorldEntities/Doodads/Precursor/DataBox", "DataBox", "Data box")),
+            Kind::DataBox
+        );
+        assert_eq!(kind(&entity("WorldEntities/Eggs/EmperorEgg", "EmperorEgg", "Egg")), Kind::Eggs);
+        assert_eq!(kind(&entity("WorldEntities/Floater", "Floater", "Floater")), Kind::Fauna);
+        assert_eq!(
+            kind(&entity("WorldEntities/Tools/Scanner", "Scanner", "Scanner")),
+            Kind::Equipment
+        );
+        assert_eq!(kind(&entity("WorldEntities/Food/NutrientBlock", "NutrientBlock", "Food")), Kind::Food);
+        assert_eq!(
+            kind(&entity("WorldEntities/Doodads/Coral_Reef/Rock_01", "", "Rock")),
+            Kind::Terrain
+        );
+        assert_eq!(
+            kind(&entity("WorldEntities/Doodads/Coral_Reef/Coral_01", "", "Coral")),
+            Kind::Flora
+        );
+        assert_eq!(
+            kind(&entity("WorldEntities/Environment/Aurora/Panel", "", "Panel")),
+            Kind::Wreck
+        );
+        assert_eq!(
+            kind(&entity("WorldEntities/MembrainTree", "MembrainTree", "Membrain tree")),
+            Kind::Flora
+        );
+        assert_eq!(
+            kind(&entity("WorldEntities/ReaperSkeleton", "ReaperSkeleton", "Skeleton")),
+            Kind::Landmark
+        );
+    }
+    #[test]
+    fn spawn_count_zero_consumes_weight_and_complete_fragments_boost() {
+        let slot = Slot {
+            position: [0.0; 3],
+            biome: 1,
+            mask: 1,
+            density: 1.0,
+            source: 0,
+        };
+        let candidate = |entity, count, weight| Candidate {
+            entity,
+            count,
+            weight,
+            slot: 0,
+        };
+        // The count-zero entry takes half the roll mass, so the real
+        // candidate is 0.5, not certain.
+        let candidates = [candidate(0, 0, 1.0), candidate(1, 2, 1.0)];
+        let probabilities = spawn_probabilities(&candidates, &slot);
+        assert_eq!(probabilities.len(), 2);
+        assert!((probabilities[1].1 - 0.5).abs() < 1e-12);
+        // Complete fragment (weight 1) removed, remaining fragment
+        // (weight 1) boosted to carry both; non-fragment unchanged.
+        // Total adjusted weight 3, so each outcome is 2/3 and 1/3.
+        let candidates = [
+            candidate(0, 1, 1.0),
+            candidate(1, 1, 1.0),
+            candidate(2, 1, 1.0),
+        ];
+        let probabilities = spawn_probabilities_filtered(&candidates, &slot, |c| match c.entity {
+            0 => FragmentState::CompleteFragment,
+            1 => FragmentState::Fragment,
+            _ => FragmentState::NotFragment,
+        });
+        assert_eq!(probabilities.len(), 2);
+        assert!((probabilities[0].1 - 2.0 / 3.0).abs() < 1e-12);
+        assert!((probabilities[1].1 - 1.0 / 3.0).abs() < 1e-12);
+        // No fragment remains: removed mass becomes empty outcome.
+        let probabilities = spawn_probabilities_filtered(&candidates[..1], &slot, |_| {
+            FragmentState::CompleteFragment
+        });
+        assert!(probabilities.is_empty());
     }
     #[test]
     fn reject_truncated_records() {
@@ -991,82 +1151,111 @@ pub fn kind(e: &Entity) -> Kind {
     if let Some(entry) = catalog().get(&e.id) {
         return entry.kind;
     }
+    // Fallback mirrors tools/build_catalog.py category() in the
+    // same order, so an entity missing from the catalog classifies
+    // exactly as the catalog would have labelled it. Specific
+    // object kinds win over the precursor theme.
     let p = e.prefab.to_lowercase();
     let t = e.tech.to_lowercase();
-    if e.name.to_lowercase().contains("rudimentary") && e.name.to_lowercase().contains("tablet") {
+    let n = e.name.to_lowercase();
+    let stem_full = p.rsplit('/').next().unwrap_or_default();
+    let stem = stem_full
+        .rsplit_once('.')
+        .map(|(stem, _)| stem)
+        .unwrap_or(stem_full);
+    let stem_has = |needles: &[&str]| needles.iter().any(|needle| stem.contains(needle));
+    // Doodads that match nothing fall through to the Base and
+    // Landmark checks below, as in the catalog: a plant's parent
+    // folder can contain a base.
+    let doodad_kind = if !p.contains("/doodads/") {
+        None
+    } else if stem_has(&[
+        "entrance",
+        "lower_plate",
+        "connector",
+        "collision",
+        "stalactite",
+        "skeleton",
+        "skeletal",
+        "_bone",
+        "_rib",
+        "rock",
+        "cliff",
+        "lava_plate",
+        "lava_leak",
+    ]) {
+        Some(if stem_has(&["skeleton", "skeletal", "_bone", "_rib"]) {
+            Kind::Landmark
+        } else {
+            Kind::Terrain
+        })
+    } else if ["/coral_reef/", "/coral_reef_light/", "/land/"]
+        .iter()
+        .any(|needle| p.contains(needle))
+    {
+        Some(Kind::Flora)
+    } else if p.contains("/lost_river/")
+        && stem_has(&["plant", "tree", "root", "coral", "lilly", "amoeboid"])
+    {
+        Some(Kind::Flora)
+    } else if p.contains("/lava/") || p.contains("/geometry/") {
+        Some(Kind::Terrain)
+    } else {
+        None
+    };
+    if n.contains("rudimentary") && n.contains("tablet") {
         Kind::Precursor
-    } else if e.name.to_lowercase().contains("tablet") || t.starts_with("precursorkey") {
+    } else if n.contains("tablet") || t.starts_with("precursorkey") {
         Kind::Tablets
-    } else if format!("{} {} {}", p, t, e.name.to_lowercase()).contains("precursor") {
-        Kind::Precursor
+    } else if t == "pda" || p.contains("/pda/") || stem.contains("pda") {
+        Kind::PDA
+    } else if p.contains("databox") || t.contains("databox") {
+        Kind::DataBox
     } else if p.contains("/eggs/") || t.ends_with("egg") || t.ends_with("eggundiscovered") {
         Kind::Eggs
+    } else if p.contains("/fragments/") || t.ends_with("fragment") {
+        Kind::Fragment
+    } else if p.contains("/creatures/") || matches!(t.as_str(), "floater" | "largefloater") {
+        Kind::Fauna
+    } else if format!("{p} {t} {n}").contains("precursor") {
+        Kind::Precursor
     } else if p.contains("escapepod") || p.contains("lifepod") {
         Kind::Lifepod
-    } else if p.contains("/abandonedbases/")
-        || p.contains("/environment/precursor/")
-        || p.contains("lostriverbase")
-        || p.contains("lavacastlebase")
-        || p.contains("/lavabase/")
-        || p.contains("submarine/build")
-    {
-        Kind::Base
-    } else if p.contains("/environment/wrecks/explorablewreck_") {
-        Kind::LargeWreck
-    } else if p.contains("/fragments/") || t.ends_with("fragment") {
-        Kind::Fragment
-    } else if p.contains("/wrecks/") || p.contains("/debris/") {
-        Kind::Wreck
-    } else if p.contains("/creatures/") || p.contains("/eggs/") {
-        Kind::Fauna
-    } else if [
-        "limestonechunk",
-        "sandstonechunk",
-        "shalechunk",
-        "basaltchunk",
-    ]
-    .contains(&t.as_str())
-        || t.starts_with("drillable")
-        || ["limestone", "sandstone", "shale", "basalt", "obsidian"]
-            .iter()
-            .any(|s| p.contains(s))
+    } else if matches!(
+        t.as_str(),
+        "floatingstone" | "membraintree" | "purplebraincoral" | "crashhome" | "redtiprockthings"
+    ) {
+        Kind::Flora
+    } else if t.contains("skeleton") {
+        Kind::Landmark
+    } else if p.contains("/tools/") {
+        Kind::Equipment
+    } else if p.contains("/food/") {
+        Kind::Food
+    } else if matches!(
+        t.as_str(),
+        "limestonechunk" | "sandstonechunk" | "shalechunk" | "basaltchunk"
+    ) || t.starts_with("drillable")
+        || stem_has(&["limestone", "sandstone", "shale", "basalt", "obsidian"])
     {
         Kind::Outcrop
-    } else if p.contains("/fragments/") || t.ends_with("fragment") {
-        Kind::Fragment
     } else if p.contains("/natural/") {
         Kind::Material
-    } else if [
-        "/doodads/coral_reef/",
-        "/doodads/coral_reef_light/",
-        "/doodads/land/",
-    ]
-    .iter()
-    .any(|s| p.contains(s))
-        && ![
-            "rock",
-            "boulder",
-            "entrance",
-            "lower_plate",
-            "connector",
-            "stalactite",
-            "collision",
-        ]
-        .iter()
-        .any(|s| p.contains(s))
+    } else if p.contains("/debris/") || p.contains("/wrecks/") || p.contains("/environment/aurora/")
     {
-        Kind::Flora
-    } else if [
-        "wreck",
-        "escapepod",
-        "precursor",
-        "aurora",
-        "abandoned",
-        "degas",
-        "alien",
-    ]
-    .iter()
-    .any(|s| p.contains(s))
+        Kind::Wreck
+    } else if let Some(kind) = doodad_kind {
+        kind
+    } else if p.contains("/abandonedbases/")
+        || p.contains("submarine/build")
+        || (p.contains("/researchbase/") && stem.starts_with("base_"))
+        || stem.starts_with("alterra_base_")
+        || stem_has(&["lostriverbase", "lavacastlebase"])
+    {
+        Kind::Base
+    } else if ["aurora", "abandoned", "degas", "alien"]
+        .iter()
+        .any(|needle| p.contains(needle))
     {
         Kind::Landmark
     } else {
@@ -1185,7 +1374,7 @@ pub fn inventory_for_regions_matching(
                 BTreeMap::new();
             for c in candidates
                 .iter()
-                .filter(|c| mask & (1 << c.slot) != 0 && c.weight > 0.0 && allowed(c.entity))
+                .filter(|c| c.count > 0 && c.slot < 32 && mask & (1u32 << c.slot) != 0 && c.weight > 0.0 && allowed(c.entity))
             {
                 let e = &meta.types[c.entity];
                 names

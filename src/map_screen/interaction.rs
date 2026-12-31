@@ -2123,10 +2123,12 @@ impl Atlas {
                         .map(|i| self.maps[self.layer.index()].heights[i])
                         .filter(|h| h.is_finite())
                     {
-                        let label = if h > 0.0 {
-                            format!("Elevation - {h:.0}M")
+                        // The game floors depth; rounding read
+                        // 10.6 m deep as 11M against its 10M.
+                        let label = if h >= 0.0 {
+                            format!("Elevation - {:.0}M", h.floor())
                         } else {
-                            format!("Depth - {:.0}M", -h)
+                            format!("Depth - {:.0}M", (-h).floor())
                         };
                         crate::ui_polish::map_caption(
                             &painter,

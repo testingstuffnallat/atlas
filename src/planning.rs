@@ -4575,6 +4575,7 @@ impl MapTools {
                 "Expected in coverage: {}",
                 (self.counts.0 as f64 + self.counts.1 + 1e-7).floor() as u64
             ));
+            crate::ui_polish::badge(ui, "Unrestricted, Fresh-World", crate::ui_polish::MUTED());
         });
     }
     pub fn temperature_controls(&mut self, ui: &mut egui::Ui, meta: &atlas_core::Metadata) {

@@ -105,6 +105,17 @@ class ExcludedCidTests(unittest.TestCase):
         self.assertEqual(result["stats"]["excluded_cid:" + excluded[1]], 1)
 
 
+class SlotDedupTests(unittest.TestCase):
+    def test_same_slot_uid_merges_once(self):
+        slots, seen = [], set()
+        stats = world.collections.Counter()
+        slot = [0, 0, 0, 1, 1, 1.0, "BatchObjectsCache/a.bin", "uid:0"]
+        world.merge_slots(slots, [slot], seen, stats)
+        world.merge_slots(slots, [list(slot)], seen, stats)
+        self.assertEqual(len(slots), 1)
+        self.assertEqual(stats["duplicate_slots"], 1)
+
+
 class AtmosphereVolumeEvidenceTests(unittest.TestCase):
     def test_placed_volumes_are_recorded_and_unplaced_counted(self):
         placed = obj("volume", pos=(10, -20, 30), scale=(2, 3, 4))

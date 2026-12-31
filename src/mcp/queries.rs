@@ -501,7 +501,7 @@ pub fn temperature(args: &Value) -> Result<Value, String> {
     let depth = args["depth"].as_f64().ok_or("Missing depth")? as f32;
     let time = args["time"].as_f64().ok_or("Missing time")? as f32;
     Ok(
-        json!({"game":game_profile::active().id(),"source":"temperature-rules.json/temperature","biome":biome,"depth":depth,"day_cycle_fraction":time,"temperature_celsius":data.adjusted_temperature(base,depth,time),"limitations":"Imported biome, depth and time-of-day water temperature model, not a live reading near thermal sources."}),
+        json!({"game":game_profile::active().id(),"source":"temperature-rules.json/temperature","biome":biome,"depth":depth,"day_cycle_fraction":time,"temperature_celsius":data.adjusted_temperature(base,depth,time),"limitations":"Imported biome, depth and time-of-day water temperature model. Local heat areas and Perlin variation are not modelled, biome matching is by name prefix so a parent biome may be assigned, and this is not a live reading near thermal sources."}),
     )
 }
 

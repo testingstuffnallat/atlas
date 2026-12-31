@@ -307,7 +307,7 @@ impl World {
                 .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
                 .map(|v| v["rules"]["energy"]["solar"].clone())
                 .unwrap_or_default(),
-            coverage: json!({"reference_directory":reference_root,"map_directory":a.map_data_root,"localization_available":!names.is_empty(),"known_yield_source_types":known_yield_source_types,"yield_rules_available":tech_info["by_entity"].as_object().is_some_and(|v|!v.is_empty()),"source_fingerprint":manifest["source_fingerprint"],"dataset_id":manifest["dataset_id"],"calculation_version":2,"field_guide":guide["coverage"],"placed_objects":a.objects.len(),"spawn_slots":a.slots.len(),"entity_types":a.meta.types.len(),"provenance":"manifest.json, metadata.json, objects.bin, slots.bin, tech-info.json, blueprint-rules.json, temperature-rules.json, food-rules.json, garden-rules.json, renewable-rules.json (split parts only)","scope":"Imported initial-world expectations; renewable production and remaining live-save resources are not finite population totals"}),
+            coverage: json!({"reference_directory":reference_root,"map_directory":a.map_data_root,"localization_available":!names.is_empty(),"known_yield_source_types":known_yield_source_types,"yield_rules_available":tech_info["by_entity"].as_object().is_some_and(|v|!v.is_empty()),"source_fingerprint":manifest["source_fingerprint"],"dataset_id":manifest["dataset_id"],"calculation_version":2,"field_guide":guide["coverage"],"placed_objects":a.objects.len(),"spawn_slots":a.slots.len(),"entity_types":a.meta.types.len(),"provenance":"manifest.json, metadata.json, objects.bin, slots.bin, tech-info.json, blueprint-rules.json, temperature-rules.json, food-rules.json, garden-rules.json, renewable-rules.json (split parts only)","scope":"Imported initial-world expectations, unrestricted by spawn-restriction thinning and without complete-fragment filtering; renewable production and remaining live-save resources are not finite population totals"}),
             planning,
         }
     }
@@ -1129,12 +1129,18 @@ pub fn spawn_rules(app: &DistributionApp, args: &Value) -> Result<Value, String>
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     let probabilities = probabilities(candidates, s);
-    let total_probability: f64 = probabilities.iter().map(|(_, p)| *p).sum();
+    // Count-zero candidates consume roll weight and yield an
+    // empty slot, so empty probability excludes only real spawns.
+    let total_probability: f64 = probabilities
+        .iter()
+        .filter(|(c, _)| c.count > 0)
+        .map(|(_, p)| *p)
+        .sum();
     let offset = args["offset"].as_u64().unwrap_or(0) as usize;
     let n = super::limit(args);
-    let rows=probabilities.iter().enumerate().skip(offset).take(n).map(|(i,(c,p))|json!({"candidate_index":i,"entity_id":c.entity,"tech":a.meta.types.get(c.entity).map(|e|e.tech.as_str()),"prefab_id":a.meta.types.get(c.entity).map(|e|e.id.as_str()),"weight":c.weight,"required_mask_bit":c.slot,"selection_probability":p,"selection_percent":p*100.,"spawn_group_count":c.count,"expected_entities":p*c.count as f64})).collect::<Vec<_>>();
+    let rows=probabilities.iter().enumerate().skip(offset).take(n).map(|(i,(c,p))|json!({"candidate_index":i,"entity_id":c.entity,"tech":a.meta.types.get(c.entity).map(|e|e.tech.as_str()),"prefab_id":a.meta.types.get(c.entity).map(|e|e.id.as_str()),"weight":c.weight,"slot_type":c.slot,"selection_probability":p,"selection_percent":p*100.,"spawn_group_count":c.count,"expected_entities":p*c.count as f64})).collect::<Vec<_>>();
     Ok(
-        json!({"game":game_profile::active().id(),"dataset_revision":revision(a),"slot_index":index,"position":s.position,"density":s.density,"mask":s.mask,"region":location_region(a,s.position,*a.slot_layers.get(index).unwrap_or(&MapLayer::Surface),Some(s.biome)),"source_batch":a.meta.sources.get(s.source),"empty_probability":(1.-total_probability).max(0.),"candidate_count":probabilities.len(),"offset":offset,"next_offset":(offset+n<probabilities.len()).then_some(offset+n),"candidates":rows,"formula":"p=(weight/density)/max(1,sum(all compatible weights/density)); expected_entities=p*group_count. Candidates are mutually exclusive outcomes; group members are not independent rolls."}),
+        json!({"game":game_profile::active().id(),"dataset_revision":revision(a),"slot_index":index,"position":s.position,"density":s.density,"mask":s.mask,"region":location_region(a,s.position,*a.slot_layers.get(index).unwrap_or(&MapLayer::Surface),Some(s.biome)),"source_batch":a.meta.sources.get(s.source),"empty_probability":(1.-total_probability).max(0.),"candidate_count":probabilities.len(),"offset":offset,"next_offset":(offset+n<probabilities.len()).then_some(offset+n),"candidates":rows,"formula":"p=(weight/density)/max(1,sum(all compatible weights/density)); expected_entities=p*group_count. Candidates are mutually exclusive outcomes; group members are not independent rolls.","limitations":"Fresh-world probabilities: complete-fragment filtering/boosting is not applied without a save, and spawn-restriction thinning is not modelled, so amounts are unrestricted maxima. slot_type is the EntitySlot.Type ordinal the slot mask must contain."}),
     )
 }
 pub(super) fn probabilities<'a>(

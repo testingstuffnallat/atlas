@@ -15,6 +15,10 @@ pub(super) struct SiteResult {
     /// bite/attack/melee damage evidence. None means no such
     /// placement is in the imported data, not that the site is safe.
     nearest_predator: Option<f32>,
+    /// Nearest hostile spawn slot inside the search radius. Slot
+    /// spawns are possible, not placed, so this is separate from
+    /// the fixed-placement distance above.
+    nearest_predator_slot: Option<f32>,
     /// Expected hostile fauna within the search radius,
     /// fixed placements plus normalised spawn-slot expectations.
     predator_expected: f64,
@@ -134,6 +138,8 @@ pub(super) struct Comparison {
     /// Whether any imported entity carries attack damage evidence.
     /// Without it, predator safety is unknown, never perfect.
     attack_data_known: bool,
+    /// A save's complete-fragment set filtered spawn amounts.
+    fragment_filter_applied: bool,
 }
 #[derive(Clone)]
 struct Entity {
@@ -154,6 +160,7 @@ struct Entity {
     /// under a Defensive badge, excluded from safety/nearest.
     defensive: bool,
     fauna_unknown: bool,
+    fragment_state: atlas_core::FragmentState,
 }
 #[allow(clippy::too_many_arguments)] // classification evidence inputs
 fn classify(
@@ -241,6 +248,7 @@ fn compare(
     yields: BTreeMap<usize, crate::resource_estimates::Yield>,
     names: BTreeMap<String, String>,
     background: Vec<(String, Option<f32>, Option<f32>, Option<bool>, Option<f32>)>,
+    fragment_filter_applied: bool,
 ) -> Comparison {
     let mut results = vec![];
     for (site, (biome, temperature, solar, radiation, travel)) in sites.into_iter().zip(background)
@@ -250,6 +258,7 @@ fn compare(
         let mut predator_species = BTreeMap::<String, (String, f64, Option<f32>)>::new();
         let mut predator_expected = 0.;
         let mut nearest_predator: Option<f32> = None;
+        let mut nearest_predator_slot: Option<f32> = None;
         let mut scanner_counts = scanner_radii.map(|_| [0.; 2]);
         let scan_limit = scanner_radii.map(|r| r[1]).unwrap_or(0.);
         let mut category_counts = BTreeMap::<(SiteCategory, usize), f64>::new();
@@ -317,7 +326,16 @@ fn compare(
                 crate::planning::distance_squared(site.position, slot.position).sqrt();
             let within = slot_distance <= radius;
             if let Some(entries) = candidates.get(&slot.biome) {
-                for (candidate, count) in atlas_core::expected_candidates(entries, slot) {
+                for (candidate, count) in atlas_core::expected_candidates_filtered(
+                    entries,
+                    slot,
+                    |candidate| {
+                        entities
+                            .get(candidate.entity)
+                            .map(|e| e.fragment_state)
+                            .unwrap_or(atlas_core::FragmentState::NotFragment)
+                    },
+                ) {
                     let Some(e) = entities.get(candidate.entity) else {
                         continue;
                     };
@@ -334,6 +352,13 @@ fn compare(
                         continue;
                     }
                     if e.hostile || e.hostile_leviathan {
+                        if count > 0. {
+                            nearest_predator_slot = Some(
+                                nearest_predator_slot
+                                    .unwrap_or(f32::INFINITY)
+                                    .min(slot_distance),
+                            );
+                        }
                         predator_expected += count;
                         let row = predator_species.entry(e.tech.clone()).or_insert((
                             e.name.clone(),
@@ -502,6 +527,7 @@ fn compare(
             nearest_heat: nearest_heat.map(f32::sqrt),
             nearest_wreck: nearest_wreck.map(f32::sqrt),
             nearest_predator: nearest_predator.map(f32::sqrt),
+            nearest_predator_slot,
             predator_expected,
             predators,
             scanner_counts,
@@ -520,6 +546,7 @@ fn compare(
         radius,
         scanner_radii,
         attack_data_known: entities.iter().any(|e| e.attack || e.hostile),
+        fragment_filter_applied,
     }
 }
 
@@ -683,6 +710,10 @@ impl Dashboard {
     ) {
         let sites = self.sites.clone();
         let radius = self.site_radius;
+        let scanned_tech: Option<std::collections::BTreeSet<u64>> = save
+            .and_then(|s| s["scanned_tech"].as_array())
+            .map(|values| values.iter().filter_map(Value::as_u64).collect());
+        let fragment_filter_applied = scanned_tech.is_some();
         let fragment_techs: std::collections::BTreeSet<String> = rules
             .blueprints
             .values()
@@ -745,6 +776,18 @@ impl Dashboard {
                     hostile,
                     hostile_leviathan: leviathan && hostile,
                     defensive,
+                    fragment_state: if !fragment_techs.contains(&e.tech) {
+                        atlas_core::FragmentState::NotFragment
+                    } else if scanned_tech.as_ref().is_some_and(|scanned| {
+                        rules
+                            .tech_ids
+                            .get(&e.tech)
+                            .is_some_and(|id| scanned.contains(id))
+                    }) {
+                        atlas_core::FragmentState::CompleteFragment
+                    } else {
+                        atlas_core::FragmentState::Fragment
+                    },
                     fauna_unknown: kind == Kind::Fauna
                         && !data.known_fauna_techs.contains(&e.tech)
                         && !data.food_fauna_techs.contains(&e.tech)
@@ -864,6 +907,7 @@ impl Dashboard {
                 yields,
                 names,
                 background,
+                fragment_filter_applied,
             )
         }));
     }
@@ -1183,6 +1227,19 @@ impl Dashboard {
         // up for display; the word itself appears once in card
         // titles instead of on every row.
         let attack_data_known = comparison.attack_data_known;
+        ui.horizontal_wrapped(|ui| {
+            badge(ui, "Unrestricted Spawn Amounts", MUTED())
+                .hover_text_once("Spawn-restriction thinning is not modelled.");
+            badge(
+                ui,
+                if comparison.fragment_filter_applied {
+                    "Complete Fragments Filtered"
+                } else {
+                    "Fresh-World Fragments"
+                },
+                MUTED(),
+            );
+        });
         let scanner_radii = comparison.scanner_radii;
         let site_count = comparison.results.len();
         let section_filter = self.site_section_filter.clone();
@@ -1213,6 +1270,7 @@ impl Dashboard {
                             "Water Temperature",
                             &amount(result.temperature.map(|v| v as f64), "°C"),
                         );
+                        badge(ui, "Heat Areas Not Modelled", MUTED());
                         value_row(
                             ui,
                             "Solar Depth Factor",
@@ -1363,15 +1421,26 @@ impl Dashboard {
                             }
                             value_row(
                                 ui,
-                                "Nearest Hostile Fauna",
+                                "Nearest Fixed Hostile Fauna",
                                 &result
                                     .nearest_predator
                                     .map(|d| format!("{d:.0} m"))
                                     .unwrap_or_else(|| "None in Imported Placements".into()),
                             );
-                            for (tech, name, count, nearest) in result.predators.iter().take(5) {
+                            value_row(
+                                ui,
+                                "Nearest Hostile Spawn Slot",
+                                &result
+                                    .nearest_predator_slot
+                                    .map(|d| format!("{d:.0} m"))
+                                    .unwrap_or_else(|| "None in Radius".into()),
+                            );
+                            for (tech, name, count, nearest) in &result.predators {
                                 ui.horizontal(|ui| {
                                     ui.label(crate::identifiers::tech_label(name, tech));
+                                    if data.conditional_fauna_techs.contains(tech) {
+                                        badge(ui, "Conditional", GOLD());
+                                    }
                                     badge(ui, &format_expected(*count), RED());
                                     if let Some(d) = nearest {
                                         badge(ui, &format!("{d:.0} m"), MUTED());
@@ -1380,13 +1449,15 @@ impl Dashboard {
                             }
                         },
                     );
-                    let raw_total: f64 = result.materials.iter().map(|(_, _, count)| count).sum();
+                    // No header total: unlike materials are not
+                    // cross-totalled, and a wanted-only filter would
+                    // make a summed badge describe hidden rows.
                     site_card(
                         ui,
                         &site,
                         "Expected Raw Materials",
                         true,
-                        Some((format_expected(raw_total), ACCENT())),
+                        None,
                         &section_filter,
                         |ui| {
                             let mut shown = 0;
@@ -2018,6 +2089,8 @@ mod tests {
                 hostile_leviathan: false,
                 defensive: false,
                 fauna_unknown: false,
+            fragment_state: atlas_core::FragmentState::NotFragment,
+                fragment_state: atlas_core::FragmentState::NotFragment,
             },
             Entity {
                 tech: "SandstoneChunk".into(),
@@ -2029,6 +2102,8 @@ mod tests {
                 hostile_leviathan: false,
                 defensive: false,
                 fauna_unknown: false,
+            fragment_state: atlas_core::FragmentState::NotFragment,
+                fragment_state: atlas_core::FragmentState::NotFragment,
             },
         ];
         let slot = Slot {
@@ -2084,6 +2159,7 @@ mod tests {
             yields,
             BTreeMap::new(),
             vec![("Biome".into(), None, None, None, None)],
+            false,
         );
         let r = &result.results[0];
         assert!((r.categories[0].total - 75.).abs() < 0.001);
@@ -2191,6 +2267,8 @@ mod tests {
                 hostile_leviathan: false,
                 defensive: false,
                 fauna_unknown: false,
+            fragment_state: atlas_core::FragmentState::NotFragment,
+                fragment_state: atlas_core::FragmentState::NotFragment,
             })
             .collect();
         let yields = meta
@@ -2224,6 +2302,7 @@ mod tests {
             yields,
             planning.names.clone(),
             vec![("Biome".into(), None, None, None, None)],
+            false,
         );
         let r = &result.results[0];
         assert!(r.categories[0].total > 0.);
@@ -2250,6 +2329,8 @@ mod tests {
                 hostile_leviathan: false,
                 defensive: false,
                 fauna_unknown: false,
+            fragment_state: atlas_core::FragmentState::NotFragment,
+                fragment_state: atlas_core::FragmentState::NotFragment,
             },
             Entity {
                 tech: "Ore".into(),
@@ -2261,6 +2342,8 @@ mod tests {
                 hostile_leviathan: false,
                 defensive: false,
                 fauna_unknown: false,
+            fragment_state: atlas_core::FragmentState::NotFragment,
+                fragment_state: atlas_core::FragmentState::NotFragment,
             },
             Entity {
                 tech: "Vent".into(),
@@ -2272,6 +2355,8 @@ mod tests {
                 hostile_leviathan: false,
                 defensive: false,
                 fauna_unknown: false,
+            fragment_state: atlas_core::FragmentState::NotFragment,
+                fragment_state: atlas_core::FragmentState::NotFragment,
             },
             Entity {
                 tech: "Wreck".into(),
@@ -2283,6 +2368,8 @@ mod tests {
                 hostile_leviathan: false,
                 defensive: false,
                 fauna_unknown: false,
+            fragment_state: atlas_core::FragmentState::NotFragment,
+                fragment_state: atlas_core::FragmentState::NotFragment,
             },
         ];
         let objects = vec![
@@ -2348,6 +2435,7 @@ mod tests {
             BTreeMap::new(),
             BTreeMap::new(),
             vec![("Biome".into(), Some(20.), Some(1.), None, Some(10.))],
+            false,
         );
         let row = &result.results[0];
         assert_eq!(row.expected, 2.);
@@ -2373,6 +2461,8 @@ mod tests {
                 hostile_leviathan: false,
                 defensive: false,
                 fauna_unknown: false,
+            fragment_state: atlas_core::FragmentState::NotFragment,
+                fragment_state: atlas_core::FragmentState::NotFragment,
             },
             Entity {
                 tech: "Biter".into(),
@@ -2384,6 +2474,8 @@ mod tests {
                 hostile_leviathan: false,
                 defensive: false,
                 fauna_unknown: false,
+            fragment_state: atlas_core::FragmentState::NotFragment,
+                fragment_state: atlas_core::FragmentState::NotFragment,
             },
         ];
         let objects = vec![
@@ -2412,6 +2504,7 @@ mod tests {
             BTreeMap::new(),
             BTreeMap::new(),
             vec![("Biome".into(), None, None, None, None)],
+            false,
         );
         let row = &result.results[0];
         assert!(result.attack_data_known);
@@ -2449,6 +2542,7 @@ mod tests {
             hostile_leviathan: false,
             defensive: false,
             fauna_unknown: false,
+            fragment_state: atlas_core::FragmentState::NotFragment,
         }];
         let objects = vec![Placement {
             position: [30., 0., 40.],
@@ -2469,6 +2563,7 @@ mod tests {
             BTreeMap::new(),
             BTreeMap::new(),
             vec![("Biome".into(), None, None, None, None)],
+            false,
         );
         let row = &result.results[0];
         assert_eq!(row.categories[14].total, 1.);
@@ -2487,6 +2582,7 @@ mod tests {
             hostile_leviathan: false,
             defensive: false,
             fauna_unknown: false,
+            fragment_state: atlas_core::FragmentState::NotFragment,
         }
     }
     #[test]
@@ -2528,6 +2624,7 @@ mod tests {
             BTreeMap::new(),
             BTreeMap::new(),
             vec![("Biome".into(), None, None, None, None)],
+            false,
         );
         let flora = &result.results[0].categories[13];
         assert!((flora.total - 10.).abs() < 0.001, "{}", flora.total);
@@ -2617,6 +2714,7 @@ mod tests {
             yields,
             BTreeMap::new(),
             vec![("Biome".into(), None, None, None, None)],
+            false,
         );
         let row = &result.results[0];
         assert_eq!(row.categories[0].total, 10.);
@@ -2750,6 +2848,7 @@ mod tests {
             BTreeMap::new(),
             BTreeMap::new(),
             vec![("Biome".into(), None, None, None, None)],
+            false,
         );
         let row = &result.results[0];
         assert_eq!(row.categories[6].total, 1.);
@@ -2784,6 +2883,7 @@ mod tests {
             BTreeMap::new(),
             BTreeMap::new(),
             vec![("Biome".into(), None, None, None, None)],
+            false,
         );
         let row = &result.results[0];
         assert_eq!(row.categories[4].total, 1.);
@@ -2820,6 +2920,7 @@ mod tests {
             BTreeMap::new(),
             BTreeMap::new(),
             vec![("Biome".into(), None, None, None, None)],
+            false,
         );
         let row = &result.results[0];
         assert_eq!(row.categories[3].total, 1.);

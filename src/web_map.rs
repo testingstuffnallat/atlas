@@ -731,7 +731,7 @@ fn object_groups_json(
                 .filter(|((biome, mask), _)| {
                     meta.candidates.get(&biome.to_string()).is_some_and(|candidates| {
                         candidates.iter().any(|candidate| {
-                            ids.contains(&candidate.entity) && mask & (1 << candidate.slot) != 0
+                            candidate.count > 0 && ids.contains(&candidate.entity) && candidate.slot < 32 && mask & (1u32 << candidate.slot) != 0
                         })
                     })
                 })

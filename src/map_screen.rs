@@ -648,7 +648,7 @@ impl Atlas {
                     .filter(|((biome, mask), _)| {
                         meta.candidates.get(&biome.to_string()).is_some_and(|cs| {
                             cs.iter()
-                                .any(|c| ids.contains(&c.entity) && mask & (1 << c.slot) != 0)
+                                .any(|c| c.count > 0 && ids.contains(&c.entity) && c.slot < 32 && mask & (1u32 << c.slot) != 0)
                         })
                     })
                     .map(|(_, count)| count)
@@ -1895,7 +1895,7 @@ impl Atlas {
                         .get(&biome.to_string())
                         .is_some_and(|cs| {
                             cs.iter()
-                                .any(|c| matching.contains(&c.entity) && mask & (1 << c.slot) != 0)
+                                .any(|c| c.count > 0 && matching.contains(&c.entity) && c.slot < 32 && mask & (1u32 << c.slot) != 0)
                         })
                 })
                 .map(|(_, count)| count)
@@ -1923,7 +1923,7 @@ impl Atlas {
             &mut enabled,
             crate::ui_polish::MUTED(),
             self.inspect_entity.is_some_and(|i| row.ids.contains(&i)),
-            "Click name to inspect; checkbox shows or hides on the map",
+            "Counts are placed objects / possible spawn slots, not expected amounts. Click name to inspect; checkbox shows or hides on the map",
         );
         if clicked || changed {
             self.inspect_entity = row.ids.first().copied();
@@ -2027,13 +2027,13 @@ impl Atlas {
                         let mut checked = self.filters.selected.contains(key);
                         let help = match key {
                             "Item" => {
-                                "The object has a pickup component, though scripts may currently prevent pickup."
+                                "The object has a pickup component, though scripts may currently prevent pickup. Objects whose capability was not extracted are omitted."
                             }
-                            "Pickupable" => "The object starts out pickupable.",
+                            "Pickupable" => "The object starts out pickupable. Objects whose capability was not extracted are omitted.",
                             "Scannable" => {
                                 "Has a matching entry in the game's scanner table. Objects with no known type are omitted."
                             }
-                            "Interactive" => "The object can be interacted with by hand.",
+                            "Interactive" => "The object can be interacted with by hand. Objects whose capability was not extracted are omitted.",
                             "SceneryTechnical" => {
                                 "Scenery and technical objects, from the game's prefab paths and extracted components."
                             }
@@ -2610,24 +2610,33 @@ impl Atlas {
                     .strong()
                     .color(crate::ui_polish::GOLD()),
             );
+            crate::ui_polish::badge(ui, "Unrestricted, Fresh-World", crate::ui_polish::MUTED());
             if let Some(candidates) = self.meta.candidates.get(&s.biome.to_string()) {
-                for c in candidates.iter().filter(|c| eligible(c, &s)) {
+                let probabilities = atlas_core::spawn_probabilities(candidates, &s);
+                let total: f64 = probabilities.iter().map(|(_, p)| *p).sum();
+                for (c, probability) in probabilities
+                    .into_iter()
+                    .filter(|(c, _)| c.count > 0)
+                {
                     if ui
                         .selectable_label(
                             self.inspect_entity == Some(c.entity),
                             format!(
-                                "{}, Relative Weight {:.4}",
+                                "{}, Spawn Chance {:.1}%",
                                 crate::format::quantity(
                                     &self.names.label(&self.meta.types[c.entity]),
                                     c.count
                                 ),
-                                c.weight / s.density
+                                probability * 100.
                             ),
                         )
                         .clicked()
                     {
                         self.inspect_entity = Some(c.entity);
                     }
+                }
+                if total < 1. {
+                    ui.weak(format!("Empty, Spawn Chance {:.1}%", (1. - total) * 100.));
                 }
             }
         }
