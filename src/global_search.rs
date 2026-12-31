@@ -304,13 +304,30 @@ pub(crate) struct GlobalSearch {
     icon_revision: u64,
     icon_paths: std::collections::BTreeMap<DestIcon, Option<String>>,
     /// Theme-masked embedded icons: Map biome key, Commands
-    /// terminal. Alpha only, tinted at draw time.
-    masked_icons: Option<[egui::TextureHandle; 2]>,
+    /// terminal, Settings gear. Alpha only, tinted at draw
+    /// time.
+    masked_icons: Option<[egui::TextureHandle; 3]>,
 }
 
 impl GlobalSearch {
     pub(crate) fn invalidate(&mut self) {
         self.built = None;
+    }
+
+    /// Escape closes the overlay before any tab sees it. The
+    /// overlay draws after the tab screens, so without this
+    /// first claim a tab shortcut (planner deselect, map panel
+    /// close, a focused search field) consumes Escape and the
+    /// overlay stays open. Called at the top of the frame;
+    /// consuming the key here means nothing else this frame
+    /// can also act on it.
+    pub(crate) fn close_on_escape(&mut self, ctx: &egui::Context) -> bool {
+        if self.open && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.open = false;
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn toggle(&mut self) {
@@ -381,7 +398,7 @@ impl GlobalSearch {
         self.generation = self.generation.wrapping_add(1);
     }
 
-    fn masked_icons(&mut self, ctx: &egui::Context) -> [egui::TextureHandle; 2] {
+    fn masked_icons(&mut self, ctx: &egui::Context) -> [egui::TextureHandle; 3] {
         if self.masked_icons.is_none() {
             let load = |name: &str, bytes: &[u8]| {
                 let decoded = image::load_from_memory(bytes)
@@ -414,6 +431,10 @@ impl GlobalSearch {
                 load(
                     "global-search-terminal",
                     include_bytes!("../assets/terminal.png"),
+                ),
+                load(
+                    "global-search-settings-gear",
+                    include_bytes!("../assets/settings-gear.png"),
                 ),
             ]);
         }
@@ -820,7 +841,7 @@ fn paint_destination_icon(
     slot: egui::Rect,
     dest: DestIcon,
     textures: &std::collections::BTreeMap<DestIcon, egui::TextureHandle>,
-    masked: &[egui::TextureHandle; 2],
+    masked: &[egui::TextureHandle; 3],
 ) {
     let colour = crate::ui_polish::TEXT();
     let inner = slot.shrink(4.0);
@@ -894,23 +915,14 @@ fn paint_destination_icon(
             );
         }
         DestIcon::Settings => {
-            // Gear: hub, ring and eight spokes.
-            let centre = inner.center();
-            let radius = inner.width().min(inner.height()) * 0.34;
-            let stroke = egui::Stroke::new(1.6_f32, colour);
-            ui.painter().circle_stroke(centre, radius, stroke);
-            ui.painter().circle_stroke(centre, radius * 0.42, stroke);
-            for step in 0..8 {
-                let angle = step as f32 * std::f32::consts::FRAC_PI_4;
-                let direction = egui::vec2(angle.cos(), angle.sin());
-                ui.painter().line_segment(
-                    [
-                        centre + direction * radius,
-                        centre + direction * (radius * 1.45),
-                    ],
-                    stroke,
-                );
-            }
+            // Supplied gear artwork, theme-masked like the Map
+            // and Commands icons.
+            ui.painter().image(
+                masked[2].id(),
+                crate::ui_polish::aspect_fit_rect(masked[2].size_vec2(), inner),
+                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                colour,
+            );
         }
         DestIcon::None => {}
         imported => {
@@ -1719,6 +1731,44 @@ mod tests {
                 "{breadcrumb}"
             );
         }
+    }
+
+    #[test]
+    fn escape_closes_search_before_any_tab_can_consume_it() {
+        // Guardrail: the overlay claims Escape at the top of
+        // the frame, so a tab shortcut running later in the
+        // same frame finds the key already consumed and the
+        // search closed. Closed search leaves Escape alone.
+        let ctx = egui::Context::default();
+        let escape = || egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut search = GlobalSearch {
+            open: true,
+            ..Default::default()
+        };
+        let mut tab_saw_escape = true;
+        let _ = ctx.run(escape(), |ctx| {
+            assert!(search.close_on_escape(ctx));
+            tab_saw_escape =
+                ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        });
+        assert!(!search.open);
+        assert!(!tab_saw_escape);
+        let mut tab_saw_escape = false;
+        let _ = ctx.run(escape(), |ctx| {
+            assert!(!search.close_on_escape(ctx));
+            tab_saw_escape =
+                ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        });
+        assert!(tab_saw_escape);
     }
 
     #[test]

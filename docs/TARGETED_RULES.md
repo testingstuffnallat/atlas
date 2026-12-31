@@ -366,16 +366,17 @@ code.
   2026. No generic blueprint sprite exists in either catalog.
 - Remove by: an authored mapping from unlock type to sprite in the
   game data, if one is ever found.
-- Global-search destination sprites use the same exact-name rule
-  with candidate names not yet verified against a real import:
-  `Food` for the player-GUI food icon, `TabBlueprints` or
-  `Blueprints` for the PDA blueprints tab, `TabDatabank` or
-  `Databank` for the PDA databank tab, and `TabLog`, `VoiceLog`
-  or `Log` for the PDA voice-log tab. A candidate the shipped
-  atlases do not contain yields no imported icon and global
-  search leaves that destination slot empty at the same size;
-  no related sprite is substituted. Verify or replace these
-  names at the next crafting-icons reimport.
+- Global-search PDA destination sprites are code-proven, not
+  candidates: `uGUI_PDA.SetTabs` loads
+  `SpriteManager.Get(Group.Tab, $"Tab{item}")` per `PDATab`,
+  `Group.Tab` is the `Tabs` atlas, Blueprints is
+  `PDATab.Journal` (`TabJournal`) and Encyclopedia is
+  `PDATab.Encyclopedia` (`TabEncyclopedia`). Strict Tabs-atlas
+  membership; absence fails the icons import loudly. The
+  voice-log entry icon (`PDAData.defaultLogIcon`) and HUD food
+  icon are asset/scene-authored with no code-visible name, so
+  those slots stay empty; `TabLog` is the Log tab icon and is
+  never substituted for the voice-log entry icon.
 
 ## Sunbeam handler references
 

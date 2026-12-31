@@ -3155,6 +3155,10 @@ impl DistributionApp {
 }
 impl eframe::App for DistributionApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // Global search is the topmost overlay on every tab, so
+        // Escape closes it first, before any tab, dialog or
+        // focused field below can consume the key.
+        self.global_search.close_on_escape(ctx);
         // Never follow the OS light/dark setting: egui would otherwise
         // swap to its own style for the system appearance, mixing its
         // palette with the selected Atlas theme. Reapply only when the

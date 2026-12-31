@@ -225,11 +225,16 @@ def _normalised(name):
 # own unlock icon instead, and no drawn substitute is used. Substring
 # matching previously selected ScrollHandle for hand and SignBlueprint
 # for compound, so it is not used.
-# The global-search destination keys (food, blueprints, databank,
-# voice-log) are exact-name candidates for the player-GUI food icon
-# and the PDA tab icons. They are not yet verified against a real
-# import: a name the shipped atlases do not contain simply yields
-# no entry, and global search leaves that destination slot empty.
+# Global-search PDA destination icons are proven from game code:
+# uGUI_PDA.SetTabs loads SpriteManager.Get(Group.Tab, $"Tab{item}")
+# for each PDATab, Group.Tab is the Tabs atlas, Blueprints is
+# PDATab.Journal and Encyclopedia is PDATab.Encyclopedia. There is
+# no TabBlueprints/TabDatabank sprite; label-derived candidates
+# silently yielded nothing in a real import. The voice-log entry
+# icon (PDAData.defaultLogIcon) and the HUD food icon are
+# scene/asset-authored with no code-visible sprite name, so those
+# keys are absent and global search leaves the slot empty rather
+# than substituting the TabLog tab icon or a guessed food sprite.
 UI_ICON_NAMES = {
     "default": ("pda",),
     "fragment-scan": ("fragment",),
@@ -238,15 +243,18 @@ UI_ICON_NAMES = {
     "hand": ("hand",),
     "event": ("radio",),
     "other": ("unknown",),
-    "food": ("food",),
-    "blueprints": ("tabblueprints", "blueprints"),
-    "databank": ("tabdatabank", "databank"),
-    "voice-log": ("tablog", "voicelog", "log"),
+    "blueprints": ("tabjournal",),
+    "databank": ("tabencyclopedia",),
 }
 UI_ICON_ATLAS = {
     "default": "items", "fragment-scan": "items", "object-scan": "items",
     "data-box": "items", "event": "items", "other": "default",
+    "blueprints": "tabs", "databank": "tabs",
 }
+# Keys whose sprite the game code guarantees; absence means the
+# staged export missed the Tabs atlas, so fail instead of
+# silently shipping empty destination slots.
+UI_ICON_REQUIRED = ("blueprints", "databank")
 
 
 def export_ui_icons(exported, output, dumps=None):
@@ -282,11 +290,13 @@ def export_ui_icons(exported, output, dumps=None):
     ensure_dir(destination, parents=True, exist_ok=True)
     result, chosen = {}, {}
     for key, names in UI_ICON_NAMES.items():
+        strict_atlas = key in UI_ICON_REQUIRED
         ranked = sorted(
             (0 if atlas == UI_ICON_ATLAS.get(key) else 1, rank, name.casefold(), name, source)
             for name, source, atlas in candidates
             for rank, wanted in enumerate(names)
             if _normalised(name) == wanted
+            and (not strict_atlas or atlas == UI_ICON_ATLAS[key])
         )
         for _pref, _rank, _folded, name, source in ranked:
             try:
@@ -307,6 +317,12 @@ def export_ui_icons(exported, output, dumps=None):
             result[f"__ui__/{key}"] = "crafting-icons/" + file_name
             chosen[key] = name
             break
+    missing = [key for key in UI_ICON_REQUIRED if key not in chosen]
+    if missing:
+        raise ValueError(
+            "Missing code-guaranteed PDA tab sprite(s) in Tabs atlas: "
+            + ", ".join(UI_ICON_NAMES[key][0] for key in missing)
+        )
     return result, chosen
 
 

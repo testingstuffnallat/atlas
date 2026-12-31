@@ -212,13 +212,14 @@ class UiIconTests(unittest.TestCase):
             root, output = Path(tmp) / "sprites", Path(tmp) / "out"
             root.mkdir(); output.mkdir()
             rows = ""
-            for i, name in enumerate(["PDA", "DataBox", "Scanner", "Hand", "ScrollHandle", "SignBlueprint", "unknown", "Fragment", "PDA2Broken", "Food", "TabBlueprints", "TabDatabank", "TabLog", "Logbook"]):
+            for i, name in enumerate(["PDA", "DataBox", "Scanner", "Hand", "ScrollHandle", "SignBlueprint", "unknown", "Fragment", "PDA2Broken", "Food", "TabJournal", "TabEncyclopedia", "TabLog", "Logbook"]):
                 image = Image.new("RGBA", (20, 20), (0, 0, 0, 0))
                 for x in range(5, 15):
                     for y in range(5, 15):
                         image.putpixel((x, y), (255, 255, 255, 255))
                 image.save(root / f"{name} @{i}.png")
-                rows += f"<Asset><Name>{name}</Name><Container>Assets/UI.spriteatlas</Container><Type>Sprite</Type><PathID>{i}</PathID></Asset>"
+                atlas = "Tabs" if name.startswith("Tab") else "UI"
+                rows += f"<Asset><Name>{name}</Name><Container>Assets/{atlas}.spriteatlas</Container><Type>Sprite</Type><PathID>{i}</PathID></Asset>"
             (root / "assets.xml").write_text(f"<Assets>{rows}</Assets>")
             result, chosen = m.export_ui_icons(root, output)
             self.assertEqual(chosen["default"], "PDA")
@@ -226,12 +227,14 @@ class UiIconTests(unittest.TestCase):
             self.assertEqual(chosen["object-scan"], "Scanner")
             self.assertEqual(chosen["hand"], "Hand")
             self.assertEqual(chosen["fragment-scan"], "Fragment")
-            # Global-search destination sprites resolve by exact
-            # name only: Logbook never answers the voice-log key.
-            self.assertEqual(chosen["food"], "Food")
-            self.assertEqual(chosen["blueprints"], "TabBlueprints")
-            self.assertEqual(chosen["databank"], "TabDatabank")
-            self.assertEqual(chosen["voice-log"], "TabLog")
+            # PDA destination sprites are the code-proven tab
+            # sprites in the Tabs atlas. Food and voice-log have
+            # no code-visible sprite name, so no key is emitted
+            # and TabLog/Food sprites are never substituted.
+            self.assertEqual(chosen["blueprints"], "TabJournal")
+            self.assertEqual(chosen["databank"], "TabEncyclopedia")
+            self.assertNotIn("food", chosen)
+            self.assertNotIn("voice-log", chosen)
             with Image.open(output / result["__ui__/default"]) as image:
                 self.assertEqual(image.size, (10, 10))
 
