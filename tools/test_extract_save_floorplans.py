@@ -108,6 +108,41 @@ class SaveFloorplanTests(unittest.TestCase):
             self.assertIn("Beacon", extractor.ping_components)
             self.assertNotIn("_owner_component", extractor.ping_prefabs["beacon-class"])
 
+    def test_stripped_records_and_rect_transform_hierarchy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            view = write_view(root, [
+                (1, "Root", "GameObject", game_object("Root")),
+                (2, "Panel", "GameObject", game_object("Panel")),
+                (11, "", "Transform", transform(1, children=(12, 99))),
+                (12, "", "RectTransform", transform(
+                    2, parent=11, position=(1, 2, 3))),
+                # Stripped/external dependency records: no owner pointer.
+                (99, "", "Transform", {"m_PathID": 99, "type": "Transform"}),
+                (98, "", "BoxCollider", {"m_PathID": 98, "type": "BoxCollider"}),
+                (97, "", "BoxCollider", {
+                    "m_GameObject": {"m_FileID": 0, "m_PathID": 2},
+                    "m_Center": {"X": 0, "Y": 0, "Z": 0},
+                    "m_Size": {"X": 1, "Y": 1, "Z": 1},
+                    "m_IsTrigger": True,
+                }),
+            ])
+            root_go = ("test.bundle", 1)
+            panel_go = ("test.bundle", 2)
+            self.assertEqual(set(view.descendants(root_go)), {root_go, panel_go})
+            self.assertEqual(view.parent_go(panel_go), root_go)
+            self.assertEqual(
+                view.transform_go(
+                    {"source": "test.bundle"},
+                    {"file_id": 0, "path_id": 12},
+                ),
+                panel_go,
+            )
+            self.assertEqual(len(view.colliders_by_go[panel_go]), 1)
+            extractor = bare_extractor()
+            with self.assertRaisesRegex(ValueError, "Missing Transform for Missing root"):
+                extractor.geometry(view, ("test.bundle", 404), "Missing")
+
     def test_root_selection_requires_exactly_one_class_id(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

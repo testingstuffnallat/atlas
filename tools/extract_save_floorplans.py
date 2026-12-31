@@ -351,6 +351,7 @@ class View:
         self.game_objects = {}
         self.transforms = {}
         self.go_transform = {}
+        self.transform_go_by_key = {}
         self.components = []
         self.components_by_go = {}
         self.colliders_by_go = {}
@@ -363,14 +364,20 @@ class View:
                     self.game_objects[key] = json_file(path)
                 except (ValueError, OSError):
                     self.game_objects[key] = {"m_Name": name or ""}
-            elif kind == "Transform":
+            elif kind in ("Transform", "RectTransform"):
                 try:
                     document = json_file(path)
                 except (ValueError, OSError):
                     continue
+                go = self.owner_go(source, document)
+                if go is None:
+                    # Stripped/external records in a dependency view can
+                    # lack the owner pointer; they are not hierarchy nodes
+                    # this extractor can place, so do not crash indexing.
+                    continue
                 self.transforms[key] = document
-                go = (source, int(document["m_GameObject"]["m_PathID"]))
                 self.go_transform[go] = key
+                self.transform_go_by_key[key] = go
             elif kind == "MonoBehaviour":
                 text = Path(path).read_text(errors="replace", encoding="utf-8-sig")
                 document = None
@@ -406,10 +413,25 @@ class View:
                     document = json_file(path)
                 except (ValueError, OSError):
                     continue
-                go = (source, int(document["m_GameObject"]["m_PathID"]))
+                go = self.owner_go(source, document)
+                if go is None:
+                    continue
                 self.colliders_by_go.setdefault(go, []).append(
                     {"kind": kind, "document": document}
                 )
+
+    @staticmethod
+    def owner_go(source, document):
+        if not isinstance(document, dict):
+            return None
+        pointer = document.get("m_GameObject")
+        if not isinstance(pointer, dict):
+            return None
+        try:
+            path_id = int(pointer.get("m_PathID") or 0)
+        except (TypeError, ValueError):
+            return None
+        return (source, path_id) if path_id else None
 
     def name(self, go):
         document = self.game_objects.get(go) or {}
@@ -424,13 +446,15 @@ class View:
         if transform_key is None:
             return None
         father = self.transforms[transform_key].get("m_Father") or {}
-        father_id = int(father.get("m_PathID") or 0)
+        if not isinstance(father, dict):
+            return None
+        try:
+            father_id = int(father.get("m_PathID") or 0)
+        except (TypeError, ValueError):
+            return None
         if not father_id:
             return None
-        father_transform = self.transforms.get((go[0], father_id))
-        if father_transform is None:
-            return None
-        return (go[0], int(father_transform["m_GameObject"]["m_PathID"]))
+        return self.transform_go_by_key.get((go[0], father_id))
 
     def ancestors(self, go, root=None):
         result = []
@@ -458,13 +482,15 @@ class View:
             if transform_key is None:
                 continue
             for child in self.transforms[transform_key].get("m_Children") or []:
-                child_transform = self.transforms.get(
-                    (go[0], int(child.get("m_PathID") or 0))
-                )
-                if child_transform is not None:
-                    stack.append(
-                        (go[0], int(child_transform["m_GameObject"]["m_PathID"]))
-                    )
+                if not isinstance(child, dict):
+                    continue
+                try:
+                    child_id = int(child.get("m_PathID") or 0)
+                except (TypeError, ValueError):
+                    continue
+                child_go = self.transform_go_by_key.get((go[0], child_id))
+                if child_go is not None:
+                    stack.append(child_go)
         return result
 
     def local_matrix(self, go):
@@ -528,9 +554,9 @@ class View:
         target = self.resolve_pointer(component, pointer)
         if target is None:
             return None
-        transform = self.transforms.get(target)
-        if transform is not None:
-            return (target[0], int(transform["m_GameObject"]["m_PathID"]))
+        owner = self.transform_go_by_key.get(target)
+        if owner is not None:
+            return owner
         return target if target in self.game_objects else None
 
 
@@ -805,6 +831,8 @@ class Extractor:
             self.gaps.append(f"Recursive prefab expansion stopped at {label}")
             return {"triangles": np.empty((0, 3, 3)), "interior": [], "pings": []}
         ancestry = (*ancestry, identity)
+        if root not in view.go_transform:
+            raise ValueError(f"Missing Transform for {label} root")
         triangles = [self.model_triangles(view, root, label)]
         interior = []
         pings = []
