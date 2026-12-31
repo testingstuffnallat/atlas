@@ -832,9 +832,9 @@ pub struct Manager {
     worker_key: String,
     pub message: Option<String>,
     pub imports_busy: bool,
-    /// Group open state, seeded from the shared defaults (Map,
-    /// Tools, Encyclopedia and Events expanded; Crafting, Base
-    /// Planning and Unfinished collapsed).
+    /// Group open state. Every Import Data section/group starts
+    /// collapsed in a fresh state, headers and status visible;
+    /// Advanced Setup keeps its own defaults.
     open: BTreeMap<String, bool>,
 }
 impl Manager {
@@ -1289,6 +1289,7 @@ impl Manager {
                 if let Some(open) = sections_open {
                     for key in [
                         "map",
+                        "terrain",
                         "crafting",
                         "base-planning",
                         "tools",
@@ -1344,15 +1345,15 @@ impl Manager {
                 if let Some(a) = all_action {
                     action = Some(a);
                 }
-                // Map, full width and expanded: Objects, Overlays,
-                // Textures, then the terrain table.
+                // Map, full width: Objects, Overlays, Textures,
+                // then the terrain table.
                 let map_action = self.group_card(
                     ui,
                     game,
                     root,
                     "map",
                     "Map Features",
-                    true,
+                    false,
                     &failures,
                     |manager, ui| {
                         let mut action = None;
@@ -1397,7 +1398,7 @@ impl Manager {
                 }
                 // Terrain settings in their own card, below Map
                 // options, matching Advanced Setup.
-                let mut terrain_open = *self.group_open("terrain", true);
+                let mut terrain_open = *self.group_open("terrain", false);
                 crate::ui_polish::card_compact(ui, |ui| {
                     let mut toggle = false;
                     let terrain_bytes = self.cached_status(game, root, "terrain").1;
@@ -1432,7 +1433,7 @@ impl Manager {
                         action = Some(Action::Profile(request));
                     }
                 });
-                *self.group_open("terrain", true) = terrain_open;
+                *self.group_open("terrain", false) = terrain_open;
                 // One full-width column of cards, in reading order.
                 let left = |manager: &mut Self, ui: &mut egui::Ui| {
                     let mut action = None;
@@ -1497,7 +1498,7 @@ impl Manager {
                         root,
                         "tools",
                         "Tools",
-                        true,
+                        false,
                         &failures,
                         |manager, ui| {
                             let mut action = None;
@@ -1529,7 +1530,7 @@ impl Manager {
                         root,
                         "encyclopedia",
                         "Encyclopedia",
-                        true,
+                        false,
                         &failures,
                         |manager, ui| {
                             let mut action = None;
@@ -1557,7 +1558,7 @@ impl Manager {
                         root,
                         "events",
                         "Events",
-                        true,
+                        false,
                         &failures,
                         |manager, ui| {
                             let mut action = None;
@@ -2224,9 +2225,8 @@ mod tests {
                 );
             },
         );
-        // Map, Tools, Encyclopedia and Events are expanded by
-        // default; Crafting, Base Planning and Unfinished are
-        // collapsed, so their rows stay hidden.
+        // Every section/group is collapsed by default in a fresh
+        // state: headers stay visible, child rows stay hidden.
         assert!(
             output
                 .shapes
@@ -2245,10 +2245,15 @@ mod tests {
                 .iter()
                 .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == label))
         };
-        assert!(shown("Map Objects"));
-        assert!(shown("Map Overlays"));
-        assert!(shown("Texture Palette"));
-        assert!(shown("Blueprints"));
+        assert!(shown("Map Features"));
+        assert!(shown("Map Terrain"));
+        assert!(shown("Tools"));
+        assert!(shown("Encyclopedia"));
+        assert!(shown("Events"));
+        assert!(!shown("Map Objects"));
+        assert!(!shown("Map Overlays"));
+        assert!(!shown("Texture Palette"));
+        assert!(!shown("Blueprints"));
         assert!(!shown("Recipes"));
         assert!(!shown("Precursor Arch Links"));
         assert!(!shown("Brine Pools"));
@@ -2329,9 +2334,10 @@ mod tests {
             "status starts at {} in a 1450px tab",
             partial.1.x
         );
-        // A section label fits on one line too. Unfinished rows
-        // are collapsed by default, so use an ordinary one.
-        assert_eq!(find("Blueprints").3, 1);
+        // A group header fits on one line too. Every group is
+        // collapsed by default, so child rows stay hidden.
+        assert_eq!(find("Crafting").3, 1);
+        assert!(!texts.iter().any(|(text, ..)| text == "Blueprints"));
         assert!(
             !texts
                 .iter()
