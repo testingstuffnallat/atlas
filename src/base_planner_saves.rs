@@ -410,7 +410,7 @@ pub(super) fn groups(
     // with that base's load. Unknown catalogue entries keep the
     // legacy grouping, since their cell-ness cannot be proven.
     let is_cell = |placement: &Placement| {
-        rules::find_piece(pieces, &placement.tech).map_or(true, |piece| piece.is_cell())
+        rules::find_piece(pieces, &placement.tech).is_none_or(|piece| piece.is_cell())
     };
     let cells: Vec<Placement> = plan
         .placements

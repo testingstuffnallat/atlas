@@ -64,7 +64,6 @@ struct DetectedSave {
     modified: SystemTime,
     play_time: Option<u64>,
     mode: Option<&'static str>,
-    corrupted: bool,
     /// Why Load is disabled, when the slot cannot be read for
     /// the active game (corrupted, damaged gameinfo, or a
     /// format Atlas does not read). Mirrors the game hiding
@@ -371,12 +370,13 @@ fn detected_saves_folders(game: crate::game_profile::Game) -> Vec<std::path::Pat
     // Oculus builds save directly under
     // `%AppData%\Subnautica` (`PlatformServicesOculus`), with
     // slots as immediate subfolders, no SavedGames level.
-    if cfg!(target_os = "windows") && game == crate::game_profile::Game::Subnautica {
-        if let Some(app_data) = std::env::var_os("APPDATA") {
-            let folder = std::path::PathBuf::from(app_data).join("Subnautica");
-            if folder.is_dir() {
-                folders.push(folder);
-            }
+    if cfg!(target_os = "windows")
+        && game == crate::game_profile::Game::Subnautica
+        && let Some(app_data) = std::env::var_os("APPDATA")
+    {
+        let folder = std::path::PathBuf::from(app_data).join("Subnautica");
+        if folder.is_dir() {
+            folders.push(folder);
         }
     }
     let mut seen = std::collections::HashSet::new();
@@ -456,9 +456,6 @@ fn scan_detected_saves(
                 mode: info
                     .as_ref()
                     .and_then(|info| game_mode_label(&info["gameMode"])),
-                corrupted: info
-                    .as_ref()
-                    .is_some_and(|info| info["corrupted"].as_bool() == Some(true)),
                 date_ticks: info.as_ref().and_then(|info| info["dateTicks"].as_i64()),
                 cyclops_present: info
                     .as_ref()
@@ -1785,13 +1782,11 @@ mod tests {
         let creative = saves.iter().find(|save| save.name == "slot0001").unwrap();
         assert_eq!(creative.mode, Some("Creative"));
         assert_eq!(creative.play_time, Some(120));
-        assert!(creative.corrupted);
         assert_eq!(creative.status_badge, Some("Corrupted"));
         assert!(creative.load_block.is_some());
         let survival = saves.iter().find(|save| save.name == "slot0000").unwrap();
         assert_eq!(survival.mode, Some("Survival"));
         assert_eq!(survival.play_time, Some(3661));
-        assert!(!survival.corrupted);
         assert!(survival.load_block.is_none());
         assert!(!survival.non_slot_folder);
         assert_eq!(survival.date_ticks, Some(639_343_397_400_000_000));
@@ -1964,7 +1959,6 @@ mod tests {
             modified: std::time::SystemTime::UNIX_EPOCH,
             play_time: Some(3661),
             mode: Some("Survival"),
-            corrupted: false,
             load_block: None,
             status_badge: None,
             non_slot_folder: false,
@@ -2203,7 +2197,6 @@ mod tests {
             modified: std::time::SystemTime::UNIX_EPOCH,
             play_time: Some(60),
             mode: Some("Survival"),
-            corrupted: false,
             load_block: None,
             status_badge: None,
             non_slot_folder: false,

@@ -427,7 +427,7 @@ impl Data {
                     for route in data.blueprints.get(tech).into_iter().flatten() {
                         if route.kind == "compound" {
                             for required in &route.requires {
-                                expand(data, required, Some(tech), seen, seen_labels, out);
+                                expand(data, required, Some(tech), seen, seen_sources, out);
                             }
                         }
                     }

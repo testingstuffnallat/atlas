@@ -1237,10 +1237,8 @@ pub fn kind(e: &Entity) -> Kind {
     } else if ["/coral_reef/", "/coral_reef_light/", "/land/"]
         .iter()
         .any(|needle| p.contains(needle))
-    {
-        Some(Kind::Flora)
-    } else if p.contains("/lost_river/")
-        && stem_has(&["plant", "tree", "root", "coral", "lilly", "amoeboid"])
+        || (p.contains("/lost_river/")
+            && stem_has(&["plant", "tree", "root", "coral", "lilly", "amoeboid"]))
     {
         Some(Kind::Flora)
     } else if p.contains("/lava/") || p.contains("/geometry/") {

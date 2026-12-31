@@ -803,6 +803,7 @@ pub fn estimate_with_resolution(
             if !nodes.contains_key(&stream_id) {
                 let world_decode = add_intermediate("world-decode", &mut nodes);
                 let stream_estimate = script_estimate("prepare_terrain_stream").map(|e| Estimate {
+                    basis: e.basis.clone(),
                     bytes: e.bytes,
                     seconds: e.seconds.map(|seconds| {
                         if source == "mini2" {
@@ -1420,18 +1421,17 @@ fn owned_file_digest(path: &Path) -> Option<(u64, u64, String)> {
             duration.subsec_nanos()
         )
     };
-    static CACHE: std::sync::Mutex<Option<BTreeMap<String, (u64, u64, String)>>> =
-        std::sync::Mutex::new(None);
-    if meta.is_file() {
-        if let Ok(guard) = CACHE.lock() {
-            if let Some(cached) = guard.as_ref().and_then(|map| map.get(&cache_key)) {
-                return Some(cached.clone());
-            }
-        }
+    type FingerprintCache = BTreeMap<String, (u64, u64, String)>;
+    static CACHE: std::sync::Mutex<Option<FingerprintCache>> = std::sync::Mutex::new(None);
+    if meta.is_file()
+        && let Ok(guard) = CACHE.lock()
+        && let Some(cached) = guard.as_ref().and_then(|map| map.get(&cache_key))
+    {
+        return Some(cached.clone());
     }
     let mut hasher = sha2::Sha256::new();
     let (mut total, mut count) = (0_u64, 0_u64);
-    let mut hash_file = |file_path: &Path, hasher: &mut sha2::Sha256| -> Option<u64> {
+    let hash_file = |file_path: &Path, hasher: &mut sha2::Sha256| -> Option<u64> {
         let mut file = std::fs::File::open(file_path).ok()?;
         let mut size = 0_u64;
         let mut chunk = [0_u8; 64 * 1024];
@@ -1473,14 +1473,14 @@ fn owned_file_digest(path: &Path) -> Option<(u64, u64, String)> {
         .map(|byte| format!("{byte:02x}"))
         .collect();
     let result = (total, count, digest);
-    if meta.is_file() {
-        if let Ok(mut guard) = CACHE.lock() {
-            let map = guard.get_or_insert_with(BTreeMap::new);
-            if map.len() > 4096 {
-                map.clear();
-            }
-            map.insert(cache_key, result.clone());
+    if meta.is_file()
+        && let Ok(mut guard) = CACHE.lock()
+    {
+        let map = guard.get_or_insert_with(BTreeMap::new);
+        if map.len() > 4096 {
+            map.clear();
         }
+        map.insert(cache_key, result.clone());
     }
     Some(result)
 }

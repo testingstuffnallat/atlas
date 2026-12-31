@@ -316,10 +316,10 @@ impl Cache {
                 continue;
             };
             let inventory = string_list(&object["inventory"]);
-            if !inventory.is_empty() {
-                if let Some(id) = id_string(&object["id"]) {
-                    object_inventories.insert(id, inventory);
-                }
+            if !inventory.is_empty()
+                && let Some(id) = id_string(&object["id"])
+            {
+                object_inventories.insert(id, inventory);
             }
             self.objects.push(SaveObject {
                 index,

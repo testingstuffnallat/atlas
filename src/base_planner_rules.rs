@@ -3381,7 +3381,7 @@ mod tests {
         let hatch = attached(10, "BaseHatch", 0);
         // Attached hatch blocks its room, unless removed with it.
         assert!(
-            deconstruction_blocker(&pieces, &placed, &[hatch.clone()], &[1].into())
+            deconstruction_blocker(&pieces, &placed, std::slice::from_ref(&hatch), &[1].into())
                 .is_some_and(|blocker| blocker.contains("BaseHatch"))
         );
         assert!(deconstruction_blocker(&pieces, &placed, &[hatch], &[1, 10].into()).is_none());

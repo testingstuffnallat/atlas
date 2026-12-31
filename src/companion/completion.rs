@@ -35,6 +35,7 @@ fn event_bucket(event: &Value) -> String {
     }
 }
 impl Dashboard {
+    #[allow(clippy::too_many_arguments)] // UI entry point mirroring caller state
     pub(super) fn completion_ui(
         &mut self,
         ui: &mut egui::Ui,

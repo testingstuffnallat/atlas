@@ -4036,6 +4036,7 @@ mod tests {
             linked_items: Vec::new(),
             linked_item_ids: Vec::new(),
             legacy: false,
+            ..Default::default()
         };
         let catalog = Catalog {
             items: BTreeMap::from([(
