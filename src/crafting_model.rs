@@ -545,7 +545,8 @@ impl Catalog {
                 closures
                     .iter()
                     .filter(|(other, set)| {
-                        other.as_str() != id.as_str() && outputs.iter().any(|output| set.contains(*output))
+                        other.as_str() != id.as_str()
+                            && outputs.iter().any(|output| set.contains(*output))
                     })
                     .count()
             };

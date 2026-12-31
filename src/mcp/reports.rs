@@ -186,17 +186,18 @@ impl World {
         }).collect();
         let mut entities = entities;
         for index in 0..entities.len() {
-            let distribution: Vec<(String, f64)> = entities[index].source["random_tech_distribution"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|row| {
-                    Some((
-                        row["tech"].as_str()?.to_owned(),
-                        row["probability"].as_f64()?,
-                    ))
-                })
-                .collect();
+            let distribution: Vec<(String, f64)> =
+                entities[index].source["random_tech_distribution"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|row| {
+                        Some((
+                            row["tech"].as_str()?.to_owned(),
+                            row["probability"].as_f64()?,
+                        ))
+                    })
+                    .collect();
             if distribution.is_empty() {
                 continue;
             }

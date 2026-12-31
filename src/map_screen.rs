@@ -656,8 +656,12 @@ impl Atlas {
                     .iter()
                     .filter(|((biome, mask), _)| {
                         meta.candidates.get(&biome.to_string()).is_some_and(|cs| {
-                            cs.iter()
-                                .any(|c| c.count > 0 && ids.contains(&c.entity) && c.slot < 32 && mask & (1u32 << c.slot) != 0)
+                            cs.iter().any(|c| {
+                                c.count > 0
+                                    && ids.contains(&c.entity)
+                                    && c.slot < 32
+                                    && mask & (1u32 << c.slot) != 0
+                            })
                         })
                     })
                     .map(|(_, count)| count)
@@ -1903,8 +1907,12 @@ impl Atlas {
                         .candidates
                         .get(&biome.to_string())
                         .is_some_and(|cs| {
-                            cs.iter()
-                                .any(|c| c.count > 0 && matching.contains(&c.entity) && c.slot < 32 && mask & (1u32 << c.slot) != 0)
+                            cs.iter().any(|c| {
+                                c.count > 0
+                                    && matching.contains(&c.entity)
+                                    && c.slot < 32
+                                    && mask & (1u32 << c.slot) != 0
+                            })
                         })
                 })
                 .map(|(_, count)| count)
@@ -2038,11 +2046,15 @@ impl Atlas {
                             "Item" => {
                                 "The object has a pickup component, though scripts may currently prevent pickup. Objects whose capability was not extracted are omitted."
                             }
-                            "Pickupable" => "The object starts out pickupable. Objects whose capability was not extracted are omitted.",
+                            "Pickupable" => {
+                                "The object starts out pickupable. Objects whose capability was not extracted are omitted."
+                            }
                             "Scannable" => {
                                 "Has a matching entry in the game's scanner table. Objects with no known type are omitted."
                             }
-                            "Interactive" => "The object can be interacted with by hand. Objects whose capability was not extracted are omitted.",
+                            "Interactive" => {
+                                "The object can be interacted with by hand. Objects whose capability was not extracted are omitted."
+                            }
                             "SceneryTechnical" => {
                                 "Scenery and technical objects, from the game's prefab paths and extracted components."
                             }
@@ -2431,11 +2443,7 @@ impl Atlas {
             // manager-tab row; the ping itself still draws, so
             // this is a badge, not a visibility gate.
             if !signal.display_in_manager {
-                crate::ui_polish::badge(
-                    ui,
-                    "Not in PDA Manager",
-                    crate::ui_polish::MUTED(),
-                );
+                crate::ui_polish::badge(ui, "Not in PDA Manager", crate::ui_polish::MUTED());
             }
             crate::ui_polish::coordinates(ui, signal.position);
             if ui.button("Copy Coordinates").clicked() {
@@ -2514,9 +2522,7 @@ impl Atlas {
                     ("Equipment", "Equipment"),
                     ("Pending", "Pending Items"),
                 ] {
-                    if key == "Equipment"
-                        && equipment.is_some_and(|items| !items.is_empty())
-                    {
+                    if key == "Equipment" && equipment.is_some_and(|items| !items.is_empty()) {
                         continue;
                     }
                     if let Some(items) = save["inventories"][key].as_array() {
@@ -2524,7 +2530,9 @@ impl Atlas {
                         inventory_rows(ui, items);
                     }
                 }
-            } else if object["inventory"].as_array().is_some_and(|items| !items.is_empty())
+            } else if object["inventory"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
                 || object["category"].as_str() == Some("Storage")
                 || object["object_kind"].as_str() == Some("Storage")
             {
@@ -2562,19 +2570,19 @@ impl Atlas {
         {
             crate::ui_polish::heading(ui, "Loaded Spawn Slot");
             let biome = slot["biome"].as_u64();
-            ui.label(match biome.and_then(|biome| {
-                self.meta.slot_biomes.get(&biome.to_string())
-            }) {
-                Some(name) => identifiers::preferred_label(
-                    name,
-                    biome.map(|biome| biome.to_string()).as_deref(),
-                    None,
-                ),
-                None if identifiers::prefer_ids() => {
-                    biome.map_or_else(|| "Unknown Biome".into(), |biome| biome.to_string())
-                }
-                None => "Unknown Biome".into(),
-            });
+            ui.label(
+                match biome.and_then(|biome| self.meta.slot_biomes.get(&biome.to_string())) {
+                    Some(name) => identifiers::preferred_label(
+                        name,
+                        biome.map(|biome| biome.to_string()).as_deref(),
+                        None,
+                    ),
+                    None if identifiers::prefer_ids() => {
+                        biome.map_or_else(|| "Unknown Biome".into(), |biome| biome.to_string())
+                    }
+                    None => "Unknown Biome".into(),
+                },
+            );
             let allowed: Vec<&str> = slot["allowed_types"]
                 .as_array()
                 .into_iter()
@@ -2685,10 +2693,7 @@ impl Atlas {
                 // shared probability model, not relative weight.
                 let probabilities = atlas_core::spawn_probabilities(candidates, &s);
                 let total: f64 = probabilities.iter().map(|(_, p)| *p).sum();
-                for (c, probability) in probabilities
-                    .into_iter()
-                    .filter(|(c, _)| c.count > 0)
-                {
+                for (c, probability) in probabilities.into_iter().filter(|(c, _)| c.count > 0) {
                     if ui
                         .selectable_label(
                             self.inspect_entity == Some(c.entity),

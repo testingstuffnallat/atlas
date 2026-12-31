@@ -917,38 +917,83 @@ mod tests {
         };
         // Specific kinds win over the precursor theme.
         assert_eq!(
-            kind(&entity("WorldEntities/Precursor/PDA/PrecursorPDA", "PDA", "PDA")),
+            kind(&entity(
+                "WorldEntities/Precursor/PDA/PrecursorPDA",
+                "PDA",
+                "PDA"
+            )),
             Kind::PDA
         );
         assert_eq!(
-            kind(&entity("WorldEntities/Doodads/Precursor/DataBox", "DataBox", "Data box")),
+            kind(&entity(
+                "WorldEntities/Doodads/Precursor/DataBox",
+                "DataBox",
+                "Data box"
+            )),
             Kind::DataBox
         );
-        assert_eq!(kind(&entity("WorldEntities/Eggs/EmperorEgg", "EmperorEgg", "Egg")), Kind::Eggs);
-        assert_eq!(kind(&entity("WorldEntities/Floater", "Floater", "Floater")), Kind::Fauna);
+        assert_eq!(
+            kind(&entity(
+                "WorldEntities/Eggs/EmperorEgg",
+                "EmperorEgg",
+                "Egg"
+            )),
+            Kind::Eggs
+        );
+        assert_eq!(
+            kind(&entity("WorldEntities/Floater", "Floater", "Floater")),
+            Kind::Fauna
+        );
         assert_eq!(
             kind(&entity("WorldEntities/Tools/Scanner", "Scanner", "Scanner")),
             Kind::Equipment
         );
-        assert_eq!(kind(&entity("WorldEntities/Food/NutrientBlock", "NutrientBlock", "Food")), Kind::Food);
         assert_eq!(
-            kind(&entity("WorldEntities/Doodads/Coral_Reef/Rock_01", "", "Rock")),
+            kind(&entity(
+                "WorldEntities/Food/NutrientBlock",
+                "NutrientBlock",
+                "Food"
+            )),
+            Kind::Food
+        );
+        assert_eq!(
+            kind(&entity(
+                "WorldEntities/Doodads/Coral_Reef/Rock_01",
+                "",
+                "Rock"
+            )),
             Kind::Terrain
         );
         assert_eq!(
-            kind(&entity("WorldEntities/Doodads/Coral_Reef/Coral_01", "", "Coral")),
+            kind(&entity(
+                "WorldEntities/Doodads/Coral_Reef/Coral_01",
+                "",
+                "Coral"
+            )),
             Kind::Flora
         );
         assert_eq!(
-            kind(&entity("WorldEntities/Environment/Aurora/Panel", "", "Panel")),
+            kind(&entity(
+                "WorldEntities/Environment/Aurora/Panel",
+                "",
+                "Panel"
+            )),
             Kind::Wreck
         );
         assert_eq!(
-            kind(&entity("WorldEntities/MembrainTree", "MembrainTree", "Membrain tree")),
+            kind(&entity(
+                "WorldEntities/MembrainTree",
+                "MembrainTree",
+                "Membrain tree"
+            )),
             Kind::Flora
         );
         assert_eq!(
-            kind(&entity("WorldEntities/ReaperSkeleton", "ReaperSkeleton", "Skeleton")),
+            kind(&entity(
+                "WorldEntities/ReaperSkeleton",
+                "ReaperSkeleton",
+                "Skeleton"
+            )),
             Kind::Landmark
         );
     }
@@ -1372,10 +1417,13 @@ pub fn inventory_for_regions_matching(
         if let Some(candidates) = meta.candidates.get(&biome.to_string()) {
             let mut names: BTreeMap<(Kind, String), std::collections::BTreeSet<usize>> =
                 BTreeMap::new();
-            for c in candidates
-                .iter()
-                .filter(|c| c.count > 0 && c.slot < 32 && mask & (1u32 << c.slot) != 0 && c.weight > 0.0 && allowed(c.entity))
-            {
+            for c in candidates.iter().filter(|c| {
+                c.count > 0
+                    && c.slot < 32
+                    && mask & (1u32 << c.slot) != 0
+                    && c.weight > 0.0
+                    && allowed(c.entity)
+            }) {
                 let e = &meta.types[c.entity];
                 names
                     .entry((kind(e), display_name(e).to_owned()))

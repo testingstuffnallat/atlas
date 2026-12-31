@@ -546,11 +546,9 @@ fn bake_highlight_png(
                     meta.origin[0] + ((x as f32 + 0.5) * (meta.world_size / meta.width as f32));
                 let world_z =
                     meta.origin[2] + ((y as f32 + 0.5) * (meta.world_size / meta.height as f32));
-                if let Some(biome) = crate::surface_batch_biome(
-                    meta,
-                    batches,
-                    [world_x, height + 0.01, world_z],
-                ) {
+                if let Some(biome) =
+                    crate::surface_batch_biome(meta, batches, [world_x, height + 0.01, world_z])
+                {
                     return Some(biome);
                 }
             }
@@ -646,11 +644,9 @@ fn layer_regions(
         if layer == MapLayer::Surface {
             regions[index] = if height.is_finite() {
                 let x = meta.origin[0]
-                    + ((index % meta.width) as f32 + 0.5)
-                        * (meta.world_size / meta.width as f32);
+                    + ((index % meta.width) as f32 + 0.5) * (meta.world_size / meta.width as f32);
                 let z = meta.origin[2]
-                    + ((index / meta.width) as f32 + 0.5)
-                        * (meta.world_size / meta.height as f32);
+                    + ((index / meta.width) as f32 + 0.5) * (meta.world_size / meta.height as f32);
                 crate::surface_batch_biome(meta, batches, [x, *height + 0.01, z])
                     .unwrap_or(biomes[index] as usize)
             } else {

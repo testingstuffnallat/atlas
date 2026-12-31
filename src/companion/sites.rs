@@ -345,16 +345,14 @@ fn compare(
                 crate::planning::distance_squared(site.position, slot.position).sqrt();
             let within = slot_distance <= radius;
             if let Some(entries) = candidates.get(&slot.biome) {
-                for (candidate, count) in atlas_core::expected_candidates_filtered(
-                    entries,
-                    slot,
-                    |candidate| {
+                for (candidate, count) in
+                    atlas_core::expected_candidates_filtered(entries, slot, |candidate| {
                         entities
                             .get(candidate.entity)
                             .map(|e| e.fragment_state)
                             .unwrap_or(atlas_core::FragmentState::NotFragment)
-                    },
-                ) {
+                    })
+                {
                     let Some(e) = entities.get(candidate.entity) else {
                         continue;
                     };
@@ -2188,7 +2186,7 @@ mod tests {
                 hostile_leviathan: false,
                 defensive: false,
                 fauna_unknown: false,
-            fragment_state: atlas_core::FragmentState::NotFragment,
+                fragment_state: atlas_core::FragmentState::NotFragment,
             },
             Entity {
                 tech: "SandstoneChunk".into(),
@@ -2200,7 +2198,7 @@ mod tests {
                 hostile_leviathan: false,
                 defensive: false,
                 fauna_unknown: false,
-            fragment_state: atlas_core::FragmentState::NotFragment,
+                fragment_state: atlas_core::FragmentState::NotFragment,
             },
         ];
         let slot = Slot {
@@ -2365,7 +2363,7 @@ mod tests {
                 hostile_leviathan: false,
                 defensive: false,
                 fauna_unknown: false,
-            fragment_state: atlas_core::FragmentState::NotFragment,
+                fragment_state: atlas_core::FragmentState::NotFragment,
             })
             .collect();
         let yields = meta
@@ -2427,7 +2425,7 @@ mod tests {
                 hostile_leviathan: false,
                 defensive: false,
                 fauna_unknown: false,
-            fragment_state: atlas_core::FragmentState::NotFragment,
+                fragment_state: atlas_core::FragmentState::NotFragment,
             },
             Entity {
                 tech: "Ore".into(),
@@ -2439,7 +2437,7 @@ mod tests {
                 hostile_leviathan: false,
                 defensive: false,
                 fauna_unknown: false,
-            fragment_state: atlas_core::FragmentState::NotFragment,
+                fragment_state: atlas_core::FragmentState::NotFragment,
             },
             Entity {
                 tech: "Vent".into(),
@@ -2451,7 +2449,7 @@ mod tests {
                 hostile_leviathan: false,
                 defensive: false,
                 fauna_unknown: false,
-            fragment_state: atlas_core::FragmentState::NotFragment,
+                fragment_state: atlas_core::FragmentState::NotFragment,
             },
             Entity {
                 tech: "Wreck".into(),
@@ -2463,7 +2461,7 @@ mod tests {
                 hostile_leviathan: false,
                 defensive: false,
                 fauna_unknown: false,
-            fragment_state: atlas_core::FragmentState::NotFragment,
+                fragment_state: atlas_core::FragmentState::NotFragment,
             },
         ];
         let objects = vec![
@@ -2556,7 +2554,7 @@ mod tests {
                 hostile_leviathan: false,
                 defensive: false,
                 fauna_unknown: false,
-            fragment_state: atlas_core::FragmentState::NotFragment,
+                fragment_state: atlas_core::FragmentState::NotFragment,
             },
             Entity {
                 tech: "Biter".into(),
@@ -2568,7 +2566,7 @@ mod tests {
                 hostile_leviathan: false,
                 defensive: false,
                 fauna_unknown: false,
-            fragment_state: atlas_core::FragmentState::NotFragment,
+                fragment_state: atlas_core::FragmentState::NotFragment,
             },
         ];
         let objects = vec![

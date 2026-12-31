@@ -755,11 +755,7 @@ impl Gpu {
             gl.bind_vertex_array(Some(self.resolve_vao));
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.color));
-            gl.uniform_1_i32(
-                self.resolve_accum
-                    .as_ref(),
-                0,
-            );
+            gl.uniform_1_i32(self.resolve_accum.as_ref(), 0);
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
         }
     }
@@ -975,34 +971,16 @@ impl Gpu {
                 );
             }
             gl.use_program(Some(self.program));
-            gl.uniform_matrix_4_f32_slice(
-                self.uniforms.matrix.as_ref(),
-                false,
-                &matrix,
-            );
+            gl.uniform_matrix_4_f32_slice(self.uniforms.matrix.as_ref(), false, &matrix);
             gl.uniform_1_f32(self.uniforms.cut.as_ref(), cut);
+            gl.uniform_1_f32(self.uniforms.coverage_bias.as_ref(), 0.);
             gl.uniform_1_f32(
-                self.uniforms.coverage_bias
-                    .as_ref(),
-                0.,
-            );
-            gl.uniform_1_f32(
-                self.uniforms.coverage_top
-                    .as_ref(),
+                self.uniforms.coverage_top.as_ref(),
                 if self.top_down { 1. } else { 0. },
             );
-            gl.uniform_3_f32_slice(
-                self.uniforms.eye.as_ref(),
-                &options.eye,
-            );
-            gl.uniform_3_f32_slice(
-                self.uniforms.target.as_ref(),
-                &options.target,
-            );
-            gl.uniform_1_f32(
-                self.uniforms.opening.as_ref(),
-                options.opening,
-            );
+            gl.uniform_3_f32_slice(self.uniforms.eye.as_ref(), &options.eye);
+            gl.uniform_3_f32_slice(self.uniforms.target.as_ref(), &options.target);
+            gl.uniform_1_f32(self.uniforms.opening.as_ref(), options.opening);
             gl.uniform_1_f32(
                 self.uniforms.biome.as_ref(),
                 if options.biome { 1.0 } else { 0.0 },
@@ -1039,8 +1017,7 @@ impl Gpu {
                 ],
             );
             gl.uniform_3_f32_slice(
-                self.uniforms.depth_light
-                    .as_ref(),
+                self.uniforms.depth_light.as_ref(),
                 &[
                     -0.5 + horizontal * azimuth.cos() + 0.5,
                     1.0 + depth.light_height - 0.707,
@@ -1060,10 +1037,7 @@ impl Gpu {
                 self.uniforms.depth_c.as_ref(),
                 &[depth.black_point, depth.white_point],
             );
-            gl.uniform_2_f32_slice(
-                self.uniforms.range.as_ref(),
-                &options.range,
-            );
+            gl.uniform_2_f32_slice(self.uniforms.range.as_ref(), &options.range);
             // Bind a complete texture to every sampler in the program
             // before the first draw, including the depth prepass whose
             // branches do not sample them: macOS validates inactive
@@ -1073,41 +1047,20 @@ impl Gpu {
             for (unit, uniform) in [(0, &self.uniforms.texture), (1, &self.uniforms.cap_texture)] {
                 gl.active_texture(glow::TEXTURE0 + unit);
                 gl.bind_texture(glow::TEXTURE_2D, Some(self.white_texture));
-                gl.uniform_1_i32(
-                    uniform.as_ref(),
-                    unit as i32,
-                );
+                gl.uniform_1_i32(uniform.as_ref(), unit as i32);
             }
-            gl.uniform_1_i32(
-                self.uniforms.floor_clip
-                    .as_ref(),
-                2,
-            );
+            gl.uniform_1_i32(self.uniforms.floor_clip.as_ref(), 2);
             gl.uniform_1_f32(
-                self.uniforms.floor_view
-                    .as_ref(),
+                self.uniforms.floor_view.as_ref(),
                 if self.floor_clip_enabled { 1.0 } else { 0.0 },
             );
-            gl.uniform_2_f32_slice(
-                self.uniforms.floor_origin
-                    .as_ref(),
-                &self.floor_origin,
-            );
-            gl.uniform_1_f32(
-                self.uniforms.floor_span
-                    .as_ref(),
-                self.floor_span,
-            );
+            gl.uniform_2_f32_slice(self.uniforms.floor_origin.as_ref(), &self.floor_origin);
+            gl.uniform_1_f32(self.uniforms.floor_span.as_ref(), self.floor_span);
             gl.active_texture(glow::TEXTURE2);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.floor_clip));
-            gl.uniform_1_i32(
-                self.uniforms.trim_mask
-                    .as_ref(),
-                3,
-            );
+            gl.uniform_1_i32(self.uniforms.trim_mask.as_ref(), 3);
             gl.uniform_1_f32(
-                self.uniforms.trim_edge
-                    .as_ref(),
+                self.uniforms.trim_edge.as_ref(),
                 if options.trim_map_edge && self.trim_enabled {
                     1.0
                 } else {
@@ -1150,10 +1103,7 @@ impl Gpu {
                 // First measure the overview depth. A deeply buried fine chunk
                 // must not remove a surface that lies in front of it.
                 gl.color_mask(false, false, false, false);
-                gl.uniform_1_f32(
-                    self.uniforms.textured.as_ref(),
-                    0.,
-                );
+                gl.uniform_1_f32(self.uniforms.textured.as_ref(), 0.);
                 gl.bind_vertex_array(Some(self.vao));
                 gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.indices));
                 gl.draw_elements(glow::TRIANGLES, self.count, glow::UNSIGNED_INT, 0);
@@ -1165,21 +1115,13 @@ impl Gpu {
                 gl.stencil_op(glow::KEEP, glow::KEEP, glow::REPLACE);
                 gl.depth_mask(false);
                 gl.depth_func(glow::LEQUAL);
-                gl.uniform_1_f32(
-                    self.uniforms.coverage_bias
-                        .as_ref(),
-                    16.,
-                );
+                gl.uniform_1_f32(self.uniforms.coverage_bias.as_ref(), 16.);
                 for tile in &visible_tiles {
                     gl.bind_vertex_array(Some(tile.vao));
                     gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(tile.buffers[1]));
                     gl.draw_elements(glow::TRIANGLES, tile.count, glow::UNSIGNED_INT, 0);
                 }
-                gl.uniform_1_f32(
-                    self.uniforms.coverage_bias
-                        .as_ref(),
-                    0.,
-                );
+                gl.uniform_1_f32(self.uniforms.coverage_bias.as_ref(), 0.);
                 gl.depth_mask(true);
                 gl.depth_func(glow::LESS);
                 gl.color_mask(true, true, true, true);
@@ -1217,10 +1159,7 @@ impl Gpu {
                 {
                     gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.indices));
                     colours.bind_fallback(gl, self.program);
-                    gl.uniform_1_f32(
-                        self.uniforms.textured.as_ref(),
-                        3.0,
-                    );
+                    gl.uniform_1_f32(self.uniforms.textured.as_ref(), 3.0);
                     gl.draw_elements(glow::TRIANGLES, self.count, glow::UNSIGNED_INT, 0);
                     gl.depth_mask(false);
                     gl.depth_func(glow::EQUAL);
@@ -1232,29 +1171,20 @@ impl Gpu {
                     gl.depth_func(glow::LESS);
                     gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.indices));
                 } else {
-                    gl.uniform_1_f32(
-                        self.uniforms.textured.as_ref(),
-                        0.0,
-                    );
+                    gl.uniform_1_f32(self.uniforms.textured.as_ref(), 0.0);
                     gl.draw_elements(glow::TRIANGLES, self.count, glow::UNSIGNED_INT, 0);
                 }
             }
             gl.disable(glow::STENCIL_TEST);
             gl.stencil_mask(0xff);
             if options.terrain {
-                gl.uniform_1_f32(
-                    self.uniforms.textured.as_ref(),
-                    0.0,
-                );
+                gl.uniform_1_f32(self.uniforms.textured.as_ref(), 0.0);
                 for tile in &visible_tiles {
                     gl.bind_vertex_array(Some(tile.vao));
                     gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(tile.buffers[1]));
                     if let Some(c) = tile.colours.as_ref().filter(|_| options.terrain_colours) {
                         c.bind_fallback(gl, self.program);
-                        gl.uniform_1_f32(
-                            self.uniforms.textured.as_ref(),
-                            3.0,
-                        );
+                        gl.uniform_1_f32(self.uniforms.textured.as_ref(), 3.0);
                         gl.draw_elements(glow::TRIANGLES, tile.count, glow::UNSIGNED_INT, 0);
                         gl.depth_mask(false);
                         gl.depth_func(glow::EQUAL);
@@ -1265,10 +1195,7 @@ impl Gpu {
                         gl.depth_mask(true);
                         gl.depth_func(glow::LESS);
                     } else {
-                        gl.uniform_1_f32(
-                            self.uniforms.textured.as_ref(),
-                            0.0,
-                        );
+                        gl.uniform_1_f32(self.uniforms.textured.as_ref(), 0.0);
                         gl.draw_elements(glow::TRIANGLES, tile.count, glow::UNSIGNED_INT, 0);
                     }
                 }
@@ -1364,33 +1291,16 @@ impl Gpu {
                 }
             }
             gl.use_program(Some(self.marker_program));
-            gl.uniform_matrix_4_f32_slice(
-                self.marker_uniforms.matrix
-                    .as_ref(),
-                false,
-                &matrix,
-            );
-            gl.uniform_1_f32(
-                self.marker_uniforms.pixels
-                    .as_ref(),
-                info.pixels_per_point,
-            );
+            gl.uniform_matrix_4_f32_slice(self.marker_uniforms.matrix.as_ref(), false, &matrix);
+            gl.uniform_1_f32(self.marker_uniforms.pixels.as_ref(), info.pixels_per_point);
             gl.bind_vertex_array(Some(self.marker_vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.marker_buffer));
             if !egui_glow::ShaderVersion::get(gl).is_embedded() {
                 gl.enable(glow::PROGRAM_POINT_SIZE);
             }
             if !options.scene.fills.is_empty() {
-                gl.uniform_1_f32(
-                    self.marker_uniforms.points
-                        .as_ref(),
-                    0.,
-                );
-                gl.uniform_1_f32(
-                    self.marker_uniforms.alpha
-                        .as_ref(),
-                    0.30,
-                );
+                gl.uniform_1_f32(self.marker_uniforms.points.as_ref(), 0.);
+                gl.uniform_1_f32(self.marker_uniforms.alpha.as_ref(), 0.30);
                 gl.enable(glow::BLEND);
                 gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
                 gl.disable(glow::DEPTH_TEST);
@@ -1405,11 +1315,7 @@ impl Gpu {
                 gl.disable(glow::BLEND);
                 gl.enable(glow::DEPTH_TEST);
             }
-            gl.uniform_1_f32(
-                self.marker_uniforms.alpha
-                    .as_ref(),
-                1.,
-            );
+            gl.uniform_1_f32(self.marker_uniforms.alpha.as_ref(), 1.);
             // Draw in the same depth buffer as terrain, so objects behind walls stay hidden.
             gl.depth_func(glow::LEQUAL);
             for (primitive, vertices) in [
@@ -1419,8 +1325,7 @@ impl Gpu {
                 let bytes: Vec<u8> = vertices.iter().flat_map(|v| v.to_ne_bytes()).collect();
                 gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &bytes, glow::STREAM_DRAW);
                 gl.uniform_1_f32(
-                    self.marker_uniforms.points
-                        .as_ref(),
+                    self.marker_uniforms.points.as_ref(),
                     if primitive == glow::POINTS { 1.0 } else { 0.0 },
                 );
                 gl.draw_arrays(primitive, 0, (vertices.len() / 7) as i32);
@@ -1475,18 +1380,13 @@ impl Gpu {
             }
             if !border_vertices.is_empty() {
                 gl.uniform_matrix_4_f32_slice(
-                    self.marker_uniforms.matrix
-                        .as_ref(),
+                    self.marker_uniforms.matrix.as_ref(),
                     false,
                     &[
                         1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
                     ],
                 );
-                gl.uniform_1_f32(
-                    self.marker_uniforms.points
-                        .as_ref(),
-                    0.,
-                );
+                gl.uniform_1_f32(self.marker_uniforms.points.as_ref(), 0.);
                 let bytes: Vec<u8> = border_vertices
                     .iter()
                     .flat_map(|v| v.to_ne_bytes())

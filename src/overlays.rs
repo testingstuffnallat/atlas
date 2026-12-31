@@ -167,9 +167,7 @@ fn brine_hull(corners: &[[f32; 3]; 8]) -> Vec<[f32; 2]> {
     };
     let mut hull: Vec<[f32; 2]> = vec![];
     for point in points.iter().chain(points.iter().rev()) {
-        while hull.len() >= 2
-            && cross(hull[hull.len() - 2], hull[hull.len() - 1], *point) <= 0.
-        {
+        while hull.len() >= 2 && cross(hull[hull.len() - 2], hull[hull.len() - 1], *point) <= 0. {
             hull.pop();
         }
         hull.push(*point);
@@ -305,13 +303,9 @@ impl Overlays {
                         ("Bounds".into(), pool.bounds_source.clone()),
                         ("Acidic".into(), pool.acidic.to_string()),
                     ]);
-                    if let (Some(damage), Some(kind)) =
-                        (pool.damage_per_second, &pool.damage_type)
+                    if let (Some(damage), Some(kind)) = (pool.damage_per_second, &pool.damage_type)
                     {
-                        properties.insert(
-                            "Damage".into(),
-                            format!("{damage} {kind} per Second"),
-                        );
+                        properties.insert("Damage".into(), format!("{damage} {kind} per Second"));
                     }
                     properties
                 },
@@ -327,7 +321,8 @@ impl Overlays {
         let hazards_available = atlas_core::assets::optional_bytes("aurora-hazards.json").is_some();
         let routes_available =
             atlas_core::assets::optional_bytes("sea-treader-paths.json").is_some();
-        let mut build_available = atlas_core::assets::optional_bytes("mvb-placement.json").is_some();
+        let mut build_available =
+            atlas_core::assets::optional_bytes("mvb-placement.json").is_some();
         let hazards: Hazards = atlas_core::assets::optional_bytes("aurora-hazards.json")
             .and_then(|b| serde_json::from_slice(b).ok())
             .unwrap_or_default();
@@ -700,13 +695,10 @@ impl Overlays {
                 );
                 let radiation = &self.hazards.radiation;
                 let growth_seconds = (radiation.growth_per_second > 0.).then(|| {
-                    (radiation.max_radius - radiation.start_radius)
-                        / radiation.growth_per_second
+                    (radiation.max_radius - radiation.start_radius) / radiation.growth_per_second
                 });
-                let dissipation_seconds =
-                    (radiation.dissipation_per_second < 0.).then(|| {
-                        radiation.max_radius / -radiation.dissipation_per_second
-                    });
+                let dissipation_seconds = (radiation.dissipation_per_second < 0.)
+                    .then(|| radiation.max_radius / -radiation.dissipation_per_second);
                 crate::ui_polish::button_group(ui, |ui| {
                     if ui.button("Initial").clicked() {
                         self.radiation_radius = self.hazards.radiation.start_radius;

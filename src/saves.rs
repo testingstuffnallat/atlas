@@ -273,8 +273,7 @@ fn detected_sort_key(save: &DetectedSave) -> (bool, i64) {
         .modified
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|elapsed| {
-            elapsed.as_secs() as i64 * 10_000_000
-                + i64::from(elapsed.subsec_nanos() / 100)
+            elapsed.as_secs() as i64 * 10_000_000 + i64::from(elapsed.subsec_nanos() / 100)
         })
         .unwrap_or(0);
     (false, mtime)
@@ -619,10 +618,7 @@ fn detected_save_card(
                         badges.push((badge.to_owned(), crate::ui_polish::GOLD()));
                     }
                     if save.non_slot_folder {
-                        badges.push((
-                            "Non-Slot Folder".to_owned(),
-                            crate::ui_polish::MUTED(),
-                        ));
+                        badges.push(("Non-Slot Folder".to_owned(), crate::ui_polish::MUTED()));
                     }
                     let spacing = 8.0;
                     let badge_widths: Vec<f32> = badges
@@ -1780,7 +1776,10 @@ mod tests {
             ["backup-copy", "slot0000", "slot0001", "slot0002"],
             "dateTicks order, undated damaged slot last"
         );
-        let backup = saves.iter().find(|save| save.name == "backup-copy").unwrap();
+        let backup = saves
+            .iter()
+            .find(|save| save.name == "backup-copy")
+            .unwrap();
         assert!(backup.non_slot_folder);
         assert!(backup.load_block.is_none(), "valid backup stays loadable");
         let creative = saves.iter().find(|save| save.name == "slot0001").unwrap();
@@ -1836,21 +1835,17 @@ mod tests {
     #[test]
     fn save_load_block_distinguishes_damaged_future_and_other_game() {
         let sn = crate::game_profile::Game::Subnautica;
-        let block = |info: serde_json::Value| {
-            super::save_load_block(Some(&info), sn)
-        };
+        let block = |info: serde_json::Value| super::save_load_block(Some(&info), sn);
         assert_eq!(
             block(serde_json::json!({"version": 2, "protoBufVersion": 13})),
             (None, None)
         );
-        let (reason, badge) =
-            block(serde_json::json!({"version": 2, "protoBufVersion": 99}));
+        let (reason, badge) = block(serde_json::json!({"version": 2, "protoBufVersion": 99}));
         assert_eq!(badge, Some("Newer Version"));
         assert!(reason.unwrap().contains("newer game version"));
         // A Below Zero slot picked under Subnautica: distinct
         // unsupported-format reason, not "damaged".
-        let (reason, badge) =
-            block(serde_json::json!({"version": 3, "protoBufVersion": 5}));
+        let (reason, badge) = block(serde_json::json!({"version": 3, "protoBufVersion": 5}));
         assert_eq!(badge, Some("Unsupported Format"));
         assert!(reason.unwrap().contains("protobuf 5"));
         let (_, badge) = block(serde_json::json!({
@@ -1914,9 +1909,7 @@ mod tests {
         let scans: Vec<Vec<super::DetectedSave>> = bz
             .iter()
             .chain(bz.iter())
-            .map(|folder| {
-                super::scan_detected_saves(folder, crate::game_profile::Game::BelowZero)
-            })
+            .map(|folder| super::scan_detected_saves(folder, crate::game_profile::Game::BelowZero))
             .collect();
         let merged = super::merge_detected_saves(scans);
         let names: Vec<&str> = merged.iter().map(|save| save.name.as_str()).collect();

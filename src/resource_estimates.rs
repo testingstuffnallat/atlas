@@ -302,11 +302,13 @@ mod tests {
             distribution,
             vec![("Gold".into(), 0.25), ("Silver".into(), 0.75)]
         );
-        assert!(random_tech_distribution(
-            &json!({"Random tech parameters":"Unknown: 0.5; fallback: Lead"}),
-            &names,
-        )
-        .is_none());
+        assert!(
+            random_tech_distribution(
+                &json!({"Random tech parameters":"Unknown: 0.5; fallback: Lead"}),
+                &names,
+            )
+            .is_none()
+        );
     }
     #[test]
     fn whole_deposit_average() {

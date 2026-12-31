@@ -178,7 +178,6 @@ pub fn registry() -> &'static Registry {
     })
 }
 
-
 /// Fail closed on registry inconsistency, mirroring
 /// `importer/lib/registry.py::validate`: every referenced id
 /// exists, script paths/kinds/resources/estimates are known, and
@@ -217,7 +216,10 @@ fn validate_registry(registry: &Registry) -> Result<(), String> {
         }
         for name in &part.files {
             if name.is_empty() || name.contains('/') || name.contains("..") || !owned.insert(name) {
-                return Err(format!("Section {} file {name} is invalid or duplicated", part.key));
+                return Err(format!(
+                    "Section {} file {name} is invalid or duplicated",
+                    part.key
+                ));
             }
         }
         if part
@@ -250,7 +252,10 @@ fn validate_registry(registry: &Registry) -> Result<(), String> {
         }
         for input in &part.intermediates {
             if !intermediate_ids.contains(input.as_str()) {
-                return Err(format!("Section {} needs unknown intermediate {input}", part.key));
+                return Err(format!(
+                    "Section {} needs unknown intermediate {input}",
+                    part.key
+                ));
             }
         }
     }
@@ -277,19 +282,25 @@ fn validate_registry(registry: &Registry) -> Result<(), String> {
     let requires_graph: BTreeMap<&str, Vec<&str>> = registry
         .sections
         .iter()
-        .map(|p| (p.key.as_str(), p.requires.iter().map(String::as_str).collect()))
+        .map(|p| {
+            (
+                p.key.as_str(),
+                p.requires.iter().map(String::as_str).collect(),
+            )
+        })
         .collect();
     let (mut visiting, mut visited) = (BTreeSet::new(), BTreeSet::new());
     for node in requires_graph.keys() {
         visit(node, &requires_graph, &mut visiting, &mut visited)?;
     }
     for script in &registry.scripts {
-        if !matches!(script.kind.as_str(), "section" | "intermediate" | "artifact")
-            || !matches!(
-                script.resource.as_str(),
-                "cpu" | "assetstudio" | "terrain" | "io"
-            )
-            || script.path != format!("importer/scripts/{}.py", script.id)
+        if !matches!(
+            script.kind.as_str(),
+            "section" | "intermediate" | "artifact"
+        ) || !matches!(
+            script.resource.as_str(),
+            "cpu" | "assetstudio" | "terrain" | "io"
+        ) || script.path != format!("importer/scripts/{}.py", script.id)
             || script.code_fingerprint.len() != 64
             || !script
                 .code_fingerprint
@@ -305,7 +316,12 @@ fn validate_registry(registry: &Registry) -> Result<(), String> {
             }
         }
         match script.kind.as_str() {
-            "section" if script.section.as_deref().is_none_or(|k| !section_keys.contains(k)) => {
+            "section"
+                if script
+                    .section
+                    .as_deref()
+                    .is_none_or(|k| !section_keys.contains(k)) =>
+            {
                 return Err(format!("Script {} names an unknown section", script.id));
             }
             "intermediate"
@@ -314,7 +330,10 @@ fn validate_registry(registry: &Registry) -> Result<(), String> {
                     .as_deref()
                     .is_none_or(|k| !intermediate_ids.contains(k)) =>
             {
-                return Err(format!("Script {} names an unknown intermediate", script.id));
+                return Err(format!(
+                    "Script {} names an unknown intermediate",
+                    script.id
+                ));
             }
             _ => {}
         }
@@ -343,7 +362,10 @@ fn validate_registry(registry: &Registry) -> Result<(), String> {
         }
         for dep in &intermediate.inputs {
             if !intermediate_ids.contains(dep.as_str()) {
-                return Err(format!("Intermediate {} needs unknown {dep}", intermediate.id));
+                return Err(format!(
+                    "Intermediate {} needs unknown {dep}",
+                    intermediate.id
+                ));
             }
         }
     }
@@ -715,7 +737,10 @@ pub fn estimate_with_resolution(
             .iter()
             .map(|input| add_intermediate(input, nodes))
             .collect();
-        let script = registry().scripts.iter().find(|script| script.id == row.script);
+        let script = registry()
+            .scripts
+            .iter()
+            .find(|script| script.id == row.script);
         let estimate = script.and_then(|script| script.estimate.clone());
         let resource = script.map_or_else(|| "cpu".into(), |script| script.resource.clone());
         nodes.insert(node_id.clone(), (estimate, dependencies, None, resource));
@@ -741,7 +766,12 @@ pub fn estimate_with_resolution(
             .map_or_else(|| "cpu".into(), |script| script.resource.clone());
         nodes.insert(
             format!("section:{key}"),
-            (part.estimate.clone(), dependencies, Some(key.clone()), resource),
+            (
+                part.estimate.clone(),
+                dependencies,
+                Some(key.clone()),
+                resource,
+            ),
         );
     }
     let artifact_scripts = [
@@ -865,10 +895,7 @@ pub fn estimate_with_resolution(
             .map(|(id, (estimate, _, _, _))| {
                 (
                     id.clone(),
-                    estimate
-                        .as_ref()
-                        .and_then(|e| e.seconds)
-                        .unwrap_or(0.0),
+                    estimate.as_ref().and_then(|e| e.seconds).unwrap_or(0.0),
                 )
             })
             .collect();
@@ -876,7 +903,12 @@ pub fn estimate_with_resolution(
         // least two are selected; charge the longest sibling once
         // (mirrors lib.registry.estimate).
         for group in [
-            &["blueprint-rules", "scanner-rules", "temperature-rules", "fuel-power-rules"][..],
+            &[
+                "blueprint-rules",
+                "scanner-rules",
+                "temperature-rules",
+                "fuel-power-rules",
+            ][..],
             &["food-rules", "garden-rules", "renewable-rules"][..],
             &[
                 "encyclopedia-statistics",
@@ -889,7 +921,9 @@ pub fn estimate_with_resolution(
             let siblings: Vec<String> = nodes
                 .iter()
                 .filter(|(_, (_, _, section_key, _))| {
-                    section_key.as_deref().is_some_and(|key| group.contains(&key))
+                    section_key
+                        .as_deref()
+                        .is_some_and(|key| group.contains(&key))
                 })
                 .map(|(id, _)| id.clone())
                 .collect();
@@ -948,14 +982,10 @@ pub fn estimate_with_resolution(
                 &mut BTreeSet::new(),
             );
         }
-        let caps: BTreeMap<&str, usize> = [
-            ("cpu", 4),
-            ("assetstudio", 2),
-            ("terrain", 1),
-            ("io", 1),
-        ]
-        .into_iter()
-        .collect();
+        let caps: BTreeMap<&str, usize> =
+            [("cpu", 4), ("assetstudio", 2), ("terrain", 1), ("io", 1)]
+                .into_iter()
+                .collect();
         let mut completed = BTreeSet::new();
         let mut started = BTreeSet::new();
         let mut active: Vec<(f64, String, String)> = Vec::new();
@@ -1010,8 +1040,9 @@ pub fn estimate_with_resolution(
                     .iter()
                     .map(|(finish, _, _)| *finish)
                     .fold(f64::INFINITY, f64::min);
-                let (finishing, remaining): (Vec<_>, Vec<_>) =
-                    active.into_iter().partition(|(finish, _, _)| *finish <= current);
+                let (finishing, remaining): (Vec<_>, Vec<_>) = active
+                    .into_iter()
+                    .partition(|(finish, _, _)| *finish <= current);
                 active = remaining;
                 for (_, node_id, resource) in finishing {
                     completed.insert(node_id);
@@ -1328,7 +1359,6 @@ fn builder_catalogue_current(folder: &Path) -> bool {
     structural > 0
 }
 
-
 /// SHA-256 facts matching Python `dataset._file_facts`: a file
 /// hashes its bytes; a directory hashes relative path + bytes per
 /// file in sorted order, OS metadata excluded. Streamed, and
@@ -1507,7 +1537,10 @@ fn ready_section_state(
         })
         .unwrap_or_default();
     if recorded.len() != part.files.len()
-        || part.files.iter().any(|name| !recorded.contains_key(name.as_str()))
+        || part
+            .files
+            .iter()
+            .any(|name| !recorded.contains_key(name.as_str()))
     {
         return state(SectionStatus::Stale);
     }
@@ -1669,12 +1702,21 @@ mod tests {
                 .map(String::as_str)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(checkbox("map-objects"), crate::data_manager::MAP_OBJECTS_KEYS);
-        assert_eq!(checkbox("map-overlays"), crate::data_manager::MAP_OVERLAYS_KEYS);
+        assert_eq!(
+            checkbox("map-objects"),
+            crate::data_manager::MAP_OBJECTS_KEYS
+        );
+        assert_eq!(
+            checkbox("map-overlays"),
+            crate::data_manager::MAP_OVERLAYS_KEYS
+        );
         assert_eq!(checkbox("crafting"), crate::data_manager::CRAFTING_KEYS);
         assert_eq!(checkbox("base-planning"), crate::data_manager::BASE_KEYS);
         assert_eq!(checkbox("tools"), crate::data_manager::TOOLS_KEYS);
-        assert_eq!(checkbox("encyclopedia"), crate::data_manager::ENCYCLOPEDIA_KEYS);
+        assert_eq!(
+            checkbox("encyclopedia"),
+            crate::data_manager::ENCYCLOPEDIA_KEYS
+        );
         assert_eq!(checkbox("events"), crate::data_manager::EVENTS_KEYS);
         assert_eq!(checkbox("unfinished"), crate::data_manager::UNFINISHED_KEYS);
         for (card, keys) in [

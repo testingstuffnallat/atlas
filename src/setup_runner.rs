@@ -1399,9 +1399,7 @@ fn run_command_once(
                 break status;
             }
             Ok(None) => {
-                if !timed_out
-                    && last_activity.elapsed() > std::time::Duration::from_secs(1800)
-                {
+                if !timed_out && last_activity.elapsed() > std::time::Duration::from_secs(1800) {
                     timed_out = true;
                     send_log(
                         tx,
@@ -1462,7 +1460,9 @@ fn run_command_once(
     }
     if timed_out {
         return Err(Box::new(CommandFailure {
-            message: "Import tool produced no output for 30 minutes and was stopped. Reimport to retry.".into(),
+            message:
+                "Import tool produced no output for 30 minutes and was stopped. Reimport to retry."
+                    .into(),
             events: events.into_iter().collect(),
             transient_startup: false,
         }));

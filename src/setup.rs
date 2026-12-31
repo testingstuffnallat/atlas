@@ -2021,16 +2021,14 @@ impl Setup {
                 // One combined DAG estimate for sections+artifacts
                 // (shared intermediates and resource caps counted
                 // once), plus bootstrap when a download is needed.
-                let selections =
-                    crate::map_imports::plan_selections(&plan, &statuses, "import");
-                let (bytes, seconds, unknown) =
-                    crate::estimates::aggregate_for_with_resolution(
-                        self.profile,
-                        &sections,
-                        &selections,
-                        &imported_current,
-                        self.mesh_depth_resolution,
-                    );
+                let selections = crate::map_imports::plan_selections(&plan, &statuses, "import");
+                let (bytes, seconds, unknown) = crate::estimates::aggregate_for_with_resolution(
+                    self.profile,
+                    &sections,
+                    &selections,
+                    &imported_current,
+                    self.mesh_depth_resolution,
+                );
                 let tools_ready = app_dir().join("tools/tool-config.json").is_file();
                 let (bootstrap_bytes, bootstrap_seconds, bootstrap_unknown) =
                     crate::estimates::bootstrap(self.download && !tools_ready);

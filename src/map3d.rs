@@ -591,9 +591,7 @@ impl Viewer {
                     .iter()
                     .enumerate()
                     .filter(|(_, t)| !wanted_keys.contains(t.key.as_str()))
-                    .max_by(|(_, a), (_, b)| {
-                        distance(a.bounds).total_cmp(&distance(b.bounds))
-                    })
+                    .max_by(|(_, a), (_, b)| distance(a.bounds).total_cmp(&distance(b.bounds)))
                 else {
                     break;
                 };
@@ -621,8 +619,7 @@ impl Viewer {
             let wanted_loaded = wanted
                 .iter()
                 .filter(|e| {
-                    g.tiles.iter().any(|t| t.key == e.key)
-                        || self.tile_failed.contains(&e.key)
+                    g.tiles.iter().any(|t| t.key == e.key) || self.tile_failed.contains(&e.key)
                 })
                 .count();
             if wanted_loaded < wanted.len() {
