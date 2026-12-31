@@ -51,6 +51,15 @@ struct DetectedSave {
 /// `GameMode` enum order. `None` (4) and anything unknown have
 /// no label.
 fn game_mode_label(value: &Value) -> Option<&'static str> {
+    if let Some(name) = value.as_str() {
+        return match name {
+            "Survival" => Some("Survival"),
+            "Freedom" => Some("Freedom"),
+            "Hardcore" => Some("Hardcore"),
+            "Creative" => Some("Creative"),
+            _ => None,
+        };
+    }
     match value.as_u64()? {
         0 => Some("Survival"),
         1 => Some("Freedom"),
@@ -191,14 +200,23 @@ fn scan_detected_saves(folder: &std::path::Path) -> Vec<DetectedSave> {
                 .ok()
                 .or_else(|| entry.metadata().ok().and_then(|meta| meta.modified().ok()))
                 .unwrap_or(SystemTime::UNIX_EPOCH);
-            let info = std::fs::read(&info_path)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+            // The game writes gameinfo.json through a .NET
+            // StreamWriter with Encoding.UTF8, which prefixes a
+            // UTF-8 BOM that serde_json rejects; strip it (the
+            // save reader decodes utf-8-sig for the same reason).
+            let info = std::fs::read(&info_path).ok().and_then(|bytes| {
+                let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+                serde_json::from_slice::<Value>(bytes).ok()
+            });
             Some(DetectedSave {
                 name: entry.file_name().to_string_lossy().into_owned(),
                 folder: path,
                 modified,
-                play_time: info.as_ref().and_then(|info| info["gameTime"].as_u64()),
+                play_time: info.as_ref().and_then(|info| {
+                    info["gameTime"]
+                        .as_u64()
+                        .or_else(|| info["gameTime"].as_f64().map(|t| t.max(0.0) as u64))
+                }),
                 mode: info
                     .as_ref()
                     .and_then(|info| game_mode_label(&info["gameMode"])),
@@ -427,31 +445,59 @@ impl Saves {
                 }
                 for save in detected {
                     let selected = self.folder == save.folder.to_string_lossy();
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .add_enabled(
-                                self.receiver.is_none() && self.picker.is_none(),
-                                egui::Button::selectable(selected, &save.name),
-                            )
-                            .clicked()
-                        {
-                            load_detected = Some(save.folder.to_string_lossy().into_owned());
-                        }
-                        if let Some(mode) = save.mode {
-                            crate::ui_polish::badge(ui, mode, crate::ui_polish::MUTED());
-                        }
-                        if let Some(play_time) = save.play_time {
-                            crate::ui_polish::badge(
-                                ui,
-                                &crate::format::duration_short(play_time as f64),
-                                crate::ui_polish::MUTED(),
-                            );
-                        }
-                        if save.corrupted {
-                            crate::ui_polish::badge(ui, "Corrupted", crate::ui_polish::GOLD());
-                        }
-                    });
-                    ui.weak(save.folder.display().to_string());
+                    let enabled = self.receiver.is_none() && self.picker.is_none();
+                    let fill = if selected {
+                        crate::ui_polish::SELECTED_FILL()
+                    } else {
+                        crate::ui_polish::CARD_FILL()
+                    };
+                    let response = egui::Frame::new()
+                        .fill(fill)
+                        .stroke(egui::Stroke::new(1_f32, crate::ui_polish::CARD_STROKE()))
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .corner_radius(6)
+                        .show(ui, |ui| {
+                            ui.set_width((ui.available_width() - 20.0).max(0.0));
+                            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.strong(&save.name);
+                                    if let Some(mode) = save.mode {
+                                        crate::ui_polish::badge(
+                                            ui,
+                                            mode,
+                                            crate::ui_polish::MUTED(),
+                                        );
+                                    }
+                                    if let Some(play_time) = save.play_time {
+                                        crate::ui_polish::badge(
+                                            ui,
+                                            &crate::format::duration_short(play_time as f64),
+                                            crate::ui_polish::MUTED(),
+                                        );
+                                    }
+                                    if save.corrupted {
+                                        crate::ui_polish::badge(
+                                            ui,
+                                            "Corrupted",
+                                            crate::ui_polish::GOLD(),
+                                        );
+                                    }
+                                });
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(save.folder.display().to_string())
+                                            .weak(),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Wrap)
+                                    .selectable(false),
+                                );
+                            });
+                        })
+                        .response;
+                    ui.add_space(6.0);
+                    if enabled && response.interact(egui::Sense::click()).clicked() {
+                        load_detected = Some(save.folder.to_string_lossy().into_owned());
+                    }
                 }
             }
             if let Some(folder) = load_detected {
@@ -1049,9 +1095,11 @@ mod tests {
             std::fs::create_dir_all(&folder).unwrap();
             std::fs::write(folder.join("gameinfo.json"), info).unwrap();
         };
+        // Real gameinfo.json carries a UTF-8 BOM (the game writes
+        // it via a .NET StreamWriter with Encoding.UTF8).
         write(
             "slot0000",
-            r#"{"gameTime": 3661, "gameMode": 0, "protoBufVersion": 13}"#,
+            "\u{feff}{\"version\":2,\"gameTime\":3661,\"dateTicks\":638000000000000000,\"startTicks\":637000000000000000,\"changeSet\":83031,\"protoBufVersion\":13,\"session\":\"abc\",\"gameMode\":0,\"isFallback\":false,\"corrupted\":false}\n",
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
         write(

@@ -907,6 +907,28 @@ pub fn right_checkbox(ui: &mut egui::Ui, checked: &mut bool, height: f32) -> egu
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// Checkbox with its label wrapping beside it, checkbox aligned to
+/// the label's first line. Plain `ui.checkbox` centres the box
+/// against the full wrapped height, so at narrow panel widths it
+/// floats mid-label. Clicking the label toggles too.
+pub fn checkbox_top(ui: &mut egui::Ui, checked: &mut bool, text: &str) -> egui::Response {
+    ui.horizontal_top(|ui| {
+        let mut response = ui.checkbox(checked, "");
+        let label = ui.add(
+            egui::Label::new(text)
+                .wrap_mode(egui::TextWrapMode::Wrap)
+                .selectable(false)
+                .sense(egui::Sense::click()),
+        );
+        if label.clicked() {
+            *checked = !*checked;
+            response.mark_changed();
+        }
+        response
+    })
+    .inner
+}
+
 /// Checklist row: the whole row toggles, not just the checkbox and
 /// its label. The click sense sits behind the checkbox, which
 /// keeps its own click and hover text.

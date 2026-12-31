@@ -214,7 +214,7 @@ impl Atlas {
                         }
                         crate::ui_polish::resizable_section_state(
                             ui, "map-markers", "Markers", crate::ui_polish::SECTION_HEIGHT_SM, crate::ui_polish::SECTION_MIN_HEIGHT, false, reveal_pin.map(|_| true), |ui| {
-                            ui.checkbox(&mut self.show_markers, "Show Markers");
+                            crate::ui_polish::checkbox_top(ui, &mut self.show_markers, "Show Markers");
                             if ui.toggle_value(&mut self.placing_pin, "Place Marker").changed() && self.placing_pin { self.show_markers = true; }
                             let mut remove = None;
                             for (index, pin) in self.pins.iter_mut().enumerate() {
@@ -637,13 +637,13 @@ impl Atlas {
                                     self.overlays.hazard_controls(ui);
                                     self.overlays.treader_controls(ui);
                                     if self.meta.capabilities().lifepod_start {
-                                        ui.checkbox(&mut self.start_area, "Lifepod Possible Start Area");
+                                        crate::ui_polish::checkbox_top(ui, &mut self.start_area, "Lifepod Possible Start Area");
                                     }
                                     self.overlays.vehicle_controls(ui);
                                     if self.brine_pools_enabled {self.overlays.brine_controls(ui);}
                                     if self.alien_arches_enabled {self.overlays.arch_controls(ui);}
                                     if self.meta.capabilities().aurora {
-                                    ui.checkbox(&mut self.aurora_visible, "Aurora Shape");
+                                    crate::ui_polish::checkbox_top(ui, &mut self.aurora_visible, "Aurora Shape");
                                     if self.aurora_visible
                                         && !self.aurora_shape.intact_polygons.is_empty()
                                     {
@@ -667,13 +667,13 @@ impl Atlas {
                                     }
                                 });
                                 crate::ui_polish::collapsing_header(ui, "Grids").show(ui, |ui| {
-                                    ui.checkbox(&mut self.grids.grid, "Grid")
+                                    crate::ui_polish::checkbox_top(ui, &mut self.grids.grid, "Grid")
                                         .hover_text_once("Adaptive 500 m, 100 m or 50 m lines as you zoom.");
-                                    ui.checkbox(&mut self.grids.batch, "Batch Grid")
+                                    crate::ui_polish::checkbox_top(ui, &mut self.grids.batch, "Batch Grid")
                                         .hover_text_once("160 m source batches, counted from the world origin. Labels show batch X and Z indices when zoomed in.");
-                                    ui.checkbox(&mut self.grids.coordinate, "Coordinate Grid")
+                                    crate::ui_polish::checkbox_top(ui, &mut self.grids.coordinate, "Coordinate Grid")
                                         .hover_text_once("Fixed 500 m lines aligned to world zero, labelled with world X and Z coordinates.");
-                                    ui.checkbox(&mut self.grids.chunk, "Scanner Terrain Grid")
+                                    crate::ui_polish::checkbox_top(ui, &mut self.grids.chunk, "Scanner Terrain Grid")
                                         .hover_text_once("128 m scanner terrain chunks, counted from the imported world origin. Labels show chunk X and Z indices when zoomed in.");
                                     // Availability is decided upfront, as on
                                     // the web map: a grid this import cannot
@@ -797,17 +797,17 @@ impl Atlas {
                                 });
                                 if self.object_renders_enabled {
                                   crate::ui_polish::collapsing_header(ui, "Object Renders").show(ui, |ui| {
-                                    ui.checkbox(&mut self.alien_bases,"Precursor Bases");
-                                    if self.alien_bases {ui.checkbox(&mut self.alien_base_textures,"Precursor Base Textures");}
-                                    ui.checkbox(&mut self.degasi_bases,"Degasi Bases");
-                                    if self.degasi_bases {ui.checkbox(&mut self.degasi_base_textures,"Degasi Base Textures");}
+                                    crate::ui_polish::checkbox_top(ui, &mut self.alien_bases,"Precursor Bases");
+                                    if self.alien_bases {crate::ui_polish::checkbox_top(ui, &mut self.alien_base_textures,"Precursor Base Textures");}
+                                    crate::ui_polish::checkbox_top(ui, &mut self.degasi_bases,"Degasi Bases");
+                                    if self.degasi_bases {crate::ui_polish::checkbox_top(ui, &mut self.degasi_base_textures,"Degasi Base Textures");}
                                     if (self.alien_bases||self.degasi_bases)&&!storage::data_dir().join("base-models/index.json").is_file(){ui.weak("Import Precursor and Degasi Base Models in Import Data.");}
                                     if let Some(error)=&self.base_models.error {ui.weak(error);}
-                                    if self.meta.capabilities().aurora { ui.checkbox(&mut self.aurora_texture,"Aurora Model Textures"); }
-                                    ui.checkbox(&mut self.render_wrecks, "Wrecks");
-                                    ui.checkbox(&mut self.render_lifepods, "Lifepods");
-                                    ui.checkbox(&mut self.render_props, "Props");
-                                    ui.checkbox(&mut self.object_textures, "Object Model Textures");
+                                    if self.meta.capabilities().aurora { crate::ui_polish::checkbox_top(ui, &mut self.aurora_texture,"Aurora Model Textures"); }
+                                    crate::ui_polish::checkbox_top(ui, &mut self.render_wrecks, "Wrecks");
+                                    crate::ui_polish::checkbox_top(ui, &mut self.render_lifepods, "Lifepods");
+                                    crate::ui_polish::checkbox_top(ui, &mut self.render_props, "Props");
+                                    crate::ui_polish::checkbox_top(ui, &mut self.object_textures, "Object Model Textures");
                                     if (self.render_wrecks || self.render_lifepods || self.render_props) && !storage::data_dir().join("object-models/index.json").is_file() {ui.weak("Import Wreck, Lifepod and Prop Models in Import Data.");}
                                 });
                                 }
@@ -830,7 +830,7 @@ impl Atlas {
                                     .changed();
                                 ui.add_enabled_ui(self.spawn, |ui| {
                                     let all_slots =
-                                        ui.checkbox(&mut self.all_slots, "All Spawn Slots");
+                                        crate::ui_polish::checkbox_top(ui, &mut self.all_slots, "All Spawn Slots");
                                     if !self.spawn {
                                         all_slots.clone().disabled_hover_text_once(
                                             "Enable Show Spawn Slots first.",
@@ -912,36 +912,34 @@ impl Atlas {
                             |ui| {
                             let active = self.save.is_some();
                             ui.add_enabled_ui(active, |ui| {
-                                ui.checkbox(&mut self.save_player, "Player");
-                                ui.checkbox(&mut self.separate_layers, "Separate Layers")
+                                crate::ui_polish::checkbox_top(ui, &mut self.save_player, "Player");
+                                crate::ui_polish::checkbox_top(ui, &mut self.separate_layers, "Separate Layers")
                                     .hover_text_once(
                                         "Show player and vehicles only on the current layer.",
                                     );
                                 crate::ui_polish::collapsing_header(ui, "Overlays")
                                     .default_open(true)
                                     .show(ui, |ui| {
-                                        ui.checkbox(&mut self.save_object_icons, "Object Icons");
-                                        ui.checkbox(
-                                            &mut self.save_radiation,
+                                        crate::ui_polish::checkbox_top(ui, &mut self.save_object_icons, "Object Icons");
+                                        crate::ui_polish::checkbox_top(ui, &mut self.save_radiation,
                                             "Current Radiation Radius",
                                         );
                                     });
                                 crate::ui_polish::collapsing_header(ui, "Bases")
                                     .default_open(true)
                                     .show(ui, |ui| {
-                                        ui.checkbox(&mut self.save_floor_plans, "Floor Plans");
+                                        crate::ui_polish::checkbox_top(ui, &mut self.save_floor_plans, "Floor Plans");
                                         ui.add_enabled_ui(self.save_floor_plans, |ui| {
-                                            ui.checkbox(
-                                                &mut self.save_show_interior,
+                                            crate::ui_polish::checkbox_top(ui, &mut self.save_show_interior,
                                                 "Show Interior",
                                             );
                                         });
-                                        ui.checkbox(&mut self.save_bases, "Base Parts");
-                                        ui.checkbox(&mut self.save_storage, "Storage");
+                                        crate::ui_polish::checkbox_top(ui, &mut self.save_bases, "Base Parts");
+                                        crate::ui_polish::checkbox_top(ui, &mut self.save_storage, "Storage");
                                         if self.save_floor_plans
                                             && self.save_map.builder_catalogue_missing
                                         {
-                                            crate::ui_polish::badge(
+                                            crate::ui_polish::badge_wrapped(
                                                 ui,
                                                 "Reimport Builder Catalogue",
                                                 crate::ui_polish::GOLD(),
@@ -950,7 +948,7 @@ impl Atlas {
                                         if self.save_floor_plans
                                             && self.save_map.save_floorplans_missing
                                         {
-                                            crate::ui_polish::badge(
+                                            crate::ui_polish::badge_wrapped(
                                                 ui,
                                                 "Reimport Vehicle and Lifepod Floor Plans",
                                                 crate::ui_polish::GOLD(),
@@ -960,23 +958,22 @@ impl Atlas {
                                 crate::ui_polish::collapsing_header(ui, "Vehicles")
                                     .default_open(true)
                                     .show(ui, |ui| {
-                                        ui.checkbox(&mut self.save_lifepod, "Lifepod");
-                                        ui.checkbox(&mut self.save_vehicles, "Vehicles");
+                                        crate::ui_polish::checkbox_top(ui, &mut self.save_lifepod, "Lifepod");
+                                        crate::ui_polish::checkbox_top(ui, &mut self.save_vehicles, "Vehicles");
                                     });
                                 crate::ui_polish::collapsing_header(ui, "Signals")
                                     .default_open(true)
                                     .show(ui, |ui| {
-                                        ui.checkbox(&mut self.save_pda_signals, "PDA Signals");
+                                        crate::ui_polish::checkbox_top(ui, &mut self.save_pda_signals, "PDA Signals");
                                         ui.add_enabled_ui(self.save_pda_signals, |ui| {
-                                            ui.checkbox(
-                                                &mut self.save_show_hidden_signals,
+                                            crate::ui_polish::checkbox_top(ui, &mut self.save_show_hidden_signals,
                                                 "Show Hidden Signals",
                                             );
                                         });
                                         if self.save_pda_signals
                                             && self.save_map.ping_icons_missing
                                         {
-                                            crate::ui_polish::badge(
+                                            crate::ui_polish::badge_wrapped(
                                                 ui,
                                                 "Reimport PDA Signal Icons",
                                                 crate::ui_polish::GOLD(),
@@ -985,7 +982,7 @@ impl Atlas {
                                     });
                                 ui.add_enabled_ui(self.save.is_some(), |ui| {
                                     let slots =
-                                        ui.checkbox(&mut self.save_slots, "Saved Slots");
+                                        crate::ui_polish::checkbox_top(ui, &mut self.save_slots, "Saved Slots");
                                     if self.save.is_none() {
                                         slots.disabled_hover_text_once(
                                             "Load a save in Saves first.",
@@ -1582,7 +1579,7 @@ impl Atlas {
                 }
                 self.paint_grids(ctx, &painter, rect, screen, scale);
                 let mouse = response.hover_pos();
-                let (floor_candidate, label_obstacles) =
+                let (floor_candidate, label_obstacles, labelled_ids) =
                     self.paint_save_floor_plans(&painter, rect, screen, scale, mouse);
                 let (site_nearest, site_count, site_objects) = self.overlays.paint_sites(
                     &painter,
@@ -1843,7 +1840,24 @@ impl Atlas {
                         .partial_cmp(&(b.0, b.1))
                         .unwrap_or(std::cmp::Ordering::Equal)
                 });
+                // Suppress the hover caption when the hovered entity
+                // already carries its permanent label on the map.
+                let hover_labelled = match &hover_candidate {
+                    Some((_, _, Pick::SaveStructure(index), _)) => self
+                        .save_map
+                        .structures
+                        .get(*index)
+                        .is_some_and(|structure| labelled_ids.contains(&structure.id)),
+                    Some((_, _, Pick::SaveSignal(index), _)) => self
+                        .save_map
+                        .signals
+                        .get(*index)
+                        .and_then(|signal| signal.owner_id.as_ref())
+                        .is_some_and(|owner| labelled_ids.contains(owner)),
+                    _ => false,
+                };
                 if let (Some(mouse), Some((_, _, _, label))) = (mouse, &hover_candidate)
+                    && !hover_labelled
                     && !label.is_empty()
                     && !response.dragged()
                     && !self.placing_pin
@@ -2227,10 +2241,18 @@ impl Atlas {
         screen: impl Fn(f32, f32) -> egui::Pos2,
         scale: f32,
         mouse: Option<egui::Pos2>,
-    ) -> (Option<SaveCandidate>, Vec<egui::Rect>) {
+    ) -> (
+        Option<SaveCandidate>,
+        Vec<egui::Rect>,
+        std::collections::HashSet<String>,
+    ) {
         // Obstacles for label placement: signal icon rects and
         // structure marker rects, then every placed label rect.
         let mut label_obstacles: Vec<egui::Rect> = Vec::new();
+        // Entities already carrying a permanent label, by structure
+        // id, so hover captions and duplicate entries do not label
+        // the same vehicle/base/lifepod again.
+        let mut labelled_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
         if self.save_pda_signals {
             for signal in &self.save_map.signals {
                 if !signal.visible && !self.save_show_hidden_signals {
@@ -2246,7 +2268,7 @@ impl Atlas {
             }
         }
         if !self.save_floor_plans || self.save.is_none() {
-            return (None, label_obstacles);
+            return (None, label_obstacles, std::collections::HashSet::new());
         }
         for structure in &self.save_map.structures {
             let point = screen(structure.position[0], structure.position[2]);
@@ -2339,18 +2361,31 @@ impl Atlas {
                         7.0 * self.marker_scale,
                         Stroke::new(1.4_f32, colour),
                     );
+                    // One label per entity: prefer the owner's PDA
+                    // signal name (the custom name, e.g. a renamed
+                    // Cyclops) over the generic structure label.
+                    let label = if self.save_pda_signals {
+                        self.save_map
+                            .signals
+                            .iter()
+                            .find(|signal| {
+                                signal.owner_id.as_deref() == Some(structure.id.as_str())
+                                    && (signal.visible || self.save_show_hidden_signals)
+                            })
+                            .map(|signal| signal.label.clone())
+                            .unwrap_or_else(|| structure.label.clone())
+                    } else {
+                        structure.label.clone()
+                    };
                     let font = egui::FontId::proportional(11.0);
-                    let size = crate::ui_polish::map_caption_size(painter, &structure.label, &font);
-                    if let Some(label_rect) =
-                        place_label(point, size, rect, &label_obstacles, selected)
+                    let size = crate::ui_polish::map_caption_size(painter, &label, &font);
+                    if !labelled_ids.contains(&structure.id)
+                        && let Some(label_rect) =
+                            place_label(point, size, rect, &label_obstacles, selected)
                     {
-                        crate::ui_polish::map_caption_at(
-                            painter,
-                            label_rect,
-                            &structure.label,
-                            font,
-                        );
+                        crate::ui_polish::map_caption_at(painter, label_rect, &label, font);
                         label_obstacles.push(label_rect);
+                        labelled_ids.insert(structure.id.clone());
                     }
                     if let Some(mouse) = mouse {
                         let distance = mouse.distance_sq(point);
@@ -2563,7 +2598,7 @@ impl Atlas {
                 }
             }
         }
-        (candidate, label_obstacles)
+        (candidate, label_obstacles, labelled_ids)
     }
 
     fn paint_save_signals(

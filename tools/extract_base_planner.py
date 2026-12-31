@@ -88,6 +88,21 @@ def corridor_face_slots(walls, directions, faces, center, size, dims):
         )
     return walls
 
+def corridor_cap_parts(walls, cap_file):
+    """Replaceable cap geometry aligned with wall slot indices.
+
+    Only connection faces carry a CorridorCap. Solid side/top/bottom
+    wall slots get a placeholder so later wall indices stay aligned;
+    their authored panels arrive separately as corridor panels.
+    """
+    yaw = {(0, 0, 1): 0, (1, 0, 0): 90, (0, 0, -1): 180, (-1, 0, 0): 270}
+    return [
+        (cap_file, [0, 0, 0], yaw[tuple(w["normal"])])
+        if w.get("kind") == "connection"
+        else (None, [0, 0, 0], 0)
+        for w in walls
+    ]
+
 
 # --- Import-speed helpers -------------------------------------------------
 # A cold import builds ~263 per-model views over the same ~38 prepared
@@ -2568,20 +2583,7 @@ def _extract(args):
         if cell == "Corridor":
             # Closed connection caps are per-face replaceable parts.
             wall_start = append_wall_geometry(
-                geometry,
-                (
-                    (
-                        model_paths.get("CorridorCap"),
-                        [0, 0, 0],
-                        {
-                            (0, 0, 1): 0,
-                            (1, 0, 0): 90,
-                            (0, 0, -1): 180,
-                            (-1, 0, 0): 270,
-                        }[tuple(w["normal"])],
-                    )
-                    for w in walls
-                ),
+                geometry, corridor_cap_parts(walls, model_paths.get("CorridorCap"))
             )
         if cell == "MoonpoolExpansionE":
             wall_start = append_wall_geometry(

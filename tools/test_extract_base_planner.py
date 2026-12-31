@@ -726,6 +726,25 @@ class CorridorFaceSlotsTests(unittest.TestCase):
         self.assertEqual(walls[2]["face_types"], ["Window", "Hatch"])
         self.assertEqual(walls[2]["position"], [2.5, 0, 0])
 
+    def test_cap_parts_skip_solid_top_bottom_and_side_slots(self):
+        # Regression: cap geometry iterated every wall slot, and
+        # its yaw map has no (0, 1, 0) top normal, so a corridor
+        # with authored top/bottom faces raised KeyError (0, 1, 0).
+        faces = [
+            {"direction": "Above", "face": "Window"},
+            {"direction": "Above", "face": "Hatch"},
+            {"direction": "Below", "face": "Hatch"},
+            {"direction": "East", "face": "Window"},
+        ]
+        walls = planner.corridor_face_slots(
+            self.caps(), ["North", "South"], faces, [0, 0, 0], [5, 3, 5], [1, 1, 1]
+        )
+        parts = planner.corridor_cap_parts(walls, "cap.bin")
+        self.assertEqual(len(parts), len(walls))
+        self.assertEqual(parts[0], ("cap.bin", [0, 0, 0], 0))
+        self.assertEqual(parts[1], ("cap.bin", [0, 0, 0], 180))
+        self.assertTrue(all(part[0] is None for part in parts[2:]))
+
     def test_assemble_does_not_shadow_face_types_enum(self):
         # Regression: assemble() assigned a local `face_types` for
         # corridor slots, making its earlier read of the enclosing
