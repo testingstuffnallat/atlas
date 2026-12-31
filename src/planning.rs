@@ -392,6 +392,10 @@ fn blueprint_route_search(data: &Data, tech: &str) -> String {
             );
         }
     }
+    // Search synonyms for the game-term labels above.
+    parts.push(
+        "data box databox analyse analysis compound combined default pda scanner scan".into(),
+    );
     parts.join("\n").to_lowercase()
 }
 impl Data {
@@ -423,7 +427,7 @@ impl Data {
                     for route in data.blueprints.get(tech).into_iter().flatten() {
                         if route.kind == "compound" {
                             for required in &route.requires {
-                                expand(data, required, Some(tech), seen, seen_sources, out);
+                                expand(data, required, Some(tech), seen, seen_labels, out);
                             }
                         }
                     }
@@ -5280,7 +5284,7 @@ mod tests {
         };
         assert_eq!(
             blueprint_method_summary(&data, None, false, &other, 1).as_deref(),
-            Some("Analyse Item: Thing \u{2013} Save Not Loaded")
+            Some("Analysis: Thing \u{2013} Save Not Loaded")
         );
     }
     #[test]

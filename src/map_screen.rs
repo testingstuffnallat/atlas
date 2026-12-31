@@ -2681,6 +2681,8 @@ impl Atlas {
             );
             crate::ui_polish::badge(ui, "Unrestricted, Fresh-World", crate::ui_polish::MUTED());
             if let Some(candidates) = self.meta.candidates.get(&s.biome.to_string()) {
+                // Real spawn chance and expected amount from the
+                // shared probability model, not relative weight.
                 let probabilities = atlas_core::spawn_probabilities(candidates, &s);
                 let total: f64 = probabilities.iter().map(|(_, p)| *p).sum();
                 for (c, probability) in probabilities
@@ -2691,12 +2693,13 @@ impl Atlas {
                         .selectable_label(
                             self.inspect_entity == Some(c.entity),
                             format!(
-                                "{}, Spawn Chance {:.1}%",
+                                "{}, Spawn Chance {:.1}%, Expected {:.2}",
                                 crate::format::quantity(
                                     &self.names.label(&self.meta.types[c.entity]),
                                     c.count
                                 ),
-                                probability * 100.
+                                probability * 100.,
+                                probability * c.count as f64
                             ),
                         )
                         .clicked()
@@ -2704,7 +2707,7 @@ impl Atlas {
                         self.inspect_entity = Some(c.entity);
                     }
                 }
-                if total < 1. {
+                if total < 0.999 {
                     ui.weak(format!("Empty, Spawn Chance {:.1}%", (1. - total) * 100.));
                 }
             }

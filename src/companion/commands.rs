@@ -645,6 +645,12 @@ impl Dashboard {
                                     "Built from the extracted parameters, not read from the game",
                                 );
                             });
+                            let typed = command.name.to_lowercase();
+                            if typed != command.name {
+                                badge(ui, &format!("Type As: {typed}"), GOLD()).hover_text_once(
+                                    "The registered casing does nothing when typed",
+                                );
+                            }
                             if let Some(reason) = &command.unavailable {
                                 badge(
                                     ui,

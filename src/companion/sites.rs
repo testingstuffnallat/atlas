@@ -381,12 +381,20 @@ fn compare(
                             );
                         }
                         predator_expected += count;
+                        // Spawn-slot fauna counts for nearest too:
+                        // the slot is where it can appear.
+                        nearest_predator = Some(
+                            nearest_predator
+                                .unwrap_or(f32::INFINITY)
+                                .min(slot_distance * slot_distance),
+                        );
                         let row = predator_species.entry(e.tech.clone()).or_insert((
                             e.name.clone(),
                             0.,
                             None,
                         ));
                         row.1 += count;
+                        row.2 = Some(row.2.map_or(slot_distance, |old| old.min(slot_distance)));
                     }
                     // count is the expected amount for this slot:
                     // spawn chance × candidate count. A slot never
