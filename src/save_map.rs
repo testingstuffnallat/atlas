@@ -702,6 +702,10 @@ impl Cache {
         }
     }
 
+    pub(crate) fn catalogue_pieces(&self) -> Option<&PieceCatalog> {
+        self.catalogue.as_ref().map(|catalogue| &catalogue.pieces)
+    }
+
     pub(crate) fn ping_icon(&self, ping_type: &str) -> Option<&PingIcon> {
         self.ping_icons.get(ping_type)
     }
