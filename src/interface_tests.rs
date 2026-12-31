@@ -575,9 +575,9 @@ fn saved_markers_follow_depth_controls_and_refresh_names_without_a_new_save() {
     assert!(!atlas.saved_position_visible([0.0, -20.0, 0.0], MapLayer::Surface, "Loaded Slots"));
     assert!(!atlas.saved_position_visible([0.0, -200.0, 0.0], MapLayer::DeepCaves, "Loaded Slots"));
     assert!(atlas.saved_position_visible([0.0, -20.0, 0.0], MapLayer::DeepCaves, "Loaded Slots"));
-    atlas.locators_across_layers = true;
+    atlas.separate_layers = false;
     assert!(atlas.saved_position_visible([0.0, -20.0, 0.0], MapLayer::Surface, "Player"));
-    atlas.locators_across_layers = false;
+    atlas.separate_layers = true;
     assert!(!atlas.saved_position_visible([0.0, -20.0, 0.0], MapLayer::Surface, "Player"));
     atlas.save_storage = false;
     assert!(!atlas.saved_kind_enabled("Storage"));

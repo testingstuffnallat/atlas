@@ -32,6 +32,66 @@ fn better_candidate(current: &mut Option<SaveCandidate>, candidate: SaveCandidat
     }
 }
 
+/// Label placement with collision avoidance. Candidates ring the
+/// anchor at growing distances; the first rect inside the clip with
+/// zero overlap against obstacles (icons, markers, already placed
+/// labels) wins. Permanent labels hide when nothing fits, so two
+/// permanent labels can never overlap; the hover caption may fall
+/// back to the least-overlap candidate.
+fn place_label(
+    anchor: egui::Pos2,
+    size: Vec2,
+    clip: egui::Rect,
+    obstacles: &[egui::Rect],
+    allow_least_overlap: bool,
+) -> Option<egui::Rect> {
+    let overlap = |rect: egui::Rect| -> f32 {
+        obstacles
+            .iter()
+            .map(|other| {
+                let hit = rect.intersect(*other);
+                if hit.is_positive() {
+                    hit.width() * hit.height()
+                } else {
+                    0.0
+                }
+            })
+            .sum()
+    };
+    let mut best: Option<(f32, egui::Rect)> = None;
+    for gap in [12.0_f32, 24.0, 40.0, 60.0] {
+        // (direction, rect min relative to anchor)
+        let candidates = [
+            Vec2::new(gap, -size.y / 2.0),
+            Vec2::new(-gap - size.x, -size.y / 2.0),
+            Vec2::new(-size.x / 2.0, -gap - size.y),
+            Vec2::new(-size.x / 2.0, gap),
+            Vec2::new(gap, -gap - size.y),
+            Vec2::new(gap, gap),
+            Vec2::new(-gap - size.x, -gap - size.y),
+            Vec2::new(-gap - size.x, gap),
+        ];
+        for offset in candidates {
+            let rect = egui::Rect::from_min_size(anchor + offset, size);
+            if !clip.contains_rect(rect) {
+                continue;
+            }
+            let hit = overlap(rect);
+            if hit <= 0.0 {
+                return Some(rect);
+            }
+            if best.is_none_or(|(old, _)| hit < old) {
+                best = Some((hit, rect));
+            }
+        }
+    }
+    if allow_least_overlap {
+        best.map(|(_, rect)| rect)
+    } else {
+        None
+    }
+}
+
 fn map_bottom_reserve(ui: &egui::Ui) -> f32 {
     crate::ui_polish::map_bottom_bar_height(ui) + ui.spacing().item_spacing.y
 }
@@ -852,54 +912,77 @@ impl Atlas {
                             |ui| {
                             let active = self.save.is_some();
                             ui.add_enabled_ui(active, |ui| {
-                                ui.checkbox(&mut self.save_object_icons, "Object Icons");
-                                ui.checkbox(&mut self.save_floor_plans, "Floor Plans");
-                                ui.add_enabled_ui(self.save_floor_plans, |ui| {
-                                    ui.checkbox(&mut self.save_show_interior, "Show Interior");
-                                });
-                                ui.checkbox(&mut self.save_pda_signals, "PDA Signals");
-                                ui.add_enabled_ui(self.save_pda_signals, |ui| {
-                                    ui.checkbox(
-                                        &mut self.save_show_hidden_signals,
-                                        "Show Hidden Signals",
-                                    );
-                                });
-                                if self.save_floor_plans
-                                    && self.save_map.builder_catalogue_missing
-                                {
-                                    crate::ui_polish::badge(
-                                        ui,
-                                        "Reimport Builder Catalogue",
-                                        crate::ui_polish::GOLD(),
-                                    );
-                                }
-                                if self.save_floor_plans
-                                    && self.save_map.save_floorplans_missing
-                                {
-                                    crate::ui_polish::badge(
-                                        ui,
-                                        "Reimport Vehicle and Lifepod Floor Plans",
-                                        crate::ui_polish::GOLD(),
-                                    );
-                                }
-                                if self.save_pda_signals && self.save_map.ping_icons_missing {
-                                    crate::ui_polish::badge(
-                                        ui,
-                                        "Reimport PDA Signal Icons",
-                                        crate::ui_polish::GOLD(),
-                                    );
-                                }
                                 ui.checkbox(&mut self.save_player, "Player");
-                                ui.checkbox(&mut self.save_lifepod, "Lifepod");
-                                ui.checkbox(&mut self.save_vehicles, "Vehicles");
-                                ui.checkbox(&mut self.save_bases, "Base Parts");
-                                ui.checkbox(&mut self.save_storage, "Storage");
-                                ui.checkbox(&mut self.save_capsules, "Time Capsules");
-                                ui.checkbox(&mut self.locators_across_layers, "Across Layers")
+                                ui.checkbox(&mut self.separate_layers, "Separate Layers")
                                     .hover_text_once(
-                                        "Show player and vehicles across layers.",
+                                        "Show player and vehicles only on the current layer.",
                                     );
-                                ui.checkbox(&mut self.save_radiation, "Current Radiation Radius");
+                                crate::ui_polish::collapsing_header(ui, "Overlays")
+                                    .default_open(true)
+                                    .show(ui, |ui| {
+                                        ui.checkbox(&mut self.save_object_icons, "Object Icons");
+                                        ui.checkbox(
+                                            &mut self.save_radiation,
+                                            "Current Radiation Radius",
+                                        );
+                                    });
+                                crate::ui_polish::collapsing_header(ui, "Bases")
+                                    .default_open(true)
+                                    .show(ui, |ui| {
+                                        ui.checkbox(&mut self.save_floor_plans, "Floor Plans");
+                                        ui.add_enabled_ui(self.save_floor_plans, |ui| {
+                                            ui.checkbox(
+                                                &mut self.save_show_interior,
+                                                "Show Interior",
+                                            );
+                                        });
+                                        ui.checkbox(&mut self.save_bases, "Base Parts");
+                                        ui.checkbox(&mut self.save_storage, "Storage");
+                                        if self.save_floor_plans
+                                            && self.save_map.builder_catalogue_missing
+                                        {
+                                            crate::ui_polish::badge(
+                                                ui,
+                                                "Reimport Builder Catalogue",
+                                                crate::ui_polish::GOLD(),
+                                            );
+                                        }
+                                        if self.save_floor_plans
+                                            && self.save_map.save_floorplans_missing
+                                        {
+                                            crate::ui_polish::badge(
+                                                ui,
+                                                "Reimport Vehicle and Lifepod Floor Plans",
+                                                crate::ui_polish::GOLD(),
+                                            );
+                                        }
+                                    });
+                                crate::ui_polish::collapsing_header(ui, "Vehicles")
+                                    .default_open(true)
+                                    .show(ui, |ui| {
+                                        ui.checkbox(&mut self.save_lifepod, "Lifepod");
+                                        ui.checkbox(&mut self.save_vehicles, "Vehicles");
+                                    });
+                                crate::ui_polish::collapsing_header(ui, "Signals")
+                                    .default_open(true)
+                                    .show(ui, |ui| {
+                                        ui.checkbox(&mut self.save_pda_signals, "PDA Signals");
+                                        ui.add_enabled_ui(self.save_pda_signals, |ui| {
+                                            ui.checkbox(
+                                                &mut self.save_show_hidden_signals,
+                                                "Show Hidden Signals",
+                                            );
+                                        });
+                                        if self.save_pda_signals
+                                            && self.save_map.ping_icons_missing
+                                        {
+                                            crate::ui_polish::badge(
+                                                ui,
+                                                "Reimport PDA Signal Icons",
+                                                crate::ui_polish::GOLD(),
+                                            );
+                                        }
+                                    });
                                 ui.add_enabled_ui(self.save.is_some(), |ui| {
                                     let slots =
                                         ui.checkbox(&mut self.save_slots, "Saved Slots");
@@ -948,7 +1031,6 @@ impl Atlas {
                                         });
                                     }
                                 });
-                                if let Some(save) = &self.save { saves::coverage_ui(ui, save); }
 
                             });
                             },
@@ -1500,7 +1582,7 @@ impl Atlas {
                 }
                 self.paint_grids(ctx, &painter, rect, screen, scale);
                 let mouse = response.hover_pos();
-                let floor_candidate =
+                let (floor_candidate, label_obstacles) =
                     self.paint_save_floor_plans(&painter, rect, screen, scale, mouse);
                 let (site_nearest, site_count, site_objects) = self.overlays.paint_sites(
                     &painter,
@@ -1628,7 +1710,12 @@ impl Atlas {
                         if !rect.expand(16.0).contains(xy) {
                             continue;
                         }
-                        if mouse.is_some_and(|m| m.distance_sq(xy) < 144.0) {
+                        let pick_radius = if semantic_kind == "Player" {
+                            21.0
+                        } else {
+                            12.0
+                        };
+                        if mouse.is_some_and(|m| m.distance_sq(xy) < pick_radius * pick_radius) {
                             let d = mouse.unwrap().distance_sq(xy);
                             if nearest.is_none_or(|(old, _)| d < old) {
                                 nearest = Some((d, Pick::SaveObject(i)));
@@ -1654,14 +1741,20 @@ impl Atlas {
                         saved_drawn += 1;
                         if matches!(semantic_kind, "Player" | "Vehicle" | "Lifepod") {
                             // Ping-shaped locator is intentionally distinct from static object dots.
-                            let head = xy - Vec2::new(0.0, 8.0);
+                            // Player marker is larger so it stays findable.
+                            let k = if semantic_kind == "Player" { 1.75 } else { 1.0 };
+                            let head = xy - Vec2::new(0.0, 8.0 * k);
                             painter.add(egui::Shape::convex_polygon(
-                                vec![xy, head + Vec2::new(-5.0, 0.0), head + Vec2::new(5.0, 0.0)],
+                                vec![
+                                    xy,
+                                    head + Vec2::new(-5.0 * k, 0.0),
+                                    head + Vec2::new(5.0 * k, 0.0),
+                                ],
                                 color,
                                 Stroke::NONE,
                             ));
-                            painter.circle_filled(head, 5.0, color);
-                            painter.circle_filled(head, 2.0, Color32::BLACK);
+                            painter.circle_filled(head, 5.0 * k, color);
+                            painter.circle_filled(head, 2.0 * k, Color32::BLACK);
                         } else {
                             painter.circle_filled(xy, 1.8 * self.marker_scale, color);
                         }
@@ -1757,13 +1850,12 @@ impl Atlas {
                     && !self.placing_site
                     && !self.planning.placing
                 {
-                    crate::ui_polish::map_caption(
-                        &painter,
-                        mouse + Vec2::new(20.0, -20.0),
-                        egui::Align2::LEFT_BOTTOM,
-                        label,
-                        egui::TextStyle::Small.resolve(ui.style()),
-                    );
+                    let font = egui::TextStyle::Small.resolve(ui.style());
+                    let size = crate::ui_polish::map_caption_size(&painter, label, &font);
+                    if let Some(label_rect) = place_label(mouse, size, rect, &label_obstacles, true)
+                    {
+                        crate::ui_polish::map_caption_at(&painter, label_rect, label, font);
+                    }
                 }
                 if response.clicked() && self.placing_site {
                     if let Some(mouse) = mouse {
@@ -2135,9 +2227,35 @@ impl Atlas {
         screen: impl Fn(f32, f32) -> egui::Pos2,
         scale: f32,
         mouse: Option<egui::Pos2>,
-    ) -> Option<SaveCandidate> {
+    ) -> (Option<SaveCandidate>, Vec<egui::Rect>) {
+        // Obstacles for label placement: signal icon rects and
+        // structure marker rects, then every placed label rect.
+        let mut label_obstacles: Vec<egui::Rect> = Vec::new();
+        if self.save_pda_signals {
+            for signal in &self.save_map.signals {
+                if !signal.visible && !self.save_show_hidden_signals {
+                    continue;
+                }
+                let point = screen(signal.position[0], signal.position[2]);
+                if rect.expand(30.0).contains(point) {
+                    label_obstacles.push(egui::Rect::from_center_size(
+                        point,
+                        Vec2::splat(36.0 * self.marker_scale),
+                    ));
+                }
+            }
+        }
         if !self.save_floor_plans || self.save.is_none() {
-            return None;
+            return (None, label_obstacles);
+        }
+        for structure in &self.save_map.structures {
+            let point = screen(structure.position[0], structure.position[2]);
+            if rect.expand(18.0).contains(point) {
+                label_obstacles.push(egui::Rect::from_center_size(
+                    point,
+                    Vec2::splat(16.0 * self.marker_scale),
+                ));
+            }
         }
         let mut candidate = None;
         let id_index: std::collections::HashMap<&str, usize> = self
@@ -2221,13 +2339,19 @@ impl Atlas {
                         7.0 * self.marker_scale,
                         Stroke::new(1.4_f32, colour),
                     );
-                    crate::ui_polish::map_caption(
-                        painter,
-                        point + Vec2::new(18.0, 0.0),
-                        egui::Align2::LEFT_CENTER,
-                        &structure.label,
-                        egui::FontId::proportional(11.0),
-                    );
+                    let font = egui::FontId::proportional(11.0);
+                    let size = crate::ui_polish::map_caption_size(painter, &structure.label, &font);
+                    if let Some(label_rect) =
+                        place_label(point, size, rect, &label_obstacles, selected)
+                    {
+                        crate::ui_polish::map_caption_at(
+                            painter,
+                            label_rect,
+                            &structure.label,
+                            font,
+                        );
+                        label_obstacles.push(label_rect);
+                    }
                     if let Some(mouse) = mouse {
                         let distance = mouse.distance_sq(point);
                         if distance < 144.0 {
@@ -2439,7 +2563,7 @@ impl Atlas {
                 }
             }
         }
-        candidate
+        (candidate, label_obstacles)
     }
 
     fn paint_save_signals(
@@ -2463,7 +2587,7 @@ impl Atlas {
                 continue;
             }
             let point = screen(signal.position[0], signal.position[2]);
-            if !rect.expand(40.0).contains(point) {
+            if !rect.expand(30.0).contains(point) {
                 continue;
             }
             let selected = self.pick == Some(Pick::SaveSignal(index));
@@ -2484,7 +2608,7 @@ impl Atlas {
                 };
                 self.save_icons.get(ctx, &root, &file, revision)
             });
-            let max_size = 48.0 * self.marker_scale;
+            let max_size = 36.0 * self.marker_scale;
             let size = icon.as_ref().map_or(Vec2::splat(max_size), |icon| {
                 if icon.width == 0 || icon.height == 0 {
                     Vec2::splat(max_size)
@@ -2507,7 +2631,7 @@ impl Atlas {
             drawn += 1;
             if let Some(mouse) = mouse {
                 let distance = mouse.distance_sq(point);
-                if distance < (28.0 * self.marker_scale).powi(2) {
+                if distance < (21.0 * self.marker_scale).powi(2) {
                     better_candidate(
                         &mut candidate,
                         (1, distance, Pick::SaveSignal(index), signal.label.clone()),

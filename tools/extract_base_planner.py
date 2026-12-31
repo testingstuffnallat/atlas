@@ -824,7 +824,7 @@ def _combine(parts, path):
 # Bump whenever floorplan generation or its record shape changes.
 # Atlas compares this with its expected version and marks an older
 # Builder Catalogue Stale instead of drawing missing/noisy shapes.
-FLOORPLAN_VERSION = 3
+FLOORPLAN_VERSION = 4
 # Decorative strips beside a structural silhouette (for example the
 # eight 0.20-0.24 m2 Large Room strips beside its 361 m2 outline) are
 # not floorplan features. The largest polygon is always retained, so
@@ -1768,7 +1768,7 @@ def _extract(args):
             "MoonpoolShort": "MoonpoolPlanterSideShort",
             "LargeRoom": "LargeRoomPlanterSide",
             "LargeRoomShort": "LargeRoomPlanterSideShort",
-            "Corridor": "CorridorPlanterSide",
+            "CorridorSide": "CorridorIShapePlanterSide",
             "MapRoom": "MapRoomPlanterSide",
             "MoonpoolExpansionE": "MoonpoolExpansionPlanterSide",
         },
@@ -1780,6 +1780,9 @@ def _extract(args):
             "ControlRoom": "ControlRoomHatch",
             "Room": "RoomHatch",
             "Corridor": "CorridorHatch",
+            "CorridorSide": "CorridorIShapeHatchSide",
+            "CorridorTop": "CorridorIShapeHatchTop",
+            "CorridorBottom": "CorridorIShapeHatchBottom",
             "Moonpool": "MoonpoolHatch",
             "MoonpoolShort": "MoonpoolHatchShort",
             "LargeRoom": "LargeRoomHatch",
@@ -1792,6 +1795,8 @@ def _extract(args):
             "ControlRoom": "ControlRoomWindowSide",
             "Room": "RoomWindowSide",
             "Corridor": "CorridorWindow",
+            "CorridorSide": "CorridorIShapeWindowSide",
+            "CorridorTop": "CorridorIShapeWindowTop",
             "Moonpool": "MoonpoolWindowSide",
             "MoonpoolShort": "MoonpoolWindowSideShort",
             "LargeRoom": "LargeRoomWindowSide",
@@ -1806,7 +1811,7 @@ def _extract(args):
             "MoonpoolShort": "MoonpoolReinforcementSideShort",
             "LargeRoom": "LargeRoomReinforcementSide",
             "LargeRoomShort": "LargeRoomReinforcementSideShort",
-            "Corridor": "CorridorReinforcementSide",
+            "CorridorSide": "CorridorIShapeReinforcementSide",
             "MapRoom": "MapRoomReinforcementSide",
             "MoonpoolExpansionE": "MoonpoolExpansionReinforcementSide",
         },
@@ -2429,6 +2434,37 @@ def _extract(args):
                 )
                 for d in directions
             ]
+            if cell == "Corridor" and tech in corridor_defs:
+                # Game-authored face inserts (Base.RegisterCorridors):
+                # every direction with an attachable FaceType is a
+                # wall slot. Connection caps keep their existing slot
+                # indices; solid side/top/bottom faces append after.
+                attachable = ("Window", "Hatch", "Reinforcement", "Planter")
+                face_types = {}
+                for f in corridor_defs[tech]["faces"]:
+                    if f["face"] not in ("Solid", "Hole"):
+                        face_types.setdefault(f["direction"], [])
+                        if f["face"] not in face_types[f["direction"]]:
+                            face_types[f["direction"]].append(f["face"])
+                for wall, d in zip(walls, directions):
+                    wall["face_types"] = face_types.get(d, [])
+                for d in ("East", "West", "Above", "Below", "North", "South"):
+                    if d in directions:
+                        continue
+                    types = [t for t in face_types.get(d, []) if t in attachable]
+                    if not types:
+                        continue
+                    walls.append(
+                        dict(
+                            position=[
+                                center[i] + NORMALS[d][i] * size[i] * dims[i] * 0.5
+                                for i in range(3)
+                            ],
+                            normal=NORMALS[d],
+                            kind="wall",
+                            face_types=types,
+                        )
+                    )
         if cell == "MapRoom":
             walls = [
                 dict(
@@ -2458,7 +2494,8 @@ def _extract(args):
             if w.get("cell") is not None
             else dict(w)
             for w in walls
-            if cell != "Room" or w.get("rotation", 0) % 90 == 0
+            if w.get("kind") == "connection"
+            and (cell != "Room" or w.get("rotation", 0) % 90 == 0)
         ]
         if tech in ("BaseCorridorI", "BaseCorridorT", "BaseCorridorX"):
             connections += [
@@ -2640,6 +2677,15 @@ def _extract(args):
                 if direction == "Support"
                 else "fixed_wall",
                 cell=[0, 0, 0],
+                wall_slot=next(
+                    (
+                        i
+                        for i, w in enumerate(walls)
+                        if w.get("kind") == "wall"
+                        and w["normal"] == NORMALS.get(direction)
+                    ),
+                    None,
+                ),
             )
             geometry.append((file, position, yaw))
         if cell in ("Room", "LargeRoom"):

@@ -746,7 +746,7 @@ fn steam_library_paths(vdf: &str) -> Vec<PathBuf> {
     paths
 }
 
-fn existing_game_folder(profile: crate::game_profile::Game) -> String {
+pub(crate) fn existing_game_folder(profile: crate::game_profile::Game) -> String {
     let mut candidates: Vec<PathBuf> = Vec::new();
     let mut push_saved = |path: PathBuf| {
         if let Some(saved) = crate::persistence::load_state::<Option<String>>(&path, None)

@@ -494,7 +494,7 @@ class FloorplanTests(unittest.TestCase):
             self.assertEqual(floorplan["y_bounds"], [-2.0, 2.0])
 
     def test_structural_and_interior_floorplan_classification(self):
-        self.assertEqual(planner.FLOORPLAN_VERSION, 3)
+        self.assertEqual(planner.FLOORPLAN_VERSION, 4)
         rust = (
             Path(__file__).resolve().parents[1]
             / "src"

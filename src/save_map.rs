@@ -227,6 +227,7 @@ pub(crate) struct SaveObject {
     pub(crate) stored: bool,
     pub(crate) attached: bool,
     pub(crate) components: Vec<String>,
+    pub(crate) layer: MapLayer,
 }
 
 #[derive(Clone, Debug)]
@@ -324,6 +325,7 @@ impl Cache {
                 stored: object["stored"].as_bool().unwrap_or(false),
                 attached: object["attached"].as_bool().unwrap_or(false),
                 components: string_list(&object["components"]),
+                layer: layer_for(position),
             });
         }
 
@@ -540,6 +542,7 @@ impl Cache {
     }
 
     fn rebuild_geometry(&mut self) {
+        self.structures.retain(|s| s.kind != "Constructable");
         self.represented_objects.clear();
         self.represented_interior_objects.clear();
         let catalogue = self.catalogue.as_ref().map(|catalogue| &catalogue.pieces);
@@ -559,15 +562,15 @@ impl Cache {
             .filter(|object| !object.id.is_empty())
             .map(|object| (object.id.as_str(), object))
             .collect();
-        let structure_ids: HashSet<&str> = self
+        let structure_ids: HashSet<String> = self
             .structures
             .iter()
-            .map(|structure| structure.id.as_str())
+            .map(|structure| structure.id.clone())
             .filter(|id| !id.is_empty())
             .collect();
         let owner_structure = |object: &SaveObject| -> Option<String> {
             if let Some(owner) = &object.owner_id
-                && structure_ids.contains(owner.as_str())
+                && structure_ids.contains(owner)
             {
                 return Some(owner.clone());
             }
@@ -781,6 +784,87 @@ impl Cache {
                 structure.piece_count = structure.entries.len();
             }
             update_structure_bounds(structure);
+        }
+
+        // Standalone constructables (thermal plants, transmitters,
+        // floodlights, exterior growbeds and the like) belong to no
+        // base or vehicle, so no structure above represents them.
+        // Draw each catalogue footprint under Floor Plans, with the
+        // exact-position marker fallback when no shape is imported.
+        if let Some(pieces) = catalogue {
+            let mut standalone = Vec::new();
+            for object in &objects {
+                if !object.active
+                    || object.stored
+                    || object.attached
+                    || self.represented_objects.contains(&object.index)
+                    || structure_ids.contains(object.id.as_str())
+                    || owner_structure(object).is_some()
+                    || !is_player_built_object(object)
+                {
+                    continue;
+                }
+                let Some(piece) = find_piece(pieces, &object.tech) else {
+                    continue;
+                };
+                if piece.is_cell() || piece.occupancy == "wall" {
+                    continue;
+                }
+                let polygons = catalogue_polygons_world(
+                    &piece.floorplan,
+                    object.position,
+                    object.rotation,
+                    object.scale,
+                );
+                let missing_shape = polygons.is_empty();
+                let mut entry = GeometryEntry {
+                    name: piece.display_label(),
+                    tech: object.tech.clone(),
+                    class: EntryClass::Exterior,
+                    polygons,
+                    triangles: Vec::new(),
+                    position: object.position,
+                    y_range: [object.position[1], object.position[1]],
+                    level: None,
+                    deck: None,
+                    source_object_index: Some(object.index),
+                    missing_shape,
+                };
+                entry.finish();
+                self.represented_objects.insert(object.index);
+                let mut structure = Structure {
+                    id: object.id.clone(),
+                    kind: "Constructable".to_owned(),
+                    tech: object.tech.clone(),
+                    label: piece.display_label(),
+                    custom_name: None,
+                    position: object.position,
+                    rotation: object.rotation,
+                    scale: object.scale,
+                    parent_id: object.parent_id.clone(),
+                    owner_id: object.owner_id.clone(),
+                    inventory: Vec::new(),
+                    modules: Vec::new(),
+                    layer: object.layer,
+                    plan: None,
+                    warnings: Vec::new(),
+                    unsupported_count: 0,
+                    piece_count: 1,
+                    interior_count: 0,
+                    entries: vec![entry],
+                    bounds_xz: [
+                        object.position[0],
+                        object.position[2],
+                        object.position[0],
+                        object.position[2],
+                    ],
+                    y_range: [object.position[1], object.position[1]],
+                    missing_footprint: missing_shape,
+                };
+                update_structure_bounds(&mut structure);
+                standalone.push(structure);
+            }
+            self.structures.extend(standalone);
         }
     }
 }

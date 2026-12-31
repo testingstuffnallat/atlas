@@ -29,6 +29,192 @@ pub struct Saves {
     loaded: Option<SystemTime>,
     picker: Option<mpsc::Receiver<Result<Option<String>, String>>>,
     sections_open: std::collections::BTreeSet<String>,
+    /// Detected saves for `detected_game`; `None` until the Saves
+    /// tab first opens (or the game switches) and scans.
+    detected: Option<Vec<DetectedSave>>,
+    detected_game: Option<crate::game_profile::Game>,
+}
+
+/// One save folder found under the game install's
+/// `SNAppData/SavedGames`, described from `gameinfo.json` only.
+/// Nothing else in the slot is read until the save is loaded.
+struct DetectedSave {
+    name: String,
+    folder: std::path::PathBuf,
+    modified: SystemTime,
+    play_time: Option<u64>,
+    mode: Option<&'static str>,
+    corrupted: bool,
+}
+
+/// `SaveLoadManager.GameInfo.gameMode` values, in the game's
+/// `GameMode` enum order. `None` (4) and anything unknown have
+/// no label.
+fn game_mode_label(value: &Value) -> Option<&'static str> {
+    match value.as_u64()? {
+        0 => Some("Survival"),
+        1 => Some("Freedom"),
+        2 => Some("Hardcore"),
+        3 => Some("Creative"),
+        _ => None,
+    }
+}
+
+/// The install's `SNAppData/SavedGames` folder, if it exists.
+/// The game builds it from the parent of its data folder
+/// (`PlatformServicesSteam`/`PlatformServicesNull`), which is
+/// the install root on Windows and inside the `.app` bundle
+/// layout on macOS, so ancestors of the normalized data folder
+/// are checked and only an existing folder is used. No other
+/// location is guessed.
+fn install_saves_folder(game: crate::game_profile::Game) -> Option<std::path::PathBuf> {
+    let install = crate::setup::existing_game_folder(game);
+    if install.trim().is_empty() {
+        return None;
+    }
+    let data = crate::setup::normalize_game_for(game, std::path::Path::new(&install)).ok()?;
+    data.ancestors()
+        .take(5)
+        .map(|ancestor| ancestor.join("SNAppData").join("SavedGames"))
+        .find(|candidate| candidate.is_dir())
+}
+
+/// Epic and Discord builds save under Unity's
+/// `persistentDataPath` instead (`PlatformServicesEpic`/
+/// `PlatformServicesDiscord`): `<persistent>/Subnautica/
+/// SavedGames`, Below Zero `SubnauticaZero/SavedGames`.
+/// `persistentDataPath` is `<base>/Unknown Worlds/<product>`,
+/// and the product folder name has changed across builds
+/// (Below Zero migrates saves out of `Subnautica_ Below Zero`),
+/// so every product folder under `Unknown Worlds` holding the
+/// game's leaf is checked and only existing folders are used.
+fn persistent_saves_folders(
+    base: &std::path::Path,
+    game: crate::game_profile::Game,
+) -> Vec<std::path::PathBuf> {
+    let leaf = match game {
+        crate::game_profile::Game::Subnautica => "Subnautica",
+        crate::game_profile::Game::BelowZero => "SubnauticaZero",
+    };
+    let company = base.join("Unknown Worlds");
+    let Ok(products) = std::fs::read_dir(&company) else {
+        return Vec::new();
+    };
+    let mut folders: Vec<std::path::PathBuf> = products
+        .flatten()
+        .map(|product| product.path().join(leaf).join("SavedGames"))
+        .filter(|candidate| candidate.is_dir())
+        .collect();
+    folders.sort();
+    folders
+}
+
+/// Unity `persistentDataPath` bases for this OS, before the
+/// `Unknown Worlds/<product>` suffix.
+fn persistent_data_bases() -> Vec<std::path::PathBuf> {
+    let mut bases = Vec::new();
+    if cfg!(target_os = "windows") {
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            bases.push(
+                std::path::PathBuf::from(profile)
+                    .join("AppData")
+                    .join("LocalLow"),
+            );
+        }
+    } else if let Some(home) = std::env::var_os("HOME") {
+        let home = std::path::PathBuf::from(home);
+        if cfg!(target_os = "macos") {
+            bases.push(home.join("Library").join("Application Support"));
+        } else {
+            bases.push(home.join(".config").join("unity3d"));
+        }
+    }
+    bases
+}
+
+/// Every existing `SavedGames` folder for the game: the
+/// install's `SNAppData` (Steam/standalone) plus Epic/Discord
+/// persistent-data locations, deduplicated.
+fn detected_saves_folders(game: crate::game_profile::Game) -> Vec<std::path::PathBuf> {
+    let mut folders: Vec<std::path::PathBuf> = install_saves_folder(game).into_iter().collect();
+    for base in persistent_data_bases() {
+        folders.extend(persistent_saves_folders(&base, game));
+    }
+    let mut seen = std::collections::HashSet::new();
+    folders.retain(|folder| {
+        let key = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.clone());
+        seen.insert(key)
+    });
+    folders
+}
+
+/// Merge scans from every location: same slot folder reached
+/// twice appears once, newest modified first overall.
+fn merge_detected_saves(scans: Vec<Vec<DetectedSave>>) -> Vec<DetectedSave> {
+    let mut seen = std::collections::HashSet::new();
+    let mut saves: Vec<DetectedSave> = scans
+        .into_iter()
+        .flatten()
+        .filter(|save| {
+            let key = std::fs::canonicalize(&save.folder).unwrap_or_else(|_| save.folder.clone());
+            seen.insert(key)
+        })
+        .collect();
+    saves.sort_by(|a, b| {
+        b.modified
+            .cmp(&a.modified)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    saves.truncate(200);
+    saves
+}
+
+/// Scan one `SavedGames` folder: immediate subfolders holding a
+/// `gameinfo.json`, newest modified first, as the game's own
+/// load list orders them. Only `gameinfo.json` is read.
+fn scan_detected_saves(folder: &std::path::Path) -> Vec<DetectedSave> {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    let mut saves: Vec<DetectedSave> = entries
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .filter_map(|entry| {
+            let path = entry.path();
+            let info_path = path.join("gameinfo.json");
+            let info_meta = std::fs::metadata(&info_path).ok()?;
+            if !info_meta.is_file() || info_meta.len() > 1024 * 1024 {
+                return None;
+            }
+            let modified = info_meta
+                .modified()
+                .ok()
+                .or_else(|| entry.metadata().ok().and_then(|meta| meta.modified().ok()))
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            let info = std::fs::read(&info_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+            Some(DetectedSave {
+                name: entry.file_name().to_string_lossy().into_owned(),
+                folder: path,
+                modified,
+                play_time: info.as_ref().and_then(|info| info["gameTime"].as_u64()),
+                mode: info
+                    .as_ref()
+                    .and_then(|info| game_mode_label(&info["gameMode"])),
+                corrupted: info
+                    .as_ref()
+                    .is_some_and(|info| info["corrupted"].as_bool() == Some(true)),
+            })
+        })
+        .take(200)
+        .collect();
+    saves.sort_by(|a, b| {
+        b.modified
+            .cmp(&a.modified)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    saves
 }
 impl Saves {
     /// Start a single background read. The Python source is embedded in the app binary,
@@ -176,8 +362,22 @@ impl Saves {
         }
         manage
     }
+    /// Rescan the active game's detected saves.
+    fn refresh_detected(&mut self) {
+        let game = crate::game_profile::active();
+        self.detected = Some(merge_detected_saves(
+            detected_saves_folders(game)
+                .iter()
+                .map(|folder| scan_detected_saves(folder))
+                .collect(),
+        ));
+        self.detected_game = Some(game);
+    }
     /// Draw save selection and progress. Object locations and condition live on the map.
     pub fn ui(&mut self, ctx: &egui::Context) {
+        if self.detected.is_none() || self.detected_game != Some(crate::game_profile::active()) {
+            self.refresh_detected();
+        }
         if let Some(result) = crate::worker::poll(&mut self.picker) {
             match result.map_err(str::to_owned).and_then(|r| r) {
                 Ok(Some(path)) => {
@@ -214,6 +414,50 @@ impl Saves {
                     if ui.button("Unload").clicked() { self.snapshot = None; self.loaded = None; self.error = None; }
                 });
             });
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Detected Saves");
+                if ui.button("Refresh Save List").clicked() {
+                    self.refresh_detected();
+                }
+            });
+            let mut load_detected: Option<String> = None;
+            if let Some(detected) = &self.detected {
+                if detected.is_empty() {
+                    ui.weak("No saves detected.");
+                }
+                for save in detected {
+                    let selected = self.folder == save.folder.to_string_lossy();
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(
+                                self.receiver.is_none() && self.picker.is_none(),
+                                egui::Button::selectable(selected, &save.name),
+                            )
+                            .clicked()
+                        {
+                            load_detected = Some(save.folder.to_string_lossy().into_owned());
+                        }
+                        if let Some(mode) = save.mode {
+                            crate::ui_polish::badge(ui, mode, crate::ui_polish::MUTED());
+                        }
+                        if let Some(play_time) = save.play_time {
+                            crate::ui_polish::badge(
+                                ui,
+                                &crate::format::duration_short(play_time as f64),
+                                crate::ui_polish::MUTED(),
+                            );
+                        }
+                        if save.corrupted {
+                            crate::ui_polish::badge(ui, "Corrupted", crate::ui_polish::GOLD());
+                        }
+                    });
+                    ui.weak(save.folder.display().to_string());
+                }
+            }
+            if let Some(folder) = load_detected {
+                self.folder = folder;
+                self.read(ctx);
+            }
             if self.receiver.is_some() { crate::ui_polish::loading_row(ui, "Reading save…"); }
             if let Some(error) = &self.error {
                 crate::ui_polish::error_label(ui, error);
@@ -794,6 +1038,124 @@ mod tests {
         assert!(!row.search.contains('{'));
         let unresolved = super::tech_row(&save, 999);
         assert_eq!(unresolved.label, "Unknown Technology – 999");
+    }
+    #[test]
+    fn detected_saves_scan_reads_gameinfo_only_and_sorts_newest_first() {
+        let root =
+            std::env::temp_dir().join(format!("atlas-detected-saves-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let write = |slot: &str, info: &str| {
+            let folder = root.join(slot);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("gameinfo.json"), info).unwrap();
+        };
+        write(
+            "slot0000",
+            r#"{"gameTime": 3661, "gameMode": 0, "protoBufVersion": 13}"#,
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write(
+            "slot0001",
+            r#"{"gameTime": 120, "gameMode": 3, "corrupted": true}"#,
+        );
+        write("slot0002", "not json");
+        std::fs::create_dir_all(root.join("not-a-save")).unwrap();
+        std::fs::write(root.join("loose.txt"), "x").unwrap();
+
+        let saves = super::scan_detected_saves(&root);
+        let names: Vec<&str> = saves.iter().map(|save| save.name.as_str()).collect();
+        assert_eq!(names.len(), 3);
+        assert_eq!(names[2], "slot0000", "oldest save sorts last: {names:?}");
+        let creative = saves.iter().find(|save| save.name == "slot0001").unwrap();
+        assert_eq!(creative.mode, Some("Creative"));
+        assert_eq!(creative.play_time, Some(120));
+        assert!(creative.corrupted);
+        let survival = saves.iter().find(|save| save.name == "slot0000").unwrap();
+        assert_eq!(survival.mode, Some("Survival"));
+        assert_eq!(survival.play_time, Some(3661));
+        assert!(!survival.corrupted);
+        let unreadable = saves.iter().find(|save| save.name == "slot0002").unwrap();
+        assert_eq!(unreadable.mode, None);
+        assert_eq!(unreadable.play_time, None);
+        assert!(super::scan_detected_saves(&root.join("missing")).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn game_mode_labels_follow_the_game_enum_order() {
+        for (value, label) in [
+            (0, Some("Survival")),
+            (1, Some("Freedom")),
+            (2, Some("Hardcore")),
+            (3, Some("Creative")),
+            (4, None),
+            (99, None),
+        ] {
+            assert_eq!(
+                super::game_mode_label(&serde_json::json!(value)),
+                label,
+                "gameMode {value}"
+            );
+        }
+        assert_eq!(super::game_mode_label(&serde_json::Value::Null), None);
+    }
+    #[test]
+    fn persistent_saves_folders_cover_product_variants_and_merge_dedupes() {
+        let root =
+            std::env::temp_dir().join(format!("atlas-persistent-saves-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let slot = |product: &str, leaf: &str, name: &str, info: &str| {
+            let folder = root
+                .join("Unknown Worlds")
+                .join(product)
+                .join(leaf)
+                .join("SavedGames")
+                .join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("gameinfo.json"), info).unwrap();
+        };
+        slot(
+            "Subnautica_ Below Zero",
+            "SubnauticaZero",
+            "slot0000",
+            r#"{"gameTime": 60, "gameMode": 1}"#,
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        slot(
+            "Subnautica Below Zero",
+            "SubnauticaZero",
+            "slot0001",
+            r#"{"gameTime": 120, "gameMode": 0}"#,
+        );
+        slot(
+            "Subnautica",
+            "Subnautica",
+            "slot0009",
+            r#"{"gameTime": 30, "gameMode": 3}"#,
+        );
+
+        let bz = super::persistent_saves_folders(&root, crate::game_profile::Game::BelowZero);
+        assert_eq!(bz.len(), 2, "both BZ product folders: {bz:?}");
+        let sn = super::persistent_saves_folders(&root, crate::game_profile::Game::Subnautica);
+        assert_eq!(sn.len(), 1, "SN leaf only: {sn:?}");
+        assert!(
+            super::persistent_saves_folders(
+                &root.join("missing"),
+                crate::game_profile::Game::Subnautica
+            )
+            .is_empty()
+        );
+
+        // Same folder scanned twice merges to one row each,
+        // newest first overall.
+        let scans: Vec<Vec<super::DetectedSave>> = bz
+            .iter()
+            .chain(bz.iter())
+            .map(|folder| super::scan_detected_saves(folder))
+            .collect();
+        let merged = super::merge_detected_saves(scans);
+        let names: Vec<&str> = merged.iter().map(|save| save.name.as_str()).collect();
+        assert_eq!(names, ["slot0001", "slot0000"]);
+        let _ = std::fs::remove_dir_all(&root);
     }
     #[test]
     fn queued_radio_is_not_reported_as_played() {

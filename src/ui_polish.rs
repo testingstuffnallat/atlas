@@ -3738,6 +3738,25 @@ pub fn painted_label(
 /// Keep map labels readable against pale sand as well as dark depth shading.
 /// The caption truncates to the painter clip width and clamps
 /// inside it, so long names cannot run off the map edge.
+/// Painted size (including caption padding) for one caption line.
+pub fn map_caption_size(painter: &egui::Painter, text: &str, font: &egui::FontId) -> egui::Vec2 {
+    let max_width = (painter.clip_rect().width() - 10.).max(1.);
+    let clipped = truncate_to_width(painter, text, font, max_width);
+    painter
+        .layout_no_wrap(clipped, font.clone(), Color32::WHITE)
+        .size()
+        + egui::vec2(10., 6.)
+}
+/// Draw a caption in exactly this rect (no clamping shift), for
+/// collision-placed labels whose rect was already chosen.
+pub fn map_caption_at(painter: &egui::Painter, rect: egui::Rect, text: &str, font: egui::FontId) {
+    let (background, text_color) = map_caption_colors();
+    let max_width = (rect.width() - 10.).max(1.);
+    let clipped = truncate_to_width(painter, text, &font, max_width);
+    let galley = painter.layout_no_wrap(clipped, font, text_color);
+    painter.rect_filled(rect, 3., background);
+    painter.galley(rect.min + egui::vec2(5., 3.), galley, text_color);
+}
 pub fn map_caption(
     painter: &egui::Painter,
     pos: egui::Pos2,

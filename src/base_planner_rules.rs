@@ -10,7 +10,7 @@ pub const CELL_SIZE: [f32; 3] = [5.0, 3.5, 5.0];
 /// Current imported floorplan record version. Keep in step with
 /// `FLOORPLAN_VERSION` in tools/extract_base_planner.py; an older
 /// Builder Catalogue is Stale rather than silently drawn.
-pub const FLOORPLAN_VERSION: u64 = 3;
+pub const FLOORPLAN_VERSION: u64 = 4;
 /// Secondary decorative polygons below both limits are removed at
 /// import and again during catalogue preparation for older imports.
 /// The largest polygon is always retained for small exterior pieces.
@@ -27,6 +27,10 @@ pub struct Connector {
     pub kind: String,
     pub cell: Option<[i32; 3]>,
     pub rotation: f32,
+    /// Game FaceTypes authored for this face (corridor definitions).
+    /// Empty means unrestricted (older catalogues, room faces).
+    #[serde(default)]
+    pub face_types: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -257,6 +261,17 @@ pub fn attachment_variant_key(parent: &Piece, slot: Option<usize>) -> String {
         .is_some_and(|wall| wall.normal[0] != 0);
     if short && matches!(parent.cell_type.as_str(), "Moonpool" | "LargeRoom") {
         format!("{}Short", parent.cell_type)
+    } else if parent.cell_type == "Corridor"
+        && let Some(wall) = slot.and_then(|slot| parent.walls.get(slot))
+        && wall.kind != "connection"
+    {
+        // Authored corridor side/top/bottom inserts differ from the
+        // end-cap pieces (CorridorIShapeWindowSide/WindowTop etc).
+        match wall.normal {
+            [0, 1, 0] => "CorridorTop".into(),
+            [0, -1, 0] => "CorridorBottom".into(),
+            _ => "CorridorSide".into(),
+        }
     } else {
         parent.cell_type.clone()
     }
@@ -1423,6 +1438,21 @@ pub fn interior_allowed(
                 return Err("This wall slot does not exist".into());
             }
             let blocked = blocked_walls(pieces, placed, parent_id);
+            if let Some(wall) = owner.walls.get(slot)
+                && !wall.face_types.is_empty()
+            {
+                let face = component
+                    .extra
+                    .get("face_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let matches_face = wall.face_types.iter().any(|f| {
+                    f == face || (component.occupancy == "bulkhead" && f.starts_with("Bulkhead"))
+                });
+                if !matches_face {
+                    return Err("This face does not accept that component".into());
+                }
+            }
             if component.occupancy == "bulkhead" {
                 if !blocked.contains(&slot) {
                     return Err("A bulkhead needs a connection on both sides".into());
@@ -2574,6 +2604,7 @@ pub(crate) fn floor_plan_test_catalogue() -> Vec<Piece> {
                 [-1, 0, 0] => 180.0,
                 _ => 270.0,
             },
+            face_types: Vec::new(),
         }
     }
     fn rectangle(x: [f32; 2], z: [f32; 2]) -> Floorplan {
@@ -3074,6 +3105,52 @@ mod tests {
             wall_slot: Some(slot),
             ..Default::default()
         }
+    }
+    #[test]
+    fn corridor_face_types_gate_side_top_and_bottom() {
+        let mut corridor = cell_piece("BaseCorridorI", "Corridor", [1, 1, 1]);
+        let wall = |normal: [i32; 3], kind: &str, faces: &[&str]| Connector {
+            position: [0.; 3],
+            normal,
+            kind: kind.into(),
+            face_types: faces.iter().map(|f| f.to_string()).collect(),
+            ..Default::default()
+        };
+        corridor.walls = vec![
+            wall(
+                [0, 0, 1],
+                "connection",
+                &["Window", "Hatch", "BulkheadClosed"],
+            ),
+            wall(
+                [1, 0, 0],
+                "wall",
+                &["Window", "Hatch", "Reinforcement", "Planter"],
+            ),
+            wall([0, 1, 0], "wall", &["Window", "Hatch"]),
+            wall([0, -1, 0], "wall", &["Hatch"]),
+        ];
+        corridor.wall_slots = corridor.walls.len();
+        let mut window = component("BaseWindow", "wall");
+        window
+            .extra
+            .insert("face_type".into(), serde_json::json!("Window"));
+        window.allowed_on = vec!["Corridor".into()];
+        let mut hatch = component("BaseHatch", "wall");
+        hatch
+            .extra
+            .insert("face_type".into(), serde_json::json!("Hatch"));
+        hatch.allowed_on = vec!["Corridor".into()];
+        let pieces = vec![corridor, window.clone(), hatch.clone()];
+        let placed = vec![at(1, "BaseCorridorI", [0.; 3])];
+        // Side and top windows/hatches are game-legal; bottom window is not.
+        assert!(interior_allowed(&pieces, &placed, &[], 1, &window, Some(1)).is_ok());
+        assert!(interior_allowed(&pieces, &placed, &[], 1, &window, Some(2)).is_ok());
+        assert!(interior_allowed(&pieces, &placed, &[], 1, &window, Some(3)).is_err());
+        assert!(interior_allowed(&pieces, &placed, &[], 1, &hatch, Some(3)).is_ok());
+        assert_eq!(attachment_variant_key(&pieces[0], Some(1)), "CorridorSide");
+        assert_eq!(attachment_variant_key(&pieces[0], Some(2)), "CorridorTop");
+        assert_eq!(attachment_variant_key(&pieces[0], Some(0)), "Corridor");
     }
     #[test]
     fn ladder_anchor_uses_authored_face_offset_and_rotation() {

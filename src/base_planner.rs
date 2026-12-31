@@ -2459,6 +2459,13 @@ impl Planner {
                                 continue;
                             }
                         }
+                        if occupied
+                            && matches!(role, "fixed_wall" | "ceiling_cover" | "floor_cover")
+                        {
+                            // Authored corridor side/top/bottom panel
+                            // replaced by the fitted face piece.
+                            continue;
+                        }
                         if role == "wall" && occupied {
                             // A connection replaces a closed face with the
                             // game's connector collar, rather than a bare hole.
@@ -4433,6 +4440,7 @@ mod tests {
                     normal: [-1, 0, 0],
                     kind: "connection".into(),
                     rotation: 180.,
+                    face_types: Vec::new(),
                 },
                 rules::Connector {
                     cell: Some([2, 0, 1]),
@@ -4440,6 +4448,7 @@ mod tests {
                     normal: [1, 0, 0],
                     kind: "connection".into(),
                     rotation: 0.,
+                    face_types: Vec::new(),
                 },
             ],
             connectors: vec![
@@ -4449,6 +4458,7 @@ mod tests {
                     normal: [-1, 0, 0],
                     kind: "connection".into(),
                     rotation: 180.,
+                    face_types: Vec::new(),
                 },
                 rules::Connector {
                     cell: Some([2, 0, 1]),
@@ -4456,6 +4466,7 @@ mod tests {
                     normal: [1, 0, 0],
                     kind: "connection".into(),
                     rotation: 0.,
+                    face_types: Vec::new(),
                 },
             ],
             ..Default::default()

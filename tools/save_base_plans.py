@@ -60,6 +60,8 @@ _SB_FACES = {
     13: "BaseWaterPark",
     14: "BaseBioReactor",
     15: "BaseNuclearReactor",
+    16: "BasePartition",
+    17: "BasePartitionDoor",
     18: "BaseGlassDome",
     19: "BaseLargeGlassDome",
 }
@@ -495,9 +497,19 @@ def _sb_wall_slot(tech, local, direction):
             return None
     if tech.startswith("BaseCorridor"):
         suffix = tech[-1]
-        directions = {"I": [0, 1], "L": [0, 2], "T": [0, 2, 3], "X": [0, 2, 1, 3]}.get(
-            suffix, []
-        )
+        # Caps first (existing slot indices), then authored solid
+        # side/top/bottom faces in extractor order East, West,
+        # Above, Below. L and glass L have no side faces; glass I
+        # has only the bottom hatch.
+        if "Glass" in tech:
+            directions = {"I": [0, 1, 5], "L": [0, 2]}.get(suffix, [])
+        else:
+            directions = {
+                "I": [0, 1, 2, 3, 4, 5],
+                "L": [0, 2],
+                "T": [0, 2, 3, 1, 4, 5],
+                "X": [0, 2, 1, 3, 4, 5],
+            }.get(suffix, [])
         try:
             return directions.index(direction)
         except ValueError:
@@ -772,11 +784,15 @@ def extract_base_plans(objects, labels):
                         continue
                     if masks and not masks[i] & (1 << direction):
                         continue
+                    if face == 20:
+                        # ControlRoomModule is integral Control Room
+                        # geometry in the planner, not an attachment.
+                        continue
                     component = _SB_FACES.get(face)
                     if component is None:
                         unsupported += 1
                         warnings.append(
-                            "Partitions or an unsupported saved face were omitted."
+                            "An unsupported saved face was omitted."
                         )
                         continue
                     normal = _sb_rotate(_SB_NORMALS[direction], (-yaw) % 4)
@@ -793,6 +809,12 @@ def extract_base_plans(objects, labels):
                             and 1 <= local[0] <= 4
                         ):
                             slot = local[0] - 1
+                    elif face in (16, 17):
+                        # Planner partition slot: grid_cells index
+                        # (x-major over the 6x1x3 large room) * 4 +
+                        # direction (North, South, East, West).
+                        if tech == "BaseLargeRoom" and local_direction < 4:
+                            slot = (local[0] * 3 + local[2]) * 4 + local_direction
                     elif face == 5:
                         slot = _sb_ladder_slot(tech, local)
                     else:

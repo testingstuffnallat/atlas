@@ -2,7 +2,7 @@
 
 import unittest
 import save_base_plans
-from save_base_plans import extract_base_plans, _sb_bytes_ordered, _sb_ordered
+from save_base_plans import extract_base_plans, _sb_bytes_ordered, _sb_ordered, _sb_wall_slot
 
 
 def var(value):
@@ -66,6 +66,32 @@ def set_face(obj, shape, cell, direction, face):
 
 
 class SavedBasePlansTests(unittest.TestCase):
+    def test_partition_faces_decode_to_planner_slots(self):
+        obj = fixture(shape=(6, 1, 3), kind=17)
+        set_face(obj, (6, 1, 3), (2, 0, 1), 0, 16)
+        set_face(obj, (6, 1, 3), (2, 0, 1), 1, 16)
+        set_face(obj, (6, 1, 3), (2, 0, 1), 2, 17)
+        result = extract_base_plans([obj], {})[0]
+        attachments = {
+            (a["tech"], a["wall_slot"]) for a in result["plan"]["attachments"]
+        }
+        cell = 2 * 3 + 1
+        self.assertIn(("BasePartition", cell * 4 + 0), attachments)
+        self.assertIn(("BasePartition", cell * 4 + 1), attachments)
+        self.assertIn(("BasePartitionDoor", cell * 4 + 2), attachments)
+        self.assertEqual(result["unsupported_count"], 0)
+
+    def test_corridor_side_top_bottom_wall_slots(self):
+        # Directions: North 0, South 1, East 2, West 3, Above 4, Below 5.
+        self.assertEqual(_sb_wall_slot("BaseCorridorI", (0, 0, 0), 2), 2)
+        self.assertEqual(_sb_wall_slot("BaseCorridorI", (0, 0, 0), 4), 4)
+        self.assertEqual(_sb_wall_slot("BaseCorridorI", (0, 0, 0), 5), 5)
+        self.assertEqual(_sb_wall_slot("BaseCorridorT", (0, 0, 0), 1), 3)
+        self.assertEqual(_sb_wall_slot("BaseCorridorX", (0, 0, 0), 4), 4)
+        self.assertIsNone(_sb_wall_slot("BaseCorridorL", (0, 0, 0), 3))
+        self.assertEqual(_sb_wall_slot("BaseCorridorGlassI", (0, 0, 0), 5), 2)
+        self.assertIsNone(_sb_wall_slot("BaseCorridorGlassI", (0, 0, 0), 2))
+
     def test_ordered_arrays_preserve_empty_and_repeated_values(self):
         self.assertEqual(
             _sb_ordered([b"\x01\x01\x00", 1], 4),

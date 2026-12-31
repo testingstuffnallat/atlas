@@ -129,7 +129,6 @@ pub(crate) struct Atlas {
     pub(crate) save_vehicles: bool,
     pub(crate) save_bases: bool,
     pub(crate) save_storage: bool,
-    pub(crate) save_capsules: bool,
     pub(crate) selected_loaded_types: BTreeSet<String>,
     pub(crate) loaded_groups: BTreeMap<String, BTreeMap<String, (String, usize)>>,
     pub(crate) loaded_indices: BTreeMap<String, Vec<usize>>,
@@ -141,7 +140,7 @@ pub(crate) struct Atlas {
     pub(crate) save_object_layers: Vec<MapLayer>,
     pub(crate) save_slot_layers: Vec<MapLayer>,
     pub(crate) loaded_name_mode: u8,
-    pub(crate) locators_across_layers: bool,
+    pub(crate) separate_layers: bool,
     pub(crate) save_radiation: bool,
     pub(crate) save_slots: bool,
     pub(crate) pins: Vec<CustomPin>,
@@ -701,7 +700,6 @@ impl Atlas {
             save_vehicles: true,
             save_bases: true,
             save_storage: true,
-            save_capsules: true,
             selected_loaded_types: BTreeSet::new(),
             loaded_groups: BTreeMap::new(),
             loaded_indices: BTreeMap::new(),
@@ -711,7 +709,7 @@ impl Atlas {
             save_object_layers: Vec::new(),
             save_slot_layers: Vec::new(),
             loaded_name_mode: 0,
-            locators_across_layers: true,
+            separate_layers: false,
             save_radiation: true,
             save_slots: false,
             pins,
@@ -997,7 +995,6 @@ impl Atlas {
             "Vehicle" => self.save_vehicles,
             "Base / constructed" => self.save_bases,
             "Storage" => self.save_storage,
-            "Time capsule" => self.save_capsules,
             _ => true,
         }
     }
@@ -1010,7 +1007,7 @@ impl Atlas {
     ) -> bool {
         position[1] >= self.min_y
             && position[1] <= self.max_y
-            && ((self.locators_across_layers && matches!(kind, "Player" | "Vehicle"))
+            && ((!self.separate_layers && matches!(kind, "Player" | "Vehicle"))
                 || self.in_layer(position, layer, None))
     }
     pub(crate) fn save_dim_alpha(
@@ -2319,6 +2316,7 @@ impl Atlas {
                     "PrawnSuit" => "Prawn Suit",
                     "Cyclops" => "Cyclops",
                     "Lifepod" => "Lifepod",
+                    "Constructable" => "Constructable",
                     _ => "Saved Structure",
                 },
                 crate::ui_polish::MUTED(),
@@ -2338,7 +2336,7 @@ impl Atlas {
             if structure.missing_footprint {
                 crate::ui_polish::badge(
                     ui,
-                    if structure.is_base() {
+                    if structure.is_base() || structure.kind == "Constructable" {
                         "Reimport Builder Catalogue"
                     } else {
                         "Reimport Vehicle and Lifepod Floor Plans"
