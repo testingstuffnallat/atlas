@@ -411,6 +411,7 @@ impl Saves {
         }
         egui::CentralPanel::default().show(ctx, |ui| {
           crate::ui_polish::reading_column(ui, |ui| {
+           crate::ui_polish::central_scroll(ui, "saves-page-scroll", |ui| {
             crate::ui_polish::page_header(ui, "Saves");
             ui.label("Read-Only Saves").hover_text_once(
                 "Choose your save folder. Saves are read-only; refresh after saving in-game.",
@@ -439,6 +440,7 @@ impl Saves {
                 }
             });
             let mut load_detected: Option<String> = None;
+            let mut select_detected: Option<String> = None;
             if let Some(detected) = &self.detected {
                 if detected.is_empty() {
                     ui.weak("No saves detected.");
@@ -451,7 +453,7 @@ impl Saves {
                     } else {
                         crate::ui_polish::CARD_FILL()
                     };
-                    let response = egui::Frame::new()
+                    let frame = egui::Frame::new()
                         .fill(fill)
                         .stroke(egui::Stroke::new(1_f32, crate::ui_polish::CARD_STROKE()))
                         .inner_margin(egui::Margin::symmetric(10, 8))
@@ -461,6 +463,23 @@ impl Saves {
                             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.strong(&save.name);
+                                    let load_clicked = ui
+                                        .with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.add_enabled(enabled, egui::Button::new("Load"))
+                                                    .clicked()
+                                            },
+                                        )
+                                        .inner;
+                                    if load_clicked {
+                                        ui.data_mut(|data| {
+                                            data.insert_temp(
+                                                egui::Id::new("detected-save-load"),
+                                                save.folder.to_string_lossy().into_owned(),
+                                            )
+                                        });
+                                    }
                                     if let Some(mode) = save.mode {
                                         crate::ui_polish::badge(
                                             ui,
@@ -492,13 +511,19 @@ impl Saves {
                                     .selectable(false),
                                 );
                             });
-                        })
-                        .response;
+                        });
                     ui.add_space(6.0);
-                    if enabled && response.interact(egui::Sense::click()).clicked() {
-                        load_detected = Some(save.folder.to_string_lossy().into_owned());
+                    if let Some(folder) = ui.data_mut(|data| {
+                        data.remove_temp::<String>(egui::Id::new("detected-save-load"))
+                    }) {
+                        load_detected = Some(folder);
+                    } else if enabled && frame.response.interact(egui::Sense::click()).clicked() {
+                        select_detected = Some(save.folder.to_string_lossy().into_owned());
                     }
                 }
+            }
+            if let Some(folder) = select_detected {
+                self.folder = folder;
             }
             if let Some(folder) = load_detected {
                 self.folder = folder;
@@ -583,7 +608,7 @@ impl Saves {
                     self.sections_open.clear();
                 }
             }
-            crate::ui_polish::central_scroll(ui, "save-progress-scroll", |ui| {
+            {
                 for (key, title, rows) in &sections {
                     let matches = matching(rows);
                     if searching && matches == 0 {
@@ -612,7 +637,8 @@ impl Saves {
                         }
                     }
                 }
-            });
+            }
+           });
           });
         });
     }

@@ -46,7 +46,9 @@ pub(crate) fn dim_alpha(
 ) -> f32 {
     let mut alpha: f32 = if in_depth && in_layer { 1.0 } else { 0.28 };
     if hidden_in_pda {
-        alpha *= 0.45;
+        // Still clearly distinguishable from visible signals, but
+        // never compounded into near-invisibility out of layer.
+        alpha = (alpha * 0.8).max(0.45);
     }
     if emphasised {
         alpha = alpha.max(0.85);
@@ -2136,7 +2138,8 @@ mod tests {
     fn alpha_lod_and_palette_are_exact() {
         assert_eq!(dim_alpha(true, true, false, false), 1.0);
         assert_eq!(dim_alpha(false, true, false, false), 0.28);
-        assert!((dim_alpha(true, true, true, false) - 0.45).abs() < 1e-6);
+        assert!((dim_alpha(true, true, true, false) - 0.8).abs() < 1e-6);
+        assert!((dim_alpha(false, false, true, false) - 0.45).abs() < 1e-6);
         assert_eq!(dim_alpha(false, false, true, true), 0.85);
         assert_eq!(lod_for_span(13.9, true), Lod::Marker);
         assert_eq!(lod_for_span(14.0, true), Lod::Simplified);

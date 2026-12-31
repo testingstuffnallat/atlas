@@ -51,9 +51,10 @@ fn authored_sites_follow_objects_selection() {
     assert!(atlas.overlays.none_selected());
 }
 #[test]
-fn saved_slot_locations_checkbox_sits_above_loaded_slots_in_save_data() {
-    // Placement guard: the checkbox sits in Save Data, immediately
-    // above Loaded Slots, and the old Unfilled Possible Slots
+fn saved_slot_locations_checkbox_sits_below_separate_layers_in_save_data() {
+    // Placement guard: top-level order is Player, Separate Layers,
+    // Saved Slots, then the groups, with Loaded Slots unchanged,
+    // and the old Unfilled Possible Slots
     // category is gone. The rendered order is exercised by the
     // game-data interface tests; this keeps the single control in
     // the right section without needing imported data.
@@ -67,12 +68,10 @@ fn saved_slot_locations_checkbox_sits_above_loaded_slots_in_save_data() {
     assert!(matching < save_data, "Save Data follows Objects");
     assert!(save_data < checkbox, "checkbox is inside Save Data");
     assert!(checkbox < loaded, "checkbox is above Loaded Slots");
-    // Nothing but the checkbox row sits between it and Loaded Slots.
-    let between = &source[checkbox..loaded];
-    assert!(
-        !between.contains("ui.checkbox"),
-        "another checkbox sits between saved slots and Loaded Slots: {between}"
-    );
+    let separate = source.find("Separate Layers").unwrap();
+    let overlays = save_data + source[save_data..].find("\"Overlays\"").unwrap();
+    assert!(separate < checkbox, "Saved Slots below Separate Layers");
+    assert!(checkbox < overlays, "Saved Slots above the groups");
 }
 #[test]
 fn map_toolbar_and_footer_layout_match_on_desktop_and_web() {

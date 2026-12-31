@@ -917,6 +917,19 @@ impl Atlas {
                                     .hover_text_once(
                                         "Show player and vehicles only on the current layer.",
                                     );
+                                ui.add_enabled_ui(self.save.is_some(), |ui| {
+                                    let slots =
+                                        crate::ui_polish::checkbox_top(ui, &mut self.save_slots, "Saved Slots");
+                                    if self.save.is_none() {
+                                        slots.disabled_hover_text_once(
+                                            "Load a save in Saves first.",
+                                        );
+                                    } else {
+                                        slots.hover_text_once(
+                                            "Show saved slot locations.",
+                                        );
+                                    }
+                                });
                                 crate::ui_polish::collapsing_header(ui, "Overlays")
                                     .default_open(true)
                                     .show(ui, |ui| {
@@ -980,19 +993,6 @@ impl Atlas {
                                             );
                                         }
                                     });
-                                ui.add_enabled_ui(self.save.is_some(), |ui| {
-                                    let slots =
-                                        crate::ui_polish::checkbox_top(ui, &mut self.save_slots, "Saved Slots");
-                                    if self.save.is_none() {
-                                        slots.disabled_hover_text_once(
-                                            "Load a save in Saves first.",
-                                        );
-                                    } else {
-                                        slots.hover_text_once(
-                                            "Show saved slot locations.",
-                                        );
-                                    }
-                                });
                                 crate::ui_polish::collapsing_header(ui, "Loaded Slots").show(ui, |ui| {
                                     crate::ui_polish::search_field_secondary(ui, &mut self.loaded_search, "Search loaded objects…");
                                     let query = crate::ui_polish::normalised_query(&self.loaded_search);

@@ -1001,6 +1001,11 @@ def extract_signals(objects, labels, stored, save_map, coverage, equipment_objec
             continue
         metadata = _ping_metadata(chain, save_map)
         ping_type, ping_value = _metadata_ping_type(metadata)
+        if any("SignalPing" in node.get("components", {}) for node in chain):
+            # Story signals (wrecked lifepods included) are SignalPing
+            # objects; their PingInstance is PingType.Signal in game,
+            # whatever component metadata the chain also matches.
+            ping_type, ping_value = "Signal", PING_TYPE_VALUES["Signal"]
         if ping_type is None:
             ping_type = _fallback_ping_type(chain, labels)
             ping_value = PING_TYPE_VALUES.get(ping_type)
@@ -1201,6 +1206,16 @@ def extract_structures(objects, labels, contents):
         obj = objects[uid]
         kind = structure_kind(obj, labels)
         if kind is None:
+            continue
+        # Cyclops child nodes (helm HUD, decoy tube, upgrade console)
+        # carry Cyclops components and would each qualify as their own
+        # Cyclops. Only the outermost node of a kind is the structure;
+        # a different-kind vehicle docked inside still counts.
+        if any(
+            structure_kind(node, labels) == kind
+            or (kind == "Cyclops" and "SubRoot" in node.get("components", {}))
+            for node in _chain_objects(obj, objects)[1:]
+        ):
             continue
         transform = world_transform(obj, objects)
         if transform is None:

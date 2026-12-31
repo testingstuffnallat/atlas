@@ -685,3 +685,44 @@ class SignalStructureTests(unittest.TestCase):
             [chip, spare], {},
         )
         self.assertEqual(signals, [])
+
+
+class NestedStructureAndStorySignalTests(unittest.TestCase):
+    def coverage(self):
+        return {"unresolved_signals": 0}
+
+    def test_cyclops_children_are_not_separate_cyclops(self):
+        root = _obj("cyc", components={"SubRoot": {2: [b""]}}, pos=(0, 0, 0))
+        helm = _obj("helm", parent="cyc",
+                    components={"CyclopsHelmHUDManager": {}}, pos=(1, 0, 0))
+        tube = _obj("tube", parent="cyc",
+                    components={"CyclopsDecoyLoadingTube": {}}, pos=(2, 0, 0))
+        moth = _obj("moth", parent="cyc",
+                    components={"SeaMoth": {}}, pos=(3, 0, 0))
+        objects = {o["id"]: o for o in (root, helm, tube, moth)}
+        labels = {"cyc-class": {"tech": "Cyclops", "name": "Cyclops"}}
+        root["class_id"] = "cyc-class"
+        structures = reader.extract_structures(objects, labels, {})
+        self.assertEqual([s["kind"] for s in structures],
+                         ["Cyclops", "Seamoth"])
+
+    def test_story_signal_is_signal_type_despite_beacon_metadata(self):
+        story = _obj("story", components={
+            "SignalPing": {2: [b"Lifepod7Signal"], 3: [b""]},
+            "Beacon": {2: [b""]},
+            "PingInstance": _ping("story-guid"),
+        })
+        pos = b"".join(
+            var(i * 8 + 5) + struct.pack("<f", v)
+            for i, v in enumerate((10.0, -20.0, 30.0), 1)
+        )
+        story["components"]["SignalPing"][3] = [pos]
+        save_map = {
+            "ping_components": {"Beacon": {"ping_type": "Beacon",
+                                           "ping_type_value": 6}},
+            "localisation": {"Lifepod7Signal": "Lifepod 7"},
+        }
+        signals = reader.extract_signals(
+            {"story": story}, {}, set(), save_map, self.coverage())
+        self.assertEqual(signals[0]["ping_type"], "Signal")
+        self.assertEqual(signals[0]["label"], "Lifepod 7")
