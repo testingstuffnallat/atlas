@@ -62,6 +62,42 @@ impl Default for Plan {
         }
     }
 }
+/// Counted recipes, pieces with no imported recipe, and total
+/// construction time. Constructable builds at one second per
+/// ingredient item in the piece's own recipe, so build time is the
+/// direct ingredient count, not the expanded raw-material count.
+/// A piece whose recipe is missing from the catalogue is reported
+/// by name instead of vanishing from the materials list.
+pub(super) fn material_counts<'a>(
+    catalog: &Catalog,
+    pieces: &(impl rules::PieceLookup + ?Sized),
+    techs: impl Iterator<Item = &'a String>,
+) -> (BTreeMap<String, u64>, BTreeMap<String, u64>, u64) {
+    let mut selected = BTreeMap::new();
+    let mut unknown = BTreeMap::new();
+    let mut build_seconds = 0u64;
+    for tech in techs {
+        let Some(piece) = rules::find_piece(pieces, tech) else {
+            *unknown.entry(tech.clone()).or_default() += 1;
+            continue;
+        };
+        match catalog.items.get(&piece.recipe_id) {
+            Some(recipe) => {
+                *selected.entry(piece.recipe_id.clone()).or_default() += 1;
+                build_seconds += recipe
+                    .ingredients
+                    .iter()
+                    .map(|ingredient| ingredient.quantity)
+                    .sum::<u64>();
+            }
+            None => {
+                *unknown.entry(piece.display_label()).or_default() += 1;
+            }
+        }
+    }
+    (selected, unknown, build_seconds)
+}
+
 /// Load the planner workspace `(plan, next_id)`, validating the plan
 /// exactly like a saved plan and repairing the ID allocator. A
 /// semantically invalid workspace (duplicate IDs, missing parents,
@@ -244,6 +280,8 @@ pub struct Planner {
     material_steps: bool,
     material_key: Option<(u64, u64, u64)>,
     material_selected: BTreeMap<String, u64>,
+    material_unknown: BTreeMap<String, u64>,
+    material_build_seconds: u64,
     material_calculation: crate::crafting_model_cache::CalculationCache,
     material_checklist: std::cell::RefCell<crate::crafting_model_cache::ChecklistCache>,
     slot: usize,
@@ -323,6 +361,8 @@ impl Planner {
             material_steps: false,
             material_key: None,
             material_selected: Default::default(),
+            material_unknown: Default::default(),
+            material_build_seconds: 0,
             material_calculation: Default::default(),
             material_checklist: Default::default(),
             slot: 0,
@@ -1646,24 +1686,19 @@ impl Planner {
             self.plan.free_placements.version(),
         );
         if self.material_key != Some(key) {
-            self.material_selected.clear();
-            for key in self
-                .plan
-                .placements
-                .iter()
-                .map(|p| &p.tech)
-                .chain(self.plan.attachments.iter().map(|p| &p.tech))
-                .chain(self.plan.free_placements.iter().map(|p| &p.tech))
-            {
-                if let Some(piece) = rules::find_piece(&self.data.pieces, key)
-                    && self.catalog.items.contains_key(&piece.recipe_id)
-                {
-                    *self
-                        .material_selected
-                        .entry(piece.recipe_id.clone())
-                        .or_default() += 1;
-                }
-            }
+            let (selected, unknown, build_seconds) = material_counts(
+                &self.catalog,
+                &self.data.pieces,
+                self.plan
+                    .placements
+                    .iter()
+                    .map(|p| &p.tech)
+                    .chain(self.plan.attachments.iter().map(|p| &p.tech))
+                    .chain(self.plan.free_placements.iter().map(|p| &p.tech)),
+            );
+            self.material_selected = selected;
+            self.material_unknown = unknown;
+            self.material_build_seconds = build_seconds;
             self.material_key = Some(key);
         }
         let mut plan = MaterialPlan {
@@ -1689,8 +1724,14 @@ impl Planner {
             .borrow_mut()
             .refresh(&self.catalog, &calculation, &plan.gathered);
         let nodes = &calculation.nodes;
-        if nodes.is_empty() {
+        if nodes.is_empty() && self.material_unknown.is_empty() {
             crate::ui_polish::empty_state(ui, "No base pieces.");
+        }
+        if self.material_build_seconds > 0 {
+            ui.weak(format!(
+                "Build Time \u{2013} {}",
+                crate::format::duration_short(self.material_build_seconds as f64)
+            ));
         }
         if self.material_steps {
             let levels = &calculation.levels;
@@ -1726,6 +1767,12 @@ impl Planner {
                 &calculation,
                 crate::crafting_model_cache::base_planner_spare_items_id(),
             );
+        }
+        for (name, count) in &self.material_unknown {
+            ui.weak(format!(
+                "No Imported Recipe \u{2013} {}",
+                crate::format::quantity(name, *count)
+            ));
         }
         if *self.plan.gathered != plan.gathered {
             self.plan.gathered = plan.gathered.into();
@@ -3835,6 +3882,57 @@ mod tests {
             serde_json::from_value(serde_json::json!({"daylight": 0})).unwrap();
         assert_eq!(explicit_zero.daylight, 0.0);
         assert_eq!(Plan::default().daylight, 1.0);
+    }
+
+    #[test]
+    fn material_counts_report_unknown_recipes_and_build_time() {
+        let item = |id: &str, ingredients: Vec<(&str, u64)>| crate::crafting_model::Item {
+            id: id.into(),
+            name: id.into(),
+            tech_type: String::new(),
+            category: "Base".into(),
+            menu_paths: Vec::new(),
+            icon: None,
+            output: 1,
+            ingredients: ingredients
+                .into_iter()
+                .map(|(item, quantity)| crate::crafting_model::Ingredient {
+                    item: item.into(),
+                    quantity,
+                })
+                .collect(),
+            linked_items: Vec::new(),
+            linked_item_ids: Vec::new(),
+            legacy: false,
+        };
+        let catalog = Catalog {
+            items: BTreeMap::from([(
+                "room-recipe".to_string(),
+                item("room-recipe", vec![("titanium", 2), ("glass", 1)]),
+            )]),
+        };
+        let pieces = vec![
+            Piece {
+                tech: "BaseRoom".into(),
+                name: "Room".into(),
+                recipe_id: "room-recipe".into(),
+                ..Default::default()
+            },
+            Piece {
+                tech: "BasePartition".into(),
+                name: "Partition".into(),
+                recipe_id: "missing-recipe".into(),
+                ..Default::default()
+            },
+        ];
+        let techs: Vec<String> = ["BaseRoom", "BaseRoom", "BasePartition", "Nope"]
+            .iter()
+            .map(|tech| tech.to_string())
+            .collect();
+        let (selected, unknown, seconds) = material_counts(&catalog, &pieces, techs.iter());
+        assert_eq!(selected["room-recipe"], 2);
+        assert_eq!(seconds, 6);
+        assert_eq!(unknown.values().sum::<u64>(), 2);
     }
 
     #[test]

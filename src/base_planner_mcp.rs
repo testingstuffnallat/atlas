@@ -220,19 +220,15 @@ impl Planner {
             plan.depth,
             plan.daylight,
         );
-        let mut selected = BTreeMap::new();
-        for tech in plan
-            .placements
-            .iter()
-            .map(|p| &p.tech)
-            .chain(plan.attachments.iter().map(|a| &a.tech))
-            .chain(plan.free_placements.iter().map(|item| &item.tech))
-        {
-            let piece = rules::find_piece(&self.data.pieces, tech).unwrap();
-            if !piece.recipe_id.is_empty() {
-                *selected.entry(piece.recipe_id.clone()).or_insert(0u64) += 1
-            }
-        }
+        let (selected, unknown_recipes, build_time_seconds) = super::material_counts(
+            &self.catalog,
+            &self.data.pieces,
+            plan.placements
+                .iter()
+                .map(|p| &p.tech)
+                .chain(plan.attachments.iter().map(|a| &a.tech))
+                .chain(plan.free_placements.iter().map(|item| &item.tech)),
+        );
         let materials = self
             .catalog
             .with_inventory(
@@ -262,7 +258,7 @@ impl Planner {
             self.record_edit(before);
         }
         Ok(
-            json!({"applied":apply,"valid":true,"revision":if apply{revision(&self.plan)}else{before_revision},"plan":plan,"summary":summary_value(&totals),"raw_materials":materials,"limitations":"Validation uses Atlas's imported offline placement rules for structural and slot components. Free placements are preserved at their stated transform without game-accurate placement validation. It does not simulate live game terrain, dynamic obstructions or Unity physics. Power depends on the explicit depth, sunlight, temperature and charging assumptions."}),
+            json!({"applied":apply,"valid":true,"revision":if apply{revision(&self.plan)}else{before_revision},"plan":plan,"summary":summary_value(&totals),"raw_materials":materials,"unknown_recipes":unknown_recipes,"build_time_seconds":build_time_seconds,"limitations":"Validation uses Atlas's imported offline placement rules for structural and slot components. Free placements are preserved at their stated transform without game-accurate placement validation. It does not simulate live game terrain, dynamic obstructions or Unity physics. Power depends on the explicit depth, sunlight, temperature and charging assumptions."}),
         )
     }
     pub(crate) fn mcp_view(&mut self, args: &Value) -> Result<Value, String> {
