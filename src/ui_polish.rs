@@ -2181,11 +2181,12 @@ fn selectable_icon_row_inner(
         // One line, truncated to the width reserved above (the
         // full inner width when the value sits below the name).
         let value_width = if value_below { inner } else { right_width };
-        let job = egui::WidgetText::from(RichText::new(value).color(color)).into_layout_job(
-            ui.style(),
-            egui::FontSelection::Style(egui::TextStyle::Button),
-            egui::Align::Max,
-        );
+        let job = egui::WidgetText::from(RichText::new(value).color(text_accent(color)))
+            .into_layout_job(
+                ui.style(),
+                egui::FontSelection::Style(egui::TextStyle::Button),
+                egui::Align::Max,
+            );
         let mut job = (*job).clone();
         job.wrap.max_width = value_width.max(0.0);
         job.wrap.max_rows = 1;
@@ -2197,7 +2198,7 @@ fn selectable_icon_row_inner(
                 value_y - galley.size().y / 2.0,
             ),
             galley,
-            color,
+            text_accent(color),
         );
     }
     if let Some(tag) = tag.filter(|text| !text.is_empty()) {
