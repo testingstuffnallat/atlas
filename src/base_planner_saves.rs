@@ -32,7 +32,7 @@ const EXAMPLE_PLANS: &[ExamplePlan] = &[
     ExamplePlan {
         id: "floor-plan-test",
         file_name: "Floor Plan Test.json",
-        contents: include_str!("../tests/fixtures/base-plan-floor-plan-test.json"),
+        contents: include_str!("../assets/base-plan-floor-plan-test.json"),
     },
 ];
 
@@ -1586,7 +1586,7 @@ mod tests {
         let dir = seed_dir("floor-plan-test");
         std::fs::write(
             dir.join("Floor Plan Test.json"),
-            include_str!("../tests/fixtures/base-plan-floor-plan-test.json"),
+            include_str!("../assets/base-plan-floor-plan-test.json"),
         )
         .unwrap();
         let (name, plan) = Library::read_plan(&dir.join("Floor Plan Test.json")).unwrap();
@@ -1889,10 +1889,8 @@ mod tests {
         // with one listed after it. Revalidate every placement and
         // attachment against the finished plan, under the synthetic
         // catalogue's game cell sizes, wall slots and face types.
-        let document: serde_json::Value = serde_json::from_str(include_str!(
-            "../tests/fixtures/base-plan-floor-plan-test.json"
-        ))
-        .unwrap();
+        let document: serde_json::Value =
+            serde_json::from_str(include_str!("../assets/base-plan-floor-plan-test.json")).unwrap();
         let placements: Vec<Placement> =
             serde_json::from_value(document["plan"]["placements"].clone()).unwrap();
         let attachments: Vec<Attachment> =

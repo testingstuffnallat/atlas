@@ -4279,10 +4279,8 @@ mod tests {
     }
 
     fn floor_plan_test() -> (Vec<Placement>, Vec<Attachment>) {
-        let document: serde_json::Value = serde_json::from_str(include_str!(
-            "../tests/fixtures/base-plan-floor-plan-test.json"
-        ))
-        .unwrap();
+        let document: serde_json::Value =
+            serde_json::from_str(include_str!("../assets/base-plan-floor-plan-test.json")).unwrap();
         assert_eq!(document["name"], "Floor Plan Test");
         (
             serde_json::from_value(document["plan"]["placements"].clone()).unwrap(),
