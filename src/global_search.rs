@@ -241,6 +241,7 @@ impl GlobalSearch {
         self.ensure_index(app, ctx);
         let parsed = crate::global_search_query::parse(&self.query);
         let results = rank(&self.entries, &parsed);
+        self.selected = self.selected.min(results.len().saturating_sub(1));
         // Keyboard first, before the text field can consume it.
         let mut activate = None;
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
@@ -323,7 +324,7 @@ impl GlobalSearch {
                                         crate::ui_polish::classification_badge(ui, "Legacy");
                                     }
                                     if let Some(state) =
-                                        crate::global_search_actions::state_label(app, entry)
+                                        crate::global_search_actions::state_label(app, ctx, entry)
                                     {
                                         crate::ui_polish::badge(
                                             ui,
@@ -367,15 +368,16 @@ impl GlobalSearch {
     ) {
         // Toggles and sliders flip in place; everything else
         // closes the overlay and goes to its screen.
-        let stay_open = matches!(
-            &entry.target,
-            Target::Action(crate::global_search_actions::ActionTarget::Toggle(_))
-                | Target::Action(crate::global_search_actions::ActionTarget::Slider(_))
-        );
+        let stay_open = crate::global_search_actions::stay_open(entry, parsed);
         if !stay_open {
             self.open = false;
         }
         crate::global_search_actions::activate(app, ctx, entry, parsed);
+        if stay_open {
+            // Titles and live state flip with the toggle; rebuild
+            // on the next frame with the query kept.
+            self.built = None;
+        }
     }
 }
 

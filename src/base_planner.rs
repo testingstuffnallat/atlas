@@ -271,7 +271,7 @@ pub struct Planner {
     selected_piece: Option<String>,
     pub(crate) inspect: bool,
     yaw: u8,
-    level: i32,
+    pub(crate) level: i32,
     pub(crate) show_ghost: bool,
     pub(crate) show_icons: bool,
     pub(crate) show_floor_plan: bool,
@@ -1013,6 +1013,22 @@ impl Planner {
     }
     /// Global-search catalogue rows: (key, label, category path,
     /// interior). Empty when Base Planning data is not imported.
+    pub(crate) fn floorplan_show_interior(&self) -> bool {
+        self.floorplan_state.show_interior
+    }
+    pub(crate) fn set_floorplan_show_interior(&mut self, value: bool) {
+        self.floorplan_state.show_interior = value;
+    }
+    pub(crate) fn set_show_floor_plan(&mut self, value: bool) {
+        self.show_floor_plan = value;
+        crate::persistence::save(
+            &self.view_path,
+            &serde_json::json!({"show_floor_plan": self.show_floor_plan}),
+        );
+    }
+    pub(crate) fn rotate(&mut self) {
+        self.rotate_selection();
+    }
     pub(crate) fn search_pieces(&mut self) -> Vec<(String, String, Vec<String>, bool)> {
         self.ensure_loaded();
         if self.error.is_some() {

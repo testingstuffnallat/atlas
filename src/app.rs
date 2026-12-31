@@ -672,6 +672,7 @@ pub(crate) struct DistributionApp {
     pub(crate) pending_terrain_explicit: bool,
     pub(crate) map_load_generation: u64,
     pub(crate) global_search: crate::global_search::GlobalSearch,
+    pub(crate) pending_game_switch: Option<game_profile::Game>,
 }
 pub(crate) enum MapLoadResult {
     Startup(Result<Box<InitialMap>, String>),
@@ -1208,6 +1209,7 @@ impl DistributionApp {
             pending_terrain_explicit: false,
             map_load_generation: 0,
             global_search: Default::default(),
+            pending_game_switch: None,
         };
         if can_start_map_load {
             app.start_initial_map_load(ctx, data);
@@ -1309,7 +1311,7 @@ impl DistributionApp {
         self.prune_finished_imports();
         self.show_setup_screen = true;
     }
-    fn show_setup_from_debug(&mut self) {
+    pub(crate) fn show_setup_from_debug(&mut self) {
         if self.setup_screen.has_activity() {
             self.show_setup_screen = true;
         } else {
@@ -3208,6 +3210,9 @@ impl eframe::App for DistributionApp {
         self.crafting.snapshot = self.saves.snapshot_for_active();
         if self.screen == AppScreen::Map3d && !self.unfinished.map_3d {
             self.screen = AppScreen::Map;
+        }
+        if let Some(game) = self.pending_game_switch.take() {
+            self.switch_game(ctx, game, frame.gl().map(|gl| gl.as_ref()));
         }
         self.tabs(ctx, frame.gl().map(|gl| gl.as_ref()));
         if let Some((key, Ok(()))) = self.data_manager.poll() {

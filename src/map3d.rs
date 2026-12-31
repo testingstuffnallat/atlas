@@ -115,11 +115,11 @@ pub struct Viewer {
     status: Option<String>,
     started: bool,
     invalidated: bool,
-    cutaway: bool,
-    cut_height: f32,
-    cave_cutaway: bool,
-    cut_radius: f32,
-    speed: f32,
+    pub(crate) cutaway: bool,
+    pub(crate) cut_height: f32,
+    pub(crate) cave_cutaway: bool,
+    pub(crate) cut_radius: f32,
+    pub(crate) speed: f32,
     last_layer: Option<(MapLayer, usize)>,
     pick_result: Arc<Mutex<Option<Hit>>>,
     hover: Option<V3>,
@@ -800,7 +800,20 @@ impl Viewer {
         camera.first_person = first_person;
         self.camera = camera;
     }
-    fn focus_cave(&mut self, atlas: &Atlas) {
+    pub(crate) fn first_person(&self) -> bool {
+        self.camera.first_person
+    }
+    pub(crate) fn set_first_person(&mut self, first_person: bool) {
+        self.camera.set_first_person(first_person);
+    }
+    pub(crate) fn top_view(&mut self) {
+        self.camera.pitch = 1.5;
+        self.camera.yaw = std::f32::consts::PI;
+    }
+    pub(crate) fn height_bounds(&self) -> (f32, f32) {
+        (self.bounds[1], self.bounds[4])
+    }
+    pub(crate) fn focus_cave(&mut self, atlas: &Atlas) {
         let map = &atlas.maps[atlas.layer.index()];
         let mut sum = [0.0; 3];
         let mut count = 0.0;
