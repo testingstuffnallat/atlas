@@ -808,7 +808,11 @@ fn validate_files_with_catalog(
     for site in sites.sites {
         coordinates(site.position_xyz, "overlay site")?;
         fail(
-            !site.id.is_empty() && !site.kind.is_empty(),
+            !site.id.is_empty()
+                && matches!(
+                    site.kind.as_str(),
+                    "ThermalVent" | "Geyser" | "PDA" | "DataBox"
+                ),
             "Invalid overlay site identifier",
         )?;
         let _ = (site.name, site.prefab, site.source, site.properties);

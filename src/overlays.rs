@@ -10,6 +10,10 @@ struct Radiation {
     center_xyz: [f32; 3],
     start_radius: f32,
     max_radius: f32,
+    #[serde(default)]
+    growth_per_second: f32,
+    #[serde(default)]
+    dissipation_per_second: f32,
 }
 #[derive(Default, Deserialize)]
 struct Explosion {
@@ -82,6 +86,10 @@ struct BrinePool {
     bounds_source: String,
     prefab: String,
     source: String,
+    #[serde(default)]
+    damage_per_second: Option<f32>,
+    #[serde(default)]
+    damage_type: Option<String>,
 }
 impl BrinePool {
     fn center(&self) -> [f32; 3] {
@@ -125,6 +133,49 @@ impl Site {
             format!("site:{}", self.id)
         }
     }
+}
+/// One colour rule for 2D and 3D. Unknown kinds are skipped in
+/// both, never drawn with another kind's colour.
+fn site_color(kind: &str, acidic: Option<bool>) -> Option<Color32> {
+    Some(match kind {
+        "ThermalVent" => SITE_COLORS[0],
+        "Geyser" => SITE_COLORS[1],
+        "PDA" => SITE_COLORS[2],
+        "DataBox" => SITE_COLORS[3],
+        "AlienArch" => ARCH_COLOR,
+        "BrinePool" => {
+            if acidic == Some(false) {
+                BLUE_BRINE_COLOR
+            } else {
+                BRINE_COLOR
+            }
+        }
+        _ => return None,
+    })
+}
+/// XZ convex hull of all eight box corners. The top face alone
+/// understates the footprint of a rotated pool.
+fn brine_hull(corners: &[[f32; 3]; 8]) -> Vec<[f32; 2]> {
+    let mut points: Vec<[f32; 2]> = corners.iter().map(|p| [p[0], p[2]]).collect();
+    points.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    points.dedup();
+    if points.len() < 3 {
+        return points;
+    }
+    let cross = |o: [f32; 2], a: [f32; 2], b: [f32; 2]| {
+        (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    };
+    let mut hull: Vec<[f32; 2]> = vec![];
+    for point in points.iter().chain(points.iter().rev()) {
+        while hull.len() >= 2
+            && cross(hull[hull.len() - 2], hull[hull.len() - 1], *point) <= 0.
+        {
+            hull.pop();
+        }
+        hull.push(*point);
+    }
+    hull.pop();
+    hull
 }
 const SITE_COLORS: [Color32; 6] = [
     crate::map_category::THERMAL_VENT,
@@ -249,10 +300,21 @@ impl Overlays {
                 position_xyz: pool.center(),
                 prefab: pool.prefab.clone(),
                 source: pool.source.clone(),
-                properties: BTreeMap::from([
-                    ("Bounds".into(), pool.bounds_source.clone()),
-                    ("Acidic".into(), pool.acidic.to_string()),
-                ]),
+                properties: {
+                    let mut properties = BTreeMap::from([
+                        ("Bounds".into(), pool.bounds_source.clone()),
+                        ("Acidic".into(), pool.acidic.to_string()),
+                    ]);
+                    if let (Some(damage), Some(kind)) =
+                        (pool.damage_per_second, &pool.damage_type)
+                    {
+                        properties.insert(
+                            "Damage".into(),
+                            format!("{damage} {kind} per Second"),
+                        );
+                    }
+                    properties
+                },
                 visit_alias: None,
                 visit_index: None,
             });
@@ -265,7 +327,7 @@ impl Overlays {
         let hazards_available = atlas_core::assets::optional_bytes("aurora-hazards.json").is_some();
         let routes_available =
             atlas_core::assets::optional_bytes("sea-treader-paths.json").is_some();
-        let build_available = atlas_core::assets::optional_bytes("mvb-placement.json").is_some();
+        let mut build_available = atlas_core::assets::optional_bytes("mvb-placement.json").is_some();
         let hazards: Hazards = atlas_core::assets::optional_bytes("aurora-hazards.json")
             .and_then(|b| serde_json::from_slice(b).ok())
             .unwrap_or_default();
@@ -282,8 +344,29 @@ impl Overlays {
                 mask_orientation: "row0-maxZ".into(),
             });
         let mask = atlas_core::assets::optional_bytes("mvb-placement-mask.bin").unwrap_or(&[1]);
-        assert_eq!(mask.len(), build_map.width * build_map.height);
-        assert_eq!(build_map.mask_orientation, "row0-maxZ");
+        // A mismatched lone mask disables the overlay instead of
+        // panicking on a partially reimported dataset.
+        let mask_valid = mask.len() == build_map.width * build_map.height
+            && build_map.mask_orientation == "row0-maxZ"
+            && build_map.width > 0
+            && build_map.height > 0;
+        if !mask_valid {
+            build_available = false;
+        }
+        let (mask, build_map) = if mask_valid {
+            (mask, build_map)
+        } else {
+            (
+                &[1u8][..],
+                BuildMap {
+                    width: 1,
+                    height: 1,
+                    world_size: 4096.0,
+                    origin_xz: [-2048.0, -2048.0],
+                    mask_orientation: "row0-maxZ".into(),
+                },
+            )
+        };
         let pixels = mask
             .iter()
             .map(|v| {
@@ -399,19 +482,11 @@ impl Overlays {
             {
                 continue;
             }
-            let c = match site.kind.as_str() {
-                "ThermalVent" => SITE_COLORS[0],
-                "Geyser" => SITE_COLORS[1],
-                "PDA" => SITE_COLORS[2],
-                "AlienArch" => ARCH_COLOR,
-                "BrinePool" => {
-                    if site.properties.get("Acidic").is_some_and(|v| v == "false") {
-                        BLUE_BRINE_COLOR
-                    } else {
-                        BRINE_COLOR
-                    }
-                }
-                _ => SITE_COLORS[3],
+            let Some(c) = site_color(
+                &site.kind,
+                site.properties.get("Acidic").map(|v| v != "false"),
+            ) else {
+                continue;
             };
             scene.point(
                 site.position_xyz,
@@ -420,14 +495,14 @@ impl Overlays {
                 Some(crate::Pick::Site(i)),
             );
         }
-        if self.radiation && layer.is_surface_or_land() {
+        if self.radiation {
             scene.sphere(
                 self.hazards.radiation.center_xyz,
                 self.radiation_radius,
                 crate::ui_polish::GREEN(),
             );
         }
-        if self.explosion && layer.is_surface_or_land() {
+        if self.explosion {
             scene.sphere(
                 self.hazards.explosion.center_xyz,
                 self.hazards.explosion.damage_radius,
@@ -452,9 +527,12 @@ impl Overlays {
                 }
             }
         }
-        if self.build_area && layer == MapLayer::Surface {
+        if self.build_area && self.build_available && layer == MapLayer::Surface {
             let mask = atlas_core::assets::bytes("mvb-placement-mask.bin");
             let m = &self.build_map;
+            if mask.len() != m.width * m.height {
+                return;
+            }
             // Trace the actual exclusion-mask boundary on the water plane.
             for z in 0..m.height {
                 for x in 0..m.width {
@@ -496,7 +574,7 @@ impl Overlays {
                     self.feature_in_layer(arch.position_xyz, self.arch_layers[i], layer, range)
                         && visible(arch.position_xyz, self.arch_layers[i]);
                 let exit_visible = self.features.arches.iter().enumerate().any(|(j, a)| {
-                    a.identifier == arch.identifier
+                    a.identifier.eq_ignore_ascii_case(&arch.identifier)
                         && self.feature_in_layer(a.position_xyz, self.arch_layers[j], layer, range)
                         && visible(a.position_xyz, self.arch_layers[j])
                 });
@@ -606,9 +684,9 @@ impl Overlays {
             }
         });
     }
-    pub fn hazard_controls(&mut self, ui: &mut egui::Ui) {
+    pub fn hazard_controls(&mut self, ui: &mut egui::Ui, aurora_exploded: bool) {
         if self.hazards_available {
-            ui.checkbox(&mut self.radiation,"Radiation Radius").hover_text_once("Horizontal reach at all depths; actual exposure varies. Does not read your save.");
+            ui.checkbox(&mut self.radiation,"Radiation Radius").hover_text_once("Sphere silhouette: maximum horizontal reach. Reach at a given depth is smaller. Does not read your save.");
             if self.radiation {
                 crate::ui_polish::slider(
                     ui,
@@ -620,21 +698,49 @@ impl Overlays {
                     "",
                     "2000 m",
                 );
+                let radiation = &self.hazards.radiation;
+                let growth_seconds = (radiation.growth_per_second > 0.).then(|| {
+                    (radiation.max_radius - radiation.start_radius)
+                        / radiation.growth_per_second
+                });
+                let dissipation_seconds =
+                    (radiation.dissipation_per_second < 0.).then(|| {
+                        radiation.max_radius / -radiation.dissipation_per_second
+                    });
                 crate::ui_polish::button_group(ui, |ui| {
                     if ui.button("Initial").clicked() {
                         self.radiation_radius = self.hazards.radiation.start_radius;
                     }
-                    if ui.button("Maximum").clicked() {
+                    let maximum = ui.button("Maximum");
+                    if let Some(seconds) = growth_seconds {
+                        maximum.clone().hover_text_once(format!(
+                            "Initial to Maximum in {seconds:.0} s of leaking."
+                        ));
+                    }
+                    if maximum.clicked() {
                         self.radiation_radius = self.hazards.radiation.max_radius;
                     }
-                    if ui.button("Cleared").clicked() {
+                    let cleared = ui.button("Cleared");
+                    if let Some(seconds) = dissipation_seconds {
+                        cleared.clone().hover_text_once(format!(
+                            "Maximum to Cleared in {seconds:.0} s after repairs."
+                        ));
+                    }
+                    if cleared.clicked() {
                         self.radiation_radius = 0.0;
                     }
                 });
+                if !aurora_exploded {
+                    crate::ui_polish::badge(
+                        ui,
+                        "Maximum Is Post-Explosion",
+                        crate::ui_polish::MUTED(),
+                    );
+                }
             }
             ui.checkbox(&mut self.explosion, "Explosion Damage Radius")
                 .hover_text_once(format!(
-                    "One-time {} m damage sphere at all depths; the {} m force wave is not drawn.",
+                    "One-time {} m damage sphere silhouette: maximum horizontal reach, smaller at other depths. The {} m force wave is not drawn.",
                     self.hazards.explosion.damage_radius, self.hazards.explosion.force_radius
                 ));
         }
@@ -689,7 +795,7 @@ impl Overlays {
                 if !(self.feature_in_layer(arch.position_xyz, self.arch_layers[i], layer, range)
                     && visible(arch.position_xyz)
                     || self.features.arches.iter().enumerate().any(|(j, a)| {
-                        a.identifier == arch.identifier
+                        a.identifier.eq_ignore_ascii_case(&arch.identifier)
                             && self.feature_in_layer(
                                 a.position_xyz,
                                 self.arch_layers[j],
@@ -728,9 +834,9 @@ impl Overlays {
                 } else {
                     BLUE_BRINE_COLOR
                 };
-                let points: Vec<_> = [2, 3, 7, 6]
+                let points: Vec<_> = brine_hull(&pool.corners_xyz)
                     .iter()
-                    .map(|&i| screen(pool.corners_xyz[i][0], pool.corners_xyz[i][2]))
+                    .map(|p| screen(p[0], p[1]))
                     .collect();
                 painter.add(egui::Shape::convex_polygon(
                     points,
@@ -823,7 +929,7 @@ impl Overlays {
                 Color32::WHITE,
             );
         }
-        if layer.is_surface_or_land() {
+        {
             for (enabled, pos, radius, color) in [
                 (
                     self.radiation,
@@ -887,6 +993,25 @@ impl Overlays {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn brine_hull_covers_rotated_box_footprint() {
+        // Rotated box: XZ corners form a diamond wider than any face.
+        let corners = [
+            [0., 0., -2.],
+            [2., 0., 0.],
+            [0., 0., 2.],
+            [-2., 0., 0.],
+            [0., 1., -2.],
+            [2., 1., 0.],
+            [0., 1., 2.],
+            [-2., 1., 0.],
+        ];
+        let hull = brine_hull(&corners);
+        assert_eq!(hull.len(), 4);
+        assert!(hull.contains(&[2., 0.]) && hull.contains(&[-2., 0.]));
+        assert!(site_color("UnknownKind", None).is_none());
+        assert_eq!(site_color("DataBox", None), Some(SITE_COLORS[3]));
+    }
     #[test]
     fn grazing_radius_uses_authored_range_with_min_leash_floor() {
         let route = Route {

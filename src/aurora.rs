@@ -8,10 +8,18 @@ use std::{
 
 /// Ear clipping retains concavities; a triangle fan would paint outside the hull.
 pub fn triangulate(rings: &[Vec<[f32; 2]>]) -> Vec<[[f32; 2]; 3]> {
+    triangulate_checked(rings).0
+}
+/// Ear clipping with a degraded flag: true when a malformed or
+/// self-intersecting remainder was dropped instead of filled, so
+/// callers can label the outline incomplete rather than silently
+/// painting a partial shape.
+pub fn triangulate_checked(rings: &[Vec<[f32; 2]>]) -> (Vec<[[f32; 2]; 3]>, bool) {
     let cross = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| {
         (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
     };
     let mut out = Vec::new();
+    let mut degraded = false;
     for ring in rings {
         let mut p = ring.clone();
         p.dedup();
@@ -19,6 +27,7 @@ pub fn triangulate(rings: &[Vec<[f32; 2]>]) -> Vec<[[f32; 2]; 3]> {
             p.pop();
         }
         if p.len() < 3 {
+            degraded = true;
             continue;
         }
         let area: f32 = (0..p.len())
@@ -62,11 +71,12 @@ pub fn triangulate(rings: &[Vec<[f32; 2]>]) -> Vec<[[f32; 2]; 3]> {
                 break;
             }
             if !found {
+                degraded = true;
                 break;
             } // Reject malformed/self-intersecting remainder, never fan-fill it.
         }
     }
-    out
+    (out, degraded)
 }
 #[derive(Clone, serde::Deserialize)]
 pub struct ProjectionInfo {
@@ -127,9 +137,27 @@ pub struct Projections {
     attempted: BTreeSet<bool>,
     receiver: Option<mpsc::Receiver<(bool, Result<Projection, String>)>>,
     pub error: Option<String>,
+    root: Option<std::path::PathBuf>,
 }
 impl Projections {
+    /// Forget attempts and errors so the next ensure retries, for
+    /// example after importing Aurora models.
+    pub fn retry(&mut self) {
+        self.attempted.clear();
+        self.error = None;
+    }
     pub fn ensure(&mut self, ctx: &egui::Context, exploded: bool) {
+        // A reimport or profile switch changes the data root; a
+        // failed load from the old root must not block the new one
+        // for the rest of the session.
+        let root = crate::storage::data_dir();
+        if self.root.as_ref() != Some(&root) {
+            self.root = Some(root);
+            self.loaded.clear();
+            self.attempted.clear();
+            self.receiver = None;
+            self.error = None;
+        }
         if let Some(polled) = crate::worker::poll(&mut self.receiver) {
             let (state, result) = match polled {
                 Ok(pair) => pair,
@@ -160,7 +188,7 @@ impl Projections {
             let (tx, rx) = mpsc::channel();
             self.receiver = Some(rx);
             let repaint = ctx.clone();
-            let root = crate::storage::data_dir();
+            let root = self.root.clone().unwrap_or_else(crate::storage::data_dir);
             std::thread::spawn(move || {
                 let _ = tx.send((exploded, read_projection(&root, exploded)));
                 repaint.request_repaint();
@@ -189,6 +217,13 @@ impl Projections {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn malformed_ring_reports_degraded() {
+        let (triangles, degraded) = triangulate_checked(&[vec![[0., 0.], [1., 0.]]]);
+        assert!(triangles.is_empty() && degraded);
+        let (_, degraded) = triangulate_checked(&[vec![[0., 0.], [2., 0.], [0., 2.]]]);
+        assert!(!degraded);
+    }
     #[test]
     fn concave_fill_preserves_projected_area() {
         let ring = vec![

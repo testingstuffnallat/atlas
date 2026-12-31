@@ -121,6 +121,13 @@ def run():
                         }
                     )
                     used.add(p)
+                elif name == "Geyser":
+                    # Serialized damage is fire damage per second
+                    # while erupting (OnTriggerStay, damage * dt).
+                    damage = re.search(r"float damage = ([\d.eE+-]+)", text)
+                    if damage:
+                        props["Damage"] = f"{float(damage[1]):g} Fire per Second While Erupting"
+                        used.add(p)
                 elif name == "StoryHandTarget":
                     key = re.search(r'string key = "([^"]+)"', text)
                     if key:
@@ -187,7 +194,7 @@ def run():
                     position_xyz=[x, y, z],
                     prefab=e["prefab"],
                     source=META["sources"][source],
-                    properties=properties(e["id"]) if k in ["PDA", "DataBox"] else {},
+                    properties=properties(e["id"]) if k in ["PDA", "DataBox", "Geyser"] else {},
                     object_index=i,
                 )
             )

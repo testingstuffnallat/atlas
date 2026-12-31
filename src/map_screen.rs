@@ -409,19 +409,28 @@ pub(crate) struct Footprint {
     pub(crate) intact_polygons: Vec<Vec<[f32; 2]>>,
     #[serde(skip)]
     pub(crate) fill: std::sync::OnceLock<[Vec<[[f32; 2]; 3]>; 2]>,
+    #[serde(skip)]
+    pub(crate) degraded: std::sync::OnceLock<[bool; 2]>,
 }
 impl Footprint {
+    fn checked(&self) -> [(Vec<[[f32; 2]; 3]>, bool); 2] {
+        [
+            aurora::triangulate_checked(if self.intact_polygons.is_empty() {
+                &self.polygons
+            } else {
+                &self.intact_polygons
+            }),
+            aurora::triangulate_checked(&self.polygons),
+        ]
+    }
     pub(crate) fn triangles(&self, exploded: bool) -> &[[[f32; 2]; 3]] {
-        &self.fill.get_or_init(|| {
-            [
-                aurora::triangulate(if self.intact_polygons.is_empty() {
-                    &self.polygons
-                } else {
-                    &self.intact_polygons
-                }),
-                aurora::triangulate(&self.polygons),
-            ]
-        })[usize::from(exploded)]
+        &self
+            .fill
+            .get_or_init(|| self.checked().map(|(triangles, _)| triangles))[usize::from(exploded)]
+    }
+    pub(crate) fn triangulation_degraded(&self, exploded: bool) -> bool {
+        self.degraded
+            .get_or_init(|| self.checked().map(|(_, degraded)| degraded))[usize::from(exploded)]
     }
 }
 pub(crate) struct ObjectRow {

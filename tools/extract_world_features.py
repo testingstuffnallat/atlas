@@ -188,6 +188,10 @@ def load_template(folder, cid, only=None):
                 acidic=acid,
                 bounds_source=source,
                 trigger=trigger,
+                # AcidicBrineDamage applies 10 acid every second
+                # while inside a trigger; non-acidic pools deal none.
+                damage_per_second=10.0 if acid else None,
+                damage_type="Acid" if acid else None,
             )
         )
     return dict(arches=arches, brine=brine)
@@ -376,6 +380,8 @@ def run(args):
                         corners_xyz=corners,
                         acidic=pool["acidic"],
                         bounds_source=pool["bounds_source"],
+                        damage_per_second=pool.get("damage_per_second"),
+                        damage_type=pool.get("damage_type"),
                         prefab=entity["prefab"],
                         source=source,
                     )
@@ -408,7 +414,9 @@ def run(args):
     arches = list(
         {
             (
-                a["identifier"],
+                # TeleporterManager matches identifiers
+                # OrdinalIgnoreCase, so dedup does too.
+                a["identifier"].lower(),
                 tuple(round(v, 2) for v in a["position_xyz"]),
                 tuple(round(v, 2) for v in a["destination_xyz"]),
             ): a

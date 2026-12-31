@@ -634,7 +634,7 @@ impl Atlas {
                                     }
                                     ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut self.biome_borders, "Biome Borders"));
                                     ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut self.crater_outline, self.meta.capabilities().world_edge_label));
-                                    self.overlays.hazard_controls(ui);
+                                    self.overlays.hazard_controls(ui, self.aurora_exploded);
                                     self.overlays.treader_controls(ui);
                                     if self.meta.capabilities().lifepod_start {
                                         crate::ui_polish::checkbox_top(ui, &mut self.start_area, "Lifepod Possible Start Area");
@@ -644,6 +644,17 @@ impl Atlas {
                                     if self.alien_arches_enabled {self.overlays.arch_controls(ui);}
                                     if self.meta.capabilities().aurora {
                                     crate::ui_polish::checkbox_top(ui, &mut self.aurora_visible, "Aurora Shape");
+                                    if self.aurora_visible
+                                        && self.aurora_shape.triangulation_degraded(self.aurora_exploded)
+                                    {
+                                        crate::ui_polish::badge(ui, "Outline Incomplete", crate::ui_polish::GOLD());
+                                    }
+                                    if let Some(error) = self.aurora_models.error.clone() {
+                                        ui.colored_label(crate::ui_polish::RED(), error);
+                                        if ui.button("Retry Aurora Models").clicked() {
+                                            self.aurora_models.retry();
+                                        }
+                                    }
                                     if self.aurora_visible
                                         && !self.aurora_shape.intact_polygons.is_empty()
                                     {
