@@ -51,6 +51,44 @@ NORMALS = {
 }
 
 
+def corridor_face_slots(walls, directions, faces, center, size, dims):
+    """Tag connection caps and append solid-face wall slots.
+
+    Game-authored face inserts (Base.RegisterCorridors): every
+    direction with an attachable FaceType is a wall slot. Connection
+    caps keep their existing slot indices; solid side/top/bottom
+    faces append after. ``faces`` may be empty (no corridor
+    definition), leaving caps untagged and adding no slots.
+    """
+    attachable = ("Window", "Hatch", "Reinforcement", "Planter")
+    by_direction = {}
+    for f in faces:
+        if f["face"] not in ("Solid", "Hole"):
+            by_direction.setdefault(f["direction"], [])
+            if f["face"] not in by_direction[f["direction"]]:
+                by_direction[f["direction"]].append(f["face"])
+    for wall, d in zip(walls, directions):
+        wall["face_types"] = by_direction.get(d, [])
+    for d in ("East", "West", "Above", "Below", "North", "South"):
+        if d in directions:
+            continue
+        types = [t for t in by_direction.get(d, []) if t in attachable]
+        if not types:
+            continue
+        walls.append(
+            dict(
+                position=[
+                    center[i] + NORMALS[d][i] * size[i] * dims[i] * 0.5
+                    for i in range(3)
+                ],
+                normal=NORMALS[d],
+                kind="wall",
+                face_types=types,
+            )
+        )
+    return walls
+
+
 # --- Import-speed helpers -------------------------------------------------
 # A cold import builds ~263 per-model views over the same ~38 prepared
 # bundle batches.  BundleCache.view() rewrote the merged asset/mesh/render
@@ -2435,36 +2473,14 @@ def _extract(args):
                 for d in directions
             ]
             if cell == "Corridor" and tech in corridor_defs:
-                # Game-authored face inserts (Base.RegisterCorridors):
-                # every direction with an attachable FaceType is a
-                # wall slot. Connection caps keep their existing slot
-                # indices; solid side/top/bottom faces append after.
-                attachable = ("Window", "Hatch", "Reinforcement", "Planter")
-                face_types = {}
-                for f in corridor_defs[tech]["faces"]:
-                    if f["face"] not in ("Solid", "Hole"):
-                        face_types.setdefault(f["direction"], [])
-                        if f["face"] not in face_types[f["direction"]]:
-                            face_types[f["direction"]].append(f["face"])
-                for wall, d in zip(walls, directions):
-                    wall["face_types"] = face_types.get(d, [])
-                for d in ("East", "West", "Above", "Below", "North", "South"):
-                    if d in directions:
-                        continue
-                    types = [t for t in face_types.get(d, []) if t in attachable]
-                    if not types:
-                        continue
-                    walls.append(
-                        dict(
-                            position=[
-                                center[i] + NORMALS[d][i] * size[i] * dims[i] * 0.5
-                                for i in range(3)
-                            ],
-                            normal=NORMALS[d],
-                            kind="wall",
-                            face_types=types,
-                        )
-                    )
+                walls = corridor_face_slots(
+                    walls,
+                    directions,
+                    corridor_defs[tech]["faces"],
+                    center,
+                    size,
+                    dims,
+                )
         if cell == "MapRoom":
             walls = [
                 dict(

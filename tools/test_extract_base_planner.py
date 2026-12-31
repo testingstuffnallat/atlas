@@ -696,6 +696,59 @@ class FloorplanTests(unittest.TestCase):
             self.assertNotIn(field, rules["pieces"][0])
 
 
+class CorridorFaceSlotsTests(unittest.TestCase):
+    def caps(self):
+        return [
+            {"position": [0, 0, 2.5], "normal": [0, 0, 1], "kind": "connection"},
+            {"position": [0, 0, -2.5], "normal": [0, 0, -1], "kind": "connection"},
+        ]
+
+    def test_missing_corridor_definition_adds_no_slots(self):
+        walls = planner.corridor_face_slots(
+            self.caps(), ["North", "South"], [], [0, 0, 0], [5, 3, 5], [1, 1, 1]
+        )
+        self.assertEqual(len(walls), 2)
+        self.assertEqual([w["face_types"] for w in walls], [[], []])
+
+    def test_solid_side_face_appends_wall_slot(self):
+        faces = [
+            {"direction": "East", "face": "Window"},
+            {"direction": "East", "face": "Hatch"},
+            {"direction": "North", "face": "BulkheadClosed"},
+            {"direction": "Below", "face": "Solid"},
+        ]
+        walls = planner.corridor_face_slots(
+            self.caps(), ["North", "South"], faces, [0, 0, 0], [5, 3, 5], [1, 1, 1]
+        )
+        self.assertEqual(walls[0]["face_types"], ["BulkheadClosed"])
+        self.assertEqual(len(walls), 3)
+        self.assertEqual(walls[2]["kind"], "wall")
+        self.assertEqual(walls[2]["face_types"], ["Window", "Hatch"])
+        self.assertEqual(walls[2]["position"], [2.5, 0, 0])
+
+    def test_assemble_does_not_shadow_face_types_enum(self):
+        # Regression: assemble() assigned a local `face_types` for
+        # corridor slots, making its earlier read of the enclosing
+        # FaceType enumeration an UnboundLocalError on every piece.
+        import ast
+        import inspect
+
+        tree = ast.parse(inspect.getsource(planner._extract))
+        assemble = next(
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == "assemble"
+        )
+        assigned = {
+            target.id
+            for node in ast.walk(assemble)
+            if isinstance(node, ast.Assign)
+            for target in node.targets
+            if isinstance(target, ast.Name)
+        }
+        self.assertNotIn("face_types", assigned)
+
+
 if __name__ == "__main__":
     unittest.main()
 
