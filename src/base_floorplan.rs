@@ -2455,8 +2455,8 @@ pub fn show(
     state: &mut FloorplanState,
     height: f32,
     floorplan_version: u64,
-    // Pieces the caller excluded before composing (suspended
-    // partitions), counted in the same omitted badge.
+    // Pieces the caller excluded before composing, counted in
+    // the same omitted badge.
     extra_omitted: usize,
 ) {
     show_with_layout(
@@ -2647,7 +2647,7 @@ fn show_with_layout(
                     ui,
                     &format!("{omitted} Omitted"),
                     crate::ui_polish::GOLD(),
-                    "Pieces omitted from this preview: no modelled position, missing parent, over the preview limit, or suspended partitions.",
+                    "Pieces omitted from this preview: no modelled position, missing parent, or over the preview limit.",
                 );
             }
         });

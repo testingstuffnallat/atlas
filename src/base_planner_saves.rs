@@ -307,46 +307,17 @@ impl Library {
     }
 }
 
-/// Draw icons with lines so they work without platform-dependent emoji fonts.
-/// Large-room partitions cannot be placed yet. Every load path suspends
-/// them into `disabled_partitions` (kept in the plan, excluded from
-/// materials/energy totals); that must never happen silently, so all
-/// paths share this count and notice.
+/// Partitions are ordinary attachments. Plans saved while
+/// partition placement was suspended carry them in
+/// `disabled_partitions`; fold those back into `attachments` on
+/// every load path so they render and count in totals.
+#[cfg(test)]
 pub(super) fn is_partition(tech: &str) -> bool {
     matches!(tech, "BasePartition" | "BasePartitionDoor")
 }
-pub(super) fn suspended_partition_count(plan: &Plan) -> usize {
-    plan.disabled_partitions.len()
-        + plan
-            .attachments
-            .iter()
-            .filter(|a| is_partition(&a.tech))
-            .count()
-}
-pub(super) fn partition_notice(count: usize) -> Option<String> {
-    (count > 0).then(|| {
-        format!(
-            "{count} large-room partition{} suspended: partition placement is disabled, so {} kept in the plan but excluded from materials and energy totals.",
-            if count == 1 { "" } else { "s" },
-            if count == 1 { "it is" } else { "they are" },
-        )
-    })
-}
-/// Move partition attachments into `disabled_partitions`; returns how
-/// many were newly suspended.
-pub(super) fn suspend_partitions(plan: &mut Plan) -> usize {
-    let mut suspended = Vec::new();
-    plan.attachments.retain(|a| {
-        if is_partition(&a.tech) {
-            suspended.push(a.clone());
-            false
-        } else {
-            true
-        }
-    });
-    let count = suspended.len();
-    plan.disabled_partitions.extend(suspended);
-    count
+pub(super) fn normalize_partitions(plan: &mut Plan) {
+    let disabled: Vec<_> = plan.disabled_partitions.drain(..).collect();
+    plan.attachments.extend(disabled);
 }
 
 /// Every component that counts against the plan limit, disabled
@@ -662,7 +633,7 @@ impl Planner {
         replace: bool,
     ) -> Result<(), String> {
         validate(&incoming)?;
-        // Merge limit first, before suspending partitions, remapping
+        // Merge limit first, before remapping
         // IDs or touching the current plan (base names included):
         // a rejected merge must leave the plan exactly as it was.
         if !replace
@@ -670,16 +641,7 @@ impl Planner {
         {
             return Err("Merging this plan would exceed the component limit.".into());
         }
-        let mut suspended = Vec::new();
-        incoming.attachments.retain(|a| {
-            if matches!(a.tech.as_str(), "BasePartition" | "BasePartitionDoor") {
-                suspended.push(a.clone());
-                false
-            } else {
-                true
-            }
-        });
-        incoming.disabled_partitions.extend(suspended);
+        normalize_partitions(&mut incoming);
         if replace {
             self.plan = incoming;
         } else {
@@ -1391,7 +1353,7 @@ mod tests {
     }
 
     #[test]
-    fn partitions_are_suspended_with_a_visible_count() {
+    fn suspended_partitions_fold_back_into_attachments() {
         let mut plan = Plan {
             attachments: vec![
                 attachment(2, "BasePartition"),
@@ -1402,21 +1364,15 @@ mod tests {
             disabled_partitions: vec![attachment(5, "BasePartition")].into(),
             ..Default::default()
         };
-        assert_eq!(suspended_partition_count(&plan), 3);
-        assert_eq!(suspend_partitions(&mut plan), 2);
-        assert_eq!(plan.attachments.len(), 1);
-        assert_eq!(plan.disabled_partitions.len(), 3);
-        let notice = partition_notice(suspended_partition_count(&plan)).unwrap();
-        assert!(
-            notice.contains("3 large-room partitions suspended"),
-            "{notice}"
-        );
-        assert!(notice.contains("excluded from materials and energy totals"));
-        assert!(partition_notice(0).is_none());
-        assert!(
-            partition_notice(1)
-                .unwrap()
-                .contains("1 large-room partition suspended")
+        normalize_partitions(&mut plan);
+        assert_eq!(plan.attachments.len(), 4);
+        assert!(plan.disabled_partitions.is_empty());
+        assert_eq!(
+            plan.attachments
+                .iter()
+                .filter(|a| is_partition(&a.tech))
+                .count(),
+            3
         );
     }
 

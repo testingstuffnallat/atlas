@@ -10,7 +10,7 @@ pub const CELL_SIZE: [f32; 3] = [5.0, 3.5, 5.0];
 /// Current imported floorplan record version. Keep in step with
 /// `FLOORPLAN_VERSION` in tools/extract_base_planner.py; an older
 /// Builder Catalogue is Stale rather than silently drawn.
-pub const FLOORPLAN_VERSION: u64 = 4;
+pub const FLOORPLAN_VERSION: u64 = 5;
 /// Secondary decorative polygons below both limits are removed at
 /// import and again during catalogue preparation for older imports.
 /// The largest polygon is always retained for small exterior pieces.
@@ -267,9 +267,16 @@ pub fn attachment_variant_key(parent: &Piece, slot: Option<usize>) -> String {
     {
         // Authored corridor side/top/bottom inserts differ from the
         // end-cap pieces (CorridorIShapeWindowSide/WindowTop etc).
+        // T/X compartments have their own authored top/bottom
+        // inserts (CorridorTShapeWindowTop etc.), not the I shape's.
+        let shape = match parent.key() {
+            "BaseCorridorT" => "T",
+            "BaseCorridorX" => "X",
+            _ => "",
+        };
         match wall.normal {
-            [0, 1, 0] => "CorridorTop".into(),
-            [0, -1, 0] => "CorridorBottom".into(),
+            [0, 1, 0] => format!("Corridor{shape}Top"),
+            [0, -1, 0] => format!("Corridor{shape}Bottom"),
             _ => "CorridorSide".into(),
         }
     } else {
@@ -1345,10 +1352,6 @@ pub fn interior_allowed(
     component: &Piece,
     wall_slot: Option<usize>,
 ) -> Result<(), String> {
-    if matches!(component.key(), "BasePartition" | "BasePartitionDoor") {
-        return Err("Large-room partition support is currently disabled".into());
-    }
-
     let parent = placed
         .iter()
         .find(|p| p.id == parent_id)
@@ -2308,6 +2311,22 @@ pub fn attachment_transform(
         "wall" | "console" => {
             let index = slot?;
             let wall = owner.walls.get(index)?;
+            if owner.cell_type == "Corridor" && wall.kind != "connection" {
+                // Authored corridor side/top/bottom inserts
+                // (Base.RegisterCorridors) spawn at the cell centre:
+                // their geometry is already offset to the face, East
+                // side at yaw 0, West at 180, T south side at 90,
+                // top/bottom at 0. Anchoring at the wall boundary
+                // with a boundary-facing yaw double-offsets them
+                // (floating top pieces, hanging side pieces).
+                let yaw = if wall.normal[1] != 0 {
+                    parent.yaw as f32 * 90.0
+                } else {
+                    let normal = rotate(wall.normal.map(|v| v as f32), parent.yaw);
+                    normal[0].atan2(normal[2]).to_degrees() - 90.0
+                };
+                return Some((parent.position, yaw));
+            }
             let normal = rotate(wall.normal.map(|v| v as f32), parent.yaw);
             let angle = if wall.cell.is_some() || wall.rotation != 0.0 {
                 wall.rotation + parent.yaw as f32 * 90.0
@@ -3153,6 +3172,59 @@ mod tests {
         assert_eq!(attachment_variant_key(&pieces[0], Some(0)), "Corridor");
     }
     #[test]
+    fn corridor_face_inserts_anchor_at_cell_centre_with_authored_yaw() {
+        // Authored inserts spawn at the cell centre with geometry
+        // already offset to the face (East yaw 0, West 180, top and
+        // bottom 0); boundary anchoring floated/hung them.
+        let mut corridor = cell_piece("BaseCorridorI", "Corridor", [1, 1, 1]);
+        let wall = |normal: [i32; 3], kind: &str| Connector {
+            position: std::array::from_fn(|i| normal[i] as f32 * CELL_SIZE[i] * 0.5),
+            normal,
+            kind: kind.into(),
+            ..Default::default()
+        };
+        corridor.walls = vec![
+            wall([0, 0, 1], "connection"),
+            wall([1, 0, 0], "wall"),
+            wall([-1, 0, 0], "wall"),
+            wall([0, 1, 0], "wall"),
+            wall([0, -1, 0], "wall"),
+        ];
+        corridor.wall_slots = corridor.walls.len();
+        let window = component("BaseWindow", "wall");
+        let pieces = vec![corridor, window.clone()];
+        for yaw in 0..4u8 {
+            let mut parent = at(1, "BaseCorridorI", [10., 0., 20.]);
+            parent.yaw = yaw;
+            let base = yaw as f32 * 90.0;
+            for (slot, expected_yaw) in [(1, base), (2, base + 180.0), (3, base), (4, base)] {
+                let (position, angle) =
+                    attachment_transform(&pieces, &parent, &window, Some(slot)).unwrap();
+                assert_eq!(position, [10., 0., 20.], "slot {slot} yaw {yaw}");
+                assert_eq!(
+                    angle.rem_euclid(360.0),
+                    expected_yaw.rem_euclid(360.0),
+                    "slot {slot} yaw {yaw}"
+                );
+            }
+            // End-cap connection faces keep boundary anchoring.
+            let (position, angle) =
+                attachment_transform(&pieces, &parent, &window, Some(0)).unwrap();
+            assert_ne!(position, [10., 0., 20.]);
+            assert_eq!(angle.rem_euclid(360.0), base.rem_euclid(360.0));
+        }
+        // T/X top and bottom inserts are their own authored pieces.
+        for (tech, top, bottom) in [
+            ("BaseCorridorT", "CorridorTTop", "CorridorTBottom"),
+            ("BaseCorridorX", "CorridorXTop", "CorridorXBottom"),
+        ] {
+            let mut shape = pieces[0].clone();
+            shape.tech = tech.into();
+            assert_eq!(attachment_variant_key(&shape, Some(3)), top);
+            assert_eq!(attachment_variant_key(&shape, Some(4)), bottom);
+        }
+    }
+    #[test]
     fn ladder_anchor_uses_authored_face_offset_and_rotation() {
         let pieces = vec![room(), corridor(), component("BaseLadder", "ladder")];
         let ladder = &pieces[2];
@@ -3561,7 +3633,7 @@ mod tests {
         );
     }
     #[test]
-    fn large_room_partitions_and_doors_remain_disabled() {
+    fn large_room_partitions_and_doors_are_placeable() {
         let large = cell_piece("BaseLargeRoom", "LargeRoom", [6, 1, 3]);
         let partition = component("BasePartition", "partition");
         let door = component("BasePartitionDoor", "partition_door");
@@ -3582,14 +3654,15 @@ mod tests {
         let south = north + 1;
         let doorway = north + 2;
         assert_eq!(slot_count(&large, &partition), 72);
-        assert!(interior_allowed(&pieces, &placed, &[], 1, &partition, Some(north)).is_err());
+        assert!(interior_allowed(&pieces, &placed, &[], 1, &partition, Some(north)).is_ok());
         let one = vec![attached(1, "BasePartition", north)];
+        // A door needs two opposite partition halves first.
         assert!(interior_allowed(&pieces, &placed, &one, 1, &door, Some(doorway)).is_err());
         let mut both = vec![
             attached(1, "BasePartition", north),
             attached(2, "BasePartition", south),
         ];
-        assert!(interior_allowed(&pieces, &placed, &both, 1, &door, Some(doorway)).is_err());
+        assert!(interior_allowed(&pieces, &placed, &both, 1, &door, Some(doorway)).is_ok());
         assert!(interior_allowed(&pieces, &placed, &both, 1, &reactor, Some(0)).is_err());
         both.push(attached(3, "BasePartitionDoor", doorway));
         assert!(interior_allowed(&pieces, &placed, &both, 1, &door, Some(doorway)).is_err());

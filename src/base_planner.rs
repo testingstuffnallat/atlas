@@ -294,13 +294,10 @@ impl Planner {
         // not silently replaced with an empty plan that
         // checkpointing then saves over.
         let (mut plan, next_id, workspace_blocked) = load_workspace(&workspace_path);
-        // A workspace saved before partition placement was disabled
-        // must go through the same suspension (and notice) as every
-        // other load path, not silently keep counting partitions.
-        saves::suspend_partitions(&mut plan);
-        let message = crate::ui_polish::TransientStatus::from(saves::partition_notice(
-            saves::suspended_partition_count(&plan),
-        ));
+        // Fold any partitions suspended by an older build back
+        // into ordinary attachments.
+        saves::normalize_partitions(&mut plan);
+        let message = crate::ui_polish::TransientStatus::default();
         let mut app = Self {
             power_simulation: Default::default(),
             view: View::new(root.clone()),
@@ -1016,7 +1013,7 @@ impl Planner {
             return Err("Import Base Planning data before exporting a model.".into());
         }
         let mut plan = plan.clone();
-        saves::suspend_partitions(&mut plan);
+        saves::normalize_partitions(&mut plan);
         let (instances, omitted) = self.instances_for_plan(&plan);
         if instances.iter().all(|i| i.mesh.is_empty()) {
             return Err("This base has no modelled pieces to export.".into());
@@ -1348,12 +1345,6 @@ impl Planner {
         remove_clicked
     }
     fn component_tree(&mut self, ui: &mut egui::Ui) {
-        // Persistent while suspended partitions exist, so totals that
-        // exclude them are never mistaken for the whole plan.
-        if let Some(notice) = saves::partition_notice(saves::suspended_partition_count(&self.plan))
-        {
-            ui.colored_label(crate::ui_polish::RED(), notice);
-        }
         ui.horizontal(|ui| {
             ui.weak(format!(
                 "{} pieces",
@@ -2244,6 +2235,110 @@ impl Planner {
             },
         );
     }
+    /// WaterPark centre-cell mask for a room placement, as in
+    /// Base.GetLargeRoomWaterParks (bits over centre cells 1..=4);
+    /// a multipurpose room tank is simply mask 1.
+    fn tank_mask(&self, placement: &Placement) -> u8 {
+        let Some(owner) = rules::find_piece(&self.data.pieces, &placement.tech) else {
+            return 0;
+        };
+        let mut mask = 0u8;
+        for a in self
+            .plan
+            .attachments
+            .iter()
+            .filter(|a| a.parent_id == placement.id && a.tech == "BaseWaterPark")
+        {
+            let Some(piece) = rules::find_piece(&self.data.pieces, &a.tech) else {
+                continue;
+            };
+            for cell in rules::component_cells(owner, piece, a.wall_slot.unwrap_or(0)) {
+                let index = if owner.cell_type == "LargeRoomRotated" {
+                    cell[2]
+                } else {
+                    cell[0]
+                };
+                if (1..=4).contains(&index) {
+                    mask |= 1 << (index - 1);
+                } else if owner.cell_type == "Room" {
+                    mask |= 1;
+                }
+            }
+        }
+        mask
+    }
+    fn stacked_room(&self, placement: &Placement, direction: f32) -> Option<&Placement> {
+        let owner = rules::find_piece(&self.data.pieces, &placement.tech)?;
+        self.plan.placements.iter().find(|other| {
+            other.id != placement.id
+                && (other.position[0] - placement.position[0]).abs() < 0.1
+                && (other.position[2] - placement.position[2]).abs() < 0.1
+                && (other.position[1] - placement.position[1] - direction * rules::CELL_SIZE[1])
+                    .abs()
+                    < 0.1
+                && rules::find_piece(&self.data.pieces, &other.tech)
+                    .is_some_and(|piece| piece.cell_type == owner.cell_type)
+        })
+    }
+    /// Authored WaterPark ceiling/floor variant for this tank's
+    /// stacking/dome state (Base.BuildRoomGeometry and
+    /// BuildLargeRoomGeometry).
+    fn waterpark_variant_key(&self, parent: &Placement, slot: Option<usize>) -> Option<String> {
+        let owner = rules::find_piece(&self.data.pieces, &parent.tech)?;
+        let own = self.tank_mask(parent);
+        let above_room = self.stacked_room(parent, 1.0);
+        let below_room = self.stacked_room(parent, -1.0);
+        let above = above_room.map(|room| self.tank_mask(room)).unwrap_or(0);
+        let below = below_room.map(|room| self.tank_mask(room)).unwrap_or(0);
+        let dome = self.plan.attachments.iter().any(|a| {
+            a.parent_id == parent.id
+                && rules::find_piece(&self.data.pieces, &a.tech)
+                    .is_some_and(|piece| piece.occupancy == "ceiling")
+        });
+        // This tank's pair bits within the centre-cell mask.
+        let pair = |mask: u8| -> u8 {
+            let start = slot.unwrap_or(0).min(2);
+            (mask >> start) & 3
+        };
+        let ceiling = if owner.cell_type == "Room" {
+            if above != 0 {
+                "Middle"
+            } else if dome {
+                "GlassDome"
+            } else if above_room.is_some() {
+                "Glass"
+            } else {
+                "Top"
+            }
+        } else if pair(above) == 3 {
+            "Middle"
+        } else if dome {
+            "GlassDome"
+        } else if above_room.is_some() {
+            match pair(above) {
+                1 => "MiddleTop",
+                2 => "TopMiddle",
+                3 => "MiddleMiddle",
+                _ => "Glass",
+            }
+        } else {
+            "Top"
+        };
+        let floor = if owner.cell_type == "Room" {
+            if below != 0 { "Middle" } else { "Bottom" }
+        } else if pair(below) == 3 {
+            "Middle"
+        } else {
+            match pair(below) {
+                1 => "MiddleBottom",
+                2 => "BottomMiddle",
+                3 => "MiddleMiddle",
+                _ => "Bottom",
+            }
+        };
+        let _ = own;
+        Some(format!("{}:{ceiling}:{floor}", owner.cell_type))
+    }
     /// Use a face model authored for its parent room (underwater hatch by
     /// default), including the short end wall of a moonpool or large room.
     fn attachment_mesh<'a>(
@@ -2413,6 +2508,25 @@ impl Planner {
                     rules::find_piece(&self.data.pieces, &a.tech)
                         .is_some_and(|p| p.occupancy == "ceiling")
                 });
+                // Interior ceiling/floor shells swap to the authored
+                // hole pieces where a WaterPark crosses the boundary
+                // (Base.largeRoomInteriorTopPieces/BottomPieces, Room
+                // InteriorTopHole/BottomHole); the plain shells would
+                // roof over a stacked aquarium.
+                let own_tank = self.tank_mask(p);
+                let below_tank = self
+                    .stacked_room(p, -1.0)
+                    .map(|room| self.tank_mask(room))
+                    .unwrap_or(0);
+                let aligned =
+                    own_tank == 0 || below_tank == 0 || (own_tank == 6) == (below_tank == 6);
+                let floor_hole_mask = if piece.cell_type == "Room" {
+                    below_tank
+                } else if aligned {
+                    own_tank | below_tank
+                } else {
+                    own_tank
+                };
                 if let Some(parts) = piece
                     .extra
                     .get("mesh_parts")
@@ -2510,7 +2624,51 @@ impl Planner {
                             meshes.push(mesh);
                             continue;
                         }
-                        if roof && matches!(role, "roof" | "interior_roof" | "ceiling_cover")
+                        // A fitted glass dome swaps the solid interior
+                        // ceiling for the authored interior glass shell
+                        // (RoomInteriorTopGlass); without it the dome
+                        // shows its exterior shell from inside.
+                        if role == "interior_roof_glass" && !roof {
+                            continue;
+                        }
+                        if let Some(mask) = role.strip_prefix("interior_roof_hole") {
+                            let wanted = if mask.is_empty() {
+                                own_tank != 0
+                            } else {
+                                mask.strip_prefix('_').and_then(|m| m.parse::<u8>().ok())
+                                    == Some(own_tank)
+                            };
+                            if roof || !wanted {
+                                continue;
+                            }
+                        }
+                        if let Some(mask) = role.strip_prefix("interior_floor_hole") {
+                            let wanted = if mask.is_empty() {
+                                floor_hole_mask != 0
+                            } else {
+                                mask.strip_prefix('_').and_then(|m| m.parse::<u8>().ok())
+                                    == Some(floor_hole_mask)
+                            };
+                            if !wanted {
+                                continue;
+                            }
+                        }
+                        if role == "interior_roof"
+                            && (roof
+                                || own_tank != 0
+                                    && (piece.cell_type == "Room"
+                                        || matches!(own_tank, 3 | 6 | 12 | 15)))
+                        {
+                            continue;
+                        }
+                        if role == "interior_floor"
+                            && floor_hole_mask != 0
+                            && (piece.cell_type == "Room"
+                                || matches!(floor_hole_mask, 3 | 6 | 12 | 15))
+                        {
+                            continue;
+                        }
+                        if roof && matches!(role, "roof" | "ceiling_cover")
                             || role == "roof" && above
                             || matches!(role, "exterior_floor" | "exterior_support") && below
                         {
@@ -2522,7 +2680,16 @@ impl Planner {
                     }
                 }
             }
-            if piece.cell_type == "Observatory" {
+            // A fitted observatory hatch is the face piece itself;
+            // adding the cover/connector shell behind it doubles
+            // the dome wall seen from inside.
+            let observatory_hatch = piece.cell_type == "Observatory"
+                && self.plan.attachments.iter().any(|a| {
+                    a.parent_id == p.id
+                        && rules::find_piece(&self.data.pieces, &a.tech)
+                            .is_some_and(|piece| piece.key() == "BaseHatch")
+                });
+            if piece.cell_type == "Observatory" && !observatory_hatch {
                 let connected =
                     !rules::blocked_walls(&self.data.pieces, &self.plan.placements, p.id)
                         .is_empty();
@@ -2640,12 +2807,32 @@ impl Planner {
                 result.push(Instance {
                     id: a.id,
                     name: piece.display_label(),
-                    mesh: Self::attachment_mesh(
-                        piece,
-                        rules::find_piece(&self.data.pieces, &parent.tech),
-                        a.wall_slot,
-                    )
-                    .to_owned(),
+                    mesh: if piece.key() == "BaseWaterPark" {
+                        self.waterpark_variant_key(parent, a.wall_slot)
+                            .and_then(|key| {
+                                piece
+                                    .extra
+                                    .get("mesh_variants")
+                                    .and_then(|variants| variants.get(&key))
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::to_owned)
+                            })
+                            .unwrap_or_else(|| {
+                                Self::attachment_mesh(
+                                    piece,
+                                    rules::find_piece(&self.data.pieces, &parent.tech),
+                                    a.wall_slot,
+                                )
+                                .to_owned()
+                            })
+                    } else {
+                        Self::attachment_mesh(
+                            piece,
+                            rules::find_piece(&self.data.pieces, &parent.tech),
+                            a.wall_slot,
+                        )
+                        .to_owned()
+                    },
                     position,
                     rotation: Instance::yaw_rotation(yaw),
                     bounds: piece.bounds,
@@ -2721,8 +2908,8 @@ impl Planner {
             });
         }
     }
-    fn catalog_piece_visible(piece: &Piece) -> bool {
-        !matches!(piece.key(), "BasePartition" | "BasePartitionDoor")
+    fn catalog_piece_visible(_piece: &Piece) -> bool {
+        true
     }
     fn left(&mut self, ui: &mut egui::Ui) -> bool {
         let mut import = false;
@@ -4216,6 +4403,139 @@ mod tests {
                 .any(|i| i.mesh == "base-planner-models/wall0.bin")
         );
         assert!(scene.iter().any(|i| i.mesh == "large-filter"));
+    }
+    #[test]
+    fn glass_dome_swaps_interior_ceiling_for_interior_glass_shell() {
+        let root = std::env::temp_dir().join("atlas-planner-dome-fixture");
+        let mut app = Planner::new(root.clone(), root);
+        let mut room = Piece {
+            tech: "BaseRoom".into(),
+            cell_type: "Room".into(),
+            grid_cells: vec![[0, 0, 0]],
+            ..Default::default()
+        };
+        room.extra
+            .insert("body_mesh".into(), serde_json::json!("body"));
+        room.extra.insert(
+            "mesh_parts".into(),
+            serde_json::json!([
+                {"mesh":"outer-top","role":"roof"},
+                {"mesh":"inside-top","role":"interior_roof"},
+                {"mesh":"inside-top-glass","role":"interior_roof_glass"}
+            ]),
+        );
+        let dome = Piece {
+            tech: "BaseGlassDome".into(),
+            occupancy: "ceiling".into(),
+            mesh: "dome".into(),
+            ..Default::default()
+        };
+        app.data.pieces = vec![room, dome].into();
+        *app.plan.placements = vec![Placement {
+            id: 1,
+            tech: "BaseRoom".into(),
+            ..Default::default()
+        }];
+        let names = |app: &Planner| {
+            app.build_instances()
+                .iter()
+                .map(|i| i.mesh.clone())
+                .collect::<BTreeSet<_>>()
+        };
+        let plain = names(&app);
+        assert!(plain.contains("outer-top") && plain.contains("inside-top"));
+        assert!(!plain.contains("inside-top-glass"));
+        *app.plan.attachments = vec![Attachment {
+            id: 2,
+            parent_id: 1,
+            tech: "BaseGlassDome".into(),
+            wall_slot: Some(0),
+            ..Default::default()
+        }];
+        let domed = names(&app);
+        assert!(domed.contains("inside-top-glass") && domed.contains("dome"));
+        assert!(!domed.contains("outer-top") && !domed.contains("inside-top"));
+    }
+    #[test]
+    fn stacked_aquariums_use_hole_shells_and_middle_pieces() {
+        let root = std::env::temp_dir().join("atlas-planner-tank-fixture");
+        let mut app = Planner::new(root.clone(), root);
+        let mut room = Piece {
+            tech: "BaseRoom".into(),
+            cell_type: "Room".into(),
+            grid_cells: (0..3)
+                .flat_map(|x| (0..3).map(move |z| [x, 0, z]))
+                .collect(),
+            center_slots: 1,
+            ..Default::default()
+        };
+        room.extra
+            .insert("body_mesh".into(), serde_json::json!("body"));
+        room.extra.insert(
+            "mesh_parts".into(),
+            serde_json::json!([
+                {"mesh":"outer-top","role":"roof"},
+                {"mesh":"inside-top","role":"interior_roof"},
+                {"mesh":"inside-top-hole","role":"interior_roof_hole"},
+                {"mesh":"inside-bottom","role":"interior_floor"},
+                {"mesh":"inside-bottom-hole","role":"interior_floor_hole"}
+            ]),
+        );
+        let mut tank = Piece {
+            tech: "BaseWaterPark".into(),
+            occupancy: "center".into(),
+            mesh: "tank".into(),
+            ..Default::default()
+        };
+        tank.extra.insert(
+            "mesh_variants".into(),
+            serde_json::json!({
+                "Room": "tank-top-bottom",
+                "Room:Middle:Bottom": "tank-middle-bottom",
+                "Room:Top:Middle": "tank-top-middle"
+            }),
+        );
+        app.data.pieces = vec![room, tank].into();
+        *app.plan.placements = vec![
+            Placement {
+                id: 1,
+                tech: "BaseRoom".into(),
+                ..Default::default()
+            },
+            Placement {
+                id: 2,
+                tech: "BaseRoom".into(),
+                position: [0., 3.5, 0.],
+                ..Default::default()
+            },
+        ];
+        *app.plan.attachments = vec![
+            Attachment {
+                id: 3,
+                parent_id: 1,
+                tech: "BaseWaterPark".into(),
+                wall_slot: Some(0),
+                ..Default::default()
+            },
+            Attachment {
+                id: 4,
+                parent_id: 2,
+                tech: "BaseWaterPark".into(),
+                wall_slot: Some(0),
+                ..Default::default()
+            },
+        ];
+        let scene = app.build_instances();
+        let count = |name: &str| scene.iter().filter(|i| i.mesh == name).count();
+        // One continuous tank: middle ceiling below, middle floor
+        // above, hole shells instead of a roof between them.
+        assert_eq!(count("tank-middle-bottom"), 1);
+        assert_eq!(count("tank-top-middle"), 1);
+        assert_eq!(count("inside-top-hole"), 2);
+        assert_eq!(count("inside-bottom-hole"), 1);
+        assert_eq!(count("inside-top"), 0);
+        assert_eq!(count("inside-bottom"), 1);
+        assert_eq!(count("outer-top"), 1);
     }
     #[test]
     fn stacked_rooms_keep_interiors_and_hide_only_joining_outer_shells() {

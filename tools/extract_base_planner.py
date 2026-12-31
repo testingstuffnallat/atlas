@@ -877,7 +877,20 @@ def _combine(parts, path):
 # Bump whenever floorplan generation or its record shape changes.
 # Atlas compares this with its expected version and marks an older
 # Builder Catalogue Stale instead of drawing missing/noisy shapes.
-FLOORPLAN_VERSION = 4
+FLOORPLAN_VERSION = 5
+
+
+def interior_hole_role(stem):
+    """Role for authored interior top/bottom hole shells.
+
+    Large-room hole pieces are keyed by the WaterPark centre-cell
+    mask (Base.largeRoomInteriorTopPieces: 3, 6, 12, 15)."""
+    masks = {"1": 3, "2": 6, "3": 12, "4": 15}
+    side = "roof" if "TopHole" in stem else "floor"
+    suffix = stem.rsplit("Hole", 1)[-1]
+    if suffix in masks:
+        return f"interior_{side}_hole_{masks[suffix]}"
+    return f"interior_{side}_hole"
 # Decorative strips beside a structural silhouette (for example the
 # eight 0.20-0.24 m2 Large Room strips beside its 361 m2 outline) are
 # not floorplan features. The largest polygon is always retained, so
@@ -1836,6 +1849,10 @@ def _extract(args):
             "CorridorSide": "CorridorIShapeHatchSide",
             "CorridorTop": "CorridorIShapeHatchTop",
             "CorridorBottom": "CorridorIShapeHatchBottom",
+            "CorridorTTop": "CorridorTShapeHatchTop",
+            "CorridorTBottom": "CorridorTShapeHatchBottom",
+            "CorridorXTop": "CorridorXShapeHatchTop",
+            "CorridorXBottom": "CorridorXShapeHatchBottom",
             "Moonpool": "MoonpoolHatch",
             "MoonpoolShort": "MoonpoolHatchShort",
             "LargeRoom": "LargeRoomHatch",
@@ -1850,6 +1867,8 @@ def _extract(args):
             "Corridor": "CorridorWindow",
             "CorridorSide": "CorridorIShapeWindowSide",
             "CorridorTop": "CorridorIShapeWindowTop",
+            "CorridorTTop": "CorridorTShapeWindowTop",
+            "CorridorXTop": "CorridorXShapeWindowTop",
             "Moonpool": "MoonpoolWindowSide",
             "MoonpoolShort": "MoonpoolWindowSideShort",
             "LargeRoom": "LargeRoomWindowSide",
@@ -1878,7 +1897,10 @@ def _extract(args):
             "RoomExteriorTop",
             "RoomExteriorBottom",
             "RoomInteriorTop",
+            "RoomInteriorTopGlass",
+            "RoomInteriorTopHole",
             "RoomInteriorBottom",
+            "RoomInteriorBottomHole",
             "RoomCorridorConnector",
             "MoonpoolCorridorConnector",
             "MoonpoolCorridorConnectorShort",
@@ -1903,7 +1925,16 @@ def _extract(args):
             "LargeRoomExteriorTop",
             "LargeRoomExteriorBottom",
             "LargeRoomInteriorTop",
+            "LargeRoomInteriorTopGlass",
+            "LargeRoomInteriorTopHole1",
+            "LargeRoomInteriorTopHole2",
+            "LargeRoomInteriorTopHole3",
+            "LargeRoomInteriorTopHole4",
             "LargeRoomInteriorBottom",
+            "LargeRoomInteriorBottomHole1",
+            "LargeRoomInteriorBottomHole2",
+            "LargeRoomInteriorBottomHole3",
+            "LargeRoomInteriorBottomHole4",
         }
     )
     templates |= {
@@ -1921,10 +1952,24 @@ def _extract(args):
         "RoomWaterParkBottom",
         "RoomWaterParkSide",
         "RoomWaterParkCeilingTop",
+        "RoomWaterParkCeilingGlass",
+        "RoomWaterParkCeilingGlassDome",
+        "RoomWaterParkCeilingMiddle",
         "RoomWaterParkFloorBottom",
+        "RoomWaterParkFloorMiddle",
         "LargeRoomWaterParkWalls",
         "LargeRoomWaterParkCeilingTop",
+        "LargeRoomWaterParkCeilingGlass",
+        "LargeRoomWaterParkCeilingGlassDome",
+        "LargeRoomWaterParkCeilingMiddle",
+        "LargeRoomWaterParkCeilingMiddleTop",
+        "LargeRoomWaterParkCeilingTopMiddle",
+        "LargeRoomWaterParkCeilingMiddleMiddle",
         "LargeRoomWaterParkFloorBottom",
+        "LargeRoomWaterParkFloorMiddle",
+        "LargeRoomWaterParkFloorMiddleBottom",
+        "LargeRoomWaterParkFloorBottomMiddle",
+        "LargeRoomWaterParkFloorMiddleMiddle",
         # Built ladder halves; without these the ladder falls back to
         # its untextured Habitat Builder ghost model.
         "RoomLadderTop",
@@ -2625,7 +2670,10 @@ def _extract(args):
                     "RoomExteriorTop",
                     "RoomExteriorBottom",
                     "RoomInteriorTop",
+                    "RoomInteriorTopGlass",
+                    "RoomInteriorTopHole",
                     "RoomInteriorBottom",
+                    "RoomInteriorBottomHole",
                 ]
             )
             wall_start = append_wall_geometry(
@@ -2664,7 +2712,16 @@ def _extract(args):
                     "LargeRoomExteriorTop",
                     "LargeRoomExteriorBottom",
                     "LargeRoomInteriorTop",
+                    "LargeRoomInteriorTopGlass",
+                    "LargeRoomInteriorTopHole1",
+                    "LargeRoomInteriorTopHole2",
+                    "LargeRoomInteriorTopHole3",
+                    "LargeRoomInteriorTopHole4",
                     "LargeRoomInteriorBottom",
+                    "LargeRoomInteriorBottomHole1",
+                    "LargeRoomInteriorBottomHole2",
+                    "LargeRoomInteriorBottomHole3",
+                    "LargeRoomInteriorBottomHole4",
                 ]
             )
             wall_start = append_wall_geometry(
@@ -2767,6 +2824,14 @@ def _extract(args):
                     part
                     for i, part in enumerate(geometry)
                     if cover_metadata.get(i, {}).get("role") != "exterior_support"
+                    and not (
+                        part[0]
+                        and (
+                            "InteriorTopGlass" in part[0].stem
+                            or "InteriorTopHole" in part[0].stem
+                            or "InteriorBottomHole" in part[0].stem
+                        )
+                    )
                 ],
                 model_output / relative,
             )
@@ -2803,8 +2868,288 @@ def _extract(args):
                         if "ExteriorTop" in file.stem
                         else "exterior_floor"
                         if "ExteriorBottom" in file.stem
+                        else "interior_roof_glass"
+                        if "InteriorTopGlass" in file.stem
+                        else interior_hole_role(file.stem)
+                        if "InteriorTopHole" in file.stem
+                        or "InteriorBottomHole" in file.stem
                         else "interior_roof"
                         if "InteriorTop" in file.stem
+                        else "interior_floor"
+                        if "InteriorBottom" in file.stem
+                        else "floor"
+                    )
+                    if file
+                    else "other"
+                )
+                part_path = (
+                    "base-planner-models/" + tech + "-part-" + str(part_index) + ".bin"
+                )
+                if file and combine([(file, position, yaw)], model_output / part_path):
+                    part = dict(
+                        mesh=part_path,
+                        role=role,
+                        wall_slot=part_index - wall_start if role == "wall" else None,
+                    )
+                    part.update(cover_metadata.get(part_index, {}))
+                    if cell == "Corridor" and role == "wall":
+                        # Label the authored CorridorCap explicitly so the
+                        # planner can drop it at a connected face without
+                        # mistaking it for a room wall panel.
+                        part["connection_cap"] = True
+                    if cell == "Corridor" and part["role"] in (
+                        "ceiling_cover",
+                        "floor_cover",
+                    ):
+                        # The native opened insert retains the surround/frame;
+                        # dropping the complete square leaves a visible gap.
+                        opened = model_paths.get(file.stem.replace("Closed", "Opened"))
+                        if opened:
+                            opened_path = (
+                                "base-planner-models/"
+                                + tech
+                                + "-opened-"
+                                + str(part_index)
+                                + ".bin"
+                            )
+                            if combine([(opened, position, yaw)], model_output / opened_path):
+                                part["opened_mesh"] = opened_path
+
+                    if role == "wall" and cell != "Corridor":
+                        key = (
+                            cell
+                            + "CorridorConnector"
+                            + (
+                                "Short"
+                                if cell in ("Moonpool", "LargeRoom")
+                                and walls[part["wall_slot"]]["normal"][0]
+                                else ""
+                            )
+                        )
+                        if key in model_paths:
+                            connection_path = (
+                                "base-planner-models/"
+                                + tech
+                                + "-connection-"
+                                + str(part["wall_slot"])
+                                + ".bin"
+                            )
+                            connection_parts = [(model_paths[key], position, yaw)]
+                            if combine(
+                                connection_parts,
+                                model_output / connection_path,
+                            ):
+                                part["connection_mesh"] = connection_path
+                                part["connection_floorplan"] = (
+                                    floorplan_from_geometry(connection_parts)
+                                )
+                    mesh_parts.append(part)
+        if cell == "Corridor" and tech in corridor_defs:
+            support = model_paths.get(corridor_defs[tech]["support"])
+            if support:
+                part_path = "base-planner-models/" + tech + "-foundation-support.bin"
+                if combine([(support, center, 0)], model_output / part_path):
+                    for part in mesh_parts:
+                        if part["role"] == "exterior_support":
+                            part["foundation_mesh"] = part_path
+        if cell in ("Room", "LargeRoom"):
+            # The normal exterior bottom has mounting openings. The game's
+            # matching support assembly closes them; foundations use a separate
+            # authored bottom rather than leaving those openings exposed.
+            support = model_paths.get(cell + "AdjustableSupport")
+            if support:
+                part_path = "base-planner-models/" + tech + "-support.bin"
+                if combine([(support, center, 0)], model_output / part_path):
+                    mesh_parts.append(dict(mesh=part_path, role="exterior_support"))
+            foundation = model_paths.get(cell + "ExteriorFoundationBottom")
+            if foundation:
+                part_path = "base-planner-models/" + tech + "-foundation-bottom.bin"
+                if combine([(foundation, center, 0)], model_output / part_path):
+                    for part in mesh_parts:
+                        if part["role"] == "exterior_floor":
+                            part["foundation_mesh"] = part_path
+        mesh_variants = {}
+        floorplan_variants = {}
+        for owner, key in variant_templates.get(tech, {}).items():
+            if key not in model_paths:
+                continue
+            variant_path = "base-planner-models/" + tech + "-" + owner + ".bin"
+            position = [0, 0, -size[2] * 0.5] if owner == "Corridor" else [0, 0, 0]
+            # Observatory/map-room side geometry uses FaceRotation (East=0),
+            # while the planner's boundary-facing anchors use North=0.
+            variant_yaw = 90 if owner == "Observatory" else 0
+            variant_parts = [(model_paths[key], position, variant_yaw)]
+            if combine(variant_parts, model_output / variant_path):
+                mesh_variants[owner] = variant_path
+                floorplan_variants[owner] = floorplan_from_geometry(variant_parts)
+        if tech == "BaseWaterPark":
+            # Ceiling/floor piece depends on stacking and dome state
+            # (Base.BuildRoomGeometry/BuildLargeRoomGeometry): a tank
+            # continuing into the room above uses the Middle pieces,
+            # under a glass dome the GlassDome ceiling, under another
+            # room the Glass ceiling, otherwise the Top/Bottom caps.
+            ceilings = {
+                "Room": {
+                    "Top": "RoomWaterParkCeilingTop",
+                    "Glass": "RoomWaterParkCeilingGlass",
+                    "GlassDome": "RoomWaterParkCeilingGlassDome",
+                    "Middle": "RoomWaterParkCeilingMiddle",
+                },
+                "LargeRoom": {
+                    "Top": "LargeRoomWaterParkCeilingTop",
+                    "Glass": "LargeRoomWaterParkCeilingGlass",
+                    "GlassDome": "LargeRoomWaterParkCeilingGlassDome",
+                    "Middle": "LargeRoomWaterParkCeilingMiddle",
+                    "MiddleTop": "LargeRoomWaterParkCeilingMiddleTop",
+                    "TopMiddle": "LargeRoomWaterParkCeilingTopMiddle",
+                    "MiddleMiddle": "LargeRoomWaterParkCeilingMiddleMiddle",
+                },
+            }
+            floors = {
+                "Room": {
+                    "Bottom": "RoomWaterParkFloorBottom",
+                    "Middle": "RoomWaterParkFloorMiddle",
+                },
+                "LargeRoom": {
+                    "Bottom": "LargeRoomWaterParkFloorBottom",
+                    "Middle": "LargeRoomWaterParkFloorMiddle",
+                    "MiddleBottom": "LargeRoomWaterParkFloorMiddleBottom",
+                    "BottomMiddle": "LargeRoomWaterParkFloorBottomMiddle",
+                    "MiddleMiddle": "LargeRoomWaterParkFloorMiddleMiddle",
+                },
+            }
+            bases = {
+                "Room": ["RoomWaterParkTop", "RoomWaterParkBottom"],
+                "LargeRoom": ["LargeRoomWaterParkWalls"],
+            }
+            for owner in ("Room", "LargeRoom"):
+                for ceiling_name, ceiling_key in ceilings[owner].items():
+                    for floor_name, floor_key in floors[owner].items():
+                        keys = bases[owner] + [ceiling_key, floor_key]
+                        parts = [
+                            (model_paths[key], [0, 0, 0], 0)
+                            for key in keys
+                            if key in model_paths
+                        ]
+                        if owner == "Room" and "RoomWaterParkSide" in model_paths:
+                            parts += [
+                                (model_paths["RoomWaterParkSide"], [0, 0, 0], yaw)
+                                for yaw in (0, 90, 180, 270)
+                            ]
+                        variant_key = f"{owner}:{ceiling_name}:{floor_name}"
+                        variant_path = (
+                            "base-planner-models/"
+                            + tech
+                            + "-"
+                            + variant_key.replace(":", "-")
+                            + ".bin"
+                        )
+                        if combine(parts, model_output / variant_path):
+                            mesh_variants[variant_key] = variant_path
+                            floorplan_variants[variant_key] = (
+                                floorplan_from_geometry(parts)
+                            )
+                # Plain owner key stays the unstacked default.
+                default_key = f"{owner}:Top:Bottom"
+                if default_key in mesh_variants:
+                    mesh_variants[owner] = mesh_variants[default_key]
+                    floorplan_variants[owner] = floorplan_variants[default_key]
+        if tech == "BaseLadder":
+            # Default mesh is the built room ladder (both halves), not
+            # the white ghost prefab. Parent-specific variants below
+            # carry the large-room and corridor halves.
+            room_ladder = ladder_mesh_parts(model_paths, size).get("Room")
+            if room_ladder:
+                geometry = room_ladder
+        if tech == "BaseWaterPark":
+            geometry = [
+                (model_paths[k], [0, 0, 0], 0)
+                for k in [
+                    "RoomWaterParkTop",
+                    "RoomWaterParkBottom",
+                    "RoomWaterParkCeilingTop",
+                    "RoomWaterParkFloorBottom",
+                ]
+                if k in model_paths
+            ]
+            geometry += (
+                [
+                    (model_paths["RoomWaterParkSide"], [0, 0, 0], yaw)
+                    for yaw in (0, 90, 180, 270)
+                ]
+                if "RoomWaterParkSide" in model_paths
+                else []
+            )
+        if cell and not catalog_only:
+            cell_entry = merge_physics(
+                [
+                    transform_physics(
+                        generator_physics.get(str(path), {}), position, yaw
+                    )
+                    for path, position, yaw in geometry
+                    if path
+                ]
+            )
+        relative = "base-planner-models/" + tech + ".bin"
+        bounds = (
+            combine(
+                [
+                    part
+                    for i, part in enumerate(geometry)
+                    if cover_metadata.get(i, {}).get("role") != "exterior_support"
+                    and not (
+                        part[0]
+                        and (
+                            "InteriorTopGlass" in part[0].stem
+                            or "InteriorTopHole" in part[0].stem
+                            or "InteriorBottomHole" in part[0].stem
+                        )
+                    )
+                ],
+                model_output / relative,
+            )
+            if geometry
+            else None
+        )
+        body_mesh = ""
+        mesh_parts = []
+        if (
+            cell
+            in (
+                "Room",
+                "LargeRoom",
+                "Moonpool",
+                "Corridor",
+                "MapRoom",
+                "ControlRoom",
+                "MoonpoolExpansionE",
+            )
+            and geometry
+        ):
+            # Keep a complete fallback mesh, but expose authored replaceable wall,
+            # ceiling and floor pieces so fitting windows/doors never leaves a
+            # closed white panel behind them in the planner.
+            body_mesh = "base-planner-models/" + tech + "-body.bin"
+            if not combine(geometry[:1], model_output / body_mesh):
+                body_mesh = ""
+            for part_index, (file, position, yaw) in enumerate(geometry[1:], 1):
+                role = (
+                    "wall"
+                    if wall_start <= part_index < wall_start + len(walls)
+                    else (
+                        "roof"
+                        if "ExteriorTop" in file.stem
+                        else "exterior_floor"
+                        if "ExteriorBottom" in file.stem
+                        else "interior_roof_glass"
+                        if "InteriorTopGlass" in file.stem
+                        else interior_hole_role(file.stem)
+                        if "InteriorTopHole" in file.stem
+                        or "InteriorBottomHole" in file.stem
+                        else "interior_roof"
+                        if "InteriorTop" in file.stem
+                        else "interior_floor"
+                        if "InteriorBottom" in file.stem
                         else "floor"
                     )
                     if file

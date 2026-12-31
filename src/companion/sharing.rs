@@ -350,20 +350,6 @@ fn write_share(path: &Path, plan: &SharedPlan) -> Result<(), String> {
         .map_err(|e| format!("Cannot export this plan: {e}"))
 }
 
-/// Split off suspended partition attachments; returns the rest
-/// and how many were suspended.
-fn without_suspended_partitions(
-    attachments: Vec<crate::base_planner_rules::Attachment>,
-) -> (Vec<crate::base_planner_rules::Attachment>, usize) {
-    let before = attachments.len();
-    let kept: Vec<_> = attachments
-        .into_iter()
-        .filter(|a| !matches!(a.tech.as_str(), "BasePartition" | "BasePartitionDoor"))
-        .collect();
-    let suspended = before - kept.len();
-    (kept, suspended)
-}
-
 fn parse_free_placements(
     plan: &Value,
 ) -> Result<Vec<crate::base_planner_rules::FreePlacement>, String> {
@@ -419,15 +405,15 @@ pub(super) fn base_floorplan(
             return;
         }
     };
-    // Suspended partitions never render in previews, matching the
-    // planner: legacy partition attachments and the plan's
-    // disabled_partitions are counted in the omitted badge instead.
-    let (attachments, suspended) = without_suspended_partitions(attachments);
-    let suspended = suspended
-        + plan["disabled_partitions"]
-            .as_array()
-            .map(Vec::len)
-            .unwrap_or(0);
+    // Partitions suspended by an older build fold back in.
+    let mut attachments = attachments;
+    if let Some(disabled) = plan.get("disabled_partitions")
+        && let Ok(disabled) =
+            serde_json::from_value::<Vec<crate::base_planner_rules::Attachment>>(disabled.clone())
+    {
+        attachments.extend(disabled);
+    }
+    let suspended = 0;
     let height = crate::base_floorplan::total_height(ui, 220.0);
     crate::base_floorplan::show(
         ui,
@@ -503,24 +489,6 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-    }
-
-    #[test]
-    fn suspended_partitions_are_excluded_from_previews() {
-        let attachment = |id: u64, tech: &str| crate::base_planner_rules::Attachment {
-            id,
-            parent_id: 1,
-            tech: tech.into(),
-            ..Default::default()
-        };
-        let (kept, suspended) = without_suspended_partitions(vec![
-            attachment(2, "BasePartition"),
-            attachment(3, "BasePartitionDoor"),
-            attachment(4, "Fabricator"),
-        ]);
-        assert_eq!(suspended, 2);
-        assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].tech, "Fabricator");
     }
 
     #[test]
