@@ -636,9 +636,10 @@ impl HideablePanel {
 /// One hideable side panel. Dragging its inner edge resizes it
 /// within `range`; continuing `PANEL_HIDE_DRAG` past the minimum
 /// snaps it fully hidden, releasing before that snaps back to
-/// the minimum. Hidden, a vertically centred arrow tab at the
-/// screen edge reopens it at its previous width, clamped to the
-/// current range. Contents are clipped to the dragged width.
+/// the minimum. Hidden, an arrow tab centred a quarter of the
+/// way down the screen edge reopens it at its previous width,
+/// clamped to the current range. Contents are clipped to the
+/// dragged width.
 pub fn hideable_side_panel<R>(
     ctx: &egui::Context,
     id: egui::Id,
@@ -762,8 +763,10 @@ fn hideable_side_panel_inner<R>(
     Some(response.inner)
 }
 
-/// Arrow-tab rect: centred vertically, a quarter of the available
-/// height, at the screen edge.
+/// Arrow-tab rect: a quarter of the available height tall,
+/// centred a quarter of the way down, at the screen edge. The
+/// quarter is the centre position, not just the tab height:
+/// centring the tab vertically put it at half height.
 fn edge_tab_rect(available: egui::Rect, side: PanelSide) -> egui::Rect {
     let size = egui::vec2(24.0, available.height() * 0.25);
     let pos = egui::pos2(
@@ -771,13 +774,13 @@ fn edge_tab_rect(available: egui::Rect, side: PanelSide) -> egui::Rect {
             PanelSide::Left => available.left(),
             PanelSide::Right => available.right() - size.x,
         },
-        available.center().y - size.y / 2.0,
+        available.top() + available.height() * 0.25 - size.y / 2.0,
     );
     egui::Rect::from_min_size(pos, size)
 }
 
-/// Vertically centred arrow tab at the screen edge reopening a
-/// hidden panel: `›` on the left, `‹` on the right.
+/// Arrow tab centred a quarter of the way down the screen edge
+/// reopening a hidden panel: `›` on the left, `‹` on the right.
 fn edge_arrow_tab(
     ctx: &egui::Context,
     id: egui::Id,
@@ -4969,25 +4972,26 @@ mod tests {
                 modifiers: Default::default(),
             }],
         );
-        // The arrow tab is centred and a quarter of the height.
+        // The arrow tab is a quarter of the height tall and
+        // centred a quarter of the way down, not at half height.
         let tab = edge_tab_rect(
             egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1450.0, 900.0)),
             PanelSide::Left,
         );
         assert!((tab.height() - 225.0).abs() < 0.01, "{tab:?}");
-        assert!((tab.center().y - 450.0).abs() < 0.01, "{tab:?}");
+        assert!((tab.center().y - 225.0).abs() < 0.01, "{tab:?}");
         assert_eq!(PANEL_HIDE_DRAG, 72.0);
         // The edge arrow tab reopens at the pre-drag width.
         frame(&mut state, vec![]);
         frame(
             &mut state,
-            vec![egui::Event::PointerMoved(egui::pos2(12.0, 450.0))],
+            vec![egui::Event::PointerMoved(egui::pos2(12.0, 225.0))],
         );
-        frame(&mut state, press(egui::pos2(12.0, 450.0)));
+        frame(&mut state, press(egui::pos2(12.0, 225.0)));
         frame(
             &mut state,
             vec![egui::Event::PointerButton {
-                pos: egui::pos2(12.0, 450.0),
+                pos: egui::pos2(12.0, 225.0),
                 button: egui::PointerButton::Primary,
                 pressed: false,
                 modifiers: Default::default(),
