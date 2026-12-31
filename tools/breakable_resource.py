@@ -4,8 +4,12 @@ Game semantics (verified against Assembly-CSharp): ``prefabList`` is an
 ordered list of ``RandomPrefab`` entries, each with ``prefabTechType``
 and ``chance``. Breaking rolls ``numChances`` times; each roll tests
 entries in order with PlayerEntropy and spawns the first success. If
-no roll succeeds, ``defaultPrefabTechType`` spawns instead. Every list
-entry and the default are therefore possible yields.
+no roll succeeds, ``defaultPrefabReference`` spawns instead;
+``defaultPrefabTechType`` is never read by the game. An entry or
+default with tech id 0 therefore still spawns something unknown: it
+consumes its chance mass and shadows later entries, so it is kept as
+an explicit unknown (tech 0) rather than dropped, which would
+redistribute its mass to known yields.
 
 Flattened scalar extraction keeps only the first ``prefabTechType`` /
 ``chance`` pair, which silently drops later list entries (shale chunks
@@ -34,8 +38,10 @@ def _float(value):
 def parse_breakable_resource(text):
     """Return drops/default/rolls/hits for one dump, or None.
 
-    ``drops`` is a list of ``(tech_id, chance)`` in authored order.
-    ``default`` is a tech id or None. Unknown fields stay None.
+    ``drops`` is a list of ``(tech_id, chance)`` in authored order;
+    tech id 0 is an unknown yield that still consumes chance mass.
+    ``default`` is a tech id, 0 for a present-but-unknown fallback,
+    or None when absent.
     """
     if not isinstance(text, str) or not text.strip():
         return None
@@ -53,10 +59,10 @@ def parse_breakable_resource(text):
                 if not isinstance(entry, dict):
                     continue
                 tech = _int(entry.get("prefabTechType"))
-                if tech:
+                if tech is not None:
                     drops.append((tech, _float(entry.get("chance"))))
-        default = _int(document.get("defaultPrefabTechType")) or None
-        if not drops and not default:
+        default = _int(document.get("defaultPrefabTechType"))
+        if not drops and default is None:
             return None
         return dict(
             drops=drops,
@@ -70,18 +76,16 @@ def parse_breakable_resource(text):
             r"\bprefabTechType = (\d+)\s*\n\s*(?:float )?chance = ([\d.eE+-]+)",
             text,
         )
-        if int(tech)
     ]
     # Entries whose chance line is missing or reordered still yield.
     if not drops:
         drops = [
             (int(tech), None)
             for tech in re.findall(r"\bprefabTechType = (\d+)", text)
-            if int(tech)
         ]
     default_match = re.search(r"\bdefaultPrefabTechType = (\d+)", text)
-    default = int(default_match[1]) if default_match and int(default_match[1]) else None
-    if not drops and not default:
+    default = int(default_match[1]) if default_match else None
+    if not drops and default is None:
         return None
 
     def field(name):
@@ -100,7 +104,7 @@ def breakable_yield_ids(parsed):
     """All possible yield tech ids: list entries in order, then default."""
     if not parsed:
         return []
-    ids = [tech for tech, _chance in parsed["drops"]]
+    ids = [tech for tech, _chance in parsed["drops"] if tech]
     if parsed.get("default"):
         ids.append(parsed["default"])
     return list(dict.fromkeys(ids))

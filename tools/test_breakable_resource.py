@@ -59,6 +59,23 @@ class BreakableResourceTests(unittest.TestCase):
         self.assertEqual(breakable_yield_ids(None), [])
         self.assertIsNone(breakable_signature(None))
 
+    def test_unknown_entries_keep_their_chance_mass(self):
+        parsed = parse_breakable_resource(
+            SHALE_LIKE.replace("prefabTechType = 11", "prefabTechType = 0")
+            .replace("defaultPrefabTechType = 12", "defaultPrefabTechType = 0")
+        )
+        # The unknown entry and fallback stay explicit; known yield
+        # ids exclude them without redistributing their mass.
+        self.assertEqual(parsed["drops"], [(10, 0.25), (0, 0.5)])
+        self.assertEqual(parsed["default"], 0)
+        self.assertEqual(breakable_yield_ids(parsed), [10])
+        parsed = parse_breakable_resource(
+            '{"prefabList": [{"prefabTechType": 0, "chance": 1.5}],'
+            ' "defaultPrefabTechType": 0}'
+        )
+        self.assertEqual(parsed["drops"], [(0, 1.5)])
+        self.assertEqual(parsed["default"], 0)
+
     def test_signature_distinguishes_middle_entries(self):
         other = parse_breakable_resource(
             SHALE_LIKE.replace("prefabTechType = 11", "prefabTechType = 13")

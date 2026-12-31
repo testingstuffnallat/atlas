@@ -92,6 +92,9 @@ struct Entity {
     source: Value,
     outputs: BTreeMap<String, f64>,
     unknown: bool,
+    /// TechFragment placeholder expansion to rolled entity indices
+    /// with sequential probabilities. Empty for ordinary entities.
+    random_tech: Vec<(usize, f64)>,
 }
 #[derive(Clone)]
 struct Conversion {
@@ -177,8 +180,47 @@ impl World {
             let acquisition=if conditional{"conditional_or_repeatable_drop_event"}else if recovered.is_some(){"recovered_drop_or_deposit"}else if direct{"direct_pickup"}else{"entity_population"};
             let harvest=info["Harvest output"].as_str();
             let attack=info.as_object().map(|m|m.iter().filter(|(k,_)|{let k=k.to_lowercase();k.contains("damage")&&(k.contains("bite")||k.contains("attack")||k.contains("melee"))}).map(|(k,v)|(k.clone(),v.clone())).collect::<serde_json::Map<_,_>>()).unwrap_or_default();
-            Entity {tech:e.tech.clone(),name:atlas_core::display_name(e).into(),kind,unknown:outputs.is_empty() && (kind==Kind::Outcrop || deposit || harvest.is_some() || conditional),outputs:outputs.clone(),source:json!({"prefab_id":e.id,"tech":e.tech,"name":atlas_core::display_name(e),"record_type":"catalog","category":category(kind),"attack_damage_evidence":attack,"acquisition":acquisition,"expected_outputs_per_entity":outputs,"recovered_outputs_per_event":recovered.as_ref().map(|r|&r.outputs),"event_frequency_known":if conditional{Some(false)}else{None},"harvest_output":info["Harvest output"],"harvest_output_tech":harvest.and_then(|s|crate::resource_estimates::resolve_name(s,&names)),"food_and_growing_evidence":guide["foods"].as_array().and_then(|v|v.iter().find(|r|r["tech"]==e.tech || r["map_tech"]==e.tech)),"harvest_method":info["Harvest method"],"harvest_quantity":"Unknown unless supplied by an explicit recovered yield rule; population is not harvest output","whole_deposit_yield":info["Whole deposit yield"],"deposit_expected_yield":info["Deposit expected yield"],"deposit_chunks":info["Deposit chunks"],"health_per_drillable_piece":info["Health per drillable piece"],"drop_chance_parameters":info["Drop chance parameters"],"drop_rolls":info["Drop rolls"],"deposit_chance_parameters":info["Deposit chance parameters"],"deposit_yield_basis":info["Deposit yield basis"],"equipment_requirement":if deposit{Some("Drilling required")}else{None},"renewable_rules":guide["resources"].as_array().map(|v|v.iter().filter(|r|r["tech"]==e.tech || ["inputs","outputs"].iter().any(|k|r[*k].as_array().is_some_and(|links|links.iter().any(|l|l["tech"]==e.tech)))).collect::<Vec<_>>()),"provenance":format!("tech-info.json/by_entity/{}",e.id)})}
+            let random_tech_techs=crate::resource_estimates::random_tech_distribution(info,&names).unwrap_or_default();
+            Entity {tech:e.tech.clone(),name:atlas_core::display_name(e).into(),kind,unknown:outputs.is_empty() && (kind==Kind::Outcrop || deposit || harvest.is_some() || conditional),outputs:outputs.clone(),source:json!({"prefab_id":e.id,"tech":e.tech,"name":atlas_core::display_name(e),"record_type":"catalog","category":category(kind),"attack_damage_evidence":attack,"acquisition":acquisition,"expected_outputs_per_entity":outputs,"recovered_outputs_per_event":recovered.as_ref().map(|r|&r.outputs),"event_frequency_known":if conditional{Some(false)}else{None},"harvest_output":info["Harvest output"],"harvest_output_tech":harvest.and_then(|s|crate::resource_estimates::resolve_name(s,&names)),"food_and_growing_evidence":guide["foods"].as_array().and_then(|v|v.iter().find(|r|r["tech"]==e.tech || r["map_tech"]==e.tech)),"harvest_method":info["Harvest method"],"harvest_quantity":"Unknown unless supplied by an explicit recovered yield rule; population is not harvest output","whole_deposit_yield":info["Whole deposit yield"],"deposit_expected_yield":info["Deposit expected yield"],"deposit_chunks":info["Deposit chunks"],"health_per_drillable_piece":info["Health per drillable piece"],"drop_chance_parameters":info["Drop chance parameters"],"drop_rolls":info["Drop rolls"],"deposit_chance_parameters":info["Deposit chance parameters"],"deposit_yield_basis":info["Deposit yield basis"],"equipment_requirement":if deposit{Some("Drilling required")}else{None},"renewable_rules":guide["resources"].as_array().map(|v|v.iter().filter(|r|r["tech"]==e.tech || ["inputs","outputs"].iter().any(|k|r[*k].as_array().is_some_and(|links|links.iter().any(|l|l["tech"]==e.tech)))).collect::<Vec<_>>()),"random_tech_parameters":info["Random tech parameters"],"random_tech_distribution":random_tech_techs.iter().map(|(tech,p)|json!({"tech":tech,"probability":p})).collect::<Vec<_>>(),"provenance":format!("tech-info.json/by_entity/{}",e.id)}),random_tech:vec![]}
         }).collect();
+        let mut entities = entities;
+        for index in 0..entities.len() {
+            let distribution: Vec<(String, f64)> = entities[index].source["random_tech_distribution"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|row| {
+                    Some((
+                        row["tech"].as_str()?.to_owned(),
+                        row["probability"].as_f64()?,
+                    ))
+                })
+                .collect();
+            if distribution.is_empty() {
+                continue;
+            }
+            let mut targets = vec![];
+            for (tech, probability) in distribution {
+                let target = entities
+                    .iter()
+                    .position(|t| t.tech == tech && t.kind == Kind::Fragment)
+                    .or_else(|| entities.iter().position(|t| t.tech == tech))
+                    .unwrap_or_else(|| {
+                        entities.push(Entity {
+                            tech: tech.clone(),
+                            name: names.get(&tech).cloned().unwrap_or_else(|| tech.clone()),
+                            kind: Kind::Fragment,
+                            source: json!({"record_type":"random_tech_target","tech":tech}),
+                            outputs: BTreeMap::new(),
+                            unknown: false,
+                            random_tech: vec![],
+                        });
+                        entities.len() - 1
+                    });
+                targets.push((target, probability));
+            }
+            entities[index].random_tech = targets;
+        }
         let mut areas = BTreeMap::<String, f64>::new();
         let pixel = (a.meta.world_size / a.meta.width as f32) as f64;
         for (layer, m) in a.maps.iter().enumerate() {
@@ -358,7 +400,7 @@ impl World {
 #[derive(Default)]
 struct Tally {
     attribution_methods: BTreeSet<&'static str>,
-    fixed: u64,
+    fixed: f64,
     slots: u64,
     expected: f64,
     outputs: BTreeMap<String, f64>,
@@ -503,7 +545,9 @@ fn scan(
         let t = rows.entry((region.id, entity)).or_default();
         t.attribution_methods.insert(region.method);
         if fixed {
-            t.fixed += 1
+            // A TechFragment placeholder contributes fractional
+            // expected amounts of its rolled TechTypes.
+            t.fixed += count
         } else {
             t.slots += 1;
             t.expected += count;
@@ -531,14 +575,15 @@ fn scan(
             if i % 4096 == 0 {
                 progress.store(i, Ordering::Relaxed);
             }
-            add(
-                o.entity,
-                o.position,
-                *world.object_layers.get(i).unwrap_or(&MapLayer::Surface),
-                None,
-                true,
-                1.,
-            );
+            let layer = *world.object_layers.get(i).unwrap_or(&MapLayer::Surface);
+            match world.entities.get(o.entity) {
+                Some(e) if !e.random_tech.is_empty() => {
+                    for (target, probability) in e.random_tech.clone() {
+                        add(target, o.position, layer, None, true, probability);
+                    }
+                }
+                _ => add(o.entity, o.position, layer, None, true, 1.),
+            }
         }
     }
     if args["include_slots"].as_bool().unwrap_or(true) {
@@ -552,14 +597,22 @@ fn scan(
             if let Some(c) = world.meta.candidates.get(&s.biome.to_string()) {
                 // Normalize ALL competitors before any category/resource filtering.
                 for (c, n) in expected_candidates(c, s) {
-                    add(
-                        c.entity,
-                        s.position,
-                        *world.slot_layers.get(i).unwrap_or(&MapLayer::Surface),
-                        Some(s.biome),
-                        false,
-                        n,
-                    );
+                    let layer = *world.slot_layers.get(i).unwrap_or(&MapLayer::Surface);
+                    match world.entities.get(c.entity) {
+                        Some(e) if !e.random_tech.is_empty() => {
+                            for (target, probability) in e.random_tech.clone() {
+                                add(
+                                    target,
+                                    s.position,
+                                    layer,
+                                    Some(s.biome),
+                                    false,
+                                    n * probability,
+                                );
+                            }
+                        }
+                        _ => add(c.entity, s.position, layer, Some(s.biome), false, n),
+                    }
                 }
             }
         }
@@ -615,7 +668,7 @@ fn scan(
                 }
             }
         }
-        result.push(json!({"record_type":"entity","region_id":region,"biome":r.name,"layer":r.layer.index(),"layer_name":world.meta.layer_name(r.layer),"attribution_method":if t.attribution_methods.len()==1{t.attribution_methods.first().copied().unwrap()}else{"mixed_authored_and_raster"},"attribution_methods":t.attribution_methods,"category":category(e.kind),"tech":tech,"name":e.name,"fixed_entities":t.fixed,"candidate_records":t.slots,"expected_spawned_entities":t.expected,"expected_total_entities":t.fixed as f64+t.expected,"expected_outputs":t.outputs,"unknown_yield_entities":t.unknown,"spawn_biomes":t.raw_biomes,"sources":t.prefabs.iter().map(|id|world.entities[*id].source.clone()).collect::<Vec<_>>()}));
+        result.push(json!({"record_type":"entity","region_id":region,"biome":r.name,"layer":r.layer.index(),"layer_name":world.meta.layer_name(r.layer),"attribution_method":if t.attribution_methods.len()==1{t.attribution_methods.first().copied().unwrap()}else{"mixed_authored_and_raster"},"attribution_methods":t.attribution_methods,"category":category(e.kind),"tech":tech,"name":e.name,"fixed_entities":t.fixed,"candidate_records":t.slots,"expected_spawned_entities":t.expected,"expected_total_entities":t.fixed+t.expected,"expected_outputs":t.outputs,"unknown_yield_entities":t.unknown,"spawn_biomes":t.raw_biomes,"sources":t.prefabs.iter().map(|id|world.entities[*id].source.clone()).collect::<Vec<_>>()}));
     }
     for ((region, tech), (fixed, spawn, sources)) in material {
         let r = &regions[&region];
@@ -1162,6 +1215,7 @@ mod tests {
             outputs: outputs.into_iter().map(|(t, n)| (t.into(), n)).collect(),
             unknown,
             source: json!({"acquisition":"fixture","attack_damage_evidence":{}}),
+            random_tech: vec![],
         };
         let entities = vec![
             entity("Copper", Kind::Material, vec![("Copper", 1.)], false),

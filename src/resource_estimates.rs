@@ -33,10 +33,16 @@ pub fn from_info(info: &Value, names: &BTreeMap<String, String>) -> Option<Yield
             }
             let tech = resolve(name)?;
             let chance = value.trim().parse::<f64>().ok()?;
-            if !chance.is_finite() || !(0.0..=1.0).contains(&chance) {
+            if !chance.is_finite() {
                 return None;
             }
-            *outputs.entry(tech).or_default() += remaining * chance;
+            // The game tests chance directly: >= 1 always succeeds
+            // and shadows later entries, <= 0 never does. Clamp
+            // instead of rejecting the whole yield.
+            let chance = chance.clamp(0., 1.);
+            if remaining * chance > 0. {
+                *outputs.entry(tech).or_default() += remaining * chance;
+            }
             remaining *= 1. - chance;
         }
         let rolls = numeric(&info["Drop rolls"])?;
@@ -98,6 +104,46 @@ pub fn from_info(info: &Value, names: &BTreeMap<String, String>) -> Option<Yield
     Some(Yield {
         outputs: BTreeMap::from([(tech, expected)]),
     })
+}
+/// TechFragment placeholder distribution: ordered chance tests,
+/// first success wins, fallback takes the remaining mass. Returns
+/// None when any outcome is unknown, so callers keep the placeholder
+/// rather than redistributing unknown mass to known TechTypes.
+pub fn random_tech_distribution(
+    info: &Value,
+    names: &BTreeMap<String, String>,
+) -> Option<Vec<(String, f64)>> {
+    let parameters = info["Random tech parameters"].as_str()?;
+    let mut remaining = 1.;
+    let mut outputs: BTreeMap<String, f64> = BTreeMap::new();
+    let mut fallback = None;
+    for part in parameters.split(';') {
+        let (name, value) = part.trim().split_once(':')?;
+        if name == "fallback" {
+            if value.trim() == "Unknown" {
+                return None;
+            }
+            fallback = Some(resolve_name(value, names)?);
+            continue;
+        }
+        if name == "Unknown" {
+            return None;
+        }
+        let tech = resolve_name(name, names)?;
+        let chance = value.trim().parse::<f64>().ok()?;
+        if !chance.is_finite() {
+            return None;
+        }
+        let chance = chance.clamp(0., 1.);
+        if remaining * chance > 0. {
+            *outputs.entry(tech).or_default() += remaining * chance;
+        }
+        remaining *= 1. - chance;
+    }
+    if remaining > 0. {
+        *outputs.entry(fallback?).or_default() += remaining;
+    }
+    Some(outputs.into_iter().collect())
 }
 pub fn resolve_name(name: &str, names: &BTreeMap<String, String>) -> Option<String> {
     let name = name.trim();
@@ -235,6 +281,32 @@ mod tests {
         assert_eq!(y.outputs["Copper"], 0.5);
         assert_eq!(y.outputs["Titanium"], 0.5);
         assert!(!y.outputs.contains_key("DrillableTitanium"));
+    }
+    #[test]
+    fn chance_outside_unit_interval_clamps_like_the_game() {
+        let names = BTreeMap::from([
+            ("Gold".into(), "Gold".into()),
+            ("Silver".into(), "Silver ore".into()),
+            ("Lead".into(), "Lead".into()),
+        ]);
+        // Chance >= 1 always succeeds and shadows later entries.
+        let y=from_info(&json!({"Drop chance parameters":"Gold: 1.5; Silver ore: 0.5; fallback: Lead","Drop rolls":"1"}),&names).unwrap();
+        assert_eq!(y.outputs["Gold"], 1.);
+        assert!(!y.outputs.contains_key("Silver"));
+        let distribution = random_tech_distribution(
+            &json!({"Random tech parameters":"Gold: 0.25; Silver: 2; fallback: Lead"}),
+            &names,
+        )
+        .unwrap();
+        assert_eq!(
+            distribution,
+            vec![("Gold".into(), 0.25), ("Silver".into(), 0.75)]
+        );
+        assert!(random_tech_distribution(
+            &json!({"Random tech parameters":"Unknown: 0.5; fallback: Lead"}),
+            &names,
+        )
+        .is_none());
     }
     #[test]
     fn whole_deposit_average() {

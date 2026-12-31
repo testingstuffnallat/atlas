@@ -249,7 +249,20 @@ fn compare(
     names: BTreeMap<String, String>,
     background: Vec<(String, Option<f32>, Option<f32>, Option<bool>, Option<f32>)>,
     fragment_filter_applied: bool,
+    // TechFragment placeholders expanded to their rolled TechTypes
+    // with sequential probabilities, so a placeholder counts as
+    // fractions of the fragments it can become, never as itself.
+    expansions: BTreeMap<usize, Vec<(usize, f64)>>,
 ) -> Comparison {
+    let expand = |entity: usize, count: f64| -> Vec<(usize, f64)> {
+        match expansions.get(&entity) {
+            Some(targets) => targets
+                .iter()
+                .map(|(target, probability)| (*target, count * probability))
+                .collect(),
+            None => vec![(entity, count)],
+        }
+    };
     let mut results = vec![];
     for (site, (biome, temperature, solar, radiation, travel)) in sites.into_iter().zip(background)
     {
@@ -291,30 +304,36 @@ fn compare(
                     row.2 = Some(row.2.map_or(nearest, |old| old.min(nearest)));
                 }
             }
-            if let (Some(radii), Some(counts)) = (scanner_radii, scanner_counts.as_mut())
-                && is_resource(e.kind)
-            {
-                for (slot, limit) in counts.iter_mut().zip(radii) {
-                    if distance <= limit * limit {
-                        *slot += 1.;
+            if let (Some(radii), Some(counts)) = (scanner_radii, scanner_counts.as_mut()) {
+                for (target, amount) in expand(object.entity, 1.) {
+                    if entities.get(target).is_some_and(|t| is_resource(t.kind)) {
+                        for (slot, limit) in counts.iter_mut().zip(radii) {
+                            if distance <= limit * limit {
+                                *slot += amount;
+                            }
+                        }
                     }
                 }
             }
             if distance > radius * radius {
                 continue;
             }
-            if let Some(category) = e.category {
-                expected += 1.;
-                *category_counts
-                    .entry((category, object.entity))
-                    .or_default() += 1.;
-                if e.fauna_unknown {
-                    unknown_fauna += 1.;
+            for (target, amount) in expand(object.entity, 1.) {
+                let Some(t) = entities.get(target) else {
+                    continue;
+                };
+                if let Some(category) = t.category {
+                    expected += amount;
+                    *category_counts.entry((category, target)).or_default() += amount;
+                    if t.fauna_unknown {
+                        unknown_fauna += amount;
+                    }
                 }
-            }
-            if is_resource(e.kind) {
-                *counts.entry(object.entity).or_default() += 1.;
-                *decayed_counts.entry(object.entity).or_default() += decay(distance.sqrt(), radius);
+                if is_resource(t.kind) {
+                    *counts.entry(target).or_default() += amount;
+                    *decayed_counts.entry(target).or_default() +=
+                        amount * decay(distance.sqrt(), radius);
+                }
             }
         }
         for slot in &slots {
@@ -339,12 +358,14 @@ fn compare(
                     let Some(e) = entities.get(candidate.entity) else {
                         continue;
                     };
-                    if let (Some(radii), Some(counts)) = (scanner_radii, scanner_counts.as_mut())
-                        && is_resource(e.kind)
-                    {
-                        for (slot_count, limit) in counts.iter_mut().zip(radii) {
-                            if slot_distance <= limit {
-                                *slot_count += count;
+                    if let (Some(radii), Some(counts)) = (scanner_radii, scanner_counts.as_mut()) {
+                        for (target, amount) in expand(candidate.entity, count) {
+                            if entities.get(target).is_some_and(|t| is_resource(t.kind)) {
+                                for (slot_count, limit) in counts.iter_mut().zip(radii) {
+                                    if slot_distance <= limit {
+                                        *slot_count += amount;
+                                    }
+                                }
                             }
                         }
                     }
@@ -370,19 +391,22 @@ fn compare(
                     // count is the expected amount for this slot:
                     // spawn chance × candidate count. A slot never
                     // guarantees the resource.
-                    if let Some(category) = e.category {
-                        expected += count;
-                        *category_counts
-                            .entry((category, candidate.entity))
-                            .or_default() += count;
-                        if e.fauna_unknown {
-                            unknown_fauna += count;
+                    for (target, amount) in expand(candidate.entity, count) {
+                        let Some(t) = entities.get(target) else {
+                            continue;
+                        };
+                        if let Some(category) = t.category {
+                            expected += amount;
+                            *category_counts.entry((category, target)).or_default() += amount;
+                            if t.fauna_unknown {
+                                unknown_fauna += amount;
+                            }
                         }
-                    }
-                    if is_resource(e.kind) {
-                        *counts.entry(candidate.entity).or_default() += count;
-                        *decayed_counts.entry(candidate.entity).or_default() +=
-                            count * decay(slot_distance, radius);
+                        if is_resource(t.kind) {
+                            *counts.entry(target).or_default() += amount;
+                            *decayed_counts.entry(target).or_default() +=
+                                amount * decay(slot_distance, radius);
+                        }
                     }
                 }
             }
@@ -721,7 +745,7 @@ impl Dashboard {
             .filter(|route| route.is_fragment == Some(true) && !route.tech.is_empty())
             .map(|route| route.tech.clone())
             .collect();
-        let entities = atlas
+        let mut entities: Vec<Entity> = atlas
             .meta
             .types
             .iter()
@@ -797,6 +821,53 @@ impl Dashboard {
                 }
             })
             .collect();
+        let expansions = {
+            let mut expansions: BTreeMap<usize, Vec<(usize, f64)>> = BTreeMap::new();
+            for (index, e) in atlas.meta.types.iter().enumerate() {
+                let mut fields = atlas.tech_info["by_tech"][&e.tech]
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(own) = atlas.tech_info["by_entity"][&e.id].as_object() {
+                    fields.extend(own.clone());
+                }
+                let info = Value::Object(fields);
+                let Some(distribution) =
+                    crate::resource_estimates::random_tech_distribution(&info, &rules.names)
+                else {
+                    continue;
+                };
+                let mut targets = vec![];
+                for (tech, probability) in distribution {
+                    let target = entities
+                        .iter()
+                        .position(|t| t.tech == tech && t.kind == Kind::Fragment)
+                        .or_else(|| entities.iter().position(|t| t.tech == tech))
+                        .unwrap_or_else(|| {
+                            entities.push(Entity {
+                                tech: tech.clone(),
+                                name: rules
+                                    .names
+                                    .get(&tech)
+                                    .cloned()
+                                    .unwrap_or_else(|| pretty(&tech)),
+                                kind: Kind::Fragment,
+                                attack: false,
+                                category: Some(SiteCategory::Fragments),
+                                hostile: false,
+                                hostile_leviathan: false,
+                                defensive: false,
+                                fauna_unknown: false,
+                                fragment_state: atlas_core::FragmentState::Fragment,
+                            });
+                            entities.len() - 1
+                        });
+                    targets.push((target, probability));
+                }
+                expansions.insert(index, targets);
+            }
+            expansions
+        };
         let scanner_radii = rules.scan_rules(0, 0).map(|(base, _)| {
             let slots = rules.scanner.upgrade_slots.unwrap_or(0).min(100) as u32;
             let max = rules
@@ -908,6 +979,7 @@ impl Dashboard {
                 names,
                 background,
                 fragment_filter_applied,
+                expansions,
             )
         }));
     }
@@ -2090,7 +2162,6 @@ mod tests {
                 defensive: false,
                 fauna_unknown: false,
             fragment_state: atlas_core::FragmentState::NotFragment,
-                fragment_state: atlas_core::FragmentState::NotFragment,
             },
             Entity {
                 tech: "SandstoneChunk".into(),
@@ -2103,7 +2174,6 @@ mod tests {
                 defensive: false,
                 fauna_unknown: false,
             fragment_state: atlas_core::FragmentState::NotFragment,
-                fragment_state: atlas_core::FragmentState::NotFragment,
             },
         ];
         let slot = Slot {
@@ -2160,6 +2230,7 @@ mod tests {
             BTreeMap::new(),
             vec![("Biome".into(), None, None, None, None)],
             false,
+            BTreeMap::new(),
         );
         let r = &result.results[0];
         assert!((r.categories[0].total - 75.).abs() < 0.001);
@@ -2268,7 +2339,6 @@ mod tests {
                 defensive: false,
                 fauna_unknown: false,
             fragment_state: atlas_core::FragmentState::NotFragment,
-                fragment_state: atlas_core::FragmentState::NotFragment,
             })
             .collect();
         let yields = meta
@@ -2303,6 +2373,7 @@ mod tests {
             planning.names.clone(),
             vec![("Biome".into(), None, None, None, None)],
             false,
+            BTreeMap::new(),
         );
         let r = &result.results[0];
         assert!(r.categories[0].total > 0.);
@@ -2330,7 +2401,6 @@ mod tests {
                 defensive: false,
                 fauna_unknown: false,
             fragment_state: atlas_core::FragmentState::NotFragment,
-                fragment_state: atlas_core::FragmentState::NotFragment,
             },
             Entity {
                 tech: "Ore".into(),
@@ -2343,7 +2413,6 @@ mod tests {
                 defensive: false,
                 fauna_unknown: false,
             fragment_state: atlas_core::FragmentState::NotFragment,
-                fragment_state: atlas_core::FragmentState::NotFragment,
             },
             Entity {
                 tech: "Vent".into(),
@@ -2356,7 +2425,6 @@ mod tests {
                 defensive: false,
                 fauna_unknown: false,
             fragment_state: atlas_core::FragmentState::NotFragment,
-                fragment_state: atlas_core::FragmentState::NotFragment,
             },
             Entity {
                 tech: "Wreck".into(),
@@ -2369,7 +2437,6 @@ mod tests {
                 defensive: false,
                 fauna_unknown: false,
             fragment_state: atlas_core::FragmentState::NotFragment,
-                fragment_state: atlas_core::FragmentState::NotFragment,
             },
         ];
         let objects = vec![
@@ -2436,6 +2503,7 @@ mod tests {
             BTreeMap::new(),
             vec![("Biome".into(), Some(20.), Some(1.), None, Some(10.))],
             false,
+            BTreeMap::new(),
         );
         let row = &result.results[0];
         assert_eq!(row.expected, 2.);
@@ -2462,7 +2530,6 @@ mod tests {
                 defensive: false,
                 fauna_unknown: false,
             fragment_state: atlas_core::FragmentState::NotFragment,
-                fragment_state: atlas_core::FragmentState::NotFragment,
             },
             Entity {
                 tech: "Biter".into(),
@@ -2475,7 +2542,6 @@ mod tests {
                 defensive: false,
                 fauna_unknown: false,
             fragment_state: atlas_core::FragmentState::NotFragment,
-                fragment_state: atlas_core::FragmentState::NotFragment,
             },
         ];
         let objects = vec![
@@ -2505,6 +2571,7 @@ mod tests {
             BTreeMap::new(),
             vec![("Biome".into(), None, None, None, None)],
             false,
+            BTreeMap::new(),
         );
         let row = &result.results[0];
         assert!(result.attack_data_known);
@@ -2564,6 +2631,7 @@ mod tests {
             BTreeMap::new(),
             vec![("Biome".into(), None, None, None, None)],
             false,
+            BTreeMap::new(),
         );
         let row = &result.results[0];
         assert_eq!(row.categories[14].total, 1.);
@@ -2625,6 +2693,7 @@ mod tests {
             BTreeMap::new(),
             vec![("Biome".into(), None, None, None, None)],
             false,
+            BTreeMap::new(),
         );
         let flora = &result.results[0].categories[13];
         assert!((flora.total - 10.).abs() < 0.001, "{}", flora.total);
@@ -2715,6 +2784,7 @@ mod tests {
             BTreeMap::new(),
             vec![("Biome".into(), None, None, None, None)],
             false,
+            BTreeMap::new(),
         );
         let row = &result.results[0];
         assert_eq!(row.categories[0].total, 10.);
@@ -2849,6 +2919,7 @@ mod tests {
             BTreeMap::new(),
             vec![("Biome".into(), None, None, None, None)],
             false,
+            BTreeMap::new(),
         );
         let row = &result.results[0];
         assert_eq!(row.categories[6].total, 1.);
@@ -2884,6 +2955,7 @@ mod tests {
             BTreeMap::new(),
             vec![("Biome".into(), None, None, None, None)],
             false,
+            BTreeMap::new(),
         );
         let row = &result.results[0];
         assert_eq!(row.categories[4].total, 1.);
@@ -2921,6 +2993,7 @@ mod tests {
             BTreeMap::new(),
             vec![("Biome".into(), None, None, None, None)],
             false,
+            BTreeMap::new(),
         );
         let row = &result.results[0];
         assert_eq!(row.categories[3].total, 1.);
@@ -3016,6 +3089,7 @@ mod tests {
             radius: 100.,
             scanner_radii: None,
             attack_data_known: false,
+            fragment_filter_applied: false,
         };
         let catalogue = material_catalogue(
             &rules,

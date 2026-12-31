@@ -11,6 +11,7 @@ from pathlib import Path
 from game_layout import game_root, find_bundle
 import json, re, xml.etree.ElementTree as ET, hashlib
 from breakable_resource import breakable_yield_ids, parse_breakable_resource
+from tech_fragment import parse_tech_fragment
 from dump_parse import dump_scalar, goid, strip_json_comments
 
 BASE = Path(__file__).resolve().parents[1]
@@ -341,21 +342,30 @@ for entity in META["types"]:
             parsed = parse_breakable_resource(s)
             if parsed:
                 drops = parsed["drops"]
-                add(
-                    info,
-                    "Possible drops",
-                    ", ".join(name(t) for t in breakable_yield_ids(parsed)),
+                unknown = (
+                    any(t == 0 for t, _c in drops)
+                    or parsed["default"] == 0
+                    or any(c is None for _t, c in drops)
                 )
-                parameters = "; ".join(
-                    f"{name(t)}: {c:g}" for t, c in drops if c is not None
-                )
-                if parsed["default"]:
-                    parameters += (
-                        ("; " if parameters else "")
-                        + "fallback: "
-                        + name(parsed["default"])
+                possible = [name(t) for t in breakable_yield_ids(parsed)]
+                if unknown:
+                    possible.append("Unknown")
+                add(info, "Possible drops", ", ".join(possible))
+                # An unknown entry or fallback consumes chance mass;
+                # emitting parameters without it would redistribute
+                # that mass to known yields, so the expected yield
+                # stays unknown instead.
+                if not unknown:
+                    parameters = "; ".join(
+                        f"{name(t)}: {c:g}" for t, c in drops
                     )
-                add(info, "Drop chance parameters", parameters)
+                    if parsed["default"]:
+                        parameters += (
+                            ("; " if parameters else "")
+                            + "fallback: "
+                            + name(parsed["default"])
+                        )
+                    add(info, "Drop chance parameters", parameters)
                 add(
                     info,
                     "Drop rule",
@@ -366,6 +376,35 @@ for entity in META["types"]:
                 used.add(p)
                 raw[p.name] = {
                     "drops": drops,
+                    "fallback": parsed["default"],
+                }
+        if cname == "TechFragment":
+            # The placeholder becomes one rolled TechType; exact
+            # TechType names avoid localized-name ambiguity, and an
+            # unknown outcome stays explicit.
+            parsed = parse_tech_fragment(s)
+            if parsed:
+                def tech_name(t):
+                    return ENUM.get(t, "Unknown") if t else "Unknown"
+                parts = [
+                    f"{tech_name(t)}: {c:g}"
+                    for t, c in parsed["rolls"]
+                    if c is not None
+                ]
+                if any(c is None for _t, c in parsed["rolls"]):
+                    parts = []
+                if parts and parsed["default"] is not None:
+                    parts.append("fallback: " + tech_name(parsed["default"]))
+                if parts:
+                    add(info, "Random tech parameters", "; ".join(parts))
+                add(
+                    info,
+                    "Random tech rule",
+                    "Ordered chance tests; fallback if none succeeds",
+                )
+                used.add(p)
+                raw[p.name] = {
+                    "rolls": parsed["rolls"],
                     "fallback": parsed["default"],
                 }
         if cname == "Drillable":
