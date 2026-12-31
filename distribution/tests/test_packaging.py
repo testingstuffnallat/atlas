@@ -1,3 +1,4 @@
+import ast
 import importlib.util
 import re
 import os
@@ -383,6 +384,9 @@ class PackagingTests(unittest.TestCase):
                 "Atlas.rc",
                 "README.md",
                 "atlas-icon.rgba",
+                # Embedded in the binary via include_bytes!.
+                "biome-legend.png",
+                "marker-colours.png",
                 "base-plan-benchmark.json",
                 "base-plan-floor-plan-test.json",
             },
@@ -422,6 +426,59 @@ class PackagingTests(unittest.TestCase):
                 if rel not in allowed and not maintainer_only[folder](rel):
                     unclassified.append(folder + "/" + rel)
         self.assertEqual(unclassified, [])
+
+    def test_packaged_python_imports_are_packaged(self):
+        # Guardrail: every local module imported by a packaged
+        # Python file must itself be packaged. Classification alone
+        # missed tools/tech_fragment.py and tools/tech_sizes.py
+        # (imported by extract_tech_info.py), which broke Item
+        # Properties in the packaged app while source runs worked.
+        local = {}
+        for folder in p.NATIVE_ALLOWLIST:
+            for path in (p.ROOT / folder).rglob("*.py"):
+                if any(
+                    part in p.EXCLUDE_PARTS
+                    for part in path.relative_to(p.ROOT / folder).parts
+                ):
+                    continue
+                rel = path.relative_to(p.ROOT / folder).as_posix()
+                local.setdefault(path.stem, []).append((folder, rel))
+        missing = []
+        for folder, names in p.NATIVE_ALLOWLIST.items():
+            for rel in sorted(names):
+                if not rel.endswith(".py"):
+                    continue
+                tree = ast.parse((p.ROOT / folder / rel).read_text())
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Import):
+                        modules = [alias.name for alias in node.names]
+                    elif (
+                        isinstance(node, ast.ImportFrom)
+                        and node.module
+                        and node.level == 0
+                    ):
+                        modules = [node.module]
+                    else:
+                        continue
+                    for module in modules:
+                        for mod_folder, mod_rel in local.get(
+                            module.split(".")[0], []
+                        ):
+                            if mod_rel not in p.NATIVE_ALLOWLIST[mod_folder]:
+                                missing.append(
+                                    folder
+                                    + "/"
+                                    + rel
+                                    + " imports "
+                                    + module
+                                    + " ("
+                                    + mod_folder
+                                    + "/"
+                                    + mod_rel
+                                    + " not packaged)"
+                                )
+        self.assertEqual(sorted(set(missing)), [])
+
     def test_source_zip_includes_embedded_files_and_tests(self):
         # The source ZIP must build and test standalone: web-map/ is
         # embedded by the Rust binary and was missing, and tools tests

@@ -198,9 +198,18 @@ def audit_tree(root, executable=None):
                 parts[i : i + 2] == ["runtime", "python"]
                 for i in range(len(parts) - 1)
             )
-            authored_icon = ROOT / "assets/atlas-icon.png"
+            # Authored icons embedded in the binary (source ZIP
+            # carries them; native package does not duplicate them).
+            # Exact-name + exact-bytes match only, so a game-derived
+            # image under an authored name still fails.
+            authored_icon = ROOT / "assets" / name
             if not in_python_runtime and (
-                name != "atlas-icon.png"
+                name
+                not in {
+                    "atlas-icon.png",
+                    "biome-legend.png",
+                    "marker-colours.png",
+                }
                 or not authored_icon.is_file()
                 or p.read_bytes() != authored_icon.read_bytes()
             ):
@@ -246,6 +255,7 @@ def audit_tree(root, executable=None):
 #   docs/command-broken.json, tools/read_save.py,
 #   tools/save_base_plans.py, assets/base-plan-benchmark.json,
 #   assets/base-plan-floor-plan-test.json,
+#   assets/biome-legend.png, assets/marker-colours.png,
 #   assets/atlas-icon.rgba) are not
 #   duplicated beside it;
 # - C++ and C# helper sources stay out: packaged helpers are prebuilt
@@ -324,6 +334,8 @@ NATIVE_ALLOWLIST = {
         "prepare_object_capabilities.py",
         "prepare_overlay_sites.py",
         "prepare_placeholder_census.py",
+        "tech_fragment.py",
+        "tech_sizes.py",
         "transforms.py",
         "vehicle_bay_mask.py",
         "warper_info.py",
