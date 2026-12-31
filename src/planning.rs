@@ -4946,6 +4946,7 @@ impl PowerSimulation {
                 "Game days",
                 "10",
             );
+            ui.weak("Solar \u{2013} Smooth Daylight Profile");
             for (name, dark, light) in networks {
                 ui.strong(name);
                 let generators: Vec<GeneratorForecast> = dark

@@ -777,7 +777,7 @@ impl Planner {
                     parent_id: parent,
                     tech: piece.key().into(),
                     wall_slot: slot,
-                    temperature: 80.,
+                    temperature: 25.,
                     charging: crate::base_planner_energy::is_charger(piece.key()),
                 });
                 self.select_components(std::iter::once(id).collect(), false, Some(parent));
@@ -2226,12 +2226,15 @@ impl Planner {
                         },
                     );
                 });
+                for assumption in &summary.assumptions {
+                    ui.weak(assumption);
+                }
+                for unknown in &summary.unknown {
+                    ui.weak(unknown);
+                }
                 let curves = self.power_curves();
                 self.power_simulation
                     .ui(ui, &crate::planning::load(&self.root, ui.ctx()), &curves);
-                for unknown in summary.unknown {
-                    ui.weak(unknown);
-                }
             },
         );
     }
@@ -3634,7 +3637,7 @@ impl Planner {
                                 tech: piece.key().into(),
                                 position: candidate.position,
                                 yaw: candidate.yaw,
-                                temperature: 80.,
+                                temperature: 25.,
                                 charging: crate::base_planner_energy::is_charger(piece.key()),
                                 ..Default::default()
                             });

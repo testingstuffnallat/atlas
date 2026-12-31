@@ -304,7 +304,7 @@ fn power_piece(
         "solar" => {
             summary
                 .assumptions
-                .push("Solar output uses the chosen base depth and sunlight factor.".into());
+                .push("Solar \u{2013} Chosen Depth and Sunlight".into());
             read("rate")
                 .zip(read("max_depth"))
                 .and_then(|(rate, max_depth)| {
@@ -317,7 +317,7 @@ fn power_piece(
             // linear in placement heat, so the chosen temperature
             // stays in the internal assumptions for MCP summaries.
             summary.assumptions.push(format!(
-                "Thermal output uses the assumed {} °C at the plant; actual output depends on placement heat.",
+                "Thermal \u{2013} {} \u{b0}C",
                 temperature.round() as i32
             ));
             read("rate")
@@ -328,25 +328,31 @@ fn power_piece(
                 })
         }
         "bioreactor" | "nuclear" => {
-            summary.assumptions.push(
-                "Reactors are constructed, fuelled and have room to store generated power.".into(),
-            );
+            summary.assumptions.push("Reactors \u{2013} Fuelled".into());
             read("rate")
         }
-        "filtration" | "spotlight" | "floodlight" => read("rate"),
+        "filtration" => {
+            summary
+                .assumptions
+                .push("Water Filtration \u{2013} Running".into());
+            read("rate")
+        }
+        "spotlight" | "floodlight" => {
+            summary.assumptions.push("Lights \u{2013} On".into());
+            read("rate")
+        }
         "scanner" => {
             // Active scanning rate, not the idle map drain.
             summary
                 .assumptions
-                .push("Scanner Room load uses the active scanning rate, not idle.".into());
+                .push("Scanner Room \u{2013} Active Rate".into());
             read("active_rate")
         }
         "crafting" => {
             if let Some(cost) = read("energy_per_action") {
-                summary.assumptions.push(format!(
-                    "{} uses {cost} energy per craft; action costs are not a continuous load.",
-                    piece.name
-                ));
+                summary
+                    .assumptions
+                    .push(format!("{} \u{2013} {cost} Energy per Craft", piece.name));
             } else {
                 summary
                     .unknown
@@ -355,26 +361,27 @@ fn power_piece(
             return;
         }
         "battery_charger" | "power_cell_charger" => {
-            summary.assumptions.push("Enabled chargers contain a full set of partially discharged standard batteries/cells.".into());
+            summary
+                .assumptions
+                .push("Chargers \u{2013} Full Standard Set".into());
             read("rate_fraction")
                 .zip(read("slots"))
                 .zip(read("standard_cell_capacity"))
                 .map(|((rate, slots), capacity)| rate * slots * capacity)
         }
         "recharge_platform" => {
-            summary.assumptions.push("Recharge platform load requires the attached vehicle's battery capacity; it is not assumed to contain a Seamoth cell.".into());
+            summary
+                .assumptions
+                .push("Recharge Platform \u{2013} Vehicle Battery Capacity".into());
             read("rate_fraction")
                 .zip(read("standard_vehicle_capacity"))
                 .map(|(rate, capacity)| rate * capacity)
         }
         "moonpool" => {
             summary.assumptions.push(if charging_capacity.is_some() {
-                "Moonpool demand uses the chosen total vehicle battery capacity.".into()
+                "Moonpool \u{2013} Chosen Vehicle Battery".into()
             } else {
-                global["source"]
-                    .as_str()
-                    .unwrap_or("Moonpool demand depends on vehicle and cell capacity.")
-                    .into()
+                "Moonpool \u{2013} Standard Vehicle Battery".into()
             });
             read("rate_fraction")
                 .zip(read("standard_vehicle_capacity"))
@@ -828,7 +835,7 @@ mod tests {
             result
                 .assumptions
                 .iter()
-                .any(|a| a.starts_with("Thermal output uses the assumed")),
+                .any(|a| a.starts_with("Thermal \u{2013}")),
             "{:?}",
             result.assumptions
         );
@@ -1004,12 +1011,12 @@ mod tests {
         assert!(
             idle.assumptions
                 .iter()
-                .any(|a| a.contains("7 energy per craft"))
+                .any(|a| a.contains("7 Energy per Craft"))
         );
         assert!(
             idle.assumptions
                 .iter()
-                .any(|a| a.starts_with("Scanner Room load uses the active")),
+                .any(|a| a.starts_with("Scanner Room \u{2013} Active")),
             "{:?}",
             idle.assumptions
         );

@@ -167,10 +167,17 @@ pub fn duration_short(seconds: impl Into<f64>) -> String {
     }
 }
 
-/// Stored energy: `250 power`.
+/// Stored energy: `250 power`, keeping a fractional part when the
+/// value has one so small stored amounts do not round to a whole
+/// number that was never there.
 pub fn power(value: impl Into<f64>) -> String {
     let value = value.into();
-    format!("{value:.0} power")
+    if value.fract() == 0.0 {
+        format!("{value:.0} power")
+    } else {
+        let text = format!("{value:.2}");
+        format!("{} power", text.trim_end_matches('0').trim_end_matches('.'))
+    }
 }
 
 /// Energy rate: `1.25 power/s`.
@@ -409,7 +416,8 @@ mod tests {
         assert_eq!(duration_short(45.0), "45s");
         assert_eq!(duration_short(125.0), "2m 5s");
         assert_eq!(duration_short(3725.0), "1h 2m");
-        assert_eq!(power(250.4), "250 power");
+        assert_eq!(power(250.4), "250.4 power");
+        assert_eq!(power(250.0), "250 power");
         assert_eq!(power_rate(1.25), "1.25 power/s");
         assert_eq!(power_rate_signed(-0.5), "-0.50 power/s");
     }

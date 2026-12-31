@@ -40,7 +40,7 @@ With reinforcements required, a negative total allows pressure damage: `BaseHull
 
 ## Power units and assumptions
 
-All rates are energy units per normal **game second**, not watts and not per rendered frame. Storage capacity is a separate quantity. Generation assumes the device is constructed and has room in storage. Reactor generation assumes usable fuel; adding rods/items affects endurance, not the device's maximum generation rate. The planner does not simulate relay reach, fuel depletion, battery completion or day/night history.
+All rates are energy units per normal **game second**, not watts and not per rendered frame. Storage capacity is a separate quantity. Generation assumes the device is constructed and has room in storage. Reactor generation assumes usable fuel; adding rods/items affects endurance, not the device's maximum generation rate. The planner does not simulate relay reach or battery completion. Exterior generators are grouped with the base their membership names, or otherwise the nearest structural base, so the per-base day/night simulation includes their output with that base's load; this grouping is not a relay-reach proof. Operating assumptions (chosen depth/sunlight, thermal temperature, fuelled reactors, running filtration, active scanner rate, full standard charger set, vehicle battery capacity) are labelled in the Energy section. New thermal plants start at 25 °C, which is no output until a temperature is chosen.
 
 ### Solar panels
 

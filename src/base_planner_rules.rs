@@ -882,28 +882,27 @@ pub fn snap(
         "LargeRoom" | "LargeRoomRotated" => 50.0,
         _ => 20.0,
     };
-    if piece.is_cell()
-        && let Some((target, _)) = placed
-            .iter()
-            .filter_map(|p| {
-                find_piece(pieces, &p.tech)
-                    .filter(|pc| pc.is_cell())
-                    .map(|pc| {
-                        let nearest = occupied_cells(pc, p)
-                            .iter()
-                            .map(|c| {
-                                distance(
-                                    std::array::from_fn(|i| c[i] as f32 * CELL_SIZE[i]),
-                                    cursor,
-                                )
-                            })
-                            .min_by(f32::total_cmp)
-                            .unwrap_or(f32::INFINITY);
-                        (p, nearest)
-                    })
-            })
-            .filter(|(_, d)| *d <= search)
-            .min_by(|a, b| a.1.total_cmp(&b.1))
+    // Exterior generators belong to the nearby base they feed, not to
+    // a one-piece group of their own; relay reach itself is not
+    // simulated, so nearest-base membership is the planning grouping.
+    if let Some((target, _)) = placed
+        .iter()
+        .filter_map(|p| {
+            find_piece(pieces, &p.tech)
+                .filter(|pc| pc.is_cell())
+                .map(|pc| {
+                    let nearest = occupied_cells(pc, p)
+                        .iter()
+                        .map(|c| {
+                            distance(std::array::from_fn(|i| c[i] as f32 * CELL_SIZE[i]), cursor)
+                        })
+                        .min_by(f32::total_cmp)
+                        .unwrap_or(f32::INFINITY);
+                    (p, nearest)
+                })
+        })
+        .filter(|(_, d)| *d <= search)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
     {
         result.base_id = Some(if target.base_id == 0 {
             target.id

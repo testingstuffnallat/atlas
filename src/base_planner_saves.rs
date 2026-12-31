@@ -1,6 +1,7 @@
 //! User-owned plan library. Saves contain placement records, never game assets.
 //! Merging remaps every object/base ID and offsets the incoming footprint, so
 //! attachments cannot bind to existing rooms or silently overlap the old base.
+use super::rules::Placement;
 use super::{Plan, Planner, rules};
 use crate::ui_polish::HoverTextOnce as _;
 use eframe::egui;
@@ -400,9 +401,91 @@ pub(super) fn groups(
     plan: &Plan,
     pieces: &(impl rules::PieceLookup + ?Sized),
 ) -> Vec<(u64, Vec<u64>)> {
-    let mut edges = rules::connected_pairs(pieces, &plan.placements);
+    // Structural cells form bases. A known non-cell placement (solar
+    // panel, thermal plant, exterior device) is not its own base: it
+    // joins the base its base_id names, or otherwise the nearest
+    // structural base, so per-base power simulation sees its output
+    // with that base's load. Unknown catalogue entries keep the
+    // legacy grouping, since their cell-ness cannot be proven.
+    let is_cell = |placement: &Placement| {
+        rules::find_piece(pieces, &placement.tech).map_or(true, |piece| piece.is_cell())
+    };
+    let cells: Vec<Placement> = plan
+        .placements
+        .iter()
+        .filter(|placement| is_cell(placement))
+        .cloned()
+        .collect();
+    let exterior: Vec<&Placement> = plan
+        .placements
+        .iter()
+        .filter(|placement| !is_cell(placement))
+        .collect();
+    if cells.is_empty() {
+        return cell_groups(pieces, &plan.placements);
+    }
+    let mut result = cell_groups(pieces, &cells);
+    for placement in exterior {
+        let explicit = (placement.base_id != 0).then(|| {
+            result.iter().position(|(key, members)| {
+                *key == placement.base_id || members.contains(&placement.base_id)
+            })
+        });
+        let index = match explicit.flatten() {
+            Some(index) => index,
+            None => {
+                let distance_to = |member: &Placement| {
+                    let centres: Vec<[f32; 3]> = match rules::find_piece(pieces, &member.tech) {
+                        Some(piece) if !piece.grid_cells.is_empty() => {
+                            rules::occupied_cells(piece, member)
+                                .iter()
+                                .map(|cell| {
+                                    std::array::from_fn(|axis| {
+                                        cell[axis] as f32 * rules::CELL_SIZE[axis]
+                                    })
+                                })
+                                .collect()
+                        }
+                        _ => vec![member.position],
+                    };
+                    centres
+                        .iter()
+                        .map(|centre| {
+                            (0..3)
+                                .map(|axis| (centre[axis] - placement.position[axis]).powi(2))
+                                .sum::<f32>()
+                        })
+                        .fold(f32::INFINITY, f32::min)
+                };
+                result
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (_, members))| {
+                        let nearest = members
+                            .iter()
+                            .filter_map(|id| plan.placements.iter().find(|p| p.id == *id))
+                            .map(distance_to)
+                            .fold(f32::INFINITY, f32::min);
+                        (index, nearest)
+                    })
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(index, _)| index)
+                    .unwrap_or(0)
+            }
+        };
+        result[index].1.push(placement.id);
+        result[index].1.sort_unstable();
+    }
+    result
+}
+
+fn cell_groups(
+    pieces: &(impl rules::PieceLookup + ?Sized),
+    placements: &[Placement],
+) -> Vec<(u64, Vec<u64>)> {
+    let mut edges = rules::connected_pairs(pieces, placements);
     let mut roots = BTreeMap::new();
-    for p in &plan.placements {
+    for p in placements {
         if p.base_id != 0 {
             if let Some(&first) = roots.get(&p.base_id) {
                 edges.push((first, p.id));
@@ -416,8 +499,8 @@ pub(super) fn groups(
         adjacency.entry(a).or_default().push(b);
         adjacency.entry(b).or_default().push(a);
     }
-    let base_ids: BTreeMap<_, _> = plan.placements.iter().map(|p| (p.id, p.base_id)).collect();
-    let mut remaining: BTreeSet<_> = plan.placements.iter().map(|p| p.id).collect();
+    let base_ids: BTreeMap<_, _> = placements.iter().map(|p| (p.id, p.base_id)).collect();
+    let mut remaining: BTreeSet<_> = placements.iter().map(|p| p.id).collect();
     let mut result = Vec::new();
     while let Some(&first) = remaining.first() {
         let mut todo = vec![first];
@@ -1281,6 +1364,44 @@ mod tests {
         assert_eq!(
             groups(&plan, pieces),
             vec![(10, vec![1, 2]), (20, vec![3]), (4, vec![4])]
+        );
+    }
+
+    #[test]
+    fn exterior_generators_join_nearest_base_not_their_own_group() {
+        let room = rules::Piece {
+            tech: "BaseRoom".into(),
+            kind: "base_cell".into(),
+            cell_type: "Room".into(),
+            grid_cells: vec![[0, 0, 0]],
+            ..Default::default()
+        };
+        let solar = rules::Piece {
+            tech: "SolarPanel".into(),
+            kind: "exterior".into(),
+            ..Default::default()
+        };
+        let pieces = vec![room, solar];
+        let mut near_room = placement(1, 10);
+        near_room.position = [0.0; 3];
+        let mut far_room = placement(2, 20);
+        far_room.position = [100.0, 0.0, 0.0];
+        // Placed before any base existed, so its base_id is its own
+        // id; grouping must still attach it to the nearest base.
+        let mut panel = placement(3, 3);
+        panel.tech = "SolarPanel".into();
+        panel.position = [8.0, 0.0, 0.0];
+        let plan = plan_with(vec![near_room.clone(), far_room.clone(), panel.clone()]);
+        assert_eq!(
+            groups(&plan, &pieces),
+            vec![(10, vec![1, 3]), (20, vec![2])]
+        );
+        // An explicit base membership wins over proximity.
+        panel.base_id = 20;
+        let plan = plan_with(vec![near_room, far_room, panel]);
+        assert_eq!(
+            groups(&plan, &pieces),
+            vec![(10, vec![1]), (20, vec![2, 3])]
         );
     }
 
