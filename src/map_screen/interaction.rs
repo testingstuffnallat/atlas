@@ -1218,103 +1218,6 @@ impl Atlas {
                         None,
                         |ui| crate::ui_polish::card(ui, |ui| self.biome_panel(ui)),
                     );
-                    crate::ui_polish::resizable_section_state(
-                        ui,
-                        "map-marker-colors",
-                        "Marker Colours",
-                        crate::ui_polish::SECTION_HEIGHT_MD,
-                        crate::ui_polish::SECTION_MIN_HEIGHT,
-                        false,
-                        None,
-                        |ui| {
-                            // Only categories actually enabled: a kind
-                            // with a selected type, plus overlays that
-                            // are on and have data. An empty legend
-                            // says so instead of listing every colour.
-                            let mut any = false;
-                            for k in Kind::ALL {
-                                let enabled = self.groups.iter().any(|(kind, _, ids, _, _)| {
-                                    *kind == k && ids.iter().any(|id| self.selected.contains(id))
-                                });
-                                if enabled {
-                                    any = true;
-                                    ui.colored_label(kind_color(k), k.label());
-                                }
-                            }
-                            if self.meta.capabilities().lifepod_start && self.start_area {
-                                any = true;
-                                ui.colored_label(
-                                    map_category::LIFEPOD,
-                                    "Lifepod Possible Start Area",
-                                );
-                            }
-                            let (arches, acidic, non_acidic) = self.overlays.legend_entries();
-                            if arches && self.alien_arches_enabled {
-                                any = true;
-                                ui.colored_label(
-                                    crate::overlays::ARCH_COLOR,
-                                    "Precursor Arches and Links",
-                                );
-                            }
-                            if acidic && self.brine_pools_enabled {
-                                any = true;
-                                ui.colored_label(crate::overlays::BRINE_COLOR, "Acidic Brine");
-                            }
-                            if non_acidic && self.brine_pools_enabled {
-                                any = true;
-                                ui.colored_label(
-                                    crate::overlays::BLUE_BRINE_COLOR,
-                                    "Non-Acidic Brine",
-                                );
-                            }
-                            if !any {
-                                ui.weak("No marker categories enabled.");
-                            }
-                            ui.label(
-                            egui::RichText::new(
-                                "Dots = Placed Objects, Small Squares = Spawn Slots, Grey = Visited",
-                            )
-                            .small()
-                            .weak(),
-                        );
-                        },
-                    );
-                    crate::ui_polish::resizable_section_state(
-                        ui,
-                        "map-biome-legend",
-                        "Biome Legend",
-                        crate::ui_polish::SECTION_HEIGHT_MD,
-                        crate::ui_polish::SECTION_MIN_HEIGHT,
-                        false,
-                        None,
-                        |ui| {
-                            crate::ui_polish::badge(
-                                ui,
-                                "2D + Batch Biome",
-                                crate::ui_polish::MUTED(),
-                            )
-                            .hover_text_once("Atmosphere volumes are not modelled.");
-                            if !self.grids_available {
-                                ui.weak("No Terrain Grid");
-                            }
-                            for (i, name) in self
-                                .grids_available
-                                .then(|| &self.maps[self.layer.index()].names)
-                                .into_iter()
-                                .flatten()
-                                .enumerate()
-                            {
-                                ui.colored_label(
-                                    color(i),
-                                    crate::identifiers::preferred_label(
-                                        name,
-                                        Some(name),
-                                        Some(i as u64),
-                                    ),
-                                );
-                            }
-                        },
-                    );
                     if self.show_counts {
                         ui.label(
                             egui::RichText::new(format!(
@@ -1340,6 +1243,7 @@ impl Atlas {
         if let Some((viewer, frame)) = view {
             return viewer.ui(ctx, frame, Some(self));
         }
+        let mut map_rect = None;
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.scope(|ui| {
                 let status_reserve = map_bottom_reserve(ui);
@@ -1349,6 +1253,7 @@ impl Atlas {
                     egui::Sense::click_and_drag(),
                 );
                 let rect = response.rect;
+                map_rect = Some(rect);
                 let mid = rect.center();
                 let base = rect.width().min(rect.height()) / self.meta.world_size;
                 let mut scale = base * self.zoom;
@@ -2312,7 +2217,259 @@ impl Atlas {
                 }
             });
         });
+        if let Some(rect) = map_rect {
+            self.legend_ui(ctx, rect);
+        }
         false
+    }
+
+
+    fn marker_colours_content(&self, ui: &mut egui::Ui) {
+        // Only categories actually enabled: a kind with a selected
+        // type, plus overlays that are on and have data. An empty
+        // legend says so instead of listing every colour.
+        let mut any = false;
+        for k in Kind::ALL {
+            let enabled = self.groups.iter().any(|(kind, _, ids, _, _)| {
+                *kind == k && ids.iter().any(|id| self.selected.contains(id))
+            });
+            if enabled {
+                any = true;
+                ui.colored_label(kind_color(k), k.label());
+            }
+        }
+        if self.meta.capabilities().lifepod_start && self.start_area {
+            any = true;
+            ui.colored_label(map_category::LIFEPOD, "Lifepod Possible Start Area");
+        }
+        let (arches, acidic, non_acidic) = self.overlays.legend_entries();
+        if arches && self.alien_arches_enabled {
+            any = true;
+            ui.colored_label(crate::overlays::ARCH_COLOR, "Precursor Arches and Links");
+        }
+        if acidic && self.brine_pools_enabled {
+            any = true;
+            ui.colored_label(crate::overlays::BRINE_COLOR, "Acidic Brine");
+        }
+        if non_acidic && self.brine_pools_enabled {
+            any = true;
+            ui.colored_label(crate::overlays::BLUE_BRINE_COLOR, "Non-Acidic Brine");
+        }
+        if !any {
+            ui.weak("No marker categories enabled.");
+        }
+        ui.label(
+            egui::RichText::new(
+                "Dots = Placed Objects, Small Squares = Spawn Slots, Grey = Visited",
+            )
+            .small()
+            .weak(),
+        );
+    }
+
+    fn biome_legend_content(&self, ui: &mut egui::Ui) {
+        crate::ui_polish::badge(ui, "2D + Batch Biome", crate::ui_polish::MUTED())
+            .hover_text_once("Atmosphere volumes are not modelled.");
+        if !self.grids_available {
+            ui.weak("No Terrain Grid");
+        }
+        for (i, name) in self
+            .grids_available
+            .then(|| &self.maps[self.layer.index()].names)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            ui.colored_label(
+                color(i),
+                crate::identifiers::preferred_label(name, Some(name), Some(i as u64)),
+            );
+        }
+    }
+
+    /// Floating Biome Legend / Marker Colours buttons at the
+    /// bottom-right of the map viewport: one connected pill in the
+    /// game switcher's style, smaller, holding two round icon
+    /// buttons. Clicking one opens its existing legend content in
+    /// a floating panel above the pill; clicking it again (or
+    /// Escape) closes the panel. The supplied icons are white on
+    /// transparent, so only their alpha is kept and the theme
+    /// colour tints them at draw time.
+    fn legend_ui(&mut self, ctx: &egui::Context, rect: egui::Rect) {
+        const BUTTON: f32 = 32.0;
+        const PADDING: f32 = 5.0;
+        const GAP: f32 = PADDING;
+        const MARGIN: f32 = 12.0;
+        const OUTER_RADIUS: f32 = (BUTTON + PADDING * 2.0) / 2.0;
+        const INNER_RADIUS: f32 = OUTER_RADIUS - PADDING;
+        if self.legend_icons.is_none() {
+            let load = |name: &str, bytes: &[u8]| {
+                let decoded = image::load_from_memory(bytes)
+                    .map(|image| image.to_rgba8())
+                    .unwrap_or_default();
+                let (width, height) = decoded.dimensions();
+                let mut pixels = decoded.into_raw();
+                // Colour-mask: keep alpha, force white so the
+                // draw-time tint is exactly the theme colour.
+                for pixel in pixels.chunks_exact_mut(4) {
+                    pixel[0] = 255;
+                    pixel[1] = 255;
+                    pixel[2] = 255;
+                }
+                ctx.load_texture(
+                    name,
+                    egui::ColorImage::from_rgba_unmultiplied(
+                        [width.max(1) as usize, height.max(1) as usize],
+                        &pixels,
+                    ),
+                    egui::TextureOptions::LINEAR,
+                )
+            };
+            self.legend_icons = Some([
+                load(
+                    "biome-legend-icon",
+                    include_bytes!("../../assets/biome-legend.png"),
+                ),
+                load(
+                    "marker-colours-icon",
+                    include_bytes!("../../assets/marker-colours.png"),
+                ),
+            ]);
+        }
+        if self.legend_panel.is_some()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.legend_panel = None;
+        }
+        let size = Vec2::new(PADDING * 2.0 + BUTTON * 2.0 + GAP, PADDING * 2.0 + BUTTON);
+        let outer_min = (rect.max - Vec2::splat(MARGIN) - size).max(rect.min);
+        let outer = egui::Rect::from_min_size(outer_min, size);
+        let panels = [LegendPanel::BiomeLegend, LegendPanel::MarkerColours];
+        let icons = self.legend_icons.as_ref().unwrap();
+        let mut clicked = None;
+        egui::Area::new(egui::Id::new("map-legend-buttons"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(outer_min)
+            .default_size(size)
+            .fade_in(false)
+            .interactable(true)
+            .show(ctx, |ui| {
+                ui.allocate_exact_size(size, egui::Sense::hover());
+                let painter = ui.painter();
+                painter.rect_filled(
+                    outer.translate(Vec2::new(0.0, 3.0)),
+                    OUTER_RADIUS,
+                    Color32::from_black_alpha(90),
+                );
+                painter.rect_filled(outer, OUTER_RADIUS, crate::ui_polish::WINDOW_FILL());
+                painter.rect_stroke(
+                    outer,
+                    OUTER_RADIUS,
+                    Stroke::new(1.0_f32, crate::ui_polish::CARD_STROKE()),
+                    egui::StrokeKind::Inside,
+                );
+                for (index, panel) in panels.into_iter().enumerate() {
+                    let button = egui::Rect::from_min_size(
+                        outer_min
+                            + Vec2::new(PADDING + index as f32 * (BUTTON + GAP), PADDING),
+                        Vec2::splat(BUTTON),
+                    );
+                    let response = ui.interact(
+                        button,
+                        egui::Id::new(("map-legend-button", panel.title())),
+                        egui::Sense::click(),
+                    );
+                    if response.clicked() {
+                        clicked = Some(panel);
+                    }
+                    let open = self.legend_panel == Some(panel);
+                    let hovered = response.hovered();
+                    if hovered {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    painter.rect_filled(
+                        button,
+                        INNER_RADIUS,
+                        if open {
+                            crate::ui_polish::SELECTED_FILL()
+                        } else if hovered {
+                            crate::ui_polish::WIDGET_HOVER_FILL()
+                        } else {
+                            crate::ui_polish::WIDGET_FILL()
+                        },
+                    );
+                    let icon_rect = button.shrink(6.0);
+                    painter.image(
+                        icons[index].id(),
+                        icon_rect,
+                        egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        if open {
+                            crate::ui_polish::ACCENT()
+                        } else {
+                            crate::ui_polish::TEXT()
+                        },
+                    );
+                    if open {
+                        painter.rect_stroke(
+                            button.expand(2.0),
+                            INNER_RADIUS + 2.0,
+                            Stroke::new(1.5_f32, crate::ui_polish::ACCENT()),
+                            egui::StrokeKind::Middle,
+                        );
+                    }
+                    response.hover_text_once(panel.title().to_owned());
+                }
+            });
+        if let Some(panel) = clicked {
+            self.legend_panel = if self.legend_panel == Some(panel) {
+                None
+            } else {
+                Some(panel)
+            };
+        }
+        let Some(panel) = self.legend_panel else {
+            return;
+        };
+        let width = 260.0_f32.min((rect.width() - MARGIN * 2.0).max(120.0));
+        let max_height = (rect.height() - size.y - MARGIN * 3.0).max(80.0);
+        let height = self.legend_panel_height.clamp(80.0, max_height);
+        let pos = egui::pos2(
+            (rect.right() - MARGIN - width).max(rect.left() + MARGIN),
+            (outer.top() - GAP - height).max(rect.top() + MARGIN),
+        );
+        let response = egui::Area::new(egui::Id::new("map-legend-panel"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .default_size(Vec2::new(width, height))
+            .fade_in(false)
+            .interactable(true)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(crate::ui_polish::WINDOW_FILL())
+                    .stroke(Stroke::new(1.0_f32, crate::ui_polish::CARD_STROKE()))
+                    .corner_radius(crate::ui_polish::WINDOW_RADIUS)
+                    .inner_margin(crate::ui_polish::CARD_MARGIN)
+                    .shadow(egui::Shadow {
+                        offset: [0, 3],
+                        blur: 12,
+                        spread: 0,
+                        color: Color32::from_black_alpha(90),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(width - crate::ui_polish::CARD_MARGIN * 2.0);
+                        ui.strong(panel.title());
+                        crate::ui_polish::vertical_scroll_area()
+                            .max_height(max_height - 40.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| match panel {
+                                LegendPanel::BiomeLegend => self.biome_legend_content(ui),
+                                LegendPanel::MarkerColours => {
+                                    self.marker_colours_content(ui)
+                                }
+                            });
+                    });
+            });
+        self.legend_panel_height = response.response.rect.height();
     }
 
     fn paint_save_floor_plans(

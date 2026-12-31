@@ -192,6 +192,19 @@ type BiomeMeshPending = (
     BiomeMeshKey,
     std::sync::mpsc::Receiver<Option<std::sync::Arc<crate::biome_mesh::BiomeMesh>>>,
 );
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LegendPanel {
+    BiomeLegend,
+    MarkerColours,
+}
+impl LegendPanel {
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::BiomeLegend => "Biome Legend",
+            Self::MarkerColours => "Marker Colours",
+        }
+    }
+}
 pub(crate) struct Atlas {
     pub(crate) planning: planning::MapTools,
     pub(crate) placing_site: bool,
@@ -354,6 +367,11 @@ pub(crate) struct Atlas {
     pub(crate) object_category_saved_open: BTreeMap<String, bool>,
     pub(crate) object_categories_expand: Option<bool>,
     pub(crate) filters: filters::TypeFilters,
+    /// Open floating legend panel (Biome Legend / Marker
+    /// Colours), toggled by the bottom-right map buttons.
+    pub(crate) legend_panel: Option<LegendPanel>,
+    pub(crate) legend_icons: Option<[egui::TextureHandle; 2]>,
+    pub(crate) legend_panel_height: f32,
     pub(crate) left_panel: crate::ui_polish::HideablePanel,
     pub(crate) right_panel: crate::ui_polish::HideablePanel,
     pub(crate) small_caves: bool,
@@ -918,6 +936,9 @@ impl Atlas {
             // Wider than the shared list default so paired
             // controls such as the Aurora Before/After explosion
             // buttons fit on one line without wrapping.
+            legend_panel: None,
+            legend_icons: None,
+            legend_panel_height: 240.0,
             left_panel: crate::ui_polish::HideablePanel::new(360.0),
             right_panel: crate::ui_polish::HideablePanel::new(
                 crate::ui_polish::INSPECTOR_SIDEBAR.default,
