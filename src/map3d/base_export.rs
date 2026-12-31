@@ -5,7 +5,7 @@
 //! converts each instance rotation to the equivalent glTF rotation. Unique
 //! meshes, materials and PNG textures are shared between instances.
 
-use super::planner::{Instance, glass_preview_alpha, planner_material_policy, preview_glass};
+use super::planner::{Instance, planner_material_policy, preview_glass};
 use super::*;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -226,18 +226,14 @@ pub(crate) fn write_glb(
         if policy.hidden {
             return Ok(None);
         }
-        // Glass exports as tint only, matching the planner: its
-        // albedo texture is a shared interior atlas on room panes
-        // and would paint an opaque panel across the opening.
+        // Glass exports as tint only, matching the planner;
+        // imported window glass binds no albedo texture.
         let glass = preview_glass(
             &material.material_name,
             &material.shader_name,
             policy.hidden,
         );
-        let mut color = material.color;
-        if glass {
-            color[3] = glass_preview_alpha(color[3]);
-        }
+        let color = material.color;
         let texture_name = if glass {
             None
         } else {

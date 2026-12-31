@@ -1012,14 +1012,13 @@ fn hit_box(origin: V3, direction: V3, instance: &Instance) -> Option<f32> {
 }
 /// Unity's glass shaders implement reflections and custom alpha math that this
 /// compact viewer does not reproduce. Preview the imported tint with ordinary
-/// alpha blending, while preserving opaque frames and decals. The albedo
-/// texture is not sampled for glass: room window panes share the interior
-/// atlas, so multiplying it painted an opaque wall panel across the pane
-/// from inside, while compartment panes (own texture, closed geometry)
-/// looked fine. Glass panes are also two-sided in preview: a material
-/// dump that omits _Cull gets the back-face default, which culls a
-/// single-plane room pane from inside. Frames keep authored culling.
-/// This also upgrades older local sidecars that stored only the source policy.
+/// alpha blending, while preserving opaque frames and decals. Authored
+/// cull mode and tint alpha are kept exactly as imported (the interior
+/// room pane is already two-sided at alpha 0.1; the exterior pane is
+/// back-face culled at alpha 0.5). Only the blend equation is
+/// approximated: authored ONE/ONE additive in this simple shader would
+/// add the full tint, so ordinary alpha compositing stands in for the
+/// native reflection shader, which is not executed.
 pub(crate) fn planner_material_policy(
     name: &str,
     shader: &str,
@@ -1043,7 +1042,6 @@ pub(crate) fn planner_material_policy(
         policy.blend_dst = 10;
         policy.depth_write = false;
         policy.premultiply = false;
-        policy.cull_mode = 0;
     }
     policy
 }
@@ -1057,15 +1055,6 @@ pub(crate) fn preview_glass(name: &str, shader: &str, hidden: bool) -> bool {
         && !name.contains("waterfix")
         && !shader.contains("waterfix")
         && !hidden
-}
-
-/// Preview opacity for glass. Some authored glass tints carry
-/// alpha 1 because the native shader derives opacity from
-/// fresnel/reflection terms the preview does not run; using that
-/// alpha verbatim makes the pane opaque. Cap it, preserving
-/// genuinely authored lower opacities (domes, moonpool, windows).
-pub(crate) fn glass_preview_alpha(alpha: f32) -> f32 {
-    alpha.clamp(0., 0.4)
 }
 
 /// Transparency is a glass-preview option. Alpha-cut decals and other special
@@ -1099,7 +1088,6 @@ impl Geometry {
                 m.policy = planner_material_policy(&m.material_name, &m.shader_name, m.policy);
                 if preview_glass(&m.material_name, &m.shader_name, m.policy.hidden) {
                     self.glass_materials.insert(index);
-                    m.color[3] = glass_preview_alpha(m.color[3]);
                 }
                 let cached = m
                     .texture
@@ -1654,8 +1642,8 @@ impl Graphics {
                 );
                 gl.uniform_1_f32(
                     self.textured.as_ref(),
-                    // Glass previews from tint alone; its albedo
-                    // texture is a shared atlas on room panes.
+                    // Glass previews from tint alone; imported
+                    // window glass binds no albedo texture.
                     if glass || texture.is_none() {
                         0.
                     } else if colored {
@@ -2562,9 +2550,8 @@ mod material_policy_tests {
                 (2, 5, 10)
             );
             assert!(!preview.depth_write);
-            // Two-sided pane: back-face culling hid single-plane
-            // room window glass from inside.
-            assert_eq!(preview.cull_mode, 0);
+            // Authored culling is preserved, never forced two-sided.
+            assert_eq!(preview.cull_mode, source.cull_mode);
         }
     }
     #[test]
@@ -2576,15 +2563,12 @@ mod material_policy_tests {
             "GlassExteriorWaterFix",
             true
         ));
-        // Glass identified by shader alone still previews as glass;
-        // authored opacity above the cap is not preview opacity.
+        // Glass identified by shader alone still previews as glass.
         assert!(preview_glass(
             "Base_interior_window_side_01",
             "UWE/Glass",
             false
         ));
-        assert_eq!(glass_preview_alpha(1.), 0.4);
-        assert_eq!(glass_preview_alpha(0.1), 0.1);
         assert_eq!(
             effective_alpha(
                 MaterialPolicy {

@@ -95,6 +95,16 @@ pub(crate) fn blend_factor(value: u32) -> u32 {
         _ => glow::ONE_MINUS_SRC_ALPHA,
     }
 }
+/// Authored render state recorded by the importer before any
+/// preview approximation. Restored at load so older descriptors
+/// that capped glass tint alpha or forced two-sided culling do
+/// not override the game's authored values.
+#[derive(Clone, Copy, Default, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct SourcePolicy {
+    pub(crate) cull_mode: Option<u8>,
+    pub(crate) color_alpha: Option<f32>,
+}
 #[derive(serde::Deserialize)]
 pub(crate) struct SurfaceMaterial {
     #[serde(default)]
@@ -110,6 +120,8 @@ pub(crate) struct SurfaceMaterial {
     pub(crate) offset: [f32; 2],
     #[serde(skip)]
     pub(crate) pixels: Option<Arc<image::RgbaImage>>,
+    #[serde(default)]
+    pub(crate) source_policy: Option<SourcePolicy>,
     #[serde(flatten)]
     pub(crate) policy: MaterialPolicy,
 }
@@ -168,6 +180,130 @@ pub(crate) fn model_surface_folder_export(
 ) -> Result<(Mesh, Option<ModelSurface>), String> {
     model_surface_folder_inner(path, root, folder, mesh, None, false)
 }
+/// Drop opaque triangles that duplicate a glass pane.
+///
+/// The multipurpose-room window import carries the interior
+/// pane twice: once with the authored interior glass material
+/// and once, 7.6 mm toward the room, inside the opaque frame
+/// batch with identical UVs. The opaque copy samples the frame
+/// atlas, so it paints a wall panel across the opening; every
+/// other window variant in the same import has no such copy.
+/// A triangle is dropped only when it is opaque, non-glass,
+/// and each corner matches a glass triangle corner by UV with
+/// positions within 2 cm, so frame trim over a pane edge (which
+/// shares neither the pane UVs nor its plane) is kept.
+fn drop_opaque_glass_duplicates(mesh: &mut Mesh, surface: &mut ModelSurface) -> usize {
+    let indices: Vec<u32> = mesh
+        .indices
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|i| u32::from_le_bytes(*i))
+        .collect();
+    if indices.len() != surface.uv.len() {
+        return 0;
+    }
+    let position = |index: u32| -> [f32; 3] {
+        let base = index as usize * 24;
+        std::array::from_fn(|axis| {
+            f32::from_le_bytes(
+                mesh.vertices[base + axis * 4..base + axis * 4 + 4]
+                    .try_into()
+                    .unwrap(),
+            )
+        })
+    };
+    let uv_key = |uv: [f32; 2]| {
+        [
+            (uv[0] * 100_000.).round() as i32,
+            (uv[1] * 100_000.).round() as i32,
+        ]
+    };
+    type Corner = ([i32; 2], [f32; 3]);
+    let triangle = |start: usize| -> [Corner; 3] {
+        std::array::from_fn(|corner| {
+            (
+                uv_key(surface.uv[start + corner]),
+                position(indices[start + corner]),
+            )
+        })
+    };
+    let is_glass = |material: usize| {
+        let m = &surface.materials[material];
+        super::planner::preview_glass(&m.material_name, &m.shader_name, m.policy.hidden)
+    };
+    let mut glass: std::collections::HashMap<[[i32; 2]; 3], Vec<[Corner; 3]>> =
+        std::collections::HashMap::new();
+    for batch in &surface.batches {
+        if !is_glass(batch.material) {
+            continue;
+        }
+        for start in (batch.start as usize..(batch.start + batch.count) as usize).step_by(3) {
+            let tri = triangle(start);
+            let mut key = tri.map(|(uv, _)| uv);
+            key.sort_unstable();
+            glass.entry(key).or_default().push(tri);
+        }
+    }
+    if glass.is_empty() {
+        return 0;
+    }
+    let mut kept_indices = Vec::with_capacity(indices.len());
+    let mut kept_uv = Vec::with_capacity(surface.uv.len());
+    let mut batches: Vec<SurfaceBatch> = Vec::new();
+    let mut dropped = 0;
+    for batch in std::mem::take(&mut surface.batches) {
+        let material = &surface.materials[batch.material];
+        let opaque =
+            !is_glass(batch.material) && material.policy.alpha_mode == 0 && !material.policy.hidden;
+        let batch_start = kept_indices.len();
+        for start in (batch.start as usize..(batch.start + batch.count) as usize).step_by(3) {
+            let duplicate = opaque && {
+                let tri = triangle(start);
+                let mut key = tri.map(|(uv, _)| uv);
+                key.sort_unstable();
+                glass.get(&key).is_some_and(|candidates| {
+                    candidates.iter().any(|glass_tri| {
+                        tri.iter().all(|(uv, pos)| {
+                            glass_tri.iter().any(|(glass_uv, glass_pos)| {
+                                glass_uv == uv
+                                    && (0..3).all(|axis| (pos[axis] - glass_pos[axis]).abs() < 0.02)
+                            })
+                        })
+                    })
+                })
+            };
+            if duplicate {
+                dropped += 1;
+                continue;
+            }
+            kept_indices.extend_from_slice(&indices[start..start + 3]);
+            kept_uv.extend_from_slice(&surface.uv[start..start + 3]);
+        }
+        let count = kept_indices.len() - batch_start;
+        if count > 0 {
+            batches.push(SurfaceBatch {
+                start: batch_start as i32,
+                count: count as i32,
+                material: batch.material,
+                center: [0.; 3],
+                bounds: [0.; 6],
+            });
+        }
+    }
+    if dropped == 0 {
+        return 0;
+    }
+    mesh.count = kept_indices.len() as i32;
+    mesh.indices = kept_indices
+        .iter()
+        .flat_map(|index| index.to_le_bytes())
+        .collect();
+    surface.uv = kept_uv;
+    surface.batches = batches;
+    dropped
+}
+
 fn model_surface_folder_inner(
     path: &Path,
     root: &Path,
@@ -251,6 +387,19 @@ fn model_surface_folder_inner(
     if covered != mesh.count {
         return Err("Incomplete material ranges".into());
     }
+    // Authored cull/tint recorded before preview approximations
+    // wins over the descriptor's approximated values.
+    for material in &mut surface.materials {
+        if let Some(source) = material.source_policy {
+            if let Some(cull) = source.cull_mode.filter(|cull| *cull <= 2) {
+                material.policy.cull_mode = cull;
+            }
+            if let Some(alpha) = source.color_alpha.filter(|alpha| alpha.is_finite()) {
+                material.color[3] = alpha;
+            }
+        }
+    }
+    drop_opaque_glass_duplicates(&mut mesh, &mut surface);
     let mut decoded = std::collections::HashMap::<String, Arc<image::RgbaImage>>::new();
     for m in &mut surface.materials {
         if m.policy.alpha_mode > 2
@@ -350,4 +499,91 @@ pub(crate) fn normalize_model(mut mesh: Mesh) -> Result<Mesh, String> {
     }
     mesh.bounds = std::array::from_fn(|i| (mesh.bounds[i] - center[i % 3]) * 200.0 / span);
     Ok(mesh)
+}
+
+#[cfg(test)]
+mod glass_duplicate_tests {
+    use super::*;
+
+    fn material(name: &str, alpha_mode: u8) -> SurfaceMaterial {
+        SurfaceMaterial {
+            texture: None,
+            color: [1.; 4],
+            material_name: name.into(),
+            shader_name: String::new(),
+            scale: [1.; 2],
+            offset: [0.; 2],
+            pixels: None,
+            source_policy: None,
+            policy: MaterialPolicy {
+                alpha_mode,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn opaque_pane_duplicating_glass_is_dropped_frame_trim_kept() {
+        // Glass pane, its opaque duplicate 7.6 mm toward the room
+        // with identical UVs (the multipurpose-room window import),
+        // and a frame triangle sharing neither UVs nor plane.
+        let positions: [[f32; 3]; 9] = [
+            [0., 0., 0.],
+            [0., 1., 0.],
+            [0., 0., 1.],
+            [-0.0076, 0., 0.],
+            [-0.0076, 1., 0.],
+            [-0.0076, 0., 1.],
+            [0., 2., 0.],
+            [0., 3., 0.],
+            [0., 2., 1.],
+        ];
+        let mut vertices = Vec::new();
+        for position in positions {
+            for value in position {
+                vertices.extend_from_slice(&value.to_le_bytes());
+            }
+            vertices.extend_from_slice(&[0u8; 12]);
+        }
+        let indices: Vec<u32> = (0..9).collect();
+        let mut mesh = Mesh {
+            signature: String::new(),
+            original_indices: 9,
+            vertices,
+            indices: indices.iter().flat_map(|i| i.to_le_bytes()).collect(),
+            count: 9,
+            bounds: [0.; 6],
+        };
+        let pane_uv = [[0., 0.], [0., 1.], [1., 0.]];
+        let mut surface = ModelSurface {
+            uv: [pane_uv, pane_uv, [[0.5, 0.5], [0.6, 0.5], [0.5, 0.6]]].concat(),
+            uv_file: None,
+            uv_bytes: Vec::new(),
+            materials: vec![
+                material("Base_interior_window_side_01_glass", 2),
+                material("Base_interior_Room_Generic_window_side_01_frame", 0),
+            ],
+            batches: vec![
+                SurfaceBatch {
+                    start: 0,
+                    count: 3,
+                    material: 0,
+                    center: [0.; 3],
+                    bounds: [0.; 6],
+                },
+                SurfaceBatch {
+                    start: 3,
+                    count: 6,
+                    material: 1,
+                    center: [0.; 3],
+                    bounds: [0.; 6],
+                },
+            ],
+        };
+        assert_eq!(drop_opaque_glass_duplicates(&mut mesh, &mut surface), 1);
+        assert_eq!(mesh.count, 6);
+        assert_eq!(surface.uv.len(), 6);
+        assert_eq!(surface.batches.len(), 2);
+        assert_eq!((surface.batches[1].start, surface.batches[1].count), (3, 3));
+    }
 }

@@ -389,7 +389,7 @@ impl Gpu {
                     || shader.contains("depthonly")
                     || shader.contains("fakevolumetriclight");
                 // Glass previews from tint alone here too, as in
-                // the planner: room pane albedo is a shared atlas.
+                // the planner; imported window glass has no albedo.
                 if super::planner::preview_glass(&m.material_name, &m.shader_name, m.policy.hidden)
                 {
                     m.policy = super::planner::planner_material_policy(
@@ -397,7 +397,6 @@ impl Gpu {
                         &m.shader_name,
                         m.policy,
                     );
-                    m.color[3] = super::planner::glass_preview_alpha(m.color[3]);
                     materials.push((None, m.color, m.policy));
                     continue;
                 }
