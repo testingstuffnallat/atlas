@@ -133,9 +133,23 @@ fn decode(root: &Path, name: &str) -> Result<egui::ColorImage, String> {
     {
         return Err("Invalid icon file".into());
     }
-    let decoded =
-        crate::common::decode_image_path(&path, 2048, 32 * 1024 * 1024, Some("Expected PNG icon"))?;
-    let image = decoded.thumbnail(128, 128).to_rgba8();
+    // Imported icons are PNG; save-slot screenshots are JPEG
+    // (`screenshot.jpg`). Anything else is rejected by extension
+    // before decoding, with the same size/allocation limits.
+    let is_jpeg = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg"));
+    let decoded = crate::common::decode_image_path(
+        &path,
+        2048,
+        32 * 1024 * 1024,
+        if is_jpeg {
+            None
+        } else {
+            Some("Expected PNG icon")
+        },
+    )?;
+    let image = decoded.thumbnail(256, 256).to_rgba8();
     Ok(egui::ColorImage::from_rgba_unmultiplied(
         [image.width() as usize, image.height() as usize],
         image.as_raw(),
@@ -175,7 +189,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut cache = Cache::default();
         let first = wait(&mut cache, &ctx, &root, 1);
-        assert_eq!(first.size(), [128, 128]);
+        assert_eq!(first.size(), [256, 256]);
         std::fs::remove_file(root.join("icon.png")).unwrap();
         assert_eq!(
             cache.get(&ctx, &root, "icon.png", 1).unwrap().id(),

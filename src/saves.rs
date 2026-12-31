@@ -33,11 +33,21 @@ pub struct Saves {
     /// tab first opens (or the game switches) and scans.
     detected: Option<Vec<DetectedSave>>,
     detected_game: Option<crate::game_profile::Game>,
+    /// Save-slot screenshots and imported PDA presence icons,
+    /// decoded asynchronously off the UI frame.
+    save_icons: crate::icon_cache::Cache,
+    ping_icons: std::collections::BTreeMap<String, crate::save_map::PingIcon>,
+    ping_stamp: Option<(std::path::PathBuf, Option<SystemTime>, u64)>,
+    /// Set when a save load finishes successfully; the detected
+    /// list collapses on the next Saves frame. Failed loads and
+    /// manual expanding never set it.
+    collapse_detected_pending: bool,
 }
 
 /// One save folder found under the game install's
 /// `SNAppData/SavedGames`, described from `gameinfo.json` only.
 /// Nothing else in the slot is read until the save is loaded.
+#[derive(Clone)]
 struct DetectedSave {
     name: String,
     folder: std::path::PathBuf,
@@ -45,6 +55,81 @@ struct DetectedSave {
     play_time: Option<u64>,
     mode: Option<&'static str>,
     corrupted: bool,
+    /// `GameInfo.dateTicks`: .NET ticks in local time, stamped
+    /// when the game wrote the slot.
+    date_ticks: Option<i64>,
+    cyclops_present: bool,
+    seamoth_present: bool,
+    exosuit_present: bool,
+    rocket_present: bool,
+    base_present: bool,
+    /// Below Zero `GameInfo` presence fields; its load menu
+    /// shows Seatruck/Snowfox/Exosuit/ALAN instead of the
+    /// Subnautica vehicles.
+    seatruck_present: bool,
+    snowfox_present: bool,
+    alan_in_head: bool,
+    alan_in_body: bool,
+    /// `screenshot.jpg` sits beside `gameinfo.json` in the slot.
+    screenshot: bool,
+}
+
+/// Presence rows in the game's own load-menu order
+/// (`SavedCyclops`, `SavedSeamoth`, `SavedExo`, `SavedRocket`),
+/// plus Base last: the menu has no base icon, but `PingType.Base`
+/// exists in both games, so the imported PDA icon is used when
+/// the atlas has it. `(present, ping type, label)`.
+fn presence(save: &DetectedSave) -> [(bool, &'static str, &'static str); 9] {
+    [
+        (save.cyclops_present, "Cyclops", "Cyclops"),
+        (save.seamoth_present, "Seamoth", "Seamoth"),
+        (save.exosuit_present, "Exosuit", "Prawn Suit"),
+        (save.rocket_present, "Rocket", "Rocket"),
+        // Below Zero: Seatruck/Snowfox have PingTypes; ALAN has
+        // none, so it always falls back to a text badge.
+        (save.seatruck_present, "SeatruckMainCabin", "Seatruck"),
+        (save.snowfox_present, "Hoverbike", "Snowfox"),
+        (save.alan_in_head, "", "ALAN in Head"),
+        (save.alan_in_body, "", "ALAN in Body"),
+        (save.base_present, "Base", "Base"),
+    ]
+}
+
+/// Format `GameInfo.dateTicks` (100 ns ticks since year 1, local
+/// time as written by `DateTime.Now.Ticks`) as a last-saved
+/// label. No timezone conversion: the ticks already are the
+/// wall-clock time on the machine that saved.
+fn saved_date_label(date_ticks: i64) -> Option<String> {
+    const TICKS_PER_SECOND: i64 = 10_000_000;
+    if date_ticks <= 0 {
+        return None;
+    }
+    let seconds = date_ticks / TICKS_PER_SECOND;
+    let days = seconds.div_euclid(86_400);
+    let day_seconds = seconds.rem_euclid(86_400);
+    // Civil-from-days (Howard Hinnant's algorithm), shifted so
+    // day 0 is 0001-01-01 rather than 1970-01-01.
+    let z = days - 719_162 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    if !(2010..=2100).contains(&year) {
+        return None;
+    }
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    Some(format!(
+        "Saved {day} {} {year}, {:02}:{:02}",
+        MONTHS[(month - 1) as usize],
+        day_seconds / 3_600,
+        day_seconds % 3_600 / 60
+    ))
 }
 
 /// `SaveLoadManager.GameInfo.gameMode` values, in the game's
@@ -208,6 +293,7 @@ fn scan_detected_saves(folder: &std::path::Path) -> Vec<DetectedSave> {
                 let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
                 serde_json::from_slice::<Value>(bytes).ok()
             });
+            let screenshot = path.join("screenshot.jpg").is_file();
             Some(DetectedSave {
                 name: entry.file_name().to_string_lossy().into_owned(),
                 folder: path,
@@ -223,6 +309,35 @@ fn scan_detected_saves(folder: &std::path::Path) -> Vec<DetectedSave> {
                 corrupted: info
                     .as_ref()
                     .is_some_and(|info| info["corrupted"].as_bool() == Some(true)),
+                date_ticks: info.as_ref().and_then(|info| info["dateTicks"].as_i64()),
+                cyclops_present: info
+                    .as_ref()
+                    .is_some_and(|info| info["cyclopsPresent"].as_bool() == Some(true)),
+                seamoth_present: info
+                    .as_ref()
+                    .is_some_and(|info| info["seamothPresent"].as_bool() == Some(true)),
+                exosuit_present: info
+                    .as_ref()
+                    .is_some_and(|info| info["exosuitPresent"].as_bool() == Some(true)),
+                rocket_present: info
+                    .as_ref()
+                    .is_some_and(|info| info["rocketPresent"].as_bool() == Some(true)),
+                base_present: info
+                    .as_ref()
+                    .is_some_and(|info| info["basePresent"].as_bool() == Some(true)),
+                seatruck_present: info
+                    .as_ref()
+                    .is_some_and(|info| info["seatruckPresent"].as_bool() == Some(true)),
+                snowfox_present: info
+                    .as_ref()
+                    .is_some_and(|info| info["snowfoxPresent"].as_bool() == Some(true)),
+                alan_in_head: info
+                    .as_ref()
+                    .is_some_and(|info| info["alanInHead"].as_bool() == Some(true)),
+                alan_in_body: info
+                    .as_ref()
+                    .is_some_and(|info| info["alanInBody"].as_bool() == Some(true)),
+                screenshot,
             })
         })
         .take(200)
@@ -234,6 +349,268 @@ fn scan_detected_saves(folder: &std::path::Path) -> Vec<DetectedSave> {
     });
     saves
 }
+/// One detected-save card. Returns `(load_clicked, card_rect)`.
+///
+/// Mirrors the game's load menu (`MainMenuLoadPanel`): screenshot
+/// thumbnail, mode, playtime, last-saved date and
+/// Cyclops/Seamoth/Exosuit/Rocket presence icons, plus Base via
+/// the imported `PingType.Base` PDA icon when available. Atlas
+/// adds the slot name, location and an explicit Load button.
+///
+/// Layout is deterministic, not flow-based: the card width is
+/// captured from the parent before the frame is built, and the
+/// header (name, badges, Load) is placed in measured rects
+/// inside that width. The previous `horizontal_wrapped` row with
+/// a nested right-to-left layout staircased wider per card,
+/// squeezed the badges to "…" after the Load button consumed
+/// the row, and the whole-card click sense intercepted the
+/// button. Here the card itself has no click sense at all: only
+/// the Load button acts, selection is purely the fill showing
+/// which folder is current.
+fn detected_save_card(
+    ui: &mut egui::Ui,
+    save: &DetectedSave,
+    selected: bool,
+    enabled: bool,
+    icons: &mut crate::icon_cache::Cache,
+    ping_icons: &std::collections::BTreeMap<String, crate::save_map::PingIcon>,
+    data_root: &std::path::Path,
+) -> (bool, egui::Rect) {
+    let fill = if selected {
+        crate::ui_polish::SELECTED_FILL()
+    } else {
+        crate::ui_polish::CARD_FILL()
+    };
+    let card_width = ui.available_width();
+    let mut load_clicked = false;
+    let frame = egui::Frame::new()
+        .fill(fill)
+        .stroke(egui::Stroke::new(1_f32, crate::ui_polish::CARD_STROKE()))
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .corner_radius(6)
+        .show(ui, |ui| {
+            // Frame allocation is content + inner margins +
+            // stroke on both sides; budgeting only the margins
+            // made each card 2pt wider than its parent, which
+            // expanded the scroll content and staircased the
+            // next card wider still.
+            let inner_width = (card_width - 22.0).max(0.0);
+            ui.set_width(inner_width);
+            ui.set_max_width(inner_width);
+            let thumb_width = if inner_width >= 520.0 {
+                112.0
+            } else if inner_width >= 360.0 {
+                84.0
+            } else {
+                64.0
+            };
+            let thumb_height = thumb_width * 9.0 / 16.0;
+            let gap = 10.0;
+            let content_width = (inner_width - thumb_width - gap).max(0.0);
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.horizontal_top(|ui| {
+                // Screenshot thumbnail, fixed 16:9 slot whether or
+                // not the slot has one, so cards stay uniform.
+                let (thumb_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(thumb_width, thumb_height),
+                    egui::Sense::hover(),
+                );
+                let painter = ui.painter_at(thumb_rect);
+                painter.rect_filled(thumb_rect, 4.0, crate::ui_polish::CARD_FILL());
+                let texture = if save.screenshot {
+                    icons.get(ui.ctx(), &save.folder, "screenshot.jpg", 0)
+                } else {
+                    None
+                };
+                if let Some(texture) = texture {
+                    let size = texture.size_vec2();
+                    let scale = (thumb_rect.width() / size.x.max(1.0))
+                        .min(thumb_rect.height() / size.y.max(1.0));
+                    let fitted = egui::Rect::from_center_size(thumb_rect.center(), size * scale);
+                    painter.image(
+                        texture.id(),
+                        fitted,
+                        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                } else if !save.screenshot {
+                    painter.text(
+                        thumb_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "No Screenshot",
+                        egui::TextStyle::Small.resolve(ui.style()),
+                        crate::ui_polish::MUTED(),
+                    );
+                }
+                ui.vertical(|ui| {
+                    ui.set_width(content_width);
+                    ui.set_max_width(content_width);
+                    let mut badges: Vec<(String, egui::Color32)> = Vec::new();
+                    if let Some(mode) = save.mode {
+                        badges.push((mode.to_owned(), crate::ui_polish::MUTED()));
+                    }
+                    if let Some(play_time) = save.play_time {
+                        badges.push((
+                            crate::format::duration_short(play_time as f64),
+                            crate::ui_polish::MUTED(),
+                        ));
+                    }
+                    if save.corrupted {
+                        badges.push(("Corrupted".to_owned(), crate::ui_polish::GOLD()));
+                    }
+                    let spacing = 8.0;
+                    let badge_widths: Vec<f32> = badges
+                        .iter()
+                        .map(|(text, _)| {
+                            ui.painter()
+                                .layout_no_wrap(
+                                    text.clone(),
+                                    egui::TextStyle::Small.resolve(ui.style()),
+                                    egui::Color32::WHITE,
+                                )
+                                .size()
+                                .x
+                                + crate::ui_polish::BADGE_HORIZONTAL_PADDING
+                        })
+                        .collect();
+                    let load_width = crate::ui_polish::button_width(ui, "Load");
+                    let badges_width: f32 =
+                        badge_widths.iter().sum::<f32>() + spacing * badge_widths.len() as f32;
+                    // Badges sit in the header only while the name
+                    // keeps a readable slot; narrower cards wrap
+                    // them to their own row instead of truncating.
+                    let badges_in_header = content_width >= 120.0 + badges_width + load_width;
+                    let header_height = ui.spacing().interact_size.y;
+                    let (header, _) = ui.allocate_exact_size(
+                        egui::vec2(content_width, header_height),
+                        egui::Sense::hover(),
+                    );
+                    let mut right = header.right();
+                    let load_rect = egui::Rect::from_min_size(
+                        egui::pos2(right - load_width, header.top()),
+                        egui::vec2(load_width, header_height),
+                    );
+                    right = load_rect.left() - spacing;
+                    let mut badge_rects: Vec<egui::Rect> = Vec::new();
+                    if badges_in_header {
+                        for width in badge_widths.iter().rev() {
+                            let rect = egui::Rect::from_min_size(
+                                egui::pos2(right - width, header.top()),
+                                egui::vec2(*width, header_height),
+                            );
+                            right = rect.left() - spacing;
+                            badge_rects.push(rect);
+                        }
+                        badge_rects.reverse();
+                    }
+                    let name_rect = egui::Rect::from_min_max(
+                        header.min,
+                        egui::pos2(right.max(header.left()), header.bottom()),
+                    );
+                    let mut name_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(name_rect)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    );
+                    name_ui.add(
+                        egui::Label::new(egui::RichText::new(&save.name).strong())
+                            .wrap_mode(egui::TextWrapMode::Truncate)
+                            .selectable(false),
+                    );
+                    for ((text, color), rect) in badges.iter().zip(&badge_rects) {
+                        let mut badge_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(*rect)
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        );
+                        crate::ui_polish::badge(&mut badge_ui, text, *color);
+                    }
+                    let mut load_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(load_rect)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    );
+                    load_clicked = load_ui
+                        .add_enabled(enabled, egui::Button::new("Load"))
+                        .clicked();
+                    if !badges_in_header && !badges.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = spacing;
+                            for (text, color) in &badges {
+                                crate::ui_polish::badge_wrapped(ui, text, *color);
+                            }
+                        });
+                    }
+                    // Presence icons and last-saved date, as the
+                    // game's load menu shows them. A presence with
+                    // no imported PDA icon falls back to a text
+                    // badge rather than vanishing or prompting.
+                    let present: Vec<(&str, &str)> = presence(save)
+                        .into_iter()
+                        .filter(|(present, _, _)| *present)
+                        .map(|(_, ping_type, label)| (ping_type, label))
+                        .collect();
+                    let date_label = save.date_ticks.and_then(saved_date_label);
+                    if !present.is_empty() || date_label.is_some() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = spacing;
+                            for (ping_type, label) in &present {
+                                match ping_icons.get(*ping_type) {
+                                    Some(icon) => {
+                                        let file = if icon.file.contains('/') {
+                                            icon.file.clone()
+                                        } else {
+                                            format!("ping-icons/{}", icon.file)
+                                        };
+                                        let (rect, response) = ui.allocate_exact_size(
+                                            egui::vec2(22.0, 22.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        if let Some(texture) =
+                                            icons.get(ui.ctx(), data_root, &file, 0)
+                                        {
+                                            ui.painter_at(rect).image(
+                                                texture.id(),
+                                                rect,
+                                                egui::Rect::from_min_max(
+                                                    egui::Pos2::ZERO,
+                                                    egui::pos2(1.0, 1.0),
+                                                ),
+                                                crate::ui_polish::ACCENT(),
+                                            );
+                                        }
+                                        response.hover_text_once(*label);
+                                    }
+                                    None => {
+                                        crate::ui_polish::badge_wrapped(
+                                            ui,
+                                            label,
+                                            crate::ui_polish::MUTED(),
+                                        );
+                                    }
+                                }
+                            }
+                            if let Some(date_label) = &date_label {
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(date_label).weak())
+                                        .selectable(false),
+                                );
+                            }
+                        });
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(save.folder.display().to_string()).weak(),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Wrap)
+                        .selectable(false),
+                    );
+                });
+            });
+        });
+    (load_clicked, frame.response.rect)
+}
+
 impl Saves {
     /// Start a single background read. The Python source is embedded in the app binary,
     /// and the selected path is passed as an argument rather than interpolated as code.
@@ -306,6 +683,7 @@ impl Saves {
                 Ok(value) => {
                     self.snapshot = Some(Arc::new(value));
                     self.loaded = Some(SystemTime::now());
+                    self.collapse_detected_pending = true;
                 }
                 Err(error) => self.error = Some(error),
             }
@@ -382,6 +760,9 @@ impl Saves {
     }
     /// Rescan the active game's detected saves.
     fn refresh_detected(&mut self) {
+        // Screenshots change when the game saves again; drop
+        // cached thumbnails so Refresh shows the current ones.
+        self.save_icons.clear();
         let game = crate::game_profile::active();
         self.detected = Some(merge_detected_saves(
             detected_saves_folders(game)
@@ -433,102 +814,79 @@ impl Saves {
                     if ui.button("Unload").clicked() { self.snapshot = None; self.loaded = None; self.error = None; }
                 });
             });
-            ui.horizontal_wrapped(|ui| {
-                ui.strong("Detected Saves");
-                if ui.button("Refresh Save List").clicked() {
-                    self.refresh_detected();
+            let force_collapse = std::mem::take(&mut self.collapse_detected_pending);
+            let mut detected_header = crate::ui_polish::CollapsingCustomHeader::with_open(
+                ui,
+                "detected-saves",
+                true,
+                force_collapse.then_some(false),
+                true,
+            );
+            let mut refresh_detected = false;
+            detected_header.show_header(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong("Detected Saves");
+                    if ui.button("Refresh Save List").clicked() {
+                        refresh_detected = true;
+                    }
+                });
+                false
+            });
+            if refresh_detected {
+                self.refresh_detected();
+            }
+            detected_header.body(ui, |ui| {
+                // Imported PDA icons for presence rows; absent data
+                // simply means text badges on the cards.
+                let data_root = crate::storage::data_dir();
+                let ping_path = data_root.join("ping-icons.json");
+                let ping_stamp = (
+                    ping_path.clone(),
+                    std::fs::metadata(&ping_path)
+                        .and_then(|meta| meta.modified())
+                        .ok(),
+                    std::fs::metadata(&ping_path).map(|meta| meta.len()).unwrap_or(0),
+                );
+                if self.ping_stamp.as_ref() != Some(&ping_stamp) {
+                    self.ping_stamp = Some(ping_stamp);
+                    let document = std::fs::read(&ping_path)
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+                    self.ping_icons =
+                        crate::save_map::parse_ping_icons(document.as_ref()).0;
+                    self.save_icons.clear();
+                }
+                let mut load_detected: Option<String> = None;
+                // Taken out so cards can borrow the icon cache mutably
+                // while iterating; restored immediately after.
+                if let Some(detected) = self.detected.take() {
+                    if detected.is_empty() {
+                        ui.weak("No saves detected.");
+                    }
+                    for save in &detected {
+                        let selected = self.folder == save.folder.to_string_lossy();
+                        let enabled = self.receiver.is_none() && self.picker.is_none();
+                        let (load_clicked, _) = detected_save_card(
+                            ui,
+                            save,
+                            selected,
+                            enabled,
+                            &mut self.save_icons,
+                            &self.ping_icons,
+                            &data_root,
+                        );
+                        ui.add_space(6.0);
+                        if load_clicked {
+                            load_detected = Some(save.folder.to_string_lossy().into_owned());
+                        }
+                    }
+                    self.detected = Some(detected);
+                }
+                if let Some(folder) = load_detected {
+                    self.folder = folder;
+                    self.read(ctx);
                 }
             });
-            let mut load_detected: Option<String> = None;
-            let mut select_detected: Option<String> = None;
-            if let Some(detected) = &self.detected {
-                if detected.is_empty() {
-                    ui.weak("No saves detected.");
-                }
-                for save in detected {
-                    let selected = self.folder == save.folder.to_string_lossy();
-                    let enabled = self.receiver.is_none() && self.picker.is_none();
-                    let fill = if selected {
-                        crate::ui_polish::SELECTED_FILL()
-                    } else {
-                        crate::ui_polish::CARD_FILL()
-                    };
-                    let frame = egui::Frame::new()
-                        .fill(fill)
-                        .stroke(egui::Stroke::new(1_f32, crate::ui_polish::CARD_STROKE()))
-                        .inner_margin(egui::Margin::symmetric(10, 8))
-                        .corner_radius(6)
-                        .show(ui, |ui| {
-                            ui.set_width((ui.available_width() - 20.0).max(0.0));
-                            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.strong(&save.name);
-                                    let load_clicked = ui
-                                        .with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                ui.add_enabled(enabled, egui::Button::new("Load"))
-                                                    .clicked()
-                                            },
-                                        )
-                                        .inner;
-                                    if load_clicked {
-                                        ui.data_mut(|data| {
-                                            data.insert_temp(
-                                                egui::Id::new("detected-save-load"),
-                                                save.folder.to_string_lossy().into_owned(),
-                                            )
-                                        });
-                                    }
-                                    if let Some(mode) = save.mode {
-                                        crate::ui_polish::badge(
-                                            ui,
-                                            mode,
-                                            crate::ui_polish::MUTED(),
-                                        );
-                                    }
-                                    if let Some(play_time) = save.play_time {
-                                        crate::ui_polish::badge(
-                                            ui,
-                                            &crate::format::duration_short(play_time as f64),
-                                            crate::ui_polish::MUTED(),
-                                        );
-                                    }
-                                    if save.corrupted {
-                                        crate::ui_polish::badge(
-                                            ui,
-                                            "Corrupted",
-                                            crate::ui_polish::GOLD(),
-                                        );
-                                    }
-                                });
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(save.folder.display().to_string())
-                                            .weak(),
-                                    )
-                                    .wrap_mode(egui::TextWrapMode::Wrap)
-                                    .selectable(false),
-                                );
-                            });
-                        });
-                    ui.add_space(6.0);
-                    if let Some(folder) = ui.data_mut(|data| {
-                        data.remove_temp::<String>(egui::Id::new("detected-save-load"))
-                    }) {
-                        load_detected = Some(folder);
-                    } else if enabled && frame.response.interact(egui::Sense::click()).clicked() {
-                        select_detected = Some(save.folder.to_string_lossy().into_owned());
-                    }
-                }
-            }
-            if let Some(folder) = select_detected {
-                self.folder = folder;
-            }
-            if let Some(folder) = load_detected {
-                self.folder = folder;
-                self.read(ctx);
-            }
             if self.receiver.is_some() { crate::ui_polish::loading_row(ui, "Reading save…"); }
             if let Some(error) = &self.error {
                 crate::ui_polish::error_label(ui, error);
@@ -1125,7 +1483,7 @@ mod tests {
         // it via a .NET StreamWriter with Encoding.UTF8).
         write(
             "slot0000",
-            "\u{feff}{\"version\":2,\"gameTime\":3661,\"dateTicks\":638000000000000000,\"startTicks\":637000000000000000,\"changeSet\":83031,\"protoBufVersion\":13,\"session\":\"abc\",\"gameMode\":0,\"isFallback\":false,\"corrupted\":false}\n",
+            "\u{feff}{\"version\":2,\"gameTime\":3661,\"dateTicks\":639343397400000000,\"startTicks\":637000000000000000,\"changeSet\":83031,\"protoBufVersion\":13,\"session\":\"abc\",\"gameMode\":0,\"isFallback\":false,\"cyclopsPresent\":true,\"seamothPresent\":false,\"exosuitPresent\":true,\"rocketPresent\":false,\"basePresent\":true,\"seatruckPresent\":true,\"corrupted\":false}\n",
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
         write(
@@ -1133,6 +1491,7 @@ mod tests {
             r#"{"gameTime": 120, "gameMode": 3, "corrupted": true}"#,
         );
         write("slot0002", "not json");
+        std::fs::write(root.join("slot0000").join("screenshot.jpg"), b"jpeg").unwrap();
         std::fs::create_dir_all(root.join("not-a-save")).unwrap();
         std::fs::write(root.join("loose.txt"), "x").unwrap();
 
@@ -1148,6 +1507,12 @@ mod tests {
         assert_eq!(survival.mode, Some("Survival"));
         assert_eq!(survival.play_time, Some(3661));
         assert!(!survival.corrupted);
+        assert_eq!(survival.date_ticks, Some(639_343_397_400_000_000));
+        assert!(survival.cyclops_present && survival.exosuit_present && survival.base_present);
+        assert!(survival.seatruck_present && !survival.snowfox_present);
+        assert!(!survival.seamoth_present && !survival.rocket_present);
+        assert!(survival.screenshot);
+        assert!(!creative.screenshot);
         let unreadable = saves.iter().find(|save| save.name == "slot0002").unwrap();
         assert_eq!(unreadable.mode, None);
         assert_eq!(unreadable.play_time, None);
@@ -1239,5 +1604,337 @@ mod tests {
             "Queued on Radio"
         );
         assert_eq!(super::event_status(&save, "world:explosion"), "Not Tracked");
+    }
+    #[test]
+    fn saved_date_label_uses_local_ticks() {
+        assert_eq!(
+            super::saved_date_label(639_343_397_400_000_000).as_deref(),
+            Some("Saved 31 Dec 2026, 18:49")
+        );
+        assert_eq!(super::saved_date_label(0), None);
+        assert_eq!(super::saved_date_label(-1), None);
+        // The game's fallback GameInfo stamps 2015-01-01.
+        assert_eq!(
+            super::saved_date_label(635_556_672_000_000_000).as_deref(),
+            Some("Saved 1 Jan 2015, 00:00")
+        );
+    }
+    #[test]
+    fn detected_save_cards_are_uniform_and_only_load_acts() {
+        let save = |name: &str| super::DetectedSave {
+            name: name.to_owned(),
+            folder: std::path::PathBuf::from(format!(
+                "/Users/user/Desktop/Subnautica/Subnautica.app/SNAppData/SavedGames/{name}"
+            )),
+            modified: std::time::SystemTime::UNIX_EPOCH,
+            play_time: Some(3661),
+            mode: Some("Survival"),
+            corrupted: false,
+            date_ticks: Some(639_343_397_400_000_000),
+            cyclops_present: true,
+            seamoth_present: false,
+            exosuit_present: false,
+            rocket_present: false,
+            base_present: true,
+            seatruck_present: false,
+            snowfox_present: false,
+            alan_in_head: false,
+            alan_in_body: false,
+            screenshot: false,
+        };
+        let saves: Vec<_> = (0..7).map(|i| save(&format!("slot000{i}"))).collect();
+        let ctx = super::egui::Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        let mut icons = crate::icon_cache::Cache::default();
+        // Cyclops has an imported icon; Base does not, so Base
+        // falls back to a text badge.
+        let ping_icons = std::collections::BTreeMap::from([(
+            "Cyclops".to_owned(),
+            crate::save_map::PingIcon {
+                file: "cyclops.png".to_owned(),
+                width: 64,
+                height: 64,
+            },
+        )]);
+        let mut time = 0.0;
+        let mut frame = |icons: &mut crate::icon_cache::Cache,
+                         events: Vec<super::egui::Event>|
+         -> (super::egui::FullOutput, Vec<super::egui::Rect>, Vec<usize>) {
+            time += 1.0 / 60.0;
+            let mut rects = Vec::new();
+            let mut clicked = Vec::new();
+            let output = ctx.run(
+                super::egui::RawInput {
+                    screen_rect: Some(super::egui::Rect::from_min_size(
+                        super::egui::Pos2::ZERO,
+                        super::egui::vec2(1500.0, 1000.0),
+                    )),
+                    events,
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    super::egui::CentralPanel::default().show(ctx, |ui| {
+                        crate::ui_polish::reading_column(ui, |ui| {
+                            crate::ui_polish::central_scroll(ui, "saves-test-scroll", |ui| {
+                                for (index, save) in saves.iter().enumerate() {
+                                    let (load, rect) = super::detected_save_card(
+                                        ui,
+                                        save,
+                                        index == 0,
+                                        true,
+                                        icons,
+                                        &ping_icons,
+                                        std::path::Path::new("/nonexistent"),
+                                    );
+                                    rects.push(rect);
+                                    if load {
+                                        clicked.push(index);
+                                    }
+                                    ui.add_space(6.0);
+                                }
+                            });
+                        });
+                    });
+                },
+            );
+            (output, rects, clicked)
+        };
+        let (output, rects, clicked) = frame(&mut icons, Vec::new());
+        assert!(clicked.is_empty());
+        assert_eq!(rects.len(), 7);
+        for rect in &rects {
+            assert!(
+                (rect.width() - rects[0].width()).abs() < 0.5
+                    && (rect.left() - rects[0].left()).abs() < 0.5,
+                "cards must not staircase: {rects:?}"
+            );
+            assert!(rect.width() <= crate::ui_polish::READING_MAX_WIDTH);
+        }
+        let texts: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                super::egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect();
+        for expected in [
+            "Survival",
+            "1h 1m",
+            "Saved 31 Dec 2026, 18:49",
+            "Base",
+            "Load",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing full text {expected:?} in {texts:?}"
+            );
+        }
+        assert!(
+            !texts.iter().any(|text| text == "…" || text == "..."),
+            "badges must not truncate: {texts:?}"
+        );
+        // Clicking a card body does nothing.
+        let body = rects[1].left_top() + super::egui::vec2(40.0, 20.0);
+        type FrameFn<'a> = dyn FnMut(
+                &mut crate::icon_cache::Cache,
+                Vec<super::egui::Event>,
+            ) -> (super::egui::FullOutput, Vec<super::egui::Rect>, Vec<usize>)
+            + 'a;
+        let click = |icons: &mut crate::icon_cache::Cache,
+                     frame: &mut FrameFn<'_>,
+                     pos: super::egui::Pos2|
+         -> Vec<usize> {
+            frame(
+                icons,
+                vec![
+                    super::egui::Event::PointerMoved(pos),
+                    super::egui::Event::PointerButton {
+                        pos,
+                        button: super::egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: super::egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            frame(
+                icons,
+                vec![super::egui::Event::PointerButton {
+                    pos,
+                    button: super::egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: super::egui::Modifiers::NONE,
+                }],
+            )
+            .2
+        };
+        assert!(click(&mut icons, &mut frame, body).is_empty());
+        // Clicking the second card's Load button loads that save.
+        let load_pos = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                super::egui::Shape::Text(text) if text.galley.job.text == "Load" => Some(
+                    super::egui::pos2(text.pos.x - 9.0, text.pos.y + text.galley.size().y * 0.5),
+                ),
+                _ => None,
+            })
+            .nth(1)
+            .expect("second Load button");
+        assert_eq!(click(&mut icons, &mut frame, load_pos), [1]);
+
+        // Narrow cards stay uniform and badges wrap whole
+        // instead of truncating.
+        let narrow_ctx = super::egui::Context::default();
+        let mut narrow_rects = Vec::new();
+        let output = narrow_ctx.run(
+            super::egui::RawInput {
+                screen_rect: Some(super::egui::Rect::from_min_size(
+                    super::egui::Pos2::ZERO,
+                    super::egui::vec2(420.0, 800.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                super::egui::CentralPanel::default().show(ctx, |ui| {
+                    for save in &saves[..2] {
+                        let (_, rect) = super::detected_save_card(
+                            ui,
+                            save,
+                            false,
+                            true,
+                            &mut icons,
+                            &ping_icons,
+                            std::path::Path::new("/nonexistent"),
+                        );
+                        narrow_rects.push(rect);
+                        ui.add_space(6.0);
+                    }
+                });
+            },
+        );
+        assert_eq!(narrow_rects.len(), 2);
+        assert!((narrow_rects[0].width() - narrow_rects[1].width()).abs() < 0.5);
+        assert!(narrow_rects.iter().all(|rect| rect.right() <= 420.0));
+        let texts: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                super::egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|text| text == "Survival"), "{texts:?}");
+        assert!(!texts.iter().any(|text| text == "…" || text == "..."));
+    }
+    #[test]
+    fn detected_list_collapses_only_after_successful_load() {
+        // Failed load: no collapse.
+        let mut saves = super::Saves::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        saves.receiver = Some(rx);
+        tx.send(Err("nope".into())).unwrap();
+        saves.poll();
+        assert!(!saves.collapse_detected_pending);
+        // Successful load: collapse pending.
+        let (tx, rx) = std::sync::mpsc::channel();
+        saves.receiver = Some(rx);
+        tx.send(Ok(serde_json::json!({"folder": "slot0000"})))
+            .unwrap();
+        saves.poll();
+        assert!(saves.collapse_detected_pending);
+
+        // Rendering consumes the pending collapse; the card is
+        // hidden, and clicking the header triangle re-expands.
+        saves.snapshot = None;
+        saves.detected_game = Some(crate::game_profile::active());
+        saves.detected = Some(vec![super::DetectedSave {
+            name: "slot0000".to_owned(),
+            folder: std::path::PathBuf::from("/tmp/slot0000"),
+            modified: std::time::SystemTime::UNIX_EPOCH,
+            play_time: Some(60),
+            mode: Some("Survival"),
+            corrupted: false,
+            date_ticks: None,
+            cyclops_present: false,
+            seamoth_present: false,
+            exosuit_present: false,
+            rocket_present: false,
+            base_present: false,
+            seatruck_present: false,
+            snowfox_present: false,
+            alan_in_head: false,
+            alan_in_body: false,
+            screenshot: false,
+        }]);
+        let ctx = super::egui::Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        let mut time = 0.0;
+        let mut frame = |saves: &mut super::Saves, events: Vec<super::egui::Event>| {
+            time += 1.0 / 60.0;
+            ctx.run(
+                super::egui::RawInput {
+                    screen_rect: Some(super::egui::Rect::from_min_size(
+                        super::egui::Pos2::ZERO,
+                        super::egui::vec2(1200.0, 800.0),
+                    )),
+                    events,
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| saves.ui(ctx),
+            )
+        };
+        let texts = |output: &super::egui::FullOutput| -> Vec<String> {
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    super::egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let _output = frame(&mut saves, Vec::new());
+        assert!(!saves.collapse_detected_pending, "pending consumed");
+        let output = frame(&mut saves, Vec::new());
+        assert!(
+            !texts(&output).iter().any(|text| text == "slot0000"),
+            "card hidden after auto-collapse: {:?}",
+            texts(&output)
+        );
+        let header_pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                super::egui::Shape::Text(text) if text.galley.job.text == "Detected Saves" => Some(
+                    super::egui::pos2(text.pos.x - 9.0, text.pos.y + text.galley.size().y * 0.5),
+                ),
+                _ => None,
+            })
+            .expect("Detected Saves header");
+        // Triangle slot sits left of the header text.
+        let triangle = header_pos;
+        for pressed in [true, false] {
+            frame(
+                &mut saves,
+                vec![
+                    super::egui::Event::PointerMoved(triangle),
+                    super::egui::Event::PointerButton {
+                        pos: triangle,
+                        button: super::egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: super::egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        let output = frame(&mut saves, Vec::new());
+        assert!(
+            texts(&output).iter().any(|text| text == "slot0000"),
+            "manual expand shows the card again: {:?}",
+            texts(&output)
+        );
     }
 }

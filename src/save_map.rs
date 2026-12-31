@@ -1740,7 +1740,9 @@ fn module_list(value: &Value) -> Vec<Module> {
         .collect()
 }
 
-fn parse_ping_icons(document: Option<&Value>) -> (BTreeMap<String, PingIcon>, HashSet<String>) {
+pub(crate) fn parse_ping_icons(
+    document: Option<&Value>,
+) -> (BTreeMap<String, PingIcon>, HashSet<String>) {
     let mut icons = BTreeMap::new();
     let missing_optional = document
         .map(|document| string_list(&document["missing_optional"]))
