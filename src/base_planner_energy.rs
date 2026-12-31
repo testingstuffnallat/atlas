@@ -322,7 +322,7 @@ fn power_piece(
         "thermal" => {
             // No canonical default temperature exists: output is
             // linear in placement heat, so the chosen temperature
-            // stays in the internal assumptions for MCP summaries.
+            // stays in the assumptions shown under Calculation Basis.
             summary.assumptions.push(format!(
                 "Thermal \u{2013} {} \u{b0}C",
                 temperature.round() as i32

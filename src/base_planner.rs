@@ -2399,15 +2399,21 @@ impl Planner {
                         },
                     );
                 });
-                for assumption in &summary.assumptions {
-                    ui.weak(assumption);
-                }
-                for unknown in &summary.unknown {
-                    ui.weak(unknown);
-                }
                 let curves = self.power_curves();
                 self.power_simulation
                     .ui(ui, &crate::planning::load(&self.root, ui.ctx()), &curves);
+                for unknown in &summary.unknown {
+                    ui.weak(unknown);
+                }
+                if !summary.assumptions.is_empty() {
+                    crate::ui_polish::collapsing_header(ui, "Calculation Basis")
+                        .id_salt("power-calculation-basis")
+                        .show(ui, |ui| {
+                            for basis in &summary.assumptions {
+                                ui.weak(basis);
+                            }
+                        });
+                }
             },
         );
     }
