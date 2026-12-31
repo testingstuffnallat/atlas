@@ -420,6 +420,57 @@ class View:
                     {"kind": kind, "document": document}
                 )
 
+        self._load_physics_colliders()
+
+    def _load_physics_colliders(self):
+        """Native collider records from SchemaProbe physics state.
+
+        AssetStudio dumps BoxColliders as stubs (PathID/type only), so
+        the real Cyclops room triggers have no owner or bounds in the
+        dump. Physics state carries the version-checked native fields.
+        """
+        path = self.folder / "physics-state.json"
+        if not path.is_file():
+            return
+        try:
+            states = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (ValueError, OSError):
+            return
+        if not isinstance(states, dict):
+            return
+        for source, records in states.items():
+            if not isinstance(records, dict):
+                continue
+            for record in records.values():
+                if not isinstance(record, dict):
+                    continue
+                if record.get("kind") != "BoxCollider":
+                    continue
+                if not record.get("supported"):
+                    continue
+                try:
+                    go = (source, int(record["game_object"]))
+                    center = [float(v) for v in record["center"]]
+                    size = [float(v) for v in record["size"]]
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if len(center) != 3 or len(size) != 3:
+                    continue
+                document = {
+                    "m_IsTrigger": bool(record.get("trigger")),
+                    "m_Center": dict(zip("XYZ", center)),
+                    "m_Size": dict(zip("XYZ", size)),
+                }
+                existing = self.colliders_by_go.setdefault(go, [])
+                if not any(
+                    item["kind"] == "BoxCollider"
+                    and item["document"] == document
+                    for item in existing
+                ):
+                    existing.append(
+                        {"kind": "BoxCollider", "document": document}
+                    )
+
     @staticmethod
     def owner_go(source, document):
         if not isinstance(document, dict):
@@ -588,6 +639,10 @@ class Extractor:
             args.dotnet,
             self.game / "Managed",
             args.schema_probe,
+            # Cyclops room triggers are native BoxColliders whose
+            # AssetStudio dumps are stubs; SchemaProbe physics state
+            # carries their owner, trigger flag, centre and size.
+            extra_dump_types={"BoxCollider"},
             canonical=shared is not None,
         )
         self.views = {}
@@ -1073,9 +1128,9 @@ class Extractor:
             if not isinstance(room_value, int) or room_value not in self.room_by_value:
                 raise ValueError(f"Unknown Cyclops room {room_value!r}")
             # Real Cyclops RoomLinks sit on FX/FireSpawnPoints room
-            # nodes; the room trigger BoxCollider is in that node's
-            # descendant hierarchy, not necessarily on the same
-            # GameObject. Union every descendant trigger bound.
+            # nodes, each carrying its trigger BoxCollider on the
+            # same GameObject (native fields via physics state).
+            # Union same-node and descendant trigger bounds.
             colliders = []
             for descendant in view.descendants(go):
                 for item in view.colliders_by_go.get(descendant, []):

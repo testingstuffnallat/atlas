@@ -31,6 +31,13 @@ class FailureSummaryTests(unittest.TestCase):
             "Placed Objects failed: Windows helper startup failed (DLL initialisation)",
         )
 
+    def test_relative_node_path_is_not_redacted(self):
+        raw = (
+            "ValueError: No Cyclops room trigger BoxCollider under "
+            "FX/FireSpawnPoints/LowerSeamothRoom (3 descendant nodes)"
+        )
+        self.assertEqual(orchestrator.concise_failure_message(raw), raw)
+
     def test_nested_dependency_text_collapses(self):
         raw = "Also Required data failed to import: A: COMMAND [x] " + "x" * 5000
         self.assertEqual(

@@ -461,7 +461,7 @@ def concise_failure_message(message, label=None):
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     line = next((line for line in lines if not line.startswith(("COMMAND ", "Traceback", 'File "'))), "")
     line = re.sub(r"\s+See\s+(?:[A-Za-z]:\\|/|\\\\)\S+.*$", "", line)
-    line = re.sub(r"(?:[A-Za-z]:\\|\\\\[^\s]+\\|/[^\s]+/)[^\s:'\"]+", "<path>", line)
+    line = re.sub(r"(?<![\w/])(?:[A-Za-z]:\\|\\\\[^\s]+\\|/[^\s]+/)[^\s:'\"]+", "<path>", line)
     if "Also Required data failed to import:" in line:
         line = "Required data failed to import"
     if len(line) > 240:

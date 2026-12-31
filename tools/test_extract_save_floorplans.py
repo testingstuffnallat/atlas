@@ -10,7 +10,7 @@ import numpy as np
 import extract_save_floorplans as m
 
 
-def write_view(root, objects):
+def write_view(root, objects, physics=None):
     """objects: list of (ident, name, kind, document-or-text)."""
     rows = []
     for ident, name, kind, document in objects:
@@ -22,6 +22,10 @@ def write_view(root, objects):
         rows.append([ident, name, kind, "test.bundle", str(path)])
     (root / "asset-index.json").write_text(json.dumps(rows), encoding="utf-8")
     (root / "primary-source").write_text("test.bundle", encoding="utf-8")
+    if physics is not None:
+        (root / "physics-state.json").write_text(
+            json.dumps(physics), encoding="utf-8"
+        )
     return m.View(root, {})
 
 
@@ -229,6 +233,7 @@ class SaveFloorplanTests(unittest.TestCase):
     def test_cyclops_decks_come_from_room_trigger_bounds(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            physics = {}
             objects = [
                 (1, "Cyclops", "GameObject", game_object("Cyclops")),
                 (11, "", "Transform", transform(1, children=(12, 13))),
@@ -240,20 +245,25 @@ class SaveFloorplanTests(unittest.TestCase):
                 objects.append((go, f"Room{room}", "GameObject",
                                 game_object(f"Room{room}")))
                 objects.append((transform_id, "", "Transform",
-                                transform(go, parent=11, position=(0, y, 0), children=(40 + go,))))
+                                transform(go, parent=11, position=(0, y, 0))))
                 objects.append((20 + go, "RoomLinks", "MonoBehaviour",
                                 component(go, f"\tSInt32 room = {room}\n")))
-                objects.append((100 + go, "Trigger", "GameObject",
-                                game_object("Trigger")))
-                objects.append((40 + go, "", "Transform",
-                                transform(100 + go, parent=transform_id)))
+                # Real Cyclops layout: trigger BoxCollider on the
+                # RoomLinks node itself, dumped by AssetStudio as a
+                # stub; native fields arrive via physics state.
                 objects.append((30 + go, "", "BoxCollider", {
-                    "m_GameObject": {"m_FileID": 0, "m_PathID": 100 + go},
-                    "m_Center": {"X": 0, "Y": 0, "Z": 0},
-                    "m_Size": {"X": 4, "Y": 2, "Z": 8},
-                    "m_IsTrigger": True,
+                    "m_PathID": 30 + go, "type": "BoxCollider",
+                    "classID": 65, "byteSize": 52,
                 }))
-            view = write_view(root, objects)
+                physics[str(30 + go)] = {
+                    "kind": "BoxCollider", "supported": True,
+                    "game_object": str(go), "trigger": True,
+                    "enabled": True, "center": [0, 0, 0],
+                    "size": [4, 2, 8],
+                }
+            view = write_view(
+                root, objects, physics={"test.bundle": physics}
+            )
             triangles = np.asarray([
                 [[-2, -4, -4], [2, -4, -4], [2, 4, 4]],
                 [[-2, -4, -4], [2, 4, 4], [-2, 4, 4]],

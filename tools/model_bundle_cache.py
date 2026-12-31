@@ -596,6 +596,17 @@ class BundleCache:
         (folder / "render-state.json").write_text(
             json.dumps({primary: self.render_states.get(primary, {})}), encoding="utf-8"
         )
+        # Physics consumers need native collider records for every
+        # source in the view, not only the primary prefab source:
+        # AssetStudio collider dumps are stubs without owner or bounds.
+        sources = {row[3] for row in assets.values()}
+        (folder / "physics-state.json").write_text(
+            json.dumps({
+                source: self.render_states.get(source, {})
+                for source in sorted(sources)
+            }) if self.physics else "{}",
+            encoding="utf-8",
+        )
         ordered = sorted(assets.values(), key=lambda row: row[3] != primary)
         (folder / "asset-index.json").write_text(json.dumps(ordered), encoding="utf-8")
         (folder / "mesh-index.json").write_text(json.dumps(meshes), encoding="utf-8")
