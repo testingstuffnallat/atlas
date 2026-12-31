@@ -1500,6 +1500,213 @@ impl Drop for WriterThread {
     }
 }
 
+/// Whether Depth Colouring is the displayed depth shading in this
+/// export: Depth Map on, Terrain Textures not covering it (Mesh
+/// Depth exports already force textures off when queued).
+fn colour_depth_active(options: &Options) -> bool {
+    options.depth && options.depth_params.depth_colouring && !options.texture
+}
+fn colour_legend_active(options: &Options) -> bool {
+    colour_depth_active(options) && maps::depth_legend_active(options.depth_params)
+}
+
+/// Fill void/world-edge cells flat DEPTH_COLOUR_VOID in one export
+/// block. `pixels` is GL row order; the block sits at (`origin_x`,
+/// `origin_y`) in north-up output pixels of a `size` square, and
+/// `trim_inside` is the surface raster mask. This is the
+/// trim-style mask Depth Colouring applies without flipping the
+/// export's Trim Map Edge option.
+#[allow(clippy::too_many_arguments)]
+fn paint_export_void(
+    pixels: &mut [u8],
+    width: usize,
+    height: usize,
+    origin_x: usize,
+    origin_y: usize,
+    size: usize,
+    meta_width: usize,
+    meta_height: usize,
+    trim_inside: &[bool],
+) {
+    if size == 0 || meta_width == 0 || meta_height == 0 {
+        return;
+    }
+    for top in 0..height {
+        let gy = (meta_height - 1) - ((origin_y + top) * meta_height / size).min(meta_height - 1);
+        for x in 0..width {
+            let gx = ((origin_x + x) * meta_width / size).min(meta_width - 1);
+            if trim_inside
+                .get(gy * meta_width + gx)
+                .copied()
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            let index = ((height - 1 - top) * width + x) * 4;
+            if index + 4 <= pixels.len() {
+                pixels[index..index + 4].copy_from_slice(&[
+                    maps::DEPTH_COLOUR_VOID[0],
+                    maps::DEPTH_COLOUR_VOID[1],
+                    maps::DEPTH_COLOUR_VOID[2],
+                    255,
+                ]);
+            }
+        }
+    }
+}
+
+/// 3x5 bitmap glyphs for legend labels (digits, sign, m). Export
+/// decoration is CPU pixel work with no font rasteriser, so the
+/// Coord Y labels use this tiny fixed font scaled to the output.
+fn legend_glyph(ch: char) -> [&'static str; 5] {
+    match ch {
+        '0' => ["111", "101", "101", "101", "111"],
+        '1' => ["010", "110", "010", "010", "111"],
+        '2' => ["111", "001", "111", "100", "111"],
+        '3' => ["111", "001", "111", "001", "111"],
+        '4' => ["101", "101", "111", "001", "001"],
+        '5' => ["111", "100", "111", "001", "111"],
+        '6' => ["111", "100", "111", "101", "111"],
+        '7' => ["111", "001", "010", "010", "010"],
+        '8' => ["111", "101", "111", "101", "111"],
+        '9' => ["111", "101", "111", "001", "111"],
+        '+' => ["000", "010", "111", "010", "000"],
+        '-' => ["000", "000", "111", "000", "000"],
+        'm' => ["000", "110", "101", "101", "101"],
+        _ => ["000", "000", "000", "000", "000"],
+    }
+}
+
+/// Draw the Colour Depth legend bar into one export block, centred
+/// at the bottom of the full `size` square output: gradient from
+/// ramp max Coord Y (left) to min (right) with max/zero/min
+/// labels above it, matching desktop and web. `pixels` is GL row
+/// order for the block at (`origin_x`, `origin_y`) north-up.
+#[allow(clippy::too_many_arguments)]
+fn paint_export_legend(
+    pixels: &mut [u8],
+    width: usize,
+    height: usize,
+    origin_x: usize,
+    origin_y: usize,
+    size: usize,
+    params: maps::DepthParams,
+) {
+    if size < 96 || !maps::depth_legend_active(params) {
+        return;
+    }
+    let params = params.sanitized();
+    let bar_width = ((size as f32 * 0.45) as usize)
+        .clamp(80, 720)
+        .min(size - 16);
+    let bar_height = ((size as f32 * 0.012) as usize).clamp(10, 28);
+    let scale = (bar_height / 6).clamp(2, 5);
+    let label_height = 5 * scale + 4;
+    let bar_left = (size - bar_width) / 2;
+    let bar_top = size - 12 - bar_height;
+    let panel = [
+        bar_left.saturating_sub(8),
+        bar_top.saturating_sub(label_height + 4),
+        (bar_left + bar_width + 8).min(size),
+        (bar_top + bar_height + 8).min(size),
+    ];
+    let mut set = |gx: usize, gy: usize, rgb: [u8; 3], alpha: f32| {
+        if gx < origin_x || gy < origin_y {
+            return;
+        }
+        let (x, top) = (gx - origin_x, gy - origin_y);
+        if x >= width || top >= height {
+            return;
+        }
+        let index = ((height - 1 - top) * width + x) * 4;
+        if index + 4 > pixels.len() {
+            return;
+        }
+        for c in 0..3 {
+            pixels[index + c] =
+                (pixels[index + c] as f32 * (1.0 - alpha) + rgb[c] as f32 * alpha).round() as u8;
+        }
+        pixels[index + 3] = 255;
+    };
+    for gy in panel[1]..panel[3] {
+        for gx in panel[0]..panel[2] {
+            set(gx, gy, [4, 18, 28], 0.8);
+        }
+    }
+    for i in 0..bar_width {
+        let t = (i as f32 + 0.5) / bar_width as f32;
+        let y =
+            params.depth_colour_max_y - t * (params.depth_colour_max_y - params.depth_colour_min_y);
+        let c = maps::depth_colour_ramp(y, params);
+        let rgb = c.map(|v| v.clamp(0.0, 255.0) as u8);
+        for gy in bar_top..bar_top + bar_height {
+            set(bar_left + i, gy, rgb, 1.0);
+        }
+    }
+    // White border around the bar.
+    for gx in bar_left..bar_left + bar_width {
+        set(gx, bar_top, [255, 255, 255], 0.7);
+        set(gx, bar_top + bar_height - 1, [255, 255, 255], 0.7);
+    }
+    for gy in bar_top..bar_top + bar_height {
+        set(bar_left, gy, [255, 255, 255], 0.7);
+        set(bar_left + bar_width - 1, gy, [255, 255, 255], 0.7);
+    }
+    let label = |set: &mut dyn FnMut(usize, usize, [u8; 3], f32),
+                 text: &str,
+                 centre_x: usize,
+                 align: i32| {
+        let text_width = text.chars().count() * 4 * scale - scale;
+        let start_x = match align {
+            -1 => centre_x,
+            1 => centre_x.saturating_sub(text_width),
+            _ => centre_x.saturating_sub(text_width / 2),
+        };
+        let start_y = bar_top - label_height;
+        for (ci, ch) in text.chars().enumerate() {
+            for (row, bits) in legend_glyph(ch).iter().enumerate() {
+                for (col, bit) in bits.chars().enumerate() {
+                    if bit != '1' {
+                        continue;
+                    }
+                    for dy in 0..scale {
+                        for dx in 0..scale {
+                            set(
+                                start_x + (ci * 4 + col) * scale + dx,
+                                start_y + row * scale + dy,
+                                [255, 255, 255],
+                                1.0,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    };
+    let fmt_y = |y: f32| {
+        if y > 0.0 {
+            format!("+{y:.0} m")
+        } else {
+            format!("{y:.0} m")
+        }
+    };
+    label(&mut set, &fmt_y(params.depth_colour_max_y), bar_left, -1);
+    label(
+        &mut set,
+        &fmt_y(params.depth_colour_min_y),
+        bar_left + bar_width,
+        1,
+    );
+    if params.depth_colour_min_y < 0.0 && params.depth_colour_max_y > 0.0 {
+        let zero_x = bar_left
+            + (bar_width as f32 * params.depth_colour_max_y
+                / (params.depth_colour_max_y - params.depth_colour_min_y)) as usize;
+        if zero_x > bar_left + bar_width / 6 && zero_x < bar_left + bar_width * 5 / 6 {
+            label(&mut set, "0 m", zero_x, 0);
+        }
+    }
+}
+
 /// Replace GPU terrain colour with Mesh Depth shading where both
 /// have terrain. `pixels` is GL row order (bottom row first);
 /// `shaded` is north-up. GPU alpha, background, Trim Map Edge
@@ -2556,7 +2763,12 @@ impl Job {
         } else {
             [0., 0.]
         };
-        let trim_inside = if raster && options.trim_map_edge {
+        // Raster Trim Map Edge cuts through this mask; Depth
+        // Colouring also needs it (raster and mesh) for its flat
+        // void fill, without flipping the Trim option.
+        let trim_inside = if atlas.grids_available
+            && ((raster && options.trim_map_edge) || colour_depth_active(&options))
+        {
             Some(maps::trim_inside(&atlas.meta, &atlas.map_biomes))
         } else {
             None
@@ -2641,6 +2853,24 @@ impl Job {
     /// Composite in output pixel coordinates, retaining matching line widths across
     /// streamed blocks. Scanline polygon filling avoids per-pixel polygon tests.
     fn decorate(&self, pixels: &mut [u8], atlas: &Atlas) {
+        // Colour Depth void first, under grids/borders/objects as
+        // the desktop trim mask sits under its overlays; the
+        // legend bar goes on last, below.
+        if colour_depth_active(&self.options)
+            && let Some(trim_inside) = &self.trim_inside
+        {
+            paint_export_void(
+                pixels,
+                self.width,
+                self.height,
+                self.x,
+                self.y,
+                self.size,
+                atlas.meta.width,
+                atlas.meta.height,
+                trim_inside,
+            );
+        }
         let step = atlas.meta.world_size / self.size as f32;
         let world = |x: f32, y: f32| {
             [
@@ -2852,6 +3082,17 @@ impl Job {
                 }
             }
         }
+        if colour_legend_active(&self.options) {
+            paint_export_legend(
+                pixels,
+                self.width,
+                self.height,
+                self.x,
+                self.y,
+                self.size,
+                self.options.depth_params,
+            );
+        }
     }
     /// Grids-only raster block: nearest-cell sampling of the
     /// current layer grid, shaded like the 2D Depth/Biome maps.
@@ -2903,10 +3144,31 @@ impl Job {
                 let colour = if self.options.depth {
                     if !height.is_finite() {
                         egui::Color32::from_rgb(6, 21, 33)
+                    } else if self.options.depth_params.depth_colouring
+                        && view
+                            .names
+                            .get(region as usize)
+                            .is_some_and(|name| maps::void_biome(name))
+                    {
+                        // Flat void colour in Depth Colouring mode.
+                        egui::Color32::from_rgb(
+                            maps::DEPTH_COLOUR_VOID[0],
+                            maps::DEPTH_COLOUR_VOID[1],
+                            maps::DEPTH_COLOUR_VOID[2],
+                        )
                     } else {
                         let light = shader.value(&view.heights, meta, gx, gy);
                         if !self.options.biome {
-                            egui::Color32::from_gray((255.0 * light).clamp(0.0, 255.0) as u8)
+                            // Pure ramp x shade when colouring, grey
+                            // otherwise, through the shared formula.
+                            maps::depth_colour(
+                                height,
+                                light,
+                                [128.0; 3],
+                                self.options.depth_params,
+                                true,
+                                0.0,
+                            )
                         } else {
                             let mut rgb = [0.0; 3];
                             let mut total = 0.0;
@@ -2929,16 +3191,18 @@ impl Job {
                                 }
                             }
                             for v in &mut rgb {
-                                *v = maps::biome_shaded_channel(
-                                    shader.pigment_channel(*v / total.max(1.0), light),
-                                    light,
-                                    self.options.biome_shading,
-                                );
+                                *v /= total.max(1.0);
                             }
-                            egui::Color32::from_rgb(
-                                rgb[0].clamp(0.0, 255.0) as u8,
-                                rgb[1].clamp(0.0, 255.0) as u8,
-                                rgb[2].clamp(0.0, 255.0) as u8,
+                            // Shared formula: biome pigment over
+                            // grey, or over the ramp by Biome
+                            // Shading when Depth Colouring is on.
+                            maps::depth_colour(
+                                height,
+                                light,
+                                rgb,
+                                maps::biome_tinted_params(self.options.depth_params, true),
+                                false,
+                                self.options.biome_shading,
                             )
                         }
                     }
@@ -3171,7 +3435,9 @@ impl Job {
                     regions: &surface.regions,
                     names: &atlas.meta.biomes,
                     params: self.options.depth_params,
-                    neutral: !self.options.biome || self.options.depth_params.neutral,
+                    neutral: !self.options.biome
+                        || (self.options.depth_params.neutral
+                            && !self.options.depth_params.depth_colouring),
                     biome_shading: self.options.biome_shading,
                     output_side: self.size,
                     rect: [self.x, self.y, self.width, self.height],
@@ -3445,6 +3711,85 @@ mod tests {
         assert_eq!(&pixels[4..8], &[20, 20, 20, 0]);
         assert_eq!(&pixels[8..12], &[1, 2, 3, 255]);
         assert_eq!(&pixels[12..16], &[40, 40, 40, 255]);
+    }
+    #[test]
+    fn colour_depth_export_void_legend_and_gating() {
+        let params = maps::DepthPreset::ColourDepth.params();
+        let options = Options {
+            depth: true,
+            texture: false,
+            depth_params: params,
+            ..Default::default()
+        };
+        assert!(colour_depth_active(&options));
+        assert!(colour_legend_active(&options));
+        // Depth Map off or Terrain Textures on: colouring is not
+        // the displayed shading, so no void mask or legend.
+        assert!(!colour_depth_active(&Options {
+            depth: false,
+            ..options.clone()
+        }));
+        assert!(!colour_depth_active(&Options {
+            texture: true,
+            ..options.clone()
+        }));
+        let mut no_legend = params;
+        no_legend.depth_legend = false;
+        assert!(!colour_legend_active(&Options {
+            depth_params: no_legend,
+            ..options.clone()
+        }));
+        // Void fill: 4x4 output over a 2x2 mask whose northern
+        // row is outside. GL row order is bottom first, so the
+        // void lands in the last row of the buffer.
+        let mut pixels = vec![9u8; 4 * 4 * 4];
+        paint_export_void(
+            &mut pixels,
+            4,
+            4,
+            0,
+            0,
+            4,
+            2,
+            2,
+            &[true, true, false, false],
+        );
+        assert_eq!(&pixels[0..4], &[9, 9, 9, 9], "south inside untouched");
+        assert_eq!(&pixels[48..52], &[0, 0, 127, 255], "north void flat");
+        // Legend bar: gradient ends are the ramp endpoint colours
+        // and the panel/labels paint above the bar.
+        let size = 512usize;
+        let mut image = vec![0u8; size * size * 4];
+        paint_export_legend(&mut image, size, size, 0, 0, size, params);
+        let px = |x: usize, top: usize| {
+            let i = ((size - 1 - top) * size + x) * 4;
+            [image[i], image[i + 1], image[i + 2], image[i + 3]]
+        };
+        let bar_width = ((size as f32 * 0.45) as usize).clamp(80, 720);
+        let bar_left = (size - bar_width) / 2;
+        let bar_height = ((size as f32 * 0.012) as usize).clamp(10, 28);
+        let bar_mid = size - 12 - bar_height / 2;
+        let left = px(bar_left + 2, bar_mid);
+        let right = px(bar_left + bar_width - 3, bar_mid);
+        assert!(left[0] > 200 && left[1] < 90, "legend left red {left:?}");
+        assert!(
+            right[2] > 90 && right[0] < 130,
+            "legend right purple {right:?}"
+        );
+        // Some label/panel pixel above the bar is painted.
+        let above = (0..size).any(|x| px(x, bar_mid - bar_height - 8)[3] == 255);
+        assert!(above, "legend labels painted");
+        // Legend off paints nothing.
+        let mut blank = vec![0u8; size * size * 4];
+        paint_export_legend(&mut blank, size, size, 0, 0, size, no_legend);
+        assert!(blank.iter().all(|v| *v == 0));
+        // GLSL ramp is generated from the authored stops.
+        let glsl = super::gpu::depth_ramp_glsl();
+        assert!(glsl.contains("depth_ramp") && glsl.contains("1650.0"));
+        // Stop colours are normalised floats, not 0-255 ints.
+        assert!(glsl.contains(&format!("{:.6}", 239.0 / 255.0)));
+        assert!(glsl.contains(&format!("{:.6}", 184.0 / 255.0)));
+        assert!(glsl.contains(&format!("{:.6}", 52.0 / 255.0)));
     }
     #[test]
     fn object_render_options_gate_without_losing_dialog_state() {

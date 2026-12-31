@@ -1762,6 +1762,17 @@ impl Viewer {
                         }
                     })),
                 });
+                // Colour Depth legend over the 3D terrain, same
+                // bar as the 2D map, while colouring is the
+                // displayed relief shading.
+                if relief && !terrain_colours {
+                    crate::maps::paint_depth_legend(
+                        &painter,
+                        rect,
+                        crate::maps::depth_params(),
+                        egui::TextStyle::Small.resolve(ui.style()),
+                    );
+                }
                 if inside_label {
                     crate::ui_polish::painted_label(
                         &painter,

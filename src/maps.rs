@@ -1194,10 +1194,6 @@ impl ReliefShader {
             brightness_span: (params.max_brightness - params.min_brightness).max(f32::EPSILON),
         }
     }
-    pub(crate) fn pigment_channel(&self, channel: f32, light: f32) -> f32 {
-        let original = 95.0 + 160.0 * channel / 255.0;
-        (175.0 + self.params.pigment_strength * (original - 175.0)) * light
-    }
     pub(crate) fn value(&self, heights: &[f32], meta: &Metadata, x: usize, y: usize) -> f32 {
         let h = heights[y * meta.width + x];
         let sample_cell = |dx: isize, dy: isize| {
