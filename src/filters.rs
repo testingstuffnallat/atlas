@@ -46,7 +46,19 @@ impl TypeFilters {
             return self.properties[&entity.id]["Scenery"].as_bool() == Some(true)
                 || self.properties[&entity.id]["Technical"].as_bool() == Some(true);
         }
-        self.properties[&entity.id][key].as_bool() == Some(true) || key == kind(entity).label()
+        // Capability keys are singular (Fragment, PDA, DataBox)
+        // while Kind labels are plural (Fragments, PDAs, Data
+        // Boxes), so map the key to its Kind instead of comparing
+        // against the label, which never matched.
+        let kind_matches = match key {
+            "Fragment" => kind(entity) == Kind::Fragment,
+            "PDA" => kind(entity) == Kind::PDA,
+            "DataBox" => kind(entity) == Kind::DataBox,
+            "Fauna" => kind(entity) == Kind::Fauna,
+            "Flora" => kind(entity) == Kind::Flora,
+            _ => key == kind(entity).label(),
+        };
+        self.properties[&entity.id][key].as_bool() == Some(true) || kind_matches
     }
     pub fn matches(&self, entity: &Entity) -> bool {
         self.selected.is_empty() || self.selected.iter().any(|key| self.has(entity, key))
@@ -92,5 +104,15 @@ mod tests {
         filters.selected.insert("Scannable".into());
         assert!(filters.matches(&a) && filters.matches(&b) && !filters.matches(&c));
         assert_eq!(filters.pickupable(&c), "Not extracted");
+        // Singular capability keys fall back to their Kind even
+        // when the imported property is missing or null.
+        let fragment = Entity {
+            id: "f".into(),
+            name: "Fragment".into(),
+            tech: "SeamothFragment".into(),
+            prefab: "WorldEntities/Fragments/SeamothFragment".into(),
+        };
+        assert!(filters.has(&fragment, "Fragment"));
+        assert!(!filters.has(&fragment, "PDA"));
     }
 }

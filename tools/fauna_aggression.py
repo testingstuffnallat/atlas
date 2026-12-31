@@ -30,9 +30,36 @@ AGGRESSION_COMPONENTS = {
     "EMPAttack": (("vehicle", "player"), False),
     "RangedAttack": (("target",), False),
     "CrawlerAttackLastTarget": (("target",), False),
+    # Proactive behaviours whose names carry no Aggressive/Attack
+    # marker the generic rules below would catch. Spellings are the
+    # decompiled type names, typos included.
+    "Crash": (("player",), False),
+    "PullCreatures": (("target", "player"), False),
+    "MushroomAttack": (("target",), False),
+    "SeaDragonAggressiveTowardsSharks": (("target", "player"), False),
+    "GhostLeviatanVoid": (("player",), False),
+    "RangedAttackLastTarget": (("target",), False),
+    "LavaLiazardRangedAttack": (("target",), False),
+    "RangeAttacker": (("target",), False),
+}
+# Infection-gated hostility: hostile, but only conditionally, so the
+# evidence says so instead of reading as unconditional.
+CONDITIONAL_COMPONENTS = {
+    "Warper": ("player",),
+    "WarperMeleeAttack": ("player",),
+}
+# Contact/radius hazards: they hurt on touch or proximity without
+# seeking the player. Defensive, never proactive hostile, and known
+# behaviour rather than unknown.
+CONTACT_COMPONENTS = {
+    "SeaTreaderMeleeAttack": ("player",),
+    "ShockerMeleeAttack": ("player",),
+    "JuvenileEmperorMeleeAttack": ("player",),
+    "HangingStinger": ("player",),
+    "Floater": ("player",),
+    "DamagePlayerInRadius": ("player",),
 }
 ATTACK_SUFFIXES = ("MeleeAttack",)
-DAMAGE_PLAYER_PREFIXES = ("DamagePlayer",)
 FIELD_RE = re.compile(
     r"aggress|bite|attack|damage", re.I
 )
@@ -74,6 +101,9 @@ def aggression_evidence(scalars, documents=None):
     components = []
     targets = set()
     retaliatory = False
+    conditional = False
+    contact = False
+    proactive = False
     fields = {}
     for name, values in sorted(scalars.items()):
         values = values or {}
@@ -89,39 +119,49 @@ def aggression_evidence(scalars, documents=None):
             components.append(name)
             targets.update(component_targets)
             retaliatory = retaliatory or component_retaliatory
-        elif name.startswith(DAMAGE_PLAYER_PREFIXES):
+            proactive = proactive or not component_retaliatory
+        elif name in CONDITIONAL_COMPONENTS:
             components.append(name)
-            if "touch" in name.lower() or "contact" in name.lower():
-                # Contact damage only hurts on touch: defensive,
-                # not proactive hostility.
-                targets.add("attacker")
-                retaliatory = True
-            else:
-                targets.add("player")
-        elif name.startswith("Aggressive"):
+            targets.update(CONDITIONAL_COMPONENTS[name])
+            conditional = True
+            proactive = True
+        elif name in CONTACT_COMPONENTS or name.startswith("DamagePlayer"):
+            # DamagePlayerInRadius is the only DamagePlayer* type in
+            # the game: a passive radius hazard, not aggression. An
+            # unknown future DamagePlayer* is treated the same way
+            # rather than as proactive hostility.
+            components.append(name)
+            targets.add("player")
+            contact = True
+        elif name.startswith("Aggressive") or name.endswith("AttackLastTarget"):
+            # Subclasses of the aggression behaviours keep the
+            # Aggressive prefix; *AttackLastTarget behaviours attack
+            # the creature's last target proactively.
             components.append(name)
             targets.add("target")
+            proactive = True
         elif name.endswith(ATTACK_SUFFIXES):
             # Attack behaviour only counts beside aggression evidence;
             # recorded so damage values stay attributable.
             components.append(name)
-    hostile = any(
-        (name in AGGRESSION_COMPONENTS and name != "AggressiveOnDamage")
-        or (
-            name.startswith(DAMAGE_PLAYER_PREFIXES)
-            and "touch" not in name.lower()
-            and "contact" not in name.lower()
-        )
-        or (name.startswith("Aggressive") and name != "AggressiveOnDamage")
-        for name in components
+    hostile = proactive
+    defensive = bool(not hostile and (retaliatory or contact))
+    retaliatory_only = bool(
+        not hostile and retaliatory and not contact and targets == {"attacker"}
     )
-    defensive = bool(not hostile and retaliatory and targets == {"attacker"})
+    # Numeric damage/aggression fields alone are not behaviour
+    # evidence: known needs a behaviour component, so fauna with
+    # only fields stay Unknown Behaviour.
+    known = bool(hostile or defensive)
     if not components and not fields:
         return None
     return {
         "hostile": hostile,
         "defensive": defensive,
-        "retaliatory_only": defensive,
+        "retaliatory_only": retaliatory_only,
+        "conditional": conditional,
+        "contact": contact,
+        "known": known,
         "targets": sorted(targets),
         "components": sorted(set(components)),
         "fields": fields,
@@ -137,6 +177,9 @@ def merge_evidence(items):
     merged = {
         "hostile": any(item["hostile"] for item in items),
         "defensive": False,
+        "conditional": any(item.get("conditional") for item in items),
+        "contact": any(item.get("contact") for item in items),
+        "known": any(item.get("known", item["hostile"]) for item in items),
         "targets": sorted({t for item in items for t in item["targets"]}),
         "components": sorted({c for item in items for c in item["components"]}),
         "fields": {},
@@ -148,7 +191,13 @@ def merge_evidence(items):
         for name, curves in item["curves"].items():
             merged["curves"].setdefault(name, {}).update(curves)
     merged["defensive"] = bool(
-        not merged["hostile"] and set(merged["targets"]) == {"attacker"}
+        not merged["hostile"]
+        and any(item.get("defensive") for item in items)
     )
-    merged["retaliatory_only"] = merged["defensive"]
+    merged["retaliatory_only"] = bool(
+        merged["defensive"]
+        and not merged["contact"]
+        and set(merged["targets"]) == {"attacker"}
+    )
+    merged["known"] = bool(merged["known"] or merged["hostile"] or merged["defensive"])
     return merged
