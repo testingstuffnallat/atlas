@@ -94,6 +94,12 @@ pub struct Viewer {
     debug_streaming: bool,
     fixed_receiver: Option<mpsc::Receiver<DetailLoad>>,
     fixed_started: bool,
+    /// Shared decode queue for full-detail tiles. Workers stay
+    /// alive for the view and pop whatever the wanted set needs,
+    /// so tiles evicted under the byte budget re-stream when the
+    /// camera returns instead of leaving permanent holes.
+    fixed_queue: Option<Arc<Mutex<Vec<TileEntry>>>>,
+    fixed_queued: std::collections::HashSet<String>,
     fixed_cancel: Arc<std::sync::atomic::AtomicBool>,
     fixed_priority: Arc<Mutex<LoadPriority>>,
     load_aspect: f32,
@@ -156,6 +162,8 @@ impl Viewer {
             load_aspect: 1.,
             fixed_receiver: None,
             fixed_started: false,
+            fixed_queue: None,
+            fixed_queued: Default::default(),
             fixed_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fixed_priority: Arc::new(Mutex::new(LoadPriority {
                 focus: [0.; 3],
@@ -420,6 +428,8 @@ impl Viewer {
                 .store(true, std::sync::atomic::Ordering::Release);
             self.fixed_receiver = None;
             self.fixed_started = false;
+            self.fixed_queue = None;
+            self.fixed_queued.clear();
             self.fixed_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
             self.tile_receiver = None;
             self.tile_pending = None;
@@ -428,6 +438,15 @@ impl Viewer {
             self.tile_view_key = Some(key);
         }
         if full_detail {
+            // Full-detail retention is bounded: a 1 m Full Terrain
+            // import cannot keep every tile's GPU buffers resident
+            // on unified-memory machines. The wanted set is the
+            // nearest tiles whose estimated bytes fit the budget;
+            // evicted or dropped tiles re-stream when the camera
+            // returns, and the status line reports how many sections
+            // sit outside the budget rather than silently reducing
+            // quality.
+            const FULL_DETAIL_TILE_BUDGET: usize = 1024 * 1024 * 1024;
             *self.fixed_priority.lock().unwrap() = LoadPriority {
                 focus,
                 radius,
@@ -438,21 +457,31 @@ impl Viewer {
                     Some(self.camera.matrix(self.load_aspect))
                 },
             };
-            {
-                let priority = *self.fixed_priority.lock().unwrap();
-                let mut ordered: Vec<&TileEntry> = self.tile_index.iter().collect();
-                ordered.sort_by_cached_key(|e| priority.rank(e.bounds));
-                self.debug_wanted = ordered.iter().map(|e| e.key.clone()).collect();
+            let priority = *self.fixed_priority.lock().unwrap();
+            let mut ordered: Vec<&TileEntry> = self.tile_index.iter().collect();
+            ordered.sort_by_cached_key(|e| priority.rank(e.bounds));
+            let mut wanted: Vec<&TileEntry> = Vec::new();
+            let mut wanted_bytes = 0usize;
+            for entry in ordered {
+                let bytes = entry.estimated_bytes();
+                if wanted_bytes + bytes <= FULL_DETAIL_TILE_BUDGET {
+                    wanted_bytes += bytes;
+                    wanted.push(entry);
+                }
             }
+            self.tile_budget_dropped = self.tile_index.len() - wanted.len();
+            if self.map_render_debug != debug::MapRenderDebug::Off {
+                self.debug_wanted = wanted.iter().map(|e| e.key.clone()).collect();
+            }
+            let wanted_keys: std::collections::HashSet<&str> =
+                wanted.iter().map(|e| e.key.as_str()).collect();
             if !self.fixed_started {
                 self.fixed_started = true;
                 let workers = tile_decode_workers();
                 let (tx, rx) = mpsc::sync_channel(workers * 2);
                 self.fixed_receiver = Some(rx);
-                // Shared priority queue: workers pop the nearest remaining tile,
-                // resorting only when the camera snapshot changes. Previously a
-                // single decoder thread loaded every full-detail tile serially.
-                let queue = Arc::new(Mutex::new((self.tile_index.clone(), None::<LoadPriority>)));
+                let queue = Arc::new(Mutex::new(Vec::<TileEntry>::new()));
+                self.fixed_queue = Some(queue.clone());
                 for _ in 0..workers {
                     let tx = tx.clone();
                     let queue = queue.clone();
@@ -468,16 +497,20 @@ impl Viewer {
                             }
                             let entry = {
                                 let mut state = queue.lock().unwrap();
+                                // Nearest queued tile first under the
+                                // latest camera snapshot.
                                 let latest = *priority.lock().unwrap();
-                                if state.1 != Some(latest) {
-                                    state.0.sort_by_cached_key(|e| {
-                                        std::cmp::Reverse(latest.rank(e.bounds))
-                                    });
-                                    state.1 = Some(latest);
-                                }
-                                state.0.pop()
+                                state.sort_by_cached_key(|e| {
+                                    std::cmp::Reverse(latest.rank(e.bounds))
+                                });
+                                state.pop()
                             };
-                            let Some(entry) = entry else { break };
+                            let Some(entry) = entry else {
+                                // Stay alive for re-streaming until
+                                // the view changes or reloads.
+                                std::thread::sleep(std::time::Duration::from_millis(50));
+                                continue;
+                            };
                             let result = read_detail(&root, &entry);
                             if tx.send((entry, result)).is_err() {
                                 break;
@@ -487,8 +520,24 @@ impl Viewer {
                     });
                 }
             }
-            // Upload several ready chunks per frame without spawning thousands of
-            // threads or decoding files on the UI thread. Prefetch remains bounded.
+            // Enqueue wanted tiles that are not loaded, queued or
+            // failed. Evicted tiles become eligible again here.
+            if let Some(queue) = &self.fixed_queue {
+                let loaded: std::collections::HashSet<&str> =
+                    g.tiles.iter().map(|t| t.key.as_str()).collect();
+                let mut state = queue.lock().unwrap();
+                for entry in &wanted {
+                    if !loaded.contains(entry.key.as_str())
+                        && !self.fixed_queued.contains(&entry.key)
+                        && !self.tile_failed.contains(&entry.key)
+                    {
+                        self.fixed_queued.insert(entry.key.clone());
+                        state.push((*entry).clone());
+                    }
+                }
+            }
+            // Upload several ready chunks per frame without spawning
+            // thousands of threads or decoding files on the UI thread.
             let start = std::time::Instant::now();
             for _ in 0..32 {
                 let Some((entry, result)) =
@@ -496,6 +545,7 @@ impl Viewer {
                 else {
                     break;
                 };
+                self.fixed_queued.remove(&entry.key);
                 match result.and_then(|(mesh, types)| {
                     DetailGeometry::new(
                         gl,
@@ -508,45 +558,10 @@ impl Viewer {
                     )
                 }) {
                     Ok(tile) => {
-                        // Full-detail retention was unbounded: a 1 m
-                        // Full Terrain import keeps every tile's GPU
-                        // buffers resident, which on unified-memory
-                        // machines can exhaust GPU memory outright.
-                        // Bound retained tile bytes, evicting the
-                        // farthest tiles first; nearer tiles always
-                        // win, and the status line reports any drops
-                        // rather than silently reducing quality.
-                        const FULL_DETAIL_TILE_BUDGET: usize = 1024 * 1024 * 1024;
-                        let distance = |b: [f32; 6]| {
-                            (0..3)
-                                .map(|i| (focus[i] - focus[i].clamp(b[i], b[i + 3])).powi(2))
-                                .sum::<f32>()
-                                .sqrt()
-                        };
-                        let incoming = distance(tile.bounds);
-                        let mut retained: usize = g.tiles.iter().map(|t| t.bytes).sum();
-                        while retained + tile.bytes > FULL_DETAIL_TILE_BUDGET {
-                            let Some((index, _)) = g
-                                .tiles
-                                .iter()
-                                .enumerate()
-                                .max_by(|(_, a), (_, b)| {
-                                    distance(a.bounds).total_cmp(&distance(b.bounds))
-                                })
-                                .filter(|(_, t)| distance(t.bounds) > incoming)
-                            else {
-                                break;
-                            };
-                            let evicted = g.tiles.remove(index);
-                            retained -= evicted.bytes;
-                            self.tile_budget_dropped += 1;
-                            evicted.destroy(gl);
-                        }
-                        if retained + tile.bytes <= FULL_DETAIL_TILE_BUDGET {
-                            g.tiles.push(tile);
-                        } else {
-                            self.tile_budget_dropped += 1;
+                        if g.tiles.iter().any(|t| t.key == tile.key) {
                             tile.destroy(gl);
+                        } else {
+                            g.tiles.push(tile);
                         }
                     }
                     Err(error) => {
@@ -562,6 +577,30 @@ impl Viewer {
                     break;
                 }
             }
+            // Evict farthest non-wanted tiles while over budget.
+            let distance = |b: [f32; 6]| {
+                (0..3)
+                    .map(|i| (focus[i] - focus[i].clamp(b[i], b[i + 3])).powi(2))
+                    .sum::<f32>()
+                    .sqrt()
+            };
+            let mut retained: usize = g.tiles.iter().map(|t| t.bytes).sum();
+            while retained > FULL_DETAIL_TILE_BUDGET {
+                let Some((index, _)) = g
+                    .tiles
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| !wanted_keys.contains(t.key.as_str()))
+                    .max_by(|(_, a), (_, b)| {
+                        distance(a.bounds).total_cmp(&distance(b.bounds))
+                    })
+                else {
+                    break;
+                };
+                let evicted = g.tiles.remove(index);
+                retained -= evicted.bytes;
+                evicted.destroy(gl);
+            }
             if self.tile_failed.is_empty() {
                 self.detail_status = format!(
                     "{}, fixed resolution, {} / {} sections, {} triangles{}",
@@ -571,7 +610,7 @@ impl Viewer {
                     g.tiles.iter().map(|t| t.count as usize / 3).sum::<usize>(),
                     if self.tile_budget_dropped > 0 {
                         format!(
-                            ", {} sections over the 1 GiB tile budget",
+                            ", {} sections over the 1 GiB tile-buffer budget",
                             self.tile_budget_dropped
                         )
                     } else {
@@ -579,9 +618,14 @@ impl Viewer {
                     }
                 );
             }
-            if g.tiles.len() + self.tile_failed.len() + self.tile_budget_dropped
-                < self.tile_index.len()
-            {
+            let wanted_loaded = wanted
+                .iter()
+                .filter(|e| {
+                    g.tiles.iter().any(|t| t.key == e.key)
+                        || self.tile_failed.contains(&e.key)
+                })
+                .count();
+            if wanted_loaded < wanted.len() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(16));
             }
             return;
@@ -623,7 +667,9 @@ impl Viewer {
                 .sqrt()
         };
         let wanted = wanted_detail_tiles(&self.tile_index, full_detail, radius, distance);
-        self.debug_wanted = wanted.iter().map(|e| e.key.clone()).collect();
+        if self.map_render_debug != debug::MapRenderDebug::Off {
+            self.debug_wanted = wanted.iter().map(|e| e.key.clone()).collect();
+        }
         g.tiles.sort_by_cached_key(|t| {
             (
                 !wanted.iter().any(|w| w.key == t.key),
@@ -691,6 +737,8 @@ impl Viewer {
             .store(true, std::sync::atomic::Ordering::Release);
         self.fixed_receiver = None;
         self.fixed_started = false;
+        self.fixed_queue = None;
+        self.fixed_queued.clear();
         self.detail_label.clear();
         self.detail_status.clear();
         self.tile_view_key = None;

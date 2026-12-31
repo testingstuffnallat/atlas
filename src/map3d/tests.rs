@@ -113,6 +113,31 @@ fn full_detail_ignores_distance_tile_count_and_lod_budgets() {
         40
     );
     assert!(super::wanted_detail_tiles(&entries, false, 100., |_| 0.).len() < 40);
+    // No radius cliff: a wide radius still wants the nearest tiles
+    // within budget instead of none at all.
+    assert!(!super::wanted_detail_tiles(&entries, false, 2000., |_| 100.).is_empty());
+    // One oversized tile does not block smaller tiles behind it.
+    let mixed = vec![
+        super::TileEntry {
+            key: "huge".into(),
+            file: "huge.bin.z".into(),
+            bounds: [0.; 6],
+            vertices: 10_000_000,
+            indices: 30_000_000,
+            cell_metres: 0.25,
+        },
+        super::TileEntry {
+            key: "small".into(),
+            file: "small.bin.z".into(),
+            bounds: [0.; 6],
+            vertices: 1000,
+            indices: 3000,
+            cell_metres: 1.,
+        },
+    ];
+    let wanted = super::wanted_detail_tiles(&mixed, false, 500., |_| 0.);
+    assert_eq!(wanted.len(), 1);
+    assert_eq!(wanted[0].key, "small");
 }
 
 /// Manual integration check: opt-in local game cache, real driver and renderer.

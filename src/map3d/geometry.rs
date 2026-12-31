@@ -185,6 +185,15 @@ pub(crate) struct TileIndex {
     #[serde(default)]
     pub(crate) tiles: Vec<TileEntry>,
 }
+impl TileEntry {
+    /// Estimated GPU bytes: vertices 24 B + biome colours 12 B +
+    /// material type 1 B, indices 4 B plus the material element
+    /// buffer's 4 B. Untextured tiles retain less; the estimate is
+    /// the textured upper bound budgets are planned against.
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        self.vertices * 37 + self.indices * 8
+    }
+}
 /// LOD budgets apply only to distance-based mode. Full detail must never silently
 /// substitute the overview because a tile is distant or a world exceeds that budget.
 pub(crate) fn wanted_detail_tiles(
@@ -193,22 +202,35 @@ pub(crate) fn wanted_detail_tiles(
     radius: f32,
     distance: impl Fn([f32; 6]) -> f32,
 ) -> Vec<&TileEntry> {
+    // No radius cliff: zooming out past an arbitrary radius used to
+    // drop every detail tile at once. The tile-count and byte
+    // budgets taper the set instead, nearest first.
     let mut candidates: Vec<_> = index
         .iter()
-        .filter(|t| full_detail || radius < 1600. && distance(t.bounds) < radius.max(80.))
+        .filter(|t| full_detail || distance(t.bounds) < radius.max(80.))
         .collect();
     candidates.sort_by(|a, b| distance(a.bounds).total_cmp(&distance(b.bounds)));
+    if full_detail {
+        return candidates;
+    }
+    // Accumulate-if-fits: one oversized tile must not block every
+    // smaller tile behind it.
     let mut budget = 0usize;
     let mut memory = 0usize;
-    candidates
-        .into_iter()
-        .take(if full_detail { usize::MAX } else { 24 })
-        .take_while(|t| {
-            budget += t.indices;
-            memory += t.vertices * 37 + t.indices * 16;
-            full_detail || budget <= 9_000_000 && memory <= 192 * 1024 * 1024
-        })
-        .collect()
+    let mut wanted = Vec::new();
+    for tile in candidates {
+        if wanted.len() >= 24 {
+            break;
+        }
+        if budget + tile.indices <= 9_000_000
+            && memory + tile.estimated_bytes() <= 192 * 1024 * 1024
+        {
+            budget += tile.indices;
+            memory += tile.estimated_bytes();
+            wanted.push(tile);
+        }
+    }
+    wanted
 }
 pub(crate) struct DetailGeometry {
     pub(crate) colours: Option<terrain_colours::Gpu>,
@@ -259,6 +281,16 @@ impl DetailGeometry {
                 .collect();
             mesh.count = (mesh.indices.len() / 4) as i32;
         }
+        // Validate material bindings before creating GL objects, so
+        // a missing material cannot leak a VAO and buffers.
+        let types_len = types.as_ref().map_or(0, Vec::len);
+        if let (Some(types), Some(palette)) = (&types, palette)
+            && types
+                .iter()
+                .any(|t| !palette.materials.iter().any(|m| m.kind == *t))
+        {
+            return Err("Tile references missing material".into());
+        }
         // SAFETY: called with a current GL context (egui_glow paint callback or test harness); handles are owned by this struct and slices are sized to the uploads/draws.
         unsafe {
             let vao = gl.create_vertex_array()?;
@@ -294,13 +326,17 @@ impl DetailGeometry {
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(buffers[1]));
             gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, &mesh.indices, glow::STATIC_DRAW);
             let mut colours = if let (Some(types), Some(palette)) = (types, palette) {
-                if types
-                    .iter()
-                    .any(|t| !palette.materials.iter().any(|m| m.kind == *t))
-                {
-                    return Err("Tile references missing material".into());
+                match terrain_colours::Gpu::shared(gl, palette, types) {
+                    Ok(colours) => Some(colours),
+                    Err(error) => {
+                        gl.bind_vertex_array(None);
+                        gl.delete_vertex_array(vao);
+                        for buffer in buffers {
+                            gl.delete_buffer(buffer);
+                        }
+                        return Err(error);
+                    }
                 }
-                Some(terrain_colours::Gpu::shared(gl, palette, types)?)
             } else {
                 None
             };
@@ -317,6 +353,7 @@ impl DetailGeometry {
                 );
             }
             gl.bind_vertex_array(None);
+            let textured = colours.is_some();
             Ok(Self {
                 colours,
                 key: entry.key.clone(),
@@ -324,7 +361,18 @@ impl DetailGeometry {
                 vao,
                 buffers,
                 count: mesh.count,
-                bytes: mesh.vertices.len() + mesh.indices.len() * 4 + colors.len() + entry.vertices,
+                // Actual buffer bytes: vertices, biome colours and
+                // indices as uploaded, plus the material type buffer
+                // and its element buffer when textured. The old
+                // formula counted index bytes four times over.
+                bytes: mesh.vertices.len()
+                    + colors.len()
+                    + mesh.indices.len()
+                    + if textured {
+                        types_len + mesh.indices.len()
+                    } else {
+                        0
+                    },
             })
         }
     }

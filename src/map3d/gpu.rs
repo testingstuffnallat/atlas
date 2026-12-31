@@ -97,6 +97,85 @@ impl AuthoredUniforms {
         }
     }
 }
+
+/// Terrain program uniform locations, resolved once at creation.
+/// Querying the driver per draw stalled camera frames.
+pub(crate) struct ProgramUniforms {
+    pub(crate) matrix: Option<glow::UniformLocation>,
+    pub(crate) cut: Option<glow::UniformLocation>,
+    pub(crate) coverage_bias: Option<glow::UniformLocation>,
+    pub(crate) coverage_top: Option<glow::UniformLocation>,
+    pub(crate) eye: Option<glow::UniformLocation>,
+    pub(crate) target: Option<glow::UniformLocation>,
+    pub(crate) opening: Option<glow::UniformLocation>,
+    pub(crate) biome: Option<glow::UniformLocation>,
+    pub(crate) relief: Option<glow::UniformLocation>,
+    pub(crate) depth_a: Option<glow::UniformLocation>,
+    pub(crate) depth_light: Option<glow::UniformLocation>,
+    pub(crate) depth_b: Option<glow::UniformLocation>,
+    pub(crate) depth_c: Option<glow::UniformLocation>,
+    pub(crate) range: Option<glow::UniformLocation>,
+    pub(crate) texture: Option<glow::UniformLocation>,
+    pub(crate) cap_texture: Option<glow::UniformLocation>,
+    pub(crate) floor_clip: Option<glow::UniformLocation>,
+    pub(crate) floor_view: Option<glow::UniformLocation>,
+    pub(crate) floor_origin: Option<glow::UniformLocation>,
+    pub(crate) floor_span: Option<glow::UniformLocation>,
+    pub(crate) trim_mask: Option<glow::UniformLocation>,
+    pub(crate) trim_edge: Option<glow::UniformLocation>,
+    pub(crate) textured: Option<glow::UniformLocation>,
+}
+impl ProgramUniforms {
+    pub(crate) fn new(gl: &glow::Context, program: glow::Program) -> Self {
+        // SAFETY: called with a current GL context; locations belong to `program`.
+        unsafe {
+            Self {
+                matrix: gl.get_uniform_location(program, "u_matrix"),
+                cut: gl.get_uniform_location(program, "u_cut"),
+                coverage_bias: gl.get_uniform_location(program, "u_coverage_bias"),
+                coverage_top: gl.get_uniform_location(program, "u_coverage_top"),
+                eye: gl.get_uniform_location(program, "u_eye"),
+                target: gl.get_uniform_location(program, "u_target"),
+                opening: gl.get_uniform_location(program, "u_opening"),
+                biome: gl.get_uniform_location(program, "u_biome"),
+                relief: gl.get_uniform_location(program, "u_relief"),
+                depth_a: gl.get_uniform_location(program, "u_depth_a"),
+                depth_light: gl.get_uniform_location(program, "u_depth_light"),
+                depth_b: gl.get_uniform_location(program, "u_depth_b"),
+                depth_c: gl.get_uniform_location(program, "u_depth_c"),
+                range: gl.get_uniform_location(program, "u_range"),
+                texture: gl.get_uniform_location(program, "u_texture"),
+                cap_texture: gl.get_uniform_location(program, "u_cap_texture"),
+                floor_clip: gl.get_uniform_location(program, "u_floor_clip"),
+                floor_view: gl.get_uniform_location(program, "u_floor_view"),
+                floor_origin: gl.get_uniform_location(program, "u_floor_origin"),
+                floor_span: gl.get_uniform_location(program, "u_floor_span"),
+                trim_mask: gl.get_uniform_location(program, "u_trim_mask"),
+                trim_edge: gl.get_uniform_location(program, "u_trim_edge"),
+                textured: gl.get_uniform_location(program, "u_textured"),
+            }
+        }
+    }
+}
+pub(crate) struct MarkerUniforms {
+    pub(crate) matrix: Option<glow::UniformLocation>,
+    pub(crate) pixels: Option<glow::UniformLocation>,
+    pub(crate) points: Option<glow::UniformLocation>,
+    pub(crate) alpha: Option<glow::UniformLocation>,
+}
+impl MarkerUniforms {
+    pub(crate) fn new(gl: &glow::Context, program: glow::Program) -> Self {
+        // SAFETY: called with a current GL context; locations belong to `program`.
+        unsafe {
+            Self {
+                matrix: gl.get_uniform_location(program, "u_matrix"),
+                pixels: gl.get_uniform_location(program, "u_pixels"),
+                points: gl.get_uniform_location(program, "u_points"),
+                alpha: gl.get_uniform_location(program, "u_alpha"),
+            }
+        }
+    }
+}
 /// Create a 1x1 texture that is sampler-complete on every driver.
 ///
 /// macOS's GL driver reports `GLD_TEXTURE_INDEX_2D is unloadable` and
@@ -167,6 +246,9 @@ pub(crate) struct Gpu {
     /// for the block readback sync point (or a memory cap).
     pub(crate) export_retired: Vec<DetailGeometry>,
     pub(crate) program: glow::Program,
+    pub(crate) uniforms: ProgramUniforms,
+    pub(crate) marker_uniforms: MarkerUniforms,
+    pub(crate) resolve_accum: Option<glow::UniformLocation>,
     pub(crate) authored_uniforms: AuthoredUniforms,
     pub(crate) vao: glow::VertexArray,
     pub(crate) vertices: glow::Buffer,
@@ -455,6 +537,7 @@ impl Gpu {
                 glow::UNSIGNED_BYTE,
                 &[255, 255, 255, 255],
             )?;
+            let resolve_program = terrain_resolve_program(gl, &header)?;
             Ok(Self {
                 aurora: [None, None],
                 structures: Default::default(),
@@ -467,6 +550,9 @@ impl Gpu {
                 export_tiles: Default::default(),
                 export_retired: Vec::new(),
                 program,
+                uniforms: ProgramUniforms::new(gl, program),
+                marker_uniforms: MarkerUniforms::new(gl, marker_program),
+                resolve_accum: gl.get_uniform_location(resolve_program, "u_accum"),
                 authored_uniforms: AuthoredUniforms::new(gl, program),
                 vao,
                 vertices,
@@ -475,7 +561,7 @@ impl Gpu {
                 color: gl.create_texture()?,
                 resolved: gl.create_framebuffer()?,
                 resolved_color: gl.create_texture()?,
-                resolve_program: terrain_resolve_program(gl, &header)?,
+                resolve_program,
                 resolve_vao: gl.create_vertex_array()?,
                 depth: gl.create_renderbuffer()?,
                 count: mesh.count,
@@ -670,7 +756,7 @@ impl Gpu {
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.color));
             gl.uniform_1_i32(
-                gl.get_uniform_location(self.resolve_program, "u_accum")
+                self.resolve_accum
                     .as_ref(),
                 0,
             );
@@ -890,39 +976,39 @@ impl Gpu {
             }
             gl.use_program(Some(self.program));
             gl.uniform_matrix_4_f32_slice(
-                gl.get_uniform_location(self.program, "u_matrix").as_ref(),
+                self.uniforms.matrix.as_ref(),
                 false,
                 &matrix,
             );
-            gl.uniform_1_f32(gl.get_uniform_location(self.program, "u_cut").as_ref(), cut);
+            gl.uniform_1_f32(self.uniforms.cut.as_ref(), cut);
             gl.uniform_1_f32(
-                gl.get_uniform_location(self.program, "u_coverage_bias")
+                self.uniforms.coverage_bias
                     .as_ref(),
                 0.,
             );
             gl.uniform_1_f32(
-                gl.get_uniform_location(self.program, "u_coverage_top")
+                self.uniforms.coverage_top
                     .as_ref(),
                 if self.top_down { 1. } else { 0. },
             );
             gl.uniform_3_f32_slice(
-                gl.get_uniform_location(self.program, "u_eye").as_ref(),
+                self.uniforms.eye.as_ref(),
                 &options.eye,
             );
             gl.uniform_3_f32_slice(
-                gl.get_uniform_location(self.program, "u_target").as_ref(),
+                self.uniforms.target.as_ref(),
                 &options.target,
             );
             gl.uniform_1_f32(
-                gl.get_uniform_location(self.program, "u_opening").as_ref(),
+                self.uniforms.opening.as_ref(),
                 options.opening,
             );
             gl.uniform_1_f32(
-                gl.get_uniform_location(self.program, "u_biome").as_ref(),
+                self.uniforms.biome.as_ref(),
                 if options.biome { 1.0 } else { 0.0 },
             );
             gl.uniform_1_f32(
-                gl.get_uniform_location(self.program, "u_relief").as_ref(),
+                self.uniforms.relief.as_ref(),
                 if options.relief { 1.0 } else { 0.0 },
             );
             let depth = options.depth_params.sanitized();
@@ -931,7 +1017,7 @@ impl Gpu {
                 .max(0.0)
                 .sqrt();
             gl.uniform_4_f32_slice(
-                gl.get_uniform_location(self.program, "u_depth_a").as_ref(),
+                self.uniforms.depth_a.as_ref(),
                 &[
                     (0.48 + depth.ambient_fill - 0.63).clamp(0.0, 1.0),
                     if depth.hillshade {
@@ -953,7 +1039,7 @@ impl Gpu {
                 ],
             );
             gl.uniform_3_f32_slice(
-                gl.get_uniform_location(self.program, "u_depth_light")
+                self.uniforms.depth_light
                     .as_ref(),
                 &[
                     -0.5 + horizontal * azimuth.cos() + 0.5,
@@ -962,7 +1048,7 @@ impl Gpu {
                 ],
             );
             gl.uniform_4_f32_slice(
-                gl.get_uniform_location(self.program, "u_depth_b").as_ref(),
+                self.uniforms.depth_b.as_ref(),
                 &[
                     depth.min_brightness - 0.25,
                     0.98 - depth.max_brightness,
@@ -971,11 +1057,11 @@ impl Gpu {
                 ],
             );
             gl.uniform_2_f32_slice(
-                gl.get_uniform_location(self.program, "u_depth_c").as_ref(),
+                self.uniforms.depth_c.as_ref(),
                 &[depth.black_point, depth.white_point],
             );
             gl.uniform_2_f32_slice(
-                gl.get_uniform_location(self.program, "u_range").as_ref(),
+                self.uniforms.range.as_ref(),
                 &options.range,
             );
             // Bind a complete texture to every sampler in the program
@@ -984,43 +1070,43 @@ impl Gpu {
             // samplers and substitutes a zero texture for incomplete
             // units. Terrain colour draws replace units 0 and 1 with
             // material textures and restore the fallback afterwards.
-            for (unit, uniform) in [(0, "u_texture"), (1, "u_cap_texture")] {
+            for (unit, uniform) in [(0, &self.uniforms.texture), (1, &self.uniforms.cap_texture)] {
                 gl.active_texture(glow::TEXTURE0 + unit);
                 gl.bind_texture(glow::TEXTURE_2D, Some(self.white_texture));
                 gl.uniform_1_i32(
-                    gl.get_uniform_location(self.program, uniform).as_ref(),
+                    uniform.as_ref(),
                     unit as i32,
                 );
             }
             gl.uniform_1_i32(
-                gl.get_uniform_location(self.program, "u_floor_clip")
+                self.uniforms.floor_clip
                     .as_ref(),
                 2,
             );
             gl.uniform_1_f32(
-                gl.get_uniform_location(self.program, "u_floor_view")
+                self.uniforms.floor_view
                     .as_ref(),
                 if self.floor_clip_enabled { 1.0 } else { 0.0 },
             );
             gl.uniform_2_f32_slice(
-                gl.get_uniform_location(self.program, "u_floor_origin")
+                self.uniforms.floor_origin
                     .as_ref(),
                 &self.floor_origin,
             );
             gl.uniform_1_f32(
-                gl.get_uniform_location(self.program, "u_floor_span")
+                self.uniforms.floor_span
                     .as_ref(),
                 self.floor_span,
             );
             gl.active_texture(glow::TEXTURE2);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.floor_clip));
             gl.uniform_1_i32(
-                gl.get_uniform_location(self.program, "u_trim_mask")
+                self.uniforms.trim_mask
                     .as_ref(),
                 3,
             );
             gl.uniform_1_f32(
-                gl.get_uniform_location(self.program, "u_trim_edge")
+                self.uniforms.trim_edge
                     .as_ref(),
                 if options.trim_map_edge && self.trim_enabled {
                     1.0
@@ -1065,7 +1151,7 @@ impl Gpu {
                 // must not remove a surface that lies in front of it.
                 gl.color_mask(false, false, false, false);
                 gl.uniform_1_f32(
-                    gl.get_uniform_location(self.program, "u_textured").as_ref(),
+                    self.uniforms.textured.as_ref(),
                     0.,
                 );
                 gl.bind_vertex_array(Some(self.vao));
@@ -1080,7 +1166,7 @@ impl Gpu {
                 gl.depth_mask(false);
                 gl.depth_func(glow::LEQUAL);
                 gl.uniform_1_f32(
-                    gl.get_uniform_location(self.program, "u_coverage_bias")
+                    self.uniforms.coverage_bias
                         .as_ref(),
                     16.,
                 );
@@ -1090,7 +1176,7 @@ impl Gpu {
                     gl.draw_elements(glow::TRIANGLES, tile.count, glow::UNSIGNED_INT, 0);
                 }
                 gl.uniform_1_f32(
-                    gl.get_uniform_location(self.program, "u_coverage_bias")
+                    self.uniforms.coverage_bias
                         .as_ref(),
                     0.,
                 );
@@ -1132,7 +1218,7 @@ impl Gpu {
                     gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.indices));
                     colours.bind_fallback(gl, self.program);
                     gl.uniform_1_f32(
-                        gl.get_uniform_location(self.program, "u_textured").as_ref(),
+                        self.uniforms.textured.as_ref(),
                         3.0,
                     );
                     gl.draw_elements(glow::TRIANGLES, self.count, glow::UNSIGNED_INT, 0);
@@ -1147,7 +1233,7 @@ impl Gpu {
                     gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.indices));
                 } else {
                     gl.uniform_1_f32(
-                        gl.get_uniform_location(self.program, "u_textured").as_ref(),
+                        self.uniforms.textured.as_ref(),
                         0.0,
                     );
                     gl.draw_elements(glow::TRIANGLES, self.count, glow::UNSIGNED_INT, 0);
@@ -1157,7 +1243,7 @@ impl Gpu {
             gl.stencil_mask(0xff);
             if options.terrain {
                 gl.uniform_1_f32(
-                    gl.get_uniform_location(self.program, "u_textured").as_ref(),
+                    self.uniforms.textured.as_ref(),
                     0.0,
                 );
                 for tile in &visible_tiles {
@@ -1166,7 +1252,7 @@ impl Gpu {
                     if let Some(c) = tile.colours.as_ref().filter(|_| options.terrain_colours) {
                         c.bind_fallback(gl, self.program);
                         gl.uniform_1_f32(
-                            gl.get_uniform_location(self.program, "u_textured").as_ref(),
+                            self.uniforms.textured.as_ref(),
                             3.0,
                         );
                         gl.draw_elements(glow::TRIANGLES, tile.count, glow::UNSIGNED_INT, 0);
@@ -1180,7 +1266,7 @@ impl Gpu {
                         gl.depth_func(glow::LESS);
                     } else {
                         gl.uniform_1_f32(
-                            gl.get_uniform_location(self.program, "u_textured").as_ref(),
+                            self.uniforms.textured.as_ref(),
                             0.0,
                         );
                         gl.draw_elements(glow::TRIANGLES, tile.count, glow::UNSIGNED_INT, 0);
@@ -1279,13 +1365,13 @@ impl Gpu {
             }
             gl.use_program(Some(self.marker_program));
             gl.uniform_matrix_4_f32_slice(
-                gl.get_uniform_location(self.marker_program, "u_matrix")
+                self.marker_uniforms.matrix
                     .as_ref(),
                 false,
                 &matrix,
             );
             gl.uniform_1_f32(
-                gl.get_uniform_location(self.marker_program, "u_pixels")
+                self.marker_uniforms.pixels
                     .as_ref(),
                 info.pixels_per_point,
             );
@@ -1296,12 +1382,12 @@ impl Gpu {
             }
             if !options.scene.fills.is_empty() {
                 gl.uniform_1_f32(
-                    gl.get_uniform_location(self.marker_program, "u_points")
+                    self.marker_uniforms.points
                         .as_ref(),
                     0.,
                 );
                 gl.uniform_1_f32(
-                    gl.get_uniform_location(self.marker_program, "u_alpha")
+                    self.marker_uniforms.alpha
                         .as_ref(),
                     0.30,
                 );
@@ -1320,7 +1406,7 @@ impl Gpu {
                 gl.enable(glow::DEPTH_TEST);
             }
             gl.uniform_1_f32(
-                gl.get_uniform_location(self.marker_program, "u_alpha")
+                self.marker_uniforms.alpha
                     .as_ref(),
                 1.,
             );
@@ -1333,7 +1419,7 @@ impl Gpu {
                 let bytes: Vec<u8> = vertices.iter().flat_map(|v| v.to_ne_bytes()).collect();
                 gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &bytes, glow::STREAM_DRAW);
                 gl.uniform_1_f32(
-                    gl.get_uniform_location(self.marker_program, "u_points")
+                    self.marker_uniforms.points
                         .as_ref(),
                     if primitive == glow::POINTS { 1.0 } else { 0.0 },
                 );
@@ -1389,7 +1475,7 @@ impl Gpu {
             }
             if !border_vertices.is_empty() {
                 gl.uniform_matrix_4_f32_slice(
-                    gl.get_uniform_location(self.marker_program, "u_matrix")
+                    self.marker_uniforms.matrix
                         .as_ref(),
                     false,
                     &[
@@ -1397,7 +1483,7 @@ impl Gpu {
                     ],
                 );
                 gl.uniform_1_f32(
-                    gl.get_uniform_location(self.marker_program, "u_points")
+                    self.marker_uniforms.points
                         .as_ref(),
                     0.,
                 );
