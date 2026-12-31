@@ -366,6 +366,16 @@ code.
   2026. No generic blueprint sprite exists in either catalog.
 - Remove by: an authored mapping from unlock type to sprite in the
   game data, if one is ever found.
+- Global-search destination sprites use the same exact-name rule
+  with candidate names not yet verified against a real import:
+  `Food` for the player-GUI food icon, `TabBlueprints` or
+  `Blueprints` for the PDA blueprints tab, `TabDatabank` or
+  `Databank` for the PDA databank tab, and `TabLog`, `VoiceLog`
+  or `Log` for the PDA voice-log tab. A candidate the shipped
+  atlases do not contain yields no imported icon and global
+  search leaves that destination slot empty at the same size;
+  no related sprite is substituted. Verify or replace these
+  names at the next crafting-icons reimport.
 
 ## Sunbeam handler references
 

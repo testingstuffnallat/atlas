@@ -212,7 +212,7 @@ class UiIconTests(unittest.TestCase):
             root, output = Path(tmp) / "sprites", Path(tmp) / "out"
             root.mkdir(); output.mkdir()
             rows = ""
-            for i, name in enumerate(["PDA", "DataBox", "Scanner", "Hand", "ScrollHandle", "SignBlueprint", "unknown", "Fragment", "PDA2Broken"]):
+            for i, name in enumerate(["PDA", "DataBox", "Scanner", "Hand", "ScrollHandle", "SignBlueprint", "unknown", "Fragment", "PDA2Broken", "Food", "TabBlueprints", "TabDatabank", "TabLog", "Logbook"]):
                 image = Image.new("RGBA", (20, 20), (0, 0, 0, 0))
                 for x in range(5, 15):
                     for y in range(5, 15):
@@ -226,6 +226,12 @@ class UiIconTests(unittest.TestCase):
             self.assertEqual(chosen["object-scan"], "Scanner")
             self.assertEqual(chosen["hand"], "Hand")
             self.assertEqual(chosen["fragment-scan"], "Fragment")
+            # Global-search destination sprites resolve by exact
+            # name only: Logbook never answers the voice-log key.
+            self.assertEqual(chosen["food"], "Food")
+            self.assertEqual(chosen["blueprints"], "TabBlueprints")
+            self.assertEqual(chosen["databank"], "TabDatabank")
+            self.assertEqual(chosen["voice-log"], "TabLog")
             with Image.open(output / result["__ui__/default"]) as image:
                 self.assertEqual(image.size, (10, 10))
 

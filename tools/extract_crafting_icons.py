@@ -225,6 +225,11 @@ def _normalised(name):
 # own unlock icon instead, and no drawn substitute is used. Substring
 # matching previously selected ScrollHandle for hand and SignBlueprint
 # for compound, so it is not used.
+# The global-search destination keys (food, blueprints, databank,
+# voice-log) are exact-name candidates for the player-GUI food icon
+# and the PDA tab icons. They are not yet verified against a real
+# import: a name the shipped atlases do not contain simply yields
+# no entry, and global search leaves that destination slot empty.
 UI_ICON_NAMES = {
     "default": ("pda",),
     "fragment-scan": ("fragment",),
@@ -233,6 +238,10 @@ UI_ICON_NAMES = {
     "hand": ("hand",),
     "event": ("radio",),
     "other": ("unknown",),
+    "food": ("food",),
+    "blueprints": ("tabblueprints", "blueprints"),
+    "databank": ("tabdatabank", "databank"),
+    "voice-log": ("tablog", "voicelog", "log"),
 }
 UI_ICON_ATLAS = {
     "default": "items", "fragment-scan": "items", "object-scan": "items",

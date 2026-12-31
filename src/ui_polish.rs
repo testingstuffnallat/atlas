@@ -2684,13 +2684,20 @@ pub fn base_icon_size(ui: &egui::Ui) -> f32 {
 pub fn base_icon_button(ui: &mut egui::Ui, icon: BaseIcon, tooltip: &str) -> egui::Response {
     let size = base_icon_size(ui);
     let response = ui.add_sized([size, size], egui::Button::new(""));
-    let c = response.rect.center();
-    let unit = size * 0.32;
     let color = if icon == BaseIcon::Remove {
         RED()
     } else {
         ui.visuals().text_color()
     };
+    paint_base_icon(ui, response.rect, icon, color);
+    response.hover_text_once(tooltip)
+}
+/// Paint one base-row icon centred in `rect`, without the
+/// button, so other surfaces (global search destination
+/// icons) reuse the same drawing.
+pub fn paint_base_icon(ui: &egui::Ui, rect: egui::Rect, icon: BaseIcon, color: Color32) {
+    let c = rect.center();
+    let unit = rect.width().min(rect.height()) * 0.32;
     let stroke = egui::Stroke::new(1.4_f32, color);
     let p = |x: f32, y: f32| c + egui::vec2(x * unit, y * unit);
     let line = |a: (f32, f32), b: (f32, f32)| {
@@ -2757,7 +2764,6 @@ pub fn base_icon_button(ui: &mut egui::Ui, icon: BaseIcon, tooltip: &str) -> egu
             line((0.18, -0.05), (0.14, 0.5));
         }
     }
-    response.hover_text_once(tooltip)
 }
 pub fn button_group<R>(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui) -> R) -> R {
     ui.horizontal_wrapped(|ui| {

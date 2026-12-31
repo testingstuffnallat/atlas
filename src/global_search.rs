@@ -1,4 +1,5 @@
-//! Global search: one centred overlay over every tab.
+//! Global search: one centred overlay over every tab, with
+//! Game Content and Atlas Actions in two stacked panels.
 //!
 //! The index is built lazily on first open and rebuilt when the
 //! game, imported data or loaded save changes. Entries are game
@@ -13,8 +14,9 @@ use crate::app::{AppScreen, DistributionApp};
 use eframe::egui;
 use std::collections::BTreeSet;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Section {
+    #[default]
     Content,
     Actions,
 }
@@ -24,6 +26,18 @@ impl Section {
         match self {
             Self::Content => "Game Content",
             Self::Actions => "Atlas Actions",
+        }
+    }
+    fn index(self) -> usize {
+        match self {
+            Self::Content => 0,
+            Self::Actions => 1,
+        }
+    }
+    fn other(self) -> Self {
+        match self {
+            Self::Content => Self::Actions,
+            Self::Actions => Self::Content,
         }
     }
 }
@@ -157,40 +171,141 @@ struct BuiltKey {
     slots: Vec<String>,
 }
 
-/// One rendered row of the results list: a section heading or
-/// an entry by index into the ranked results.
-#[derive(Clone, Copy)]
-enum SearchRow {
-    Header(Section),
-    Entry(usize),
+/// Destination icon for one result, derived from its
+/// breadcrumb destination. Imported icons resolve through the
+/// crafting-icons import; a missing import leaves the same-size
+/// slot empty rather than borrowing a related icon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum DestIcon {
+    Map,
+    Crafting,
+    BasePlanning,
+    Food,
+    Garden,
+    BaseLocations,
+    Blueprints,
+    PowerGeneration,
+    Completion,
+    Renewables,
+    Commands,
+    SavedBases,
+    BaseSharing,
+    Encyclopedia,
+    Events,
+    ImportData,
+    Saves,
+    Settings,
+    None,
 }
 
-/// Flattened rows and measured heights for one ranked result
-/// set at one width, so the virtualised list only lays out the
-/// visible slice however many results match.
+fn destination_icon(entry: &Entry) -> DestIcon {
+    let mut parts = entry.breadcrumb.split(" -> ");
+    match parts.next().unwrap_or_default() {
+        "Map" | "3D Map" => DestIcon::Map,
+        "Crafting" => DestIcon::Crafting,
+        "Base Planning" => DestIcon::BasePlanning,
+        "Encyclopedia" => DestIcon::Encyclopedia,
+        "Events" => DestIcon::Events,
+        "Import Data" => DestIcon::ImportData,
+        "Saves" => DestIcon::Saves,
+        "Settings" => DestIcon::Settings,
+        "Tools" => match parts.next().unwrap_or_default() {
+            "Food" => DestIcon::Food,
+            "Garden" => DestIcon::Garden,
+            "Base Locations" => DestIcon::BaseLocations,
+            "Blueprints" => DestIcon::Blueprints,
+            "Power Generation" => DestIcon::PowerGeneration,
+            "Completion" => DestIcon::Completion,
+            "Renewables" => DestIcon::Renewables,
+            "Commands" => DestIcon::Commands,
+            "Saved Bases" => DestIcon::SavedBases,
+            "Base Sharing" => DestIcon::BaseSharing,
+            // Progression is the event timeline, so it shares
+            // the Events destination icon.
+            "Progression" => DestIcon::Events,
+            _ => DestIcon::None,
+        },
+        _ => DestIcon::None,
+    }
+}
+
+/// Imported icon path for one destination, when the
+/// crafting-icons import provided it. Exemplar items resolve
+/// by exact imported display name first, then TechType.
+fn destination_icon_path(dest: DestIcon, planning: &crate::planning::Data) -> Option<String> {
+    let path = match dest {
+        DestIcon::Crafting => planning.exemplar_icon("Fabricator", &["Fabricator"]),
+        DestIcon::BasePlanning => planning.exemplar_icon("Habitat Builder", &["Builder"]),
+        DestIcon::Garden => planning.exemplar_icon("Exterior growbed", &["FarmingTray"]),
+        DestIcon::BaseLocations => planning.exemplar_icon("Multipurpose room", &["BaseRoom"]),
+        DestIcon::PowerGeneration => {
+            planning.exemplar_icon("Nuclear reactor", &["BaseNuclearReactor"])
+        }
+        DestIcon::Renewables => {
+            planning.exemplar_icon("Bulbo tree", &["BulboTree", "BulboTreeSeed"])
+        }
+        DestIcon::Food => planning.ui_icon("food"),
+        DestIcon::Blueprints => planning.ui_icon("blueprints"),
+        DestIcon::Encyclopedia => planning.ui_icon("databank"),
+        DestIcon::Events => planning.ui_icon("voice-log"),
+        _ => None,
+    };
+    path.map(str::to_owned)
+}
+
+const IMPORTED_DESTINATIONS: [DestIcon; 10] = [
+    DestIcon::Crafting,
+    DestIcon::BasePlanning,
+    DestIcon::Food,
+    DestIcon::Garden,
+    DestIcon::BaseLocations,
+    DestIcon::Blueprints,
+    DestIcon::PowerGeneration,
+    DestIcon::Renewables,
+    DestIcon::Encyclopedia,
+    DestIcon::Events,
+];
+
+/// Measured row heights for one section's ranked results at
+/// one width, so each panel's virtualised list only lays out
+/// the visible slice however many results match.
 struct RowsCache {
     key: (String, u64, u32, u32),
-    rows: std::sync::Arc<Vec<SearchRow>>,
     heights: std::sync::Arc<Vec<f32>>,
 }
+
+/// Ranked results split by panel: Game Content, Atlas Actions.
+type SplitResults = std::sync::Arc<(Vec<Entry>, Vec<Entry>)>;
 
 #[derive(Default)]
 pub(crate) struct GlobalSearch {
     pub(crate) open: bool,
     query: String,
-    selected: usize,
+    /// Panel keyboard focus. The query field keeps typing
+    /// focus throughout, so typing filters both panels while
+    /// Tab, arrows and Enter act on the focused panel.
+    focused: Section,
+    selected: [usize; 2],
     entries: Vec<Entry>,
     built: Option<BuiltKey>,
     /// Bumped on every index rebuild; part of the results cache
     /// key so a rebuilt index never serves stale rankings.
     generation: u64,
-    /// Ranked results for one query and generation, reused
-    /// across frames instead of re-ranking the full catalogue
-    /// (and cloning every match) on each repaint.
-    results_cache: Option<(String, u64, std::sync::Arc<Vec<Entry>>)>,
-    rows_cache: Option<RowsCache>,
+    /// Ranked results per section for one query and
+    /// generation, reused across frames instead of re-ranking
+    /// the full catalogue (and cloning every match) on each
+    /// repaint.
+    results_cache: Option<(String, u64, SplitResults)>,
+    rows_cache: [Option<RowsCache>; 2],
     focus_pending: bool,
-    scroll_pending: bool,
+    scroll_pending: [bool; 2],
+    icons: crate::icon_cache::Cache,
+    icon_root: std::path::PathBuf,
+    icon_revision: u64,
+    icon_paths: std::collections::BTreeMap<DestIcon, Option<String>>,
+    /// Theme-masked embedded icons: Map biome key, Commands
+    /// terminal. Alpha only, tinted at draw time.
+    masked_icons: Option<[egui::TextureHandle; 2]>,
 }
 
 impl GlobalSearch {
@@ -204,9 +319,10 @@ impl GlobalSearch {
         } else {
             self.open = true;
             self.query.clear();
-            self.selected = 0;
+            self.focused = Section::Content;
+            self.selected = [0, 0];
             self.focus_pending = true;
-            self.scroll_pending = true;
+            self.scroll_pending = [true, true];
         }
     }
 
@@ -255,8 +371,53 @@ impl GlobalSearch {
             return;
         }
         self.entries = build_index(app, ctx, &root, &knowledge, &planning);
+        self.icon_root = root;
+        self.icon_revision = planning.icons_revision;
+        self.icon_paths = IMPORTED_DESTINATIONS
+            .into_iter()
+            .map(|dest| (dest, destination_icon_path(dest, &planning)))
+            .collect();
         self.built = Some(key);
         self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn masked_icons(&mut self, ctx: &egui::Context) -> [egui::TextureHandle; 2] {
+        if self.masked_icons.is_none() {
+            let load = |name: &str, bytes: &[u8]| {
+                let decoded = image::load_from_memory(bytes)
+                    .map(|image| image.to_rgba8())
+                    .unwrap_or_default();
+                let (width, height) = decoded.dimensions();
+                let mut pixels = decoded.into_raw();
+                // Colour-mask: keep alpha, force white so the
+                // draw-time tint is exactly the theme colour,
+                // as the map biome-legend button does.
+                for pixel in pixels.as_chunks_mut::<4>().0 {
+                    pixel[0] = 255;
+                    pixel[1] = 255;
+                    pixel[2] = 255;
+                }
+                ctx.load_texture(
+                    name,
+                    egui::ColorImage::from_rgba_unmultiplied(
+                        [width.max(1) as usize, height.max(1) as usize],
+                        &pixels,
+                    ),
+                    egui::TextureOptions::LINEAR,
+                )
+            };
+            self.masked_icons = Some([
+                load(
+                    "global-search-biome-key",
+                    include_bytes!("../assets/biome-legend.png"),
+                ),
+                load(
+                    "global-search-terminal",
+                    include_bytes!("../assets/terminal.png"),
+                ),
+            ]);
+        }
+        self.masked_icons.clone().unwrap()
     }
 
     /// Draw the overlay when open. Returns nothing; activation
@@ -268,7 +429,8 @@ impl GlobalSearch {
         self.ensure_index(app, ctx);
         let parsed = crate::global_search_query::parse(&self.query);
         // Every match, uncapped, ranked once per query/index
-        // generation and cached across frames.
+        // generation and cached across frames, split by section
+        // with rank order kept inside each panel.
         let results_key = (self.query.clone(), self.generation);
         let results = match &self.results_cache {
             Some((query, generation, cached))
@@ -277,9 +439,17 @@ impl GlobalSearch {
                 cached.clone()
             }
             _ => {
-                let mut ranked = rank(&self.entries, &parsed);
+                let ranked = rank(&self.entries, &parsed);
+                let mut content = Vec::new();
+                let mut actions = Vec::new();
+                for entry in ranked {
+                    match entry.section {
+                        Section::Content => content.push(entry),
+                        Section::Actions => actions.push(entry),
+                    }
+                }
                 if let Some(coords) = parsed.coords {
-                    ranked.insert(
+                    actions.insert(
                         0,
                         Entry::new(
                             format!("Go to {}, {}", coords[0], coords[1]),
@@ -294,35 +464,71 @@ impl GlobalSearch {
                         ),
                     );
                 }
-                let ranked = std::sync::Arc::new(ranked);
+                let ranked = std::sync::Arc::new((content, actions));
                 self.results_cache = Some((results_key.0.clone(), results_key.1, ranked.clone()));
                 ranked
             }
         };
-        self.selected = self.selected.min(results.len().saturating_sub(1));
+        for (index, list) in [&results.0, &results.1].into_iter().enumerate() {
+            self.selected[index] = self.selected[index].min(list.len().saturating_sub(1));
+        }
         // Keyboard first, before the text field can consume it.
+        // Tab switches panel focus; arrows and Enter act on the
+        // focused panel; typing still reaches the query field.
         let mut activate = None;
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             self.open = false;
             return;
         }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab))
+            || ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab))
+        {
+            self.focused = self.focused.other();
+            self.scroll_pending[self.focused.index()] = true;
+        }
+        let focused = self.focused;
+        let focused_len = match focused {
+            Section::Content => results.0.len(),
+            Section::Actions => results.1.len(),
+        };
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
-            self.selected = (self.selected + 1).min(results.len().saturating_sub(1));
-            self.scroll_pending = true;
+            let selected = &mut self.selected[focused.index()];
+            *selected = (*selected + 1).min(focused_len.saturating_sub(1));
+            self.scroll_pending[focused.index()] = true;
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
-            self.selected = self.selected.saturating_sub(1);
-            self.scroll_pending = true;
+            let selected = &mut self.selected[focused.index()];
+            *selected = selected.saturating_sub(1);
+            self.scroll_pending[focused.index()] = true;
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
-            && let Some(entry) = results.get(self.selected)
-        {
-            activate = Some(entry.clone());
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+            let list = match focused {
+                Section::Content => &results.0,
+                Section::Actions => &results.1,
+            };
+            if let Some(entry) = list.get(self.selected[focused.index()]) {
+                activate = Some(entry.clone());
+            }
+        }
+        // Destination icon textures, resolved once per frame
+        // for the ten imported destinations; the cache decodes
+        // off-thread and repaints when each lands.
+        let masked = self.masked_icons(ctx);
+        let mut textures: std::collections::BTreeMap<DestIcon, egui::TextureHandle> =
+            std::collections::BTreeMap::new();
+        for (dest, path) in self.icon_paths.clone() {
+            if let Some(path) = path
+                && let Some(texture) =
+                    self.icons
+                        .get(ctx, &self.icon_root, &path, self.icon_revision)
+            {
+                textures.insert(dest, texture);
+            }
         }
         let screen = ctx.content_rect();
         let width = (screen.width() * 0.9).min(760.0);
         let height = (screen.height() * 0.85).min(600.0);
-        let mut clicked = None;
+        let mut clicked: Option<(Section, Entry)> = None;
         crate::ui_polish::dialog_window(
             ctx,
             "Search",
@@ -341,136 +547,245 @@ impl GlobalSearch {
                     self.focus_pending = false;
                 }
                 if field.changed() || self.query != query_before {
-                    self.selected = 0;
-                    self.scroll_pending = true;
+                    self.selected = [0, 0];
+                    self.scroll_pending = [true, true];
                 }
                 ui.add_space(crate::ui_polish::SPACE_SM);
-                if results.is_empty() {
-                    ui.weak("No matching results.");
-                    return;
-                }
-                // Flatten to heading/entry rows with measured
-                // heights once per result set and width, then
-                // render only the visible slice: the full match
-                // list is uncapped and stays scrollable.
-                let list_width = ui.available_width();
-                let rows_key = (
-                    results_key.0.clone(),
-                    results_key.1,
-                    list_width.to_bits(),
-                    egui::TextStyle::Body.resolve(ui.style()).size.to_bits(),
-                );
-                if self.rows_cache.as_ref().map(|cache| &cache.key) != Some(&rows_key) {
-                    self.rows_cache =
-                        Some(measure_rows(ui, app, ctx, &results, list_width, rows_key));
-                }
-                let cache = self.rows_cache.as_ref().unwrap();
-                let rows = cache.rows.clone();
-                let heights = cache.heights.clone();
-                let selected = self.selected;
-                // Keyboard navigation centres the selected row,
-                // which may sit outside the rendered slice.
-                let scroll_offset = if self.scroll_pending {
-                    self.scroll_pending = false;
-                    let spacing_y = ui.spacing().item_spacing.y;
-                    rows.iter()
-                        .position(
-                            |row| matches!(row, SearchRow::Entry(index) if *index == selected),
-                        )
-                        .map(|row| {
-                            let top: f32 =
-                                heights[..row].iter().sum::<f32>() + spacing_y * row as f32;
-                            (top - ui.available_height() / 2.0).max(0.0)
-                        })
-                } else {
-                    None
-                };
-                crate::ui_polish::bounded_variable_virtual_list_scroll_offset(
-                    ui,
-                    "global-search-results",
-                    &heights,
-                    scroll_offset,
-                    |ui, range| {
-                        for row_index in range {
-                            let height = heights[row_index];
-                            crate::ui_polish::exact_height_row(
-                                ui,
-                                ("global-search-row", row_index),
-                                height,
-                                |ui| match rows[row_index] {
-                                    SearchRow::Header(section) => {
-                                        ui.strong(section.label());
-                                    }
-                                    SearchRow::Entry(index) => {
-                                        let entry = &results[index];
-                                        let frame = if index == selected {
-                                            egui::Frame::new()
-                                                .fill(ui.visuals().selection.bg_fill)
-                                                .stroke(egui::Stroke::new(
-                                                    1.0_f32,
-                                                    crate::ui_polish::ACCENT(),
-                                                ))
-                                                .inner_margin(egui::Margin::same(6))
-                                                .corner_radius(4.0)
-                                        } else {
-                                            egui::Frame::new()
-                                                .inner_margin(egui::Margin::same(6))
-                                                .corner_radius(4.0)
-                                        };
-                                        let response = frame
-                                            .show(ui, |ui| {
-                                                ui.set_min_width(ui.available_width());
-                                                ui.horizontal_wrapped(|ui| {
-                                                    ui.label(
-                                                        egui::RichText::new(&entry.title).strong(),
-                                                    );
-                                                    if let Some(badge) = entry.badge {
-                                                        crate::ui_polish::badge(
-                                                            ui,
-                                                            badge,
-                                                            crate::ui_polish::MUTED(),
-                                                        );
-                                                    }
-                                                    if entry.legacy {
-                                                        crate::ui_polish::classification_badge(
-                                                            ui, "Legacy",
-                                                        );
-                                                    }
-                                                    if let Some(state) =
-                                                        crate::global_search_actions::state_label(
-                                                            app, ctx, entry,
+                // Both panels always show, each half the
+                // remaining height: Game Content on top, Atlas
+                // Actions below.
+                let gap = crate::ui_polish::SPACE_SM;
+                let panel_height = ((ui.available_height() - gap) / 2.0).max(0.0);
+                for section in [Section::Content, Section::Actions] {
+                    if section == Section::Actions {
+                        ui.add_space(gap);
+                    }
+                    let list = match section {
+                        Section::Content => &results.0,
+                        Section::Actions => &results.1,
+                    };
+                    let panel_focused = self.focused == section;
+                    crate::ui_polish::exact_height_row(
+                        ui,
+                        ("global-search-panel", section.label()),
+                        panel_height,
+                        |ui| {
+                            let frame = egui::Frame::new()
+                                .fill(crate::ui_polish::WINDOW_FILL())
+                                .stroke(egui::Stroke::new(
+                                    if panel_focused { 1.5_f32 } else { 1.0_f32 },
+                                    if panel_focused {
+                                        crate::ui_polish::ACCENT()
+                                    } else {
+                                        crate::ui_polish::CARD_STROKE()
+                                    },
+                                ))
+                                .inner_margin(egui::Margin::same(6))
+                                .corner_radius(6.0);
+                            frame.show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.set_min_height((panel_height - 14.0).max(0.0));
+                                let header = ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(section.label())
+                                            .strong()
+                                            .color(if panel_focused {
+                                                crate::ui_polish::ACCENT()
+                                            } else {
+                                                crate::ui_polish::TEXT()
+                                            }),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(format!("({})", list.len()))
+                                            .small()
+                                            .color(crate::ui_polish::MUTED()),
+                                    );
+                                });
+                                if header
+                                    .response
+                                    .interact(egui::Sense::click())
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    self.focused = section;
+                                }
+                                if list.is_empty() {
+                                    ui.weak("No matching results.");
+                                    return;
+                                }
+                                // Flatten to measured heights once
+                                // per result set and width, then
+                                // render only the visible slice:
+                                // the full match list is uncapped
+                                // and stays scrollable.
+                                let list_width = ui.available_width();
+                                let rows_key = (
+                                    results_key.0.clone(),
+                                    results_key.1,
+                                    list_width.to_bits(),
+                                    egui::TextStyle::Body.resolve(ui.style()).size.to_bits(),
+                                );
+                                if self.rows_cache[section.index()]
+                                    .as_ref()
+                                    .map(|cache| &cache.key)
+                                    != Some(&rows_key)
+                                {
+                                    self.rows_cache[section.index()] = Some(measure_rows(
+                                        ui,
+                                        app,
+                                        ctx,
+                                        list,
+                                        list_width,
+                                        rows_key,
+                                    ));
+                                }
+                                let heights = self.rows_cache[section.index()]
+                                    .as_ref()
+                                    .unwrap()
+                                    .heights
+                                    .clone();
+                                let selected = self.selected[section.index()];
+                                // Keyboard navigation centres the
+                                // selected row, which may sit
+                                // outside the rendered slice.
+                                let scroll_offset =
+                                    if self.scroll_pending[section.index()] {
+                                        self.scroll_pending[section.index()] = false;
+                                        let spacing_y = ui.spacing().item_spacing.y;
+                                        let top: f32 = heights[..selected.min(heights.len())]
+                                            .iter()
+                                            .sum::<f32>()
+                                            + spacing_y * selected as f32;
+                                        Some((top - ui.available_height() / 2.0).max(0.0))
+                                    } else {
+                                        None
+                                    };
+                                crate::ui_polish::bounded_variable_virtual_list_scroll_offset(
+                                    ui,
+                                    ("global-search-results", section.label()),
+                                    &heights,
+                                    scroll_offset,
+                                    |ui, range| {
+                                        for index in range {
+                                            let height = heights[index];
+                                            crate::ui_polish::exact_height_row(
+                                                ui,
+                                                ("global-search-row", section.label(), index),
+                                                height,
+                                                |ui| {
+                                                    let entry = &list[index];
+                                                    let is_selected = index == selected;
+                                                    let frame = if is_selected && panel_focused {
+                                                        egui::Frame::new()
+                                                            .fill(ui.visuals().selection.bg_fill)
+                                                            .stroke(egui::Stroke::new(
+                                                                1.0_f32,
+                                                                crate::ui_polish::ACCENT(),
+                                                            ))
+                                                            .inner_margin(egui::Margin::same(6))
+                                                            .corner_radius(4.0)
+                                                    } else if is_selected {
+                                                        egui::Frame::new()
+                                                            .fill(
+                                                                crate::ui_polish::WIDGET_FILL(),
+                                                            )
+                                                            .inner_margin(egui::Margin::same(6))
+                                                            .corner_radius(4.0)
+                                                    } else {
+                                                        egui::Frame::new()
+                                                            .inner_margin(egui::Margin::same(6))
+                                                            .corner_radius(4.0)
+                                                    };
+                                                    let response = frame
+                                                        .show(ui, |ui| {
+                                                            ui.set_min_width(ui.available_width());
+                                                            ui.horizontal_top(|ui| {
+                                                                let (slot, _) = ui
+                                                                    .allocate_exact_size(
+                                                                        egui::Vec2::splat(
+                                                                            crate::ui_polish::ICON_SLOT,
+                                                                        ),
+                                                                        egui::Sense::hover(),
+                                                                    );
+                                                                paint_destination_icon(
+                                                                    ui,
+                                                                    slot,
+                                                                    destination_icon(entry),
+                                                                    &textures,
+                                                                    &masked,
+                                                                );
+                                                                ui.vertical(|ui| {
+                                                                    ui.horizontal_wrapped(|ui| {
+                                                                        ui.label(
+                                                                            egui::RichText::new(
+                                                                                &entry.title,
+                                                                            )
+                                                                            .strong(),
+                                                                        );
+                                                                        if let Some(badge) =
+                                                                            entry.badge
+                                                                        {
+                                                                            crate::ui_polish::badge(
+                                                                                ui,
+                                                                                badge,
+                                                                                crate::ui_polish::MUTED(),
+                                                                            );
+                                                                        }
+                                                                        if entry.legacy {
+                                                                            crate::ui_polish::classification_badge(
+                                                                                ui, "Legacy",
+                                                                            );
+                                                                        }
+                                                                        if let Some(state) =
+                                                                            crate::global_search_actions::state_label(
+                                                                                app, ctx, entry,
+                                                                            )
+                                                                        {
+                                                                            crate::ui_polish::badge(
+                                                                                ui,
+                                                                                &state,
+                                                                                crate::ui_polish::ACCENT(),
+                                                                            );
+                                                                        }
+                                                                    });
+                                                                    ui.label(
+                                                                        egui::RichText::new(
+                                                                            &entry.breadcrumb,
+                                                                        )
+                                                                        .small()
+                                                                        .color(
+                                                                            crate::ui_polish::MUTED(),
+                                                                        ),
+                                                                    );
+                                                                });
+                                                            });
+                                                        })
+                                                        .response;
+                                                    if response
+                                                        .interact(egui::Sense::click())
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
                                                         )
+                                                        .clicked()
                                                     {
-                                                        crate::ui_polish::badge(
-                                                            ui,
-                                                            &state,
-                                                            crate::ui_polish::ACCENT(),
-                                                        );
+                                                        clicked = Some((section, entry.clone()));
                                                     }
-                                                });
-                                                ui.label(
-                                                    egui::RichText::new(&entry.breadcrumb)
-                                                        .small()
-                                                        .color(crate::ui_polish::MUTED()),
-                                                );
-                                            })
-                                            .response;
-                                        if response
-                                            .interact(egui::Sense::click())
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .clicked()
-                                        {
-                                            clicked = Some(entry.clone());
+                                                },
+                                            );
                                         }
-                                    }
-                                },
-                            );
-                        }
-                    },
-                );
+                                    },
+                                );
+                            });
+                        },
+                    );
+                }
             },
         );
-        if let Some(entry) = activate.or(clicked) {
+        if let Some((section, entry)) = clicked {
+            self.focused = section;
+            activate = Some(entry);
+        }
+        if let Some(entry) = activate {
             self.activate(app, ctx, &entry, &parsed);
         }
     }
@@ -497,10 +812,119 @@ impl GlobalSearch {
     }
 }
 
-/// Flatten ranked results to heading/entry rows and measure
-/// each row's height at the list width, mirroring the rendered
-/// frame: 6pt margins, strong title with any badges wrapping
-/// beside or below it, small breadcrumb underneath.
+/// Paint one destination icon in its fixed slot. A missing
+/// imported icon leaves the slot empty at the same size, so
+/// row text never shifts between panels or results.
+fn paint_destination_icon(
+    ui: &egui::Ui,
+    slot: egui::Rect,
+    dest: DestIcon,
+    textures: &std::collections::BTreeMap<DestIcon, egui::TextureHandle>,
+    masked: &[egui::TextureHandle; 2],
+) {
+    let colour = crate::ui_polish::TEXT();
+    let inner = slot.shrink(4.0);
+    match dest {
+        DestIcon::Map => {
+            ui.painter().image(
+                masked[0].id(),
+                crate::ui_polish::aspect_fit_rect(masked[0].size_vec2(), inner),
+                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                colour,
+            );
+        }
+        DestIcon::Commands => {
+            ui.painter().image(
+                masked[1].id(),
+                crate::ui_polish::aspect_fit_rect(masked[1].size_vec2(), inner),
+                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                colour,
+            );
+        }
+        DestIcon::Completion => {
+            ui.painter().text(
+                slot.center(),
+                egui::Align2::CENTER_CENTER,
+                "%",
+                egui::FontId::proportional(20.0),
+                colour,
+            );
+        }
+        DestIcon::SavedBases | DestIcon::Saves => {
+            crate::ui_polish::paint_base_icon(ui, inner, crate::ui_polish::BaseIcon::Save, colour);
+        }
+        DestIcon::BaseSharing => {
+            crate::ui_polish::paint_base_icon(ui, inner, crate::ui_polish::BaseIcon::Share, colour);
+        }
+        DestIcon::ImportData => {
+            // Folder: tab over a body outline.
+            let stroke = egui::Stroke::new(1.4_f32, colour);
+            let body = egui::Rect::from_min_max(
+                egui::pos2(inner.left(), inner.top() + inner.height() * 0.28),
+                inner.max,
+            );
+            ui.painter()
+                .rect_stroke(body, 2.0, stroke, egui::StrokeKind::Inside);
+            ui.painter().line_segment(
+                [
+                    egui::pos2(inner.left(), body.top()),
+                    egui::pos2(inner.left(), inner.top() + inner.height() * 0.12),
+                ],
+                stroke,
+            );
+            ui.painter().line_segment(
+                [
+                    egui::pos2(inner.left(), inner.top() + inner.height() * 0.12),
+                    egui::pos2(
+                        inner.left() + inner.width() * 0.42,
+                        inner.top() + inner.height() * 0.12,
+                    ),
+                ],
+                stroke,
+            );
+            ui.painter().line_segment(
+                [
+                    egui::pos2(
+                        inner.left() + inner.width() * 0.42,
+                        inner.top() + inner.height() * 0.12,
+                    ),
+                    egui::pos2(inner.left() + inner.width() * 0.55, body.top()),
+                ],
+                stroke,
+            );
+        }
+        DestIcon::Settings => {
+            // Gear: hub, ring and eight spokes.
+            let centre = inner.center();
+            let radius = inner.width().min(inner.height()) * 0.34;
+            let stroke = egui::Stroke::new(1.6_f32, colour);
+            ui.painter().circle_stroke(centre, radius, stroke);
+            ui.painter().circle_stroke(centre, radius * 0.42, stroke);
+            for step in 0..8 {
+                let angle = step as f32 * std::f32::consts::FRAC_PI_4;
+                let direction = egui::vec2(angle.cos(), angle.sin());
+                ui.painter().line_segment(
+                    [
+                        centre + direction * radius,
+                        centre + direction * (radius * 1.45),
+                    ],
+                    stroke,
+                );
+            }
+        }
+        DestIcon::None => {}
+        imported => {
+            if let Some(texture) = textures.get(&imported) {
+                crate::ui_polish::paint_icon_aspect(ui, texture, inner);
+            }
+        }
+    }
+}
+
+/// Measure each row's height at the list width, mirroring the
+/// rendered frame: 6pt margins, the fixed icon slot at the
+/// left, strong title with any badges wrapping beside or
+/// below it, small breadcrumb underneath.
 fn measure_rows(
     ui: &egui::Ui,
     app: &mut DistributionApp,
@@ -510,29 +934,18 @@ fn measure_rows(
     key: (String, u64, u32, u32),
 ) -> RowsCache {
     let content_width = (list_width - crate::ui_polish::SCROLLBAR_INSET).max(24.0);
-    let inner_width = (content_width - 12.0).max(24.0);
+    let spacing = ui.spacing().item_spacing;
+    let inner_width = (content_width - 12.0 - crate::ui_polish::ICON_SLOT - spacing.x).max(24.0);
     let body = egui::TextStyle::Body.resolve(ui.style());
     let small = egui::TextStyle::Small.resolve(ui.style());
-    let spacing = ui.spacing().item_spacing;
     let painter = ui.painter();
-    let header_height = painter
-        .layout_no_wrap("Game Content".into(), body.clone(), egui::Color32::WHITE)
-        .size()
-        .y;
     let badge_height = painter
         .layout_no_wrap("Legacy".into(), small.clone(), egui::Color32::WHITE)
         .size()
         .y
         + 6.0;
-    let mut rows = Vec::with_capacity(results.len() + 2);
-    let mut heights = Vec::with_capacity(results.len() + 2);
-    let mut last_section = None;
-    for (index, entry) in results.iter().enumerate() {
-        if last_section != Some(entry.section) {
-            last_section = Some(entry.section);
-            rows.push(SearchRow::Header(entry.section));
-            heights.push(header_height);
-        }
+    let mut heights = Vec::with_capacity(results.len());
+    for entry in results {
         let title = painter.layout(
             entry.title.clone(),
             body.clone(),
@@ -582,12 +995,11 @@ fn measure_rows(
             )
             .size()
             .y;
-        rows.push(SearchRow::Entry(index));
-        heights.push(12.0 + title_height + spacing.y + breadcrumb_height + 2.0);
+        let text_height = title_height + spacing.y + breadcrumb_height;
+        heights.push(12.0 + text_height.max(crate::ui_polish::ICON_SLOT) + 2.0);
     }
     RowsCache {
         key,
-        rows: std::sync::Arc::new(rows),
         heights: std::sync::Arc::new(heights),
     }
 }
@@ -1270,6 +1682,43 @@ mod tests {
         assert_eq!(score(&exact, "zzz"), None);
         assert!(score(&exact, "tit").is_some());
         assert!(score(&exact, "").is_some());
+    }
+
+    #[test]
+    fn destination_icons_follow_the_breadcrumb_destination() {
+        // Guardrail: the left icon is chosen by destination,
+        // not by the result itself, in both panels.
+        for (breadcrumb, dest) in [
+            ("Map -> Objects -> Fauna -> Peeper", DestIcon::Map),
+            ("3D Map", DestIcon::Map),
+            ("Crafting -> Titanium", DestIcon::Crafting),
+            ("Base Planning -> Multipurpose room", DestIcon::BasePlanning),
+            ("Tools -> Food -> Peeper", DestIcon::Food),
+            ("Tools -> Garden -> Bulbo tree", DestIcon::Garden),
+            ("Tools -> Base Locations", DestIcon::BaseLocations),
+            ("Tools -> Blueprints -> Fabricator", DestIcon::Blueprints),
+            (
+                "Tools -> Power Generation -> Nuclear reactor",
+                DestIcon::PowerGeneration,
+            ),
+            ("Tools -> Completion -> PDA Entries", DestIcon::Completion),
+            ("Tools -> Renewables -> Bulbo tree", DestIcon::Renewables),
+            ("Tools -> Commands -> General -> day", DestIcon::Commands),
+            ("Tools -> Saved Bases -> Home", DestIcon::SavedBases),
+            ("Tools -> Base Sharing", DestIcon::BaseSharing),
+            ("Encyclopedia -> Fauna -> Peeper", DestIcon::Encyclopedia),
+            ("Events -> Radio -> Sunbeam", DestIcon::Events),
+            ("Import Data -> Map -> Terrain Grid", DestIcon::ImportData),
+            ("Saves -> slot0003", DestIcon::Saves),
+            ("Settings -> Appearance", DestIcon::Settings),
+            ("Game -> Subnautica", DestIcon::None),
+        ] {
+            assert_eq!(
+                destination_icon(&entry("Result", breadcrumb)),
+                dest,
+                "{breadcrumb}"
+            );
+        }
     }
 
     #[test]

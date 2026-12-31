@@ -138,6 +138,12 @@ pub struct Data {
     /// Extracted item icon paths by TechType, from crafting-icons.json.
     #[serde(skip)]
     pub item_icons: BTreeMap<String, String>,
+    /// Extracted UI sprite paths by key, from the reserved
+    /// `__ui__/` entries in crafting-icons.json. Kept apart
+    /// from item icons so a UI key never answers a TechType
+    /// lookup, or the reverse.
+    #[serde(skip)]
+    pub ui_icons: BTreeMap<String, String>,
     /// Imported Base Planning rules, including solar and thermal
     /// generator rules. This is the same source Base Planning uses.
     #[serde(skip)]
@@ -271,11 +277,15 @@ fn build(values: &[Arc<Value>], revisions: &[u64]) -> Result<Data, String> {
     }
     if let Some(icons) = values.get(5).and_then(|v| v.as_object()) {
         for (tech, path) in icons {
-            if !tech.starts_with("__ui__/")
-                && let Some(path) = path
-                    .as_str()
-                    .filter(|path| crate::crafting_model::valid_icon_path(path))
-            {
+            let Some(path) = path
+                .as_str()
+                .filter(|path| crate::crafting_model::valid_icon_path(path))
+            else {
+                continue;
+            };
+            if let Some(key) = tech.strip_prefix("__ui__/") {
+                data.ui_icons.insert(key.to_owned(), path.into());
+            } else {
                 data.item_icons.insert(tech.clone(), path.into());
             }
         }
@@ -714,6 +724,26 @@ impl Data {
             }
         }
         found
+    }
+    /// Imported UI sprite for one reserved key, when the
+    /// crafting-icons import provided it.
+    pub fn ui_icon(&self, key: &str) -> Option<&str> {
+        self.ui_icons.get(key).map(String::as_str)
+    }
+    /// Imported icon for the item with this exact imported
+    /// display name, falling back to the given TechTypes in
+    /// order. Used for destination exemplar icons, where the
+    /// display name is the stable identity across games and a
+    /// related item's icon is never borrowed.
+    pub fn exemplar_icon(&self, display_name: &str, techs: &[&str]) -> Option<&str> {
+        for (tech, name) in &self.names {
+            if name.eq_ignore_ascii_case(display_name)
+                && let Some(path) = self.item_icon(tech)
+            {
+                return Some(path);
+            }
+        }
+        techs.iter().find_map(|tech| self.item_icon(tech))
     }
     /// Resolve a tech id or a legacy localized display name to the
     /// canonical tech. A label shared by several techs is ambiguous
@@ -5345,6 +5375,8 @@ mod tests {
         revisions[5] = 7;
         let data = build(&values, &revisions).unwrap();
         assert_eq!(data.item_icon("__ui__/default"), None);
+        assert_eq!(data.ui_icon("default"), Some(icon.as_str()));
+        assert_eq!(data.ui_icon("hand"), None);
         assert_eq!(data.item_icon("ReactorRod"), Some(icon.as_str()));
         assert_eq!(data.item_icon("REACTORROD"), None);
         assert_eq!(data.item_icon("Missing"), None);
