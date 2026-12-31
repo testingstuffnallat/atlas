@@ -1391,7 +1391,7 @@ mod tests {
     #[test]
     fn legacy_explanations_and_coverage_are_not_displayed() {
         let mut app = Events::new(PathBuf::from("/no-events"));
-        app.document=Some(serde_json::from_str(r#"{"schema_version":1,"coverage":"LEGACY_COVERAGE","limitations":["LEGACY_LIMIT"],"events":[{"id":"a","title":"A","category":"Radio","reason":"LEGACY_EXPLANATION","trigger":"LEGACY_TRIGGER"}]}"#).unwrap());
+        app.document=Some(serde_json::from_str(r#"{"schema_version":1,"coverage":"LEGACY_COVERAGE","limitations":["LEGACY_LIMIT"],"events":[{"id":"a","title":"A","category":"Radio","reason":"LEGACY_EXPLANATION","trigger":"Reach the signal"}]}"#).unwrap());
         app.selected = Some(0);
         let ctx = egui::Context::default();
         let output = ctx.run(Default::default(), |ctx| {

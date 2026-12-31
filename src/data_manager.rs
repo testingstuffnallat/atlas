@@ -2026,13 +2026,20 @@ mod tests {
                 serde_json::json!({
                     "format_version": 2,
                     "section": "builder-catalogue",
+                    "game_id": "subnautica",
+                    "code_fingerprint": crate::import_registry::section_code_fingerprint(
+                        "builder-catalogue"
+                    ),
                     "source_fingerprint": "fp",
                     "bytes": bytes.len(),
                     "completed_unix": 1,
                     "files": [{
                         "path": "builder-catalogue.json",
                         "bytes": bytes.len(),
-                        "files": 1
+                        "files": 1,
+                        "sha256": crate::import_registry::owned_file_sha256(
+                            &folder.join("builder-catalogue.json")
+                        )
                     }]
                 })
                 .to_string(),

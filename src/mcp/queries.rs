@@ -610,8 +610,14 @@ mod tests {
         std::fs::write(
             section_dir.join("section.json"),
             format!(
-                r#"{{"format_version":2,"section":"temperature-rules","game_id":"subnautica","generation":"g","script":"s","fingerprint":"f","source_fingerprint":"abc","files":[{{"path":"temperature-rules.json","bytes":{},"files":1,"sha256":"x"}}],"bytes":{},"completed_unix":2}}"#,
+                r#"{{"format_version":2,"section":"temperature-rules","game_id":"subnautica","generation":"g","script":"s","fingerprint":"f","code_fingerprint":"{}","source_fingerprint":"abc","files":[{{"path":"temperature-rules.json","bytes":{},"files":1,"sha256":"{}"}}],"bytes":{},"completed_unix":2}}"#,
+                crate::import_registry::section_code_fingerprint("temperature-rules")
+                    .unwrap(),
                 body.len(),
+                crate::import_registry::owned_file_sha256(
+                    &section_dir.join("temperature-rules.json")
+                )
+                .unwrap(),
                 body.len()
             ),
         )
