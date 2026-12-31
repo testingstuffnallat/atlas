@@ -3174,8 +3174,11 @@ impl eframe::App for DistributionApp {
             // Failed model/texture imports must not present stale
             // overlays as available: force those layers off until a
             // later import succeeds (Data Manager shows Failed
-            // Import with an Import button for each).
-            {
+            // Import with an Import button for each). Map-only
+            // state, so only Map/3D Map frames pay for it; the
+            // first map frame after switching applies it before
+            // anything renders.
+            if matches!(self.screen, AppScreen::Map | AppScreen::Map3d) {
                 let data = storage::data_dir();
                 // One failure-record read per frame, not one per
                 // feature check.
