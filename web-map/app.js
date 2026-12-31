@@ -127,6 +127,7 @@ const state = {
   scannerTarget: "",
   scannerTargets: [],
   preferIds: false,
+  depthLegend: null,
   entityProperties: new Map(),
   slotCountsByBiomeMask: new Map(),
   drawnCount: 0,
@@ -195,6 +196,55 @@ function applyPreferIds(payload) {
   renderScannerTargets();
   const selected = state.scannerTargets.find((target) => target.tech === state.scannerTarget);
   if (selected) $("scanner-target").value = scannerTargetLabel(selected);
+}
+// Colour Depth legend bar, mirroring desktop: the desktop Debug
+// Depth Map Settings own Depth Colouring; the page only receives
+// the legend stops while it is active and draws the same scale
+// while Depth Map is on. No web control changes it.
+function applyDepthLegend(payload) {
+  if (!payload || !("depth_legend" in payload)) return;
+  const legend = payload.depth_legend;
+  const valid = legend && Number.isFinite(legend.min_y) &&
+    Number.isFinite(legend.max_y) && legend.max_y > legend.min_y &&
+    Array.isArray(legend.stops) && legend.stops.length > 1 &&
+    legend.stops.every((stop) => Array.isArray(stop) &&
+      Number.isFinite(stop[0]) && Array.isArray(stop[1]) &&
+      stop[1].length === 3 && stop[1].every((v) => Number.isFinite(v)));
+  state.depthLegend = valid ? legend : null;
+  updateDepthLegend();
+}
+function depthLegendLabel(y) {
+  return y > 0 ? `+${Math.round(y)} m` : `${Math.round(y)} m`;
+}
+function updateDepthLegend() {
+  const box = $("depth-legend");
+  const legend = state.depthLegend;
+  if (!legend || !$("mode-depth").checked) {
+    box.hidden = true;
+    return;
+  }
+  const span = legend.max_y - legend.min_y;
+  const gradient = legend.stops.map(([y, rgb]) => {
+    const percent = ((legend.max_y - y) / span * 100).toFixed(2);
+    return `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]}) ${percent}%`;
+  }).join(", ");
+  $("depth-legend-bar").style.background = `linear-gradient(to right, ${gradient})`;
+  const labels = $("depth-legend-labels");
+  labels.textContent = "";
+  const addLabel = (y, percent, transform) => {
+    const label = document.createElement("span");
+    label.textContent = depthLegendLabel(y);
+    label.style.left = `${percent}%`;
+    label.style.transform = transform;
+    labels.append(label);
+  };
+  addLabel(legend.max_y, 0, "none");
+  addLabel(legend.min_y, 100, "translateX(-100%)");
+  if (legend.min_y < 0 && legend.max_y > 0) {
+    const zero = legend.max_y / span * 100;
+    if (zero > 15 && zero < 85) addLabel(0, zero, "translateX(-50%)");
+  }
+  box.hidden = false;
 }
 function filterMatches(entity) {
   if (!state.filters.size) return true;
@@ -575,6 +625,7 @@ function draw() {
   const barWidth = 100 * state.scale;
   bar.hidden = !($("opt-scale-bar").checked && barWidth < width * 0.8);
   $("compass").hidden = !$("opt-compass").checked;
+  updateDepthLegend();
   const barSpan = bar.querySelector("span");
   if (Math.abs(parseFloat(barSpan.style.width) - barWidth) > 0.5) {
     barSpan.style.width = `${barWidth}px`;
@@ -2828,6 +2879,7 @@ async function loadDepthVersion() {
   try {
     const payload = await fetchJson("api/depth.json");
     applyPreferIds(payload);
+    applyDepthLegend(payload);
     depthVersion = payload.version;
     // The layer may have loaded before the version was known.
     if (state.image && layerDepthVersion !== `${depthVersion}`) {
@@ -2843,6 +2895,7 @@ async function pollDepthVersion() {
   try {
     const payload = await fetchJson("api/depth.json");
     applyPreferIds(payload);
+    applyDepthLegend(payload);
     if (payload.version === depthVersion) {
       return;
     }

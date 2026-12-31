@@ -1647,7 +1647,8 @@ fn bake_png_with(
         crate::maps::terrain_range_with(relief_heights, &relief_regions, names, params);
     // Mode "depth" is Depth Map plus Biome Map, so biome tinting
     // wins over a neutral preset here exactly as on the desktop;
-    // mode "neutral" is Depth Map with Biome Map off and stays grey.
+    // mode "neutral" is Depth Map with Biome Map off and stays
+    // grey, or the pure Colour Depth ramp when colouring is on.
     let tint_params = crate::maps::biome_tinted_params(params, mode == "depth");
     let shader = crate::maps::ReliefShader::new(meta, relief_range, tint_params);
     let trim_inside = crate::maps::trim_inside(meta, biomes);
@@ -1662,8 +1663,22 @@ fn bake_png_with(
             // Trim Map Edge mirrors desktop: the surface void-biome
             // mask cuts every mode to the map background. Off (the
             // desktop default) keeps finite void terrain visible.
-            if trim && !trim_inside[index] {
-                row[out..out + 4].copy_from_slice(&[6, 21, 33, 255]);
+            // Depth Colouring in a depth mode applies the same
+            // trim-style mask without flipping the toggle, with
+            // the flat void colour outside instead of background.
+            let colour_depth = params.depth_colouring && mode != "biome";
+            if !trim_inside[index] && (trim || colour_depth) {
+                let outside = if colour_depth {
+                    [
+                        crate::maps::DEPTH_COLOUR_VOID[0],
+                        crate::maps::DEPTH_COLOUR_VOID[1],
+                        crate::maps::DEPTH_COLOUR_VOID[2],
+                        255,
+                    ]
+                } else {
+                    [6, 21, 33, 255]
+                };
+                row[out..out + 4].copy_from_slice(&outside);
                 continue;
             }
             let region = relief_regions[index];
@@ -1688,26 +1703,39 @@ fn bake_png_with(
                 // label does not mask finite imported terrain by
                 // itself. Trim Map Edge above is the opt-in cut;
                 // Void Exclusion still applies to the relief
-                // range, not to pixel visibility.
-                let light = shader.value(relief_heights, meta, x, y);
-                let pigment = |channel: u8| {
-                    crate::maps::biome_shaded_channel(
-                        shader.pigment_channel(channel as f32, light),
-                        light,
-                        biome_shading,
-                    )
-                    .clamp(0.0, 255.0) as u8
-                };
-                if mode == "neutral" {
-                    let shade = (255.0 * light).clamp(0.0, 255.0) as u8;
-                    r = shade;
-                    g = shade;
-                    b = shade;
-                } else {
-                    r = pigment(r);
-                    g = pigment(g);
-                    b = pigment(b);
+                // range, not to pixel visibility. Depth Colouring
+                // is the exception: void cells are flat void
+                // colour, as on the desktop.
+                if params.depth_colouring
+                    && names
+                        .get(region)
+                        .is_some_and(|name| crate::maps::void_biome(name))
+                {
+                    row[out..out + 4].copy_from_slice(&[
+                        crate::maps::DEPTH_COLOUR_VOID[0],
+                        crate::maps::DEPTH_COLOUR_VOID[1],
+                        crate::maps::DEPTH_COLOUR_VOID[2],
+                        255,
+                    ]);
+                    continue;
                 }
+                let light = shader.value(relief_heights, meta, x, y);
+                // Shared colour formula: grey/biome pigment
+                // normally, ramp x shade with biome pigment
+                // blended over it by Biome Shading when Depth
+                // Colouring is on (pure ramp in neutral mode or
+                // at 0%, full tint at 100%).
+                let shaded = crate::maps::depth_colour(
+                    h,
+                    light,
+                    [r as f32, g as f32, b as f32],
+                    tint_params,
+                    mode == "neutral",
+                    biome_shading,
+                );
+                r = shaded.r();
+                g = shaded.g();
+                b = shaded.b();
             }
             if mode == "biome" && biome_shading < 1.0 {
                 // Flat biome fill fades toward the map background,
@@ -1856,14 +1884,28 @@ fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
 
 /// Depth state polled by the page. Depth Map Settings and Mesh
 /// Depth are desktop-only, so this carries only the shared applied
-/// depth version and Prefer IDs; no parameters, presets or Mesh
-/// Depth state are served to the browser.
+/// depth version, Prefer IDs and, while Depth Colouring's legend
+/// is active, the legend bar's stops so the page can draw the
+/// same scale; no other parameters, presets or Mesh Depth state
+/// are served to the browser.
 fn depth_payload() -> Vec<u8> {
+    let params = crate::maps::depth_params();
+    let legend = crate::maps::depth_legend_active(params).then(|| {
+        serde_json::json!({
+            "min_y": params.depth_colour_min_y,
+            "max_y": params.depth_colour_max_y,
+            "stops": crate::maps::depth_colour_legend_stops(params)
+                .into_iter()
+                .map(|(y, rgb)| serde_json::json!([y, rgb]))
+                .collect::<Vec<_>>(),
+        })
+    });
     serde_json::to_vec(&serde_json::json!({
         "version": crate::maps::depth_version(),
         // Polled with the depth version so toggling Prefer IDs on the
         // desktop relabels an already-open web map without a reload.
         "prefer_ids": crate::identifiers::prefer_ids(),
+        "depth_legend": legend,
     }))
     .unwrap_or_default()
 }
@@ -3102,7 +3144,7 @@ mod tests {
                 .keys()
                 .map(String::as_str)
                 .collect::<BTreeSet<_>>(),
-            BTreeSet::from(["version", "prefer_ids"]),
+            BTreeSet::from(["version", "prefer_ids", "depth_legend"]),
             "web depth payload must not expose desktop settings"
         );
         assert!(payload["version"].is_u64());
@@ -3129,6 +3171,12 @@ mod tests {
         // when the desktop debug option toggles.
         assert!(payload["prefer_ids"].is_boolean());
         assert!(APP_JS.contains("applyPreferIds(payload)"));
+        // Colour Depth legend stops ride the same poll only while
+        // active; the page draws the bar but has no control for it.
+        assert!(payload["depth_legend"].is_null() || payload["depth_legend"].is_object());
+        assert!(APP_JS.contains("applyDepthLegend(payload)"));
+        assert!(INDEX_HTML.contains("id=\"depth-legend\""));
+        assert!(STYLE_CSS.contains("#depth-legend-bar"));
         assert!(!APP_JS.contains("objects, sites"));
         assert!(!APP_JS.contains("sites`"));
         // Picking shares the cached selection with drawing; a
@@ -3143,6 +3191,109 @@ mod tests {
         assert!(INDEX_HTML.contains("id=\"opt-biome-highlights\" checked"));
         assert!(APP_JS.contains("drawRegion(state.hoverBiomeRegion, 22 / 255)"));
         assert!(APP_JS.contains("drawRegion(state.selectedBiome?.region, 55 / 255)"));
+    }
+    #[test]
+    fn web_colour_depth_bake_blends_and_masks_void() {
+        let meta = synthetic_meta();
+        // Northern row void, subject at the -60 m ramp stop.
+        let mut biomes = vec![0u8; 16];
+        biomes[12..16].fill(1);
+        let heights = [-60.0f32; 16];
+        let depth: Vec<u8> = heights.iter().flat_map(|h| h.to_le_bytes()).collect();
+        let params = crate::maps::DepthPreset::ColourDepth.params();
+        let decode = |png: &[u8]| {
+            let decoder = png::Decoder::new(std::io::Cursor::new(png));
+            let mut reader = decoder.read_info().unwrap();
+            let mut buffer = vec![0; reader.output_buffer_size().unwrap()];
+            reader.next_frame(&mut buffer).unwrap();
+            buffer
+        };
+        for mode in ["depth", "neutral"] {
+            // Trim off: colour mode still masks void flat, without
+            // flipping the Trim Map Edge toggle.
+            let buffer = decode(
+                &bake_png_with(
+                    &meta,
+                    &BTreeMap::new(),
+                    &meta.biomes,
+                    MapLayer::Surface,
+                    mode,
+                    1024,
+                    &biomes,
+                    &depth,
+                    None,
+                    params,
+                    false,
+                    0.0,
+                )
+                .unwrap(),
+            );
+            assert_eq!(&buffer[0..4], &[0, 0, 127, 255], "{mode} void");
+            // Subject at Biome Shading 0% is the pure ramp x shade:
+            // blue-dominant cyan, not grey and not background.
+            let subject = &buffer[48..52];
+            assert!(
+                subject[2] > subject[1] && subject[1] > subject[0],
+                "{mode} {subject:?}"
+            );
+        }
+        // Biome Shading 100% in depth mode is the full biome tint,
+        // different from the pure ramp at 0%.
+        let pure = decode(
+            &bake_png_with(
+                &meta,
+                &BTreeMap::new(),
+                &meta.biomes,
+                MapLayer::Surface,
+                "depth",
+                1024,
+                &biomes,
+                &depth,
+                None,
+                params,
+                false,
+                0.0,
+            )
+            .unwrap(),
+        );
+        let full = decode(
+            &bake_png_with(
+                &meta,
+                &BTreeMap::new(),
+                &meta.biomes,
+                MapLayer::Surface,
+                "depth",
+                1024,
+                &biomes,
+                &depth,
+                None,
+                params,
+                false,
+                1.0,
+            )
+            .unwrap(),
+        );
+        assert_ne!(&pure[48..52], &full[48..52]);
+        // Flat biome mode is not depth shading: no void mask from
+        // colouring, void row keeps its biome fill.
+        let flat = decode(
+            &bake_png_with(
+                &meta,
+                &BTreeMap::new(),
+                &meta.biomes,
+                MapLayer::Surface,
+                "biome",
+                1024,
+                &biomes,
+                &depth,
+                None,
+                params,
+                false,
+                1.0,
+            )
+            .unwrap(),
+        );
+        assert_ne!(&flat[0..4], &[0, 0, 127, 255]);
     }
     #[test]
     fn layer_resolution_scales_bake_step() {

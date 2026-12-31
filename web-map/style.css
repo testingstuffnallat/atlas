@@ -126,6 +126,19 @@ label:has(input:disabled) { color: var(--muted); cursor: default; }
 #scale-bar { position: absolute; left: 16px; bottom: 16px; color: var(--text); pointer-events: none; }
 #scale-bar label { display: block; padding: 0 0 3px; cursor: default; text-shadow: 0 1px 2px #000; }
 #scale-bar span { display: block; height: 2px; background: var(--text); width: 100px; }
+/* Colour Depth legend bar: gradient from ramp max Coord Y (left)
+   to min (right), centred at the bottom of the map like desktop.
+   Shown only while the desktop Depth Colouring legend is active
+   and Depth Map is on; stops arrive with the depth poll. */
+#depth-legend {
+  position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%);
+  width: min(360px, 45%); min-width: 160px; z-index: 3;
+  padding: 20px 8px 8px; pointer-events: none;
+  background: rgba(4, 18, 28, 0.8); border-radius: 4px;
+}
+#depth-legend-labels { position: relative; height: 0; color: #fff; font-size: 12px; }
+#depth-legend-labels span { position: absolute; bottom: 3px; white-space: nowrap; }
+#depth-legend-bar { height: 12px; border: 1px solid rgba(255, 255, 255, 0.7); }
 /* One row only, just tall enough for the Fit Map button: Fit Map
    left, counter centred in the whole bar, empty right column
    balancing the left (export is desktop-only). */
