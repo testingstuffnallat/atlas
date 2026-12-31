@@ -3,8 +3,22 @@
 use crate::ui_polish::HoverTextOnce as _;
 use crate::ui_polish::{ACCENT, GOLD, GREEN, MUTED, RED};
 /// Temperature-overlay legend endpoints (data scale, muted).
-const TEMP_COLD: Color32 = Color32::from_rgb(90, 140, 220);
-const TEMP_HOT: Color32 = Color32::from_rgb(232, 130, 90);
+/// Text in light themes uses darker forms for contrast; the
+/// overlay scale itself is data colour and does not change.
+fn temp_cold() -> Color32 {
+    if crate::ui_polish::current_palette().dark {
+        Color32::from_rgb(90, 140, 220)
+    } else {
+        Color32::from_rgb(30, 80, 170)
+    }
+}
+fn temp_hot() -> Color32 {
+    if crate::ui_polish::current_palette().dark {
+        Color32::from_rgb(232, 130, 90)
+    } else {
+        Color32::from_rgb(175, 70, 25)
+    }
+}
 /// Temperature overlay scale in °C. Below Zero water goes below
 /// freezing, so its scale extends under 0 °C far enough to cover the
 /// coldest imported biome baseline, with room for depth and
@@ -4677,7 +4691,7 @@ impl MapTools {
    if let Some(a)=data.temperature["noise_amplitude"].as_f64(){ui.weak(format!("±{:.1}°C local variation",a/2.));}
    if data.temperature["depth"].as_array().is_none_or(|v|v.is_empty()){ui.weak("Environment curves unavailable.");}
    let (low, high) = temperature_scale(&data, meta.capabilities().subzero_temperatures);
-   ui.horizontal(|ui|{ui.colored_label(TEMP_COLD,"Cold");ui.label(format!("{low:.0}°C to {high:.0}°C"));ui.colored_label(TEMP_HOT,"Hot");});
+   ui.horizontal(|ui|{ui.colored_label(temp_cold(),"Cold");ui.label(format!("{low:.0}°C to {high:.0}°C"));ui.colored_label(temp_hot(),"Hot");});
   });
     }
     #[allow(clippy::too_many_arguments)] // render entry point mirroring caller state

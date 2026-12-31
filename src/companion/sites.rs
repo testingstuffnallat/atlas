@@ -1985,7 +1985,9 @@ impl Dashboard {
             |ui| {
                 ui.add(
                     egui::Label::new(if highlighted {
-                        egui::RichText::new(&label).color(ACCENT()).strong()
+                        egui::RichText::new(&label)
+                            .color(crate::ui_polish::ACCENT_TEXT())
+                            .strong()
                     } else {
                         egui::RichText::new(&label)
                     })

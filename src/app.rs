@@ -3614,7 +3614,7 @@ pub(crate) fn atlas_visuals() -> egui::Visuals {
     // Selection matches the framed selectable rows (SELECTED_FILL()).
     visuals.selection.bg_fill = ui::SELECTED_FILL();
     visuals.selection.stroke = egui::Stroke::new(1_f32, ui::TEXT());
-    visuals.hyperlink_color = ui::ACCENT();
+    visuals.hyperlink_color = ui::ACCENT_TEXT();
     visuals.faint_bg_color = ui::FAINT_FILL();
     // Scrollbar tracks use extreme_bg_color; panel fill keeps them
     // from reading as a black bar on the panel edge.
@@ -3738,7 +3738,7 @@ mod game_parity_tests {
             );
             assert_eq!(visuals.extreme_bg_color, crate::ui_polish::PANEL_FILL());
             assert_eq!(visuals.selection.bg_fill, crate::ui_polish::SELECTED_FILL());
-            assert_eq!(visuals.hyperlink_color, crate::ui_polish::ACCENT());
+            assert_eq!(visuals.hyperlink_color, crate::ui_polish::ACCENT_TEXT());
             assert_eq!(visuals.faint_bg_color, crate::ui_polish::FAINT_FILL());
             assert_eq!(visuals.weak_text_color, Some(crate::ui_polish::MUTED()));
             assert_eq!(visuals.error_fg_color, crate::ui_polish::RED());

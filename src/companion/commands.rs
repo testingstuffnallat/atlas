@@ -632,7 +632,7 @@ impl Dashboard {
                             } else {
                                 command.usage.clone()
                             };
-                            ui.label(RichText::new(&usage).color(ACCENT()));
+                            ui.label(RichText::new(&usage).color(crate::ui_polish::ACCENT_TEXT()));
                             ui.horizontal_wrapped(|ui| {
                                 if ui
                                     .button("Copy")

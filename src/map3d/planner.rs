@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Viewport water backdrop behind the planner scene. The GL pass varies
 /// this horizontal tone toward the up/down tones by each pixel's world
 /// view-direction Y; the solid colour remains the no-GL fallback.
+/// 3D canvas background (scene colour, not chrome): stays a
+/// deep-water blue in every theme, like the map canvas.
 const VIEWPORT_FILL: egui::Color32 = egui::Color32::from_rgb(12, 70, 104);
 const BACKGROUND_UP: [u8; 3] = [20, 90, 125]; // #145A7D
 const BACKGROUND_HORIZONTAL: [u8; 3] = [12, 70, 104]; // #0C4668

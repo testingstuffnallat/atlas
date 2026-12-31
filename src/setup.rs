@@ -3522,7 +3522,7 @@ impl Setup {
                                     description_height,
                                 );
                             }
-                            ui.colored_label(crate::ui_polish::ACCENT(), *resolution);
+                            ui.colored_label(crate::ui_polish::ACCENT_TEXT(), *resolution);
                         })
                         .response
                         .interact(egui::Sense::click());

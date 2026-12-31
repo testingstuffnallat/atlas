@@ -149,7 +149,9 @@ pub fn switch_ui(
             painter.rect_filled(
                 outer,
                 geo::OUTER_RADIUS,
-                egui::Color32::from_rgba_unmultiplied(4, 26, 38, 235),
+                // Chrome follows the theme; the game discs below
+                // keep their categorical SN/BZ colours.
+                crate::ui_polish::WINDOW_FILL(),
             );
             painter.rect_stroke(
                 outer,

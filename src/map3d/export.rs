@@ -1031,10 +1031,11 @@ impl Queue {
             .clamp(180., if full { 560. } else { 430. });
         let (response, painter) = ui.allocate_painter(egui::vec2(side, side), egui::Sense::hover());
         let rect = response.rect;
-        let not_started = egui::Color32::from_rgb(16, 34, 48);
-        let completed = egui::Color32::from_rgb(54, 120, 92);
-        let current_fill = egui::Color32::from_rgba_unmultiplied(250, 214, 80, 70);
-        let current_border = egui::Color32::from_rgb(250, 214, 80);
+        let not_started = crate::ui_polish::WIDGET_FILL();
+        let completed = crate::ui_polish::GREEN().gamma_multiply(0.55);
+        let gold = crate::ui_polish::GOLD();
+        let current_fill = egui::Color32::from_rgba_unmultiplied(gold.r(), gold.g(), gold.b(), 70);
+        let current_border = gold;
         painter.rect_filled(rect, 0., not_started);
         let caption;
         if let Some(visual) = visual.filter(|v| v.size > 0) {
@@ -1062,7 +1063,8 @@ impl Queue {
             if full && visual.block_width > 0 && visual.block_height > 0 {
                 // Every section boundary, so completed, current and
                 // waiting sections are all visible at once.
-                let grid = egui::Color32::from_rgba_unmultiplied(220, 238, 248, 90);
+                let text = crate::ui_polish::TEXT();
+                let grid = egui::Color32::from_rgba_unmultiplied(text.r(), text.g(), text.b(), 90);
                 let mut gx = visual.block_width;
                 while gx < visual.size {
                     let x = rect.left() + gx as f32 * scale;

@@ -211,6 +211,10 @@ pub struct Palette {
     pub text: Color32,
     pub muted: Color32,
     pub accent: Color32,
+    /// Accent darkened for text on panel/card fills in light
+    /// themes (the raw accent fails 4.5:1 there); equals accent
+    /// in dark themes.
+    pub accent_text: Color32,
     pub green: Color32,
     pub gold: Color32,
     pub red: Color32,
@@ -246,6 +250,7 @@ pub fn palette(theme: ThemeName, dark: bool) -> Palette {
             text: c(220, 232, 239),
             muted: c(151, 176, 189),
             accent: c(65, 211, 223),
+            accent_text: c(65, 211, 223),
             green: c(91, 220, 155),
             gold: c(248, 197, 95),
             red: c(247, 124, 128),
@@ -274,6 +279,11 @@ pub fn palette(theme: ThemeName, dark: bool) -> Palette {
         text: mix(base, toward, 0.92),
         muted: mix(base, toward, 0.62),
         accent: Color32::from_rgb(accent[0], accent[1], accent[2]),
+        accent_text: if dark {
+            Color32::from_rgb(accent[0], accent[1], accent[2])
+        } else {
+            mix(accent, [0, 0, 0], 0.22)
+        },
         green: if dark {
             Color32::from_rgb(91, 220, 155)
         } else {
@@ -391,6 +401,7 @@ macro_rules! token {
 token!(TEXT, text);
 token!(MUTED, muted);
 token!(ACCENT, accent);
+token!(ACCENT_TEXT, accent_text);
 token!(GREEN, green);
 token!(GOLD, gold);
 token!(RED, red);
@@ -2767,6 +2778,17 @@ pub fn card_compact<R>(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui) ->
 /// shared card frame. Sizes to its content (at least
 /// `METRIC_MIN_WIDTH`) so it works in a wrapped row and in columns;
 /// the value size derives from the user's text size.
+/// Text-safe form of a palette colour: the raw accent is a fill/
+/// stroke colour and fails text contrast on light fills, so text
+/// painted in it uses `accent_text` instead. Other palette
+/// colours already meet text contrast in every variant.
+pub fn text_accent(color: Color32) -> Color32 {
+    if color == ACCENT() {
+        ACCENT_TEXT()
+    } else {
+        color
+    }
+}
 pub fn metric_card(ui: &mut egui::Ui, title: &str, value: &str, color: Color32) {
     let body = egui::TextStyle::Body.resolve(ui.style()).size;
     egui::Frame::new()
@@ -2779,7 +2801,11 @@ pub fn metric_card(ui: &mut egui::Ui, title: &str, value: &str, color: Color32) 
             ui.set_max_width((ui.available_width() - 2. * CARD_MARGIN).max(0.));
             ui.spacing_mut().item_spacing = egui::vec2(SPACE_SM, SPACE_XS);
             ui.weak(title);
-            ui.label(RichText::new(value).size(body + 5.).color(color));
+            ui.label(
+                RichText::new(value)
+                    .size(body + 5.)
+                    .color(text_accent(color)),
+            );
         });
 }
 /// A row of accent metric cards, one per column.
@@ -2813,9 +2839,14 @@ pub fn badge_wrapped(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Res
         .corner_radius(BADGE_RADIUS)
         .show(ui, |ui| {
             ui.add(
-                egui::Label::new(RichText::new(text).small().strong().color(color))
-                    .wrap_mode(egui::TextWrapMode::Wrap)
-                    .selectable(false),
+                egui::Label::new(
+                    RichText::new(text)
+                        .small()
+                        .strong()
+                        .color(text_accent(color)),
+                )
+                .wrap_mode(egui::TextWrapMode::Wrap)
+                .selectable(false),
             );
         })
         .response;
@@ -2834,9 +2865,14 @@ pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
             ui.add(
                 // Truncate inside the column instead of forcing
                 // the panel wider; full text stays on hover.
-                egui::Label::new(RichText::new(text).small().strong().color(color))
-                    .wrap_mode(egui::TextWrapMode::Truncate)
-                    .selectable(false),
+                egui::Label::new(
+                    RichText::new(text)
+                        .small()
+                        .strong()
+                        .color(text_accent(color)),
+                )
+                .wrap_mode(egui::TextWrapMode::Truncate)
+                .selectable(false),
             );
         })
         .response;
@@ -2855,9 +2891,14 @@ pub fn badge_hover(ui: &mut egui::Ui, text: &str, color: Color32, hover: &str) -
         .corner_radius(BADGE_RADIUS)
         .show(ui, |ui| {
             ui.add(
-                egui::Label::new(RichText::new(text).small().strong().color(color))
-                    .wrap_mode(egui::TextWrapMode::Truncate)
-                    .selectable(false),
+                egui::Label::new(
+                    RichText::new(text)
+                        .small()
+                        .strong()
+                        .color(text_accent(color)),
+                )
+                .wrap_mode(egui::TextWrapMode::Truncate)
+                .selectable(false),
             );
         })
         .response;
@@ -2908,12 +2949,17 @@ pub fn value_box(
             egui::StrokeKind::Inside,
         );
         let inner = rect.shrink2(egui::vec2(BADGE_HORIZONTAL_PADDING / 2.0, 0.0));
-        let job = egui::WidgetText::from(RichText::new(text).small().strong().color(color))
-            .into_layout_job(
-                ui.style(),
-                egui::FontSelection::Style(egui::TextStyle::Small),
-                egui::Align::Center,
-            );
+        let job = egui::WidgetText::from(
+            RichText::new(text)
+                .small()
+                .strong()
+                .color(text_accent(color)),
+        )
+        .into_layout_job(
+            ui.style(),
+            egui::FontSelection::Style(egui::TextStyle::Small),
+            egui::Align::Center,
+        );
         let mut job = (*job).clone();
         job.wrap.max_width = inner.width().max(0.0);
         job.wrap.max_rows = 1;
@@ -3130,7 +3176,7 @@ pub fn stat(ui: &mut egui::Ui, label: &str, value: impl Into<String>, color: Col
             egui::pos2(rect.right() - value_width, rect.top()),
             egui::vec2(value_width, height),
         ),
-        RichText::new(value).strong().color(color),
+        RichText::new(value).strong().color(text_accent(color)),
         true,
     );
 }
@@ -4865,6 +4911,29 @@ mod tests {
             Color32::BLACK
         );
         assert_eq!(ThemeName::from_key("unknown"), ThemeName::Atlas);
+        // Accent text meets WCAG 4.5:1 on panel and row fills in
+        // every variant.
+        fn luminance(c: Color32) -> f64 {
+            let f = |v: u8| {
+                let v = v as f64 / 255.0;
+                if v <= 0.03928 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
+        }
+        for theme in ThemeName::ALL {
+            for dark in [true, false] {
+                let p = palette(theme, dark);
+                for fill in [p.panel_fill, p.row_fill, p.card_fill] {
+                    let (a, b) = (luminance(p.accent_text), luminance(fill));
+                    let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                    assert!(ratio >= 4.5, "{theme:?} dark={dark} ratio {ratio:.2}");
+                }
+            }
+        }
     }
     #[test]
     fn map_caption_colors_follow_the_palette() {
