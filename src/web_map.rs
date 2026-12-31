@@ -1879,6 +1879,14 @@ fn route(data: &Data, path: &str, query: &str) -> Response {
         }
         "/app.js" => Response::ok_static("text/javascript; charset=utf-8", APP_JS.as_bytes()),
         "/style.css" => Response::ok_static("text/css; charset=utf-8", STYLE_CSS.as_bytes()),
+        "/api/icon/biome-legend.png" => Response::ok_static(
+            "image/png",
+            include_bytes!("../assets/biome-legend.png"),
+        ),
+        "/api/icon/marker-colours.png" => Response::ok_static(
+            "image/png",
+            include_bytes!("../assets/marker-colours.png"),
+        ),
         "/api/meta.json" => Response::ok_shared("application/json", data.meta_json.clone()),
         "/api/depth.json" => Response::ok_owned("application/json", depth_payload()),
         "/api/objects.bin" => {

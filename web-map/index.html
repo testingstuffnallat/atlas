@@ -163,6 +163,15 @@
       <div id="readout" hidden></div>
       <div id="scale-bar" hidden><span></span><label>100 m</label></div>
       <div id="compass" aria-hidden="true"><span class="n">N</span><span class="e">E</span><span class="s">S</span><span class="w">W</span></div>
+      <div id="legend-panel" hidden>
+        <strong id="legend-title"></strong>
+        <div id="biome-legend" hidden></div>
+        <div id="marker-colours" hidden></div>
+      </div>
+      <div id="legend-buttons" role="group" aria-label="Map Legends">
+        <button id="legend-biome" type="button" title="Biome Legend" aria-label="Biome Legend" aria-pressed="false"><span class="legend-icon legend-icon-biome"></span></button>
+        <button id="legend-marker" type="button" title="Marker Colours" aria-label="Marker Colours" aria-pressed="false"><span class="legend-icon legend-icon-marker"></span></button>
+      </div>
     </div>
     <footer id="map-footer">
       <button id="fit-map" type="button">Fit Map</button>
@@ -175,8 +184,6 @@
     <div id="info-scroll">
       <details open><summary>Object Data</summary><div id="object-data">Select a marker to inspect it.</div></details>
       <details open><summary>Biome</summary><div id="biome-data" class="note">Select a biome.</div></details>
-      <details><summary>Marker Colours</summary><div id="marker-colours"></div></details>
-      <details><summary>Biome Legend</summary><div id="biome-legend"></div></details>
       <div id="info-counts" class="note"></div>
     </div>
   </aside>

@@ -156,6 +156,50 @@ label:has(input:disabled) { color: var(--muted); cursor: default; }
 .stat-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 4px 10px; }
 .stat-grid div { overflow-wrap: anywhere; }
 .legend-row { display: flex; gap: 7px; align-items: center; margin: 2px 0; overflow-wrap: anywhere; }
+/* Floating Biome Legend / Marker Colours pill at the bottom-right
+   of the map viewport, mirroring desktop: one connected pill,
+   smaller than the game switcher, two round icon buttons. The
+   supplied icons are white on transparent, so CSS masks keep
+   only their alpha and the theme colour fills them. */
+#legend-buttons {
+  position: absolute; right: 12px; bottom: 12px; z-index: 4;
+  display: flex; gap: 5px; padding: 5px;
+  background: var(--panel); border: 1px solid var(--border);
+  border-radius: 21px; box-shadow: 0 3px 12px rgba(0, 0, 0, 0.35);
+}
+#legend-buttons button {
+  width: 32px; height: 32px; padding: 6px; border-radius: 16px;
+  background: var(--panel-2); color: var(--text);
+  display: flex; align-items: center; justify-content: center;
+}
+#legend-buttons button:hover { color: var(--text); border-color: var(--border); background: #1a3448; }
+#legend-buttons button[aria-pressed="true"] {
+  color: var(--accent); border-color: var(--accent);
+  box-shadow: 0 0 0 1.5px var(--accent);
+}
+.legend-icon {
+  width: 20px; height: 20px; background: currentColor; flex: none;
+  -webkit-mask-size: contain; mask-size: contain;
+  -webkit-mask-repeat: no-repeat; mask-repeat: no-repeat;
+  -webkit-mask-position: center; mask-position: center;
+}
+.legend-icon-biome {
+  -webkit-mask-image: url("api/icon/biome-legend.png");
+  mask-image: url("api/icon/biome-legend.png");
+}
+.legend-icon-marker {
+  -webkit-mask-image: url("api/icon/marker-colours.png");
+  mask-image: url("api/icon/marker-colours.png");
+}
+#legend-panel {
+  position: absolute; right: 12px; bottom: 59px; z-index: 4;
+  width: 260px; max-width: calc(100% - 24px);
+  max-height: calc(100% - 83px); overflow-y: auto;
+  background: var(--panel); border: 1px solid var(--border);
+  border-radius: 8px; padding: 12px; text-align: left;
+  box-shadow: 0 3px 12px rgba(0, 0, 0, 0.35);
+}
+#legend-panel strong { display: block; margin-bottom: 6px; }
 .scanner-row { border-top: 1px solid var(--border); padding: 8px 0; }
 .scanner-heading { display: flex; align-items: center; gap: 8px; }
 .scanner-heading strong { flex: 1; }

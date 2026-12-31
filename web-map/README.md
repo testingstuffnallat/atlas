@@ -11,7 +11,9 @@ scrolling sections), centre map with a one-row footer (Fit Map at
 the left, Objects/Spawn Slots/Shown counter centred, no Export Map PNG because
 export is desktop-only), and Information Panel (Object Data with Back/Forward Inspect history
 and Technical Details for Object, Slot and Site-Pin picks, Biome,
-Marker Colours, Biome Legend). Saved-data Inspect is desktop-only. Objects use the desktop
+Biome). Biome Legend and Marker Colours are floating icon
+buttons at the bottom-right of the map viewport, as on desktop.
+Saved-data Inspect is desktop-only. Objects use the desktop
 category grouping, merged variants, placed/spawn-slot counts, search,
 capability filters and category checkboxes. Authored sites follow
 the selected object prefabs, as on desktop; there is no separate

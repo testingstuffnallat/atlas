@@ -2096,6 +2096,9 @@ function renderLegendAndColours() {
 function renderBiomeLegend() {
   const legend = $("biome-legend");
   legend.textContent = "";
+  const badge = element("span", "2D + Batch Biome", "badge");
+  badge.title = "Atmosphere volumes are not modelled.";
+  legend.append(badge);
   const layer = state.meta.layers[layerIndex()];
   layer.regions.forEach((name, index) => {
     const row = element("div", biomeLabel(name, index), "legend-row");
@@ -2605,6 +2608,25 @@ function hideablePanel(panelId, handleId, tabId, side, minWidth, maxWidth) {
   syncTab();
 }
 hideablePanel("panel", "panel-drag", "edge-tab-display", "left", 176, 520);
+// Floating legend buttons: click opens that legend's existing
+// content in the panel above the pill, click again (or Escape)
+// closes it, mirroring desktop.
+let openLegend = null;
+function setLegend(panel) {
+  openLegend = openLegend === panel ? null : panel;
+  $("legend-panel").hidden = openLegend === null;
+  $("legend-title").textContent =
+    openLegend === "biome" ? "Biome Legend" : "Marker Colours";
+  $("biome-legend").hidden = openLegend !== "biome";
+  $("marker-colours").hidden = openLegend !== "marker";
+  $("legend-biome").setAttribute("aria-pressed", String(openLegend === "biome"));
+  $("legend-marker").setAttribute("aria-pressed", String(openLegend === "marker"));
+}
+$("legend-biome").addEventListener("click", () => setLegend("biome"));
+$("legend-marker").addEventListener("click", () => setLegend("marker"));
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && openLegend !== null) setLegend(openLegend);
+});
 $("fit-map").addEventListener("click", () => {
   state.center = [0, 0];
   state.zoom = 1;
