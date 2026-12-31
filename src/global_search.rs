@@ -157,6 +157,23 @@ struct BuiltKey {
     slots: Vec<String>,
 }
 
+/// One rendered row of the results list: a section heading or
+/// an entry by index into the ranked results.
+#[derive(Clone, Copy)]
+enum SearchRow {
+    Header(Section),
+    Entry(usize),
+}
+
+/// Flattened rows and measured heights for one ranked result
+/// set at one width, so the virtualised list only lays out the
+/// visible slice however many results match.
+struct RowsCache {
+    key: (String, u64, u32, u32),
+    rows: std::sync::Arc<Vec<SearchRow>>,
+    heights: std::sync::Arc<Vec<f32>>,
+}
+
 #[derive(Default)]
 pub(crate) struct GlobalSearch {
     pub(crate) open: bool,
@@ -164,6 +181,14 @@ pub(crate) struct GlobalSearch {
     selected: usize,
     entries: Vec<Entry>,
     built: Option<BuiltKey>,
+    /// Bumped on every index rebuild; part of the results cache
+    /// key so a rebuilt index never serves stale rankings.
+    generation: u64,
+    /// Ranked results for one query and generation, reused
+    /// across frames instead of re-ranking the full catalogue
+    /// (and cloning every match) on each repaint.
+    results_cache: Option<(String, u64, std::sync::Arc<Vec<Entry>>)>,
+    rows_cache: Option<RowsCache>,
     focus_pending: bool,
     scroll_pending: bool,
 }
@@ -181,6 +206,7 @@ impl GlobalSearch {
             self.query.clear();
             self.selected = 0;
             self.focus_pending = true;
+            self.scroll_pending = true;
         }
     }
 
@@ -230,6 +256,7 @@ impl GlobalSearch {
         }
         self.entries = build_index(app, ctx, &root, &knowledge, &planning);
         self.built = Some(key);
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// Draw the overlay when open. Returns nothing; activation
@@ -240,23 +267,38 @@ impl GlobalSearch {
         }
         self.ensure_index(app, ctx);
         let parsed = crate::global_search_query::parse(&self.query);
-        let mut results = rank(&self.entries, &parsed);
-        if let Some(coords) = parsed.coords {
-            results.insert(
-                0,
-                Entry::new(
-                    format!("Go to {}, {}", coords[0], coords[1]),
-                    breadcrumb(&["Map", "Go To"]),
-                    Section::Actions,
-                    None,
-                    false,
-                    "coordinates",
-                    Target::Action(crate::global_search_actions::ActionTarget::Button(
-                        crate::global_search_actions::ButtonId::GoToCoords(coords),
-                    )),
-                ),
-            );
-        }
+        // Every match, uncapped, ranked once per query/index
+        // generation and cached across frames.
+        let results_key = (self.query.clone(), self.generation);
+        let results = match &self.results_cache {
+            Some((query, generation, cached))
+                if *query == results_key.0 && *generation == results_key.1 =>
+            {
+                cached.clone()
+            }
+            _ => {
+                let mut ranked = rank(&self.entries, &parsed);
+                if let Some(coords) = parsed.coords {
+                    ranked.insert(
+                        0,
+                        Entry::new(
+                            format!("Go to {}, {}", coords[0], coords[1]),
+                            breadcrumb(&["Map", "Go To"]),
+                            Section::Actions,
+                            None,
+                            false,
+                            "coordinates",
+                            Target::Action(crate::global_search_actions::ActionTarget::Button(
+                                crate::global_search_actions::ButtonId::GoToCoords(coords),
+                            )),
+                        ),
+                    );
+                }
+                let ranked = std::sync::Arc::new(ranked);
+                self.results_cache = Some((results_key.0.clone(), results_key.1, ranked.clone()));
+                ranked
+            }
+        };
         self.selected = self.selected.min(results.len().saturating_sub(1));
         // Keyboard first, before the text field can consume it.
         let mut activate = None;
@@ -300,76 +342,132 @@ impl GlobalSearch {
                 }
                 if field.changed() || self.query != query_before {
                     self.selected = 0;
+                    self.scroll_pending = true;
                 }
                 ui.add_space(crate::ui_polish::SPACE_SM);
                 if results.is_empty() {
                     ui.weak("No matching results.");
                     return;
                 }
-                let mut last_section = None;
-                crate::ui_polish::sidebar_scroll(ui, "global-search-results", |ui| {
-                    for (index, entry) in results.iter().enumerate() {
-                        if last_section != Some(entry.section) {
-                            last_section = Some(entry.section);
-                            ui.strong(entry.section.label());
-                        }
-                        let selected = index == self.selected;
-                        let frame = if selected {
-                            egui::Frame::new()
-                                .fill(ui.visuals().selection.bg_fill)
-                                .stroke(egui::Stroke::new(1.0_f32, crate::ui_polish::ACCENT()))
-                                .inner_margin(egui::Margin::same(6))
-                                .corner_radius(4.0)
-                        } else {
-                            egui::Frame::new()
-                                .inner_margin(egui::Margin::same(6))
-                                .corner_radius(4.0)
-                        };
-                        let response = frame
-                            .show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(egui::RichText::new(&entry.title).strong());
-                                    if let Some(badge) = entry.badge {
-                                        crate::ui_polish::badge(
-                                            ui,
-                                            badge,
-                                            crate::ui_polish::MUTED(),
-                                        );
+                // Flatten to heading/entry rows with measured
+                // heights once per result set and width, then
+                // render only the visible slice: the full match
+                // list is uncapped and stays scrollable.
+                let list_width = ui.available_width();
+                let rows_key = (
+                    results_key.0.clone(),
+                    results_key.1,
+                    list_width.to_bits(),
+                    egui::TextStyle::Body.resolve(ui.style()).size.to_bits(),
+                );
+                if self.rows_cache.as_ref().map(|cache| &cache.key) != Some(&rows_key) {
+                    self.rows_cache =
+                        Some(measure_rows(ui, app, ctx, &results, list_width, rows_key));
+                }
+                let cache = self.rows_cache.as_ref().unwrap();
+                let rows = cache.rows.clone();
+                let heights = cache.heights.clone();
+                let selected = self.selected;
+                // Keyboard navigation centres the selected row,
+                // which may sit outside the rendered slice.
+                let scroll_offset = if self.scroll_pending {
+                    self.scroll_pending = false;
+                    let spacing_y = ui.spacing().item_spacing.y;
+                    rows.iter()
+                        .position(
+                            |row| matches!(row, SearchRow::Entry(index) if *index == selected),
+                        )
+                        .map(|row| {
+                            let top: f32 =
+                                heights[..row].iter().sum::<f32>() + spacing_y * row as f32;
+                            (top - ui.available_height() / 2.0).max(0.0)
+                        })
+                } else {
+                    None
+                };
+                crate::ui_polish::bounded_variable_virtual_list_scroll_offset(
+                    ui,
+                    "global-search-results",
+                    &heights,
+                    scroll_offset,
+                    |ui, range| {
+                        for row_index in range {
+                            let height = heights[row_index];
+                            crate::ui_polish::exact_height_row(
+                                ui,
+                                ("global-search-row", row_index),
+                                height,
+                                |ui| match rows[row_index] {
+                                    SearchRow::Header(section) => {
+                                        ui.strong(section.label());
                                     }
-                                    if entry.legacy {
-                                        crate::ui_polish::classification_badge(ui, "Legacy");
+                                    SearchRow::Entry(index) => {
+                                        let entry = &results[index];
+                                        let frame = if index == selected {
+                                            egui::Frame::new()
+                                                .fill(ui.visuals().selection.bg_fill)
+                                                .stroke(egui::Stroke::new(
+                                                    1.0_f32,
+                                                    crate::ui_polish::ACCENT(),
+                                                ))
+                                                .inner_margin(egui::Margin::same(6))
+                                                .corner_radius(4.0)
+                                        } else {
+                                            egui::Frame::new()
+                                                .inner_margin(egui::Margin::same(6))
+                                                .corner_radius(4.0)
+                                        };
+                                        let response = frame
+                                            .show(ui, |ui| {
+                                                ui.set_min_width(ui.available_width());
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(&entry.title).strong(),
+                                                    );
+                                                    if let Some(badge) = entry.badge {
+                                                        crate::ui_polish::badge(
+                                                            ui,
+                                                            badge,
+                                                            crate::ui_polish::MUTED(),
+                                                        );
+                                                    }
+                                                    if entry.legacy {
+                                                        crate::ui_polish::classification_badge(
+                                                            ui, "Legacy",
+                                                        );
+                                                    }
+                                                    if let Some(state) =
+                                                        crate::global_search_actions::state_label(
+                                                            app, ctx, entry,
+                                                        )
+                                                    {
+                                                        crate::ui_polish::badge(
+                                                            ui,
+                                                            &state,
+                                                            crate::ui_polish::ACCENT(),
+                                                        );
+                                                    }
+                                                });
+                                                ui.label(
+                                                    egui::RichText::new(&entry.breadcrumb)
+                                                        .small()
+                                                        .color(crate::ui_polish::MUTED()),
+                                                );
+                                            })
+                                            .response;
+                                        if response
+                                            .interact(egui::Sense::click())
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            clicked = Some(entry.clone());
+                                        }
                                     }
-                                    if let Some(state) =
-                                        crate::global_search_actions::state_label(app, ctx, entry)
-                                    {
-                                        crate::ui_polish::badge(
-                                            ui,
-                                            &state,
-                                            crate::ui_polish::ACCENT(),
-                                        );
-                                    }
-                                });
-                                ui.label(
-                                    egui::RichText::new(&entry.breadcrumb)
-                                        .small()
-                                        .color(crate::ui_polish::MUTED()),
-                                );
-                            })
-                            .response;
-                        if selected && self.scroll_pending {
-                            response.scroll_to_me(Some(egui::Align::Center));
-                            self.scroll_pending = false;
+                                },
+                            );
                         }
-                        if response
-                            .interact(egui::Sense::click())
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            clicked = Some(entry.clone());
-                        }
-                    }
-                });
+                    },
+                );
             },
         );
         if let Some(entry) = activate.or(clicked) {
@@ -396,6 +494,101 @@ impl GlobalSearch {
             // on the next frame with the query kept.
             self.built = None;
         }
+    }
+}
+
+/// Flatten ranked results to heading/entry rows and measure
+/// each row's height at the list width, mirroring the rendered
+/// frame: 6pt margins, strong title with any badges wrapping
+/// beside or below it, small breadcrumb underneath.
+fn measure_rows(
+    ui: &egui::Ui,
+    app: &mut DistributionApp,
+    ctx: &egui::Context,
+    results: &[Entry],
+    list_width: f32,
+    key: (String, u64, u32, u32),
+) -> RowsCache {
+    let content_width = (list_width - crate::ui_polish::SCROLLBAR_INSET).max(24.0);
+    let inner_width = (content_width - 12.0).max(24.0);
+    let body = egui::TextStyle::Body.resolve(ui.style());
+    let small = egui::TextStyle::Small.resolve(ui.style());
+    let spacing = ui.spacing().item_spacing;
+    let painter = ui.painter();
+    let header_height = painter
+        .layout_no_wrap("Game Content".into(), body.clone(), egui::Color32::WHITE)
+        .size()
+        .y;
+    let badge_height = painter
+        .layout_no_wrap("Legacy".into(), small.clone(), egui::Color32::WHITE)
+        .size()
+        .y
+        + 6.0;
+    let mut rows = Vec::with_capacity(results.len() + 2);
+    let mut heights = Vec::with_capacity(results.len() + 2);
+    let mut last_section = None;
+    for (index, entry) in results.iter().enumerate() {
+        if last_section != Some(entry.section) {
+            last_section = Some(entry.section);
+            rows.push(SearchRow::Header(entry.section));
+            heights.push(header_height);
+        }
+        let title = painter.layout(
+            entry.title.clone(),
+            body.clone(),
+            egui::Color32::WHITE,
+            inner_width,
+        );
+        let mut badges: Vec<String> = Vec::new();
+        if let Some(badge) = entry.badge {
+            badges.push(badge.to_owned());
+        }
+        if entry.legacy {
+            badges.push("Legacy".into());
+        }
+        if let Some(state) = crate::global_search_actions::state_label(app, ctx, entry) {
+            badges.push(state);
+        }
+        let badge_width: f32 = badges
+            .iter()
+            .map(|badge| {
+                painter
+                    .layout_no_wrap(badge.clone(), small.clone(), egui::Color32::WHITE)
+                    .size()
+                    .x
+                    + crate::ui_polish::BADGE_HORIZONTAL_PADDING
+                    + spacing.x
+            })
+            .sum();
+        // Badges sit beside the title when they fit on its last
+        // line, otherwise they wrap to a line of their own.
+        let title_last_line = title
+            .rows
+            .last()
+            .map_or(title.size().x, |row| row.rect().width());
+        let title_height = if badges.is_empty() {
+            title.size().y
+        } else if title_last_line + badge_width <= inner_width {
+            title.size().y.max(badge_height)
+        } else {
+            title.size().y + spacing.y + badge_height
+        };
+        let breadcrumb_height = painter
+            .layout(
+                entry.breadcrumb.clone(),
+                small.clone(),
+                egui::Color32::WHITE,
+                inner_width,
+            )
+            .size()
+            .y;
+        rows.push(SearchRow::Entry(index));
+        heights.push(12.0 + title_height + spacing.y + breadcrumb_height + 2.0);
+    }
+    RowsCache {
+        key,
+        rows: std::sync::Arc::new(rows),
+        heights: std::sync::Arc::new(heights),
     }
 }
 
@@ -452,8 +645,8 @@ fn is_subsequence(needle: &str, haystack: &str) -> bool {
         .all(|wanted| chars.by_ref().any(|c| c == wanted))
 }
 
-/// Ranked results for a parsed query, capped so the overlay
-/// stays responsive over the full catalogue.
+/// Every ranked result for a parsed query, uncapped; the
+/// overlay virtualises rendering over the full list.
 pub(crate) fn rank(
     entries: &[Entry],
     parsed: &crate::global_search_query::ParsedQuery,

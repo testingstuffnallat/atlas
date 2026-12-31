@@ -4267,6 +4267,21 @@ pub fn bounded_variable_virtual_list_scroll<R>(
     row_heights: &[f32],
     content: impl FnOnce(&mut egui::Ui, std::ops::Range<usize>) -> R,
 ) -> R {
+    bounded_variable_virtual_list_scroll_offset(ui, id, row_heights, None, content)
+}
+
+/// `bounded_variable_virtual_list_scroll` with a one-frame scroll
+/// offset override, for keyboard navigation that must bring a
+/// row outside the rendered range into view. Pass the offset
+/// only on the frame the jump happens; `None` leaves scrolling
+/// to the user.
+pub fn bounded_variable_virtual_list_scroll_offset<R>(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    row_heights: &[f32],
+    scroll_offset: Option<f32>,
+    content: impl FnOnce(&mut egui::Ui, std::ops::Range<usize>) -> R,
+) -> R {
     let viewport_width = ui.available_width();
     let spacing_y = ui.spacing().item_spacing.y;
     let total_height = if row_heights.is_empty() {
@@ -4278,6 +4293,9 @@ pub fn bounded_variable_virtual_list_scroll<R>(
         .id_salt(id)
         .auto_shrink([false, false])
         .max_width(viewport_width);
+    if let Some(offset) = scroll_offset {
+        area = area.vertical_scroll_offset(offset.max(0.0));
+    }
     if ui.available_height().is_finite() {
         area = area.max_height(ui.available_height());
     }

@@ -248,9 +248,9 @@ pub(crate) fn rank(entries: &[Entry], parsed: &ParsedQuery) -> Vec<Entry> {
             .then_with(|| a.2.title_lower.cmp(&b.2.title_lower))
             .then_with(|| a.1.cmp(&b.1))
     });
-    // Cap the rendered list so the overlay stays responsive over
-    // the full catalogue; ranking puts the best matches first.
-    scored.truncate(60);
+    // No result cap: every match stays reachable. The overlay
+    // virtualises rendering and caches this ranking per query,
+    // so the full list costs nothing per frame.
     scored.into_iter().map(|(_, _, entry)| entry).collect()
 }
 
@@ -468,6 +468,24 @@ mod tests {
         assert!(matches!(ranked[0].target, Target::MapObject { .. }));
         // Plain query keeps both destinations.
         assert_eq!(rank(&entries, &parse("Titanium")).len(), 2);
+    }
+
+    #[test]
+    fn rank_returns_every_match_uncapped() {
+        // No list caps: more matches than the old 60-result
+        // limit all stay reachable, best first.
+        let entries: Vec<Entry> = (0..150)
+            .map(|index| {
+                entry(
+                    &format!("Titanium {index}"),
+                    Target::Crafting {
+                        id: format!("titanium-{index}"),
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(rank(&entries, &parse("Titanium")).len(), 150);
+        assert_eq!(rank(&entries, &parse("")).len(), 150);
     }
 
     #[test]
