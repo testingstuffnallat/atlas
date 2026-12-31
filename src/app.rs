@@ -2375,6 +2375,10 @@ impl DistributionApp {
                             .hover_text_once("Show debug graphs for serialized animation curves in PDA and Object Reference details.")
                             .changed();
                         changed |= ui
+                            .checkbox(&mut self.debug.show_counts, "Show Counts")
+                            .hover_text_once("Show object and spawn slot counts in the map footer and Display panel.")
+                            .changed();
+                        changed |= ui
                             .checkbox(&mut self.debug.prefer_ids, "Prefer IDs")
                             .hover_text_once("Use TechType or internal IDs and names instead of titles in list items and entries where available. Numeric IDs are shown in [brackets].")
                             .changed();
@@ -3165,6 +3169,7 @@ impl eframe::App for DistributionApp {
         if let Some(atlas) = &mut self.atlas {
             atlas.map_render_debug = self.debug.map_render;
             atlas.test_area = self.debug.test_area;
+            atlas.show_counts = self.debug.show_counts;
             self.display.apply(&mut atlas.names);
             atlas.set_save(self.saves.snapshot_for_active());
             atlas.update_floating_island_bounds();

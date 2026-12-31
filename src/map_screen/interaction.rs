@@ -1292,15 +1292,21 @@ impl Atlas {
                             }
                         },
                     );
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{}, {}",
-                            crate::format::plural(self.objects.len(), "placement", "placements"),
-                            crate::format::plural(self.slots.len(), "slot", "slots")
-                        ))
-                        .small()
-                        .weak(),
-                    );
+                    if self.show_counts {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}, {}",
+                                crate::format::plural(
+                                    self.objects.len(),
+                                    "placement",
+                                    "placements"
+                                ),
+                                crate::format::plural(self.slots.len(), "slot", "slots")
+                            ))
+                            .small()
+                            .weak(),
+                        );
+                    }
                 });
             },
         );
@@ -2225,9 +2231,15 @@ impl Atlas {
                     );
                     caption_bottom = painted.top() - 6.0;
                 }
-                let counter = self.status.clone();
+                let counter = if self.show_counts {
+                    self.status.clone()
+                } else {
+                    String::new()
+                };
                 let counter_hover = if status_lines.is_empty() {
                     counter.clone()
+                } else if counter.is_empty() {
+                    status_lines.join("\n")
                 } else {
                     format!("{counter}\n{}", status_lines.join("\n"))
                 };

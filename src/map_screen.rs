@@ -179,6 +179,8 @@ pub(crate) struct Atlas {
     /// Settings → Debug Test Area button and framing, synced
     /// from the persisted debug options each frame.
     pub(crate) test_area: debug::TestArea,
+    /// Settings → Debug Show Counts, synced each frame.
+    pub(crate) show_counts: bool,
     /// Trim mask texture with the background colour baked into it;
     /// rebuilt when the theme colour changes.
     pub(crate) trim_texture: Option<(Color32, egui::TextureHandle)>,
@@ -757,6 +759,7 @@ impl Atlas {
             trim_map_edge: false,
             map_render_debug: debug::MapRenderDebug::Off,
             test_area: debug::TestArea::default(),
+            show_counts: false,
             trim_texture: None,
             render_floating_island: true,
             floating_island_bounds: None,

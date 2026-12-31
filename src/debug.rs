@@ -177,6 +177,9 @@ pub(crate) struct Options {
     /// Prefer TechType/internal names and numeric IDs over display
     /// titles in list items and entries wherever that identity exists.
     pub(crate) prefer_ids: bool,
+    /// Map object/slot counts in the footer and Display panel.
+    /// Off by default; the counts are diagnostics, not map data.
+    pub(crate) show_counts: bool,
     /// Structured runtime log (`atlas-runtime.log`). Also set by
     /// launching with `--log`; persisted either way.
     pub(crate) runtime_log: bool,
@@ -240,6 +243,7 @@ mod tests {
         assert!(!options.encyclopedia_curve_previews);
         assert!(!options.show_only_unused_enabled);
         assert!(!options.prefer_ids);
+        assert!(!options.show_counts);
         assert!(!options.runtime_log);
         assert_eq!(options.test_area, TestArea::default());
         assert!(!options.test_area.show_button);
@@ -291,7 +295,7 @@ mod tests {
         );
         assert!(!partial.prefer_ids);
         let full: Options = serde_json::from_str(
-            r#"{"resource_monitor":true,"map_render":"full","export_view":"full","small_export_sections":true,"encyclopedia_curve_previews":true,"show_only_unused_enabled":true,"prefer_ids":true,"show_setup_screen":true,"runtime_log":true,"runtime_log_path":"/tmp/a.log"}"#,
+            r#"{"resource_monitor":true,"map_render":"full","export_view":"full","small_export_sections":true,"encyclopedia_curve_previews":true,"show_only_unused_enabled":true,"prefer_ids":true,"show_counts":true,"show_setup_screen":true,"runtime_log":true,"runtime_log_path":"/tmp/a.log"}"#,
         )
         .unwrap();
         assert_eq!(full.map_render, MapRenderDebug::Full);
@@ -305,6 +309,7 @@ mod tests {
         assert!(full.encyclopedia_curve_previews);
         assert!(full.show_only_unused_enabled);
         assert!(full.prefer_ids);
+        assert!(full.show_counts);
         // A saved show_setup_screen toggle from older builds is ignored.
         assert_eq!(full.log_path(Path::new("/atlas")), Path::new("/tmp/a.log"));
         let saved = serde_json::to_string(&full).unwrap();
