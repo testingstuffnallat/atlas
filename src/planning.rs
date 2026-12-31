@@ -1218,11 +1218,11 @@ fn generator_label(data: &Data, kind: &str) -> String {
 
 #[derive(Default)]
 pub struct Tools {
-    search: String,
-    show_unused: bool,
-    show_only_unused: bool,
-    available_first: bool,
-    group: String,
+    pub(crate) search: String,
+    pub(crate) show_unused: bool,
+    pub(crate) show_only_unused: bool,
+    pub(crate) available_first: bool,
+    pub(crate) group: String,
     closed_groups: BTreeSet<String>,
     blueprint_heights: crate::ui_polish::HeightCache,
     fuel_heights: crate::ui_polish::HeightCache,
@@ -1238,12 +1238,12 @@ pub struct Tools {
         BTreeMap<String, Vec<FragmentVariant>>,
     )>,
     icons: crate::icon_cache::Cache,
-    fuel_kind: String,
-    fuel: String,
-    fuel_search: String,
-    fuel_per_slot: bool,
-    fuel_show_unused: bool,
-    fuel_show_only_unused: bool,
+    pub(crate) fuel_kind: String,
+    pub(crate) fuel: String,
+    pub(crate) fuel_search: String,
+    pub(crate) fuel_per_slot: bool,
+    pub(crate) fuel_show_unused: bool,
+    pub(crate) fuel_show_only_unused: bool,
     load: f64,
     hours: f64,
     reactors: u32,
@@ -1701,7 +1701,15 @@ impl Tools {
     pub fn select_blueprint(&mut self, tech: String) {
         self.selected = tech;
         self.search.clear();
+        self.show_only_unused = false;
         self.reveal_selected = true;
+    }
+    /// Open one fuel in Power Generation, revealing it in the list.
+    pub(crate) fn select_fuel(&mut self, kind: &str, tech: &str) {
+        self.fuel_kind = kind.to_owned();
+        self.fuel = tech.to_owned();
+        self.fuel_search.clear();
+        self.fuel_show_only_unused = false;
     }
     pub fn ui(
         &mut self,
@@ -4530,10 +4538,10 @@ impl Default for Scanner {
 const MAX_PERSISTED_SCANNERS: usize = 512;
 pub struct MapTools {
     pub placing: bool,
-    enabled: bool,
-    temperature: bool,
-    hour: f32,
-    opacity: f32,
+    pub(crate) enabled: bool,
+    pub(crate) temperature: bool,
+    pub(crate) hour: f32,
+    pub(crate) opacity: f32,
     scanners: Vec<Scanner>,
     target: String,
     target_search: String,

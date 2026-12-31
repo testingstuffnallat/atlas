@@ -451,6 +451,7 @@ fn settings_debug_shows_depth_map_settings_button() {
         pending_terrain_pair: None,
         pending_terrain_explicit: false,
         map_load_generation: 0,
+        global_search: Default::default(),
     };
     let mut render = |events| {
         ctx.run(
@@ -984,6 +985,7 @@ fn top_tabs_switch_screens_and_preserve_map_state() {
         pending_terrain_pair: None,
         pending_terrain_explicit: false,
         map_load_generation: 0,
+        global_search: Default::default(),
     };
     apply_atlas_theme(&ctx, 22.0);
     app.show_setup_screen = true;

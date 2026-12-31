@@ -671,6 +671,7 @@ pub(crate) struct DistributionApp {
     pub(crate) pending_terrain_pair: Option<TerrainPair>,
     pub(crate) pending_terrain_explicit: bool,
     pub(crate) map_load_generation: u64,
+    pub(crate) global_search: crate::global_search::GlobalSearch,
 }
 pub(crate) enum MapLoadResult {
     Startup(Result<Box<InitialMap>, String>),
@@ -1206,6 +1207,7 @@ impl DistributionApp {
             pending_terrain_pair: None,
             pending_terrain_explicit: false,
             map_load_generation: 0,
+            global_search: Default::default(),
         };
         if can_start_map_load {
             app.start_initial_map_load(ctx, data);
@@ -1641,6 +1643,7 @@ impl DistributionApp {
             &mut self.pending_terrain_pair,
         );
         self.game_icons.invalidate();
+        self.global_search.invalidate();
         self.refresh_map_choices(ctx);
         self.companion.invalidate();
         planning::invalidate(&storage::data_dir());
@@ -2254,7 +2257,7 @@ impl DistributionApp {
                     sections_open,
                     |ui| {
                         let mut groups = vec![
-                            ("General", &[("Ctrl/Cmd+F", "Focus search"), ("Escape", "Clear search, cancel dialog or tool"), ("Ctrl/Cmd+1 to 9", "Switch tab"), ("Ctrl/Cmd+Tab", "Next tab"), ("Ctrl/Cmd+Shift+Tab", "Previous tab")][..]),
+                            ("General", &[("Ctrl/Cmd+K", "Global search"), ("Ctrl/Cmd+F", "Focus search"), ("Escape", "Clear search, cancel dialog or tool"), ("Ctrl/Cmd+1 to 9", "Switch tab"), ("Ctrl/Cmd+Tab", "Next tab"), ("Ctrl/Cmd+Shift+Tab", "Previous tab")][..]),
                             ("Base Planning", &[("Ctrl/Cmd+Z", "Undo"), ("Ctrl/Cmd+Y", "Redo"), ("Ctrl/Cmd+Shift+Z", "Redo"), ("Ctrl/Cmd+C / X / V", "Copy, cut, paste"), ("Delete / Backspace", "Remove selected"), ("Up / Down", "Change base level"), ("R", "Rotate placement")][..]),
                         ];
                         if self.unfinished.map_3d {
@@ -2692,7 +2695,7 @@ impl DistributionApp {
         }
     }
 
-    fn go_to_screen(&mut self, screen: AppScreen) {
+    pub(crate) fn go_to_screen(&mut self, screen: AppScreen) {
         self.screen = screen;
         self.show_setup_screen = false;
         if self.screen != AppScreen::Map
@@ -3010,7 +3013,14 @@ impl DistributionApp {
             self.switch_game(ctx, selected_game, gl);
         }
         let previous = self.screen;
-        self.tab_keyboard(ctx);
+        if !self.show_setup_screen
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K))
+        {
+            self.global_search.toggle();
+        }
+        if !self.global_search.open {
+            self.tab_keyboard(ctx);
+        }
         egui::TopBottomPanel::top("application_tabs").show(ctx, |ui| {
             let primary: Vec<_> =
                 primary_tabs(game_profile::active(), self.unfinished.map_3d).collect();
@@ -3029,7 +3039,12 @@ impl DistributionApp {
             // Keep the utility tabs right-aligned whenever both groups
             // fit with a clear gap. Only at narrow widths or large text
             // do all tabs wrap in reading order instead of clipping.
-            if tabs_width(&primary) + tabs_width(&utility) + spacing * 2.0 <= ui.available_width() {
+            if tabs_width(&primary)
+                + tabs_width(&utility)
+                + crate::ui_polish::button_width(ui, "Search")
+                + spacing * 3.0
+                <= ui.available_width()
+            {
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         for (screen, name) in utility.iter().rev() {
@@ -3039,6 +3054,9 @@ impl DistributionApp {
                             for (screen, name) in &primary {
                                 self.navigation_tab(ui, *screen, name);
                             }
+                            if ui.button("Search").clicked() {
+                                self.global_search.toggle();
+                            }
                         });
                     });
                 });
@@ -3046,6 +3064,9 @@ impl DistributionApp {
                 ui.horizontal_wrapped(|ui| {
                     for (screen, name) in primary.iter().chain(&utility) {
                         self.navigation_tab(ui, *screen, name);
+                    }
+                    if ui.button("Search").clicked() {
+                        self.global_search.toggle();
                     }
                 });
             }
@@ -3605,6 +3626,11 @@ impl eframe::App for DistributionApp {
                 }
             }
         }
+        // Global search overlay, above every tab. Taken out so
+        // activation can mutate the whole app.
+        let mut search = std::mem::take(&mut self.global_search);
+        search.ui(self, ctx);
+        self.global_search = search;
     }
     fn on_exit(&mut self, context: Option<&eframe::glow::Context>) {
         if let Some(atlas) = &mut self.atlas {

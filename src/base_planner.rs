@@ -267,17 +267,17 @@ pub struct Planner {
     selected: Option<u64>,
     selected_ids: BTreeSet<u64>,
     error: Option<String>,
-    search: String,
+    pub(crate) search: String,
     selected_piece: Option<String>,
-    inspect: bool,
+    pub(crate) inspect: bool,
     yaw: u8,
     level: i32,
-    show_ghost: bool,
-    show_icons: bool,
-    show_floor_plan: bool,
+    pub(crate) show_ghost: bool,
+    pub(crate) show_icons: bool,
+    pub(crate) show_floor_plan: bool,
     floorplan_state: crate::base_floorplan::FloorplanState,
     view_path: PathBuf,
-    material_steps: bool,
+    pub(crate) material_steps: bool,
     material_key: Option<(u64, u64, u64)>,
     material_selected: BTreeMap<String, u64>,
     material_unknown: BTreeMap<String, u64>,
@@ -285,11 +285,11 @@ pub struct Planner {
     material_calculation: crate::crafting_model_cache::CalculationCache,
     material_checklist: std::cell::RefCell<crate::crafting_model_cache::ChecklistCache>,
     slot: usize,
-    auto_slot: bool,
+    pub(crate) auto_slot: bool,
     free_rotation_step: f32,
     message: crate::ui_polish::TransientStatus,
     icons: crate::icon_cache::Cache,
-    view: View,
+    pub(crate) view: View,
     next_id: u64,
     workspace_path: PathBuf,
     /// Invalid workspace could not be backed up: never checkpoint over it.
@@ -311,8 +311,8 @@ pub struct Planner {
     history: edit::History,
     derived: std::cell::RefCell<DerivedCache>,
     loaded: bool,
-    left_panel: crate::ui_polish::HideablePanel,
-    right_panel: crate::ui_polish::HideablePanel,
+    pub(crate) left_panel: crate::ui_polish::HideablePanel,
+    pub(crate) right_panel: crate::ui_polish::HideablePanel,
 }
 impl Planner {
     pub fn new(root: PathBuf, state_dir: PathBuf) -> Self {
@@ -1010,6 +1010,54 @@ impl Planner {
             self.dirty = true;
             self.record_edit(before);
         }
+    }
+    /// Global-search catalogue rows: (key, label, category path,
+    /// interior). Empty when Base Planning data is not imported.
+    pub(crate) fn search_pieces(&mut self) -> Vec<(String, String, Vec<String>, bool)> {
+        self.ensure_loaded();
+        if self.error.is_some() {
+            return Vec::new();
+        }
+        self.data
+            .pieces
+            .iter()
+            .map(|piece| {
+                (
+                    piece.key().to_owned(),
+                    piece.display_label(),
+                    piece.category.clone(),
+                    piece.is_interior(),
+                )
+            })
+            .collect()
+    }
+    /// Select one catalogue piece for placement, as clicking its
+    /// catalogue row does, and reveal it in the catalogue.
+    pub(crate) fn place_piece(&mut self, key: &str) -> bool {
+        self.ensure_loaded();
+        let Some(piece) = rules::find_piece(&self.data.pieces, key).cloned() else {
+            return false;
+        };
+        if self.selected_piece.as_deref() != Some(piece.key()) {
+            self.auto_slot = true;
+            self.slot = 0;
+        }
+        self.selected_piece = Some(piece.key().into());
+        self.yaw %= rules::rotation_count(&piece).max(1);
+        self.inspect = false;
+        self.message.clear();
+        self.search = piece.name.clone();
+        self.left_panel.open = true;
+        if piece.is_interior() {
+            self.right_panel.open = true;
+        }
+        true
+    }
+    pub(crate) fn plan_depth(&self) -> f32 {
+        self.plan.depth
+    }
+    pub(crate) fn plan_daylight(&self) -> f32 {
+        self.plan.daylight
     }
     pub fn load_shared(&mut self, value: serde_json::Value, replace: bool) -> Result<(), String> {
         self.ensure_loaded();

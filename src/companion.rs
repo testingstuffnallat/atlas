@@ -36,7 +36,7 @@ fn floorplan_plan_key(plan: &Value) -> String {
     format!("{:016x}", hasher.finish())
 }
 
-#[derive(Default, Clone, Copy, PartialEq)]
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
 pub enum View {
     #[default]
     Food,
@@ -52,7 +52,7 @@ pub enum View {
     Commands,
 }
 impl View {
-    fn title(self) -> &'static str {
+    pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Food => "Food",
             Self::Garden => "Garden",
@@ -70,7 +70,7 @@ impl View {
     /// Capability filter: a view whose only data source the active
     /// game cannot provide is hidden, not a dead end. Saved Bases
     /// reads save files, which Below Zero does not support yet.
-    fn available(self, capabilities: crate::game_profile::Capabilities) -> bool {
+    pub(crate) fn available(self, capabilities: crate::game_profile::Capabilities) -> bool {
         self != Self::SaveBases || capabilities.save_files
     }
 }
@@ -135,8 +135,8 @@ pub struct Dashboard {
     pub farm: Farm,
     pub sites: Vec<Site>,
     cache: Cache,
-    search: String,
-    selected: String,
+    pub(crate) search: String,
+    pub(crate) selected: String,
     selection_history: std::collections::BTreeMap<u8, String>,
     icons: crate::icon_cache::Cache,
     food_mode: u8,
@@ -144,9 +144,9 @@ pub struct Dashboard {
     age: f64,
     starting_food: f64,
     starting_water: f64,
-    resource_filter: String,
-    completion_group: String,
-    only_missing: bool,
+    pub(crate) resource_filter: String,
+    pub(crate) completion_group: String,
+    pub(crate) only_missing: bool,
     manual: BTreeSet<String>,
     manual_loaded: bool,
     manual_path: PathBuf,
@@ -157,9 +157,9 @@ pub struct Dashboard {
     visited_fallback: Option<BTreeSet<String>>,
     visited_path: PathBuf,
     event_filter: String,
-    site_radius: f32,
+    pub(crate) site_radius: f32,
     wanted_materials: BTreeSet<String>,
-    wanted_only: bool,
+    pub(crate) wanted_only: bool,
     add_materials_open: bool,
     add_materials_search: String,
     add_materials_selected: BTreeSet<String>,
@@ -181,7 +181,7 @@ pub struct Dashboard {
     shared: Option<SharedPlan>,
     replace: bool,
     status: crate::ui_polish::TransientStatus,
-    base_index: usize,
+    pub(crate) base_index: usize,
     confirm_replace_base: bool,
     completion_closed: BTreeSet<String>,
     food_closed: BTreeSet<String>,
@@ -213,12 +213,12 @@ pub struct Dashboard {
     saved_floorplan_key: String,
     shared_floorplan: crate::base_floorplan::FloorplanState,
     shared_floorplan_key: String,
-    show_unregistered_commands: bool,
+    pub(crate) show_unregistered_commands: bool,
     /// Commands tool filter, revealed only while the debug
     /// "Enable Show Only Unused" option is on: list only those
     /// unregistered commands.
-    show_only_unregistered_commands: bool,
-    nav_panel: crate::ui_polish::HideablePanel,
+    pub(crate) show_only_unregistered_commands: bool,
+    pub(crate) nav_panel: crate::ui_polish::HideablePanel,
 }
 /// Finite world total line for a Renewables card. Always shown:
 /// a zero placement count and an unavailable count are different
@@ -407,6 +407,38 @@ impl Dashboard {
     }
     pub fn report_persistent(&mut self, message: String) {
         self.status.set_persistent(message);
+    }
+    /// Shared reference data for global search, through the same
+    /// lazy cache the Tools screens read.
+    pub(crate) fn knowledge(
+        &mut self,
+        root: &Path,
+        ctx: &egui::Context,
+    ) -> std::sync::Arc<Knowledge> {
+        self.cache.get(root, ctx)
+    }
+    /// Global-search command rows: (name, group, unavailable).
+    /// Empty when commands are not imported.
+    pub(crate) fn search_commands(&mut self, root: &Path) -> Vec<(String, &'static str, bool)> {
+        self.load_commands(root);
+        self.commands
+            .iter()
+            .map(|command| {
+                (
+                    command.name.clone(),
+                    commands::command_group(&command.name),
+                    command.unavailable.is_some(),
+                )
+            })
+            .collect()
+    }
+    /// Open one tool at one selection, revealing the navigation
+    /// panel and clearing the tool search that could hide it.
+    pub(crate) fn show_tool(&mut self, view: View, selected: &str) {
+        self.view = view;
+        self.selected = selected.to_owned();
+        self.search.clear();
+        self.nav_panel.open = true;
     }
     pub fn sidebar(&mut self, ctx: &egui::Context) {
         // Resizable, auto-fitting until dragged: the default width

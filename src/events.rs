@@ -95,7 +95,7 @@ pub struct Events {
     pub display: crate::identifiers::DisplayOptions,
     document: Option<Document>,
     error: Option<String>,
-    search: String,
+    pub(crate) search: String,
     selected: Option<usize>,
     closed: HashSet<String>,
     player: crate::audio::Player,
@@ -107,7 +107,7 @@ pub struct Events {
     list_cache: Option<ListCache>,
     badge_save: Option<std::sync::Arc<serde_json::Value>>,
     badges: std::sync::Arc<Vec<Vec<(String, egui::Color32)>>>,
-    panel: crate::ui_polish::HideablePanel,
+    pub(crate) panel: crate::ui_polish::HideablePanel,
 }
 impl Events {
     #[cfg(test)]
@@ -183,6 +183,47 @@ impl Events {
             self.playing_entry = Some(row);
         }
         Ok(())
+    }
+    /// Global-search rows: (id, title, category). Empty when
+    /// events are not imported.
+    pub(crate) fn search_entries(&mut self) -> Vec<(String, String, String)> {
+        self.ensure_loaded();
+        self.document
+            .as_ref()
+            .map(|document| {
+                document
+                    .events
+                    .iter()
+                    .map(|event| {
+                        (
+                            event.id.clone(),
+                            crate::format::event_display_title(
+                                &event.id,
+                                &event.title,
+                                &event.message,
+                            ),
+                            event.category.clone(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    /// Open one event, revealing it in the list.
+    pub(crate) fn reveal_entry(&mut self, id: &str) -> bool {
+        if !self.select_entry(id) {
+            return false;
+        }
+        self.search.clear();
+        if let Some(event) = self
+            .document
+            .as_ref()
+            .and_then(|document| document.events.iter().find(|event| event.id == id))
+        {
+            self.closed.remove(&event.category);
+        }
+        self.panel.open = true;
+        true
     }
     pub fn stop_audio(&mut self) {
         self.player.stop();

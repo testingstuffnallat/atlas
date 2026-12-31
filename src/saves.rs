@@ -848,6 +848,43 @@ impl Saves {
             })()
         }));
     }
+    /// Detected save slots for global search: (name, folder,
+    /// loadable). Scans on first use, like the Saves tab.
+    pub(crate) fn search_slots(&mut self) -> Vec<(String, String, bool)> {
+        if self.detected.is_none() || self.detected_game != Some(crate::game_profile::active()) {
+            self.refresh_detected();
+        }
+        self.detected
+            .as_ref()
+            .map(|saves| {
+                saves
+                    .iter()
+                    .map(|save| {
+                        (
+                            save.name.clone(),
+                            save.folder.to_string_lossy().into_owned(),
+                            save.load_block.is_none(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    /// Load one detected slot, as its Load button does.
+    pub(crate) fn load_folder(&mut self, ctx: &egui::Context, folder: &str) {
+        self.folder = folder.to_owned();
+        self.read(ctx);
+    }
+    pub(crate) fn show_map_toolbar_value(&mut self, ctx: &egui::Context) -> bool {
+        self.show_map_toolbar(ctx)
+    }
+    pub(crate) fn set_show_map_toolbar(&mut self, ctx: &egui::Context, value: bool) {
+        self.show_map_toolbar(ctx);
+        self.show_map_toolbar = value;
+        ctx.data_mut(|data| {
+            data.insert_persisted(egui::Id::new("show-map-toolbar"), value);
+        });
+    }
     /// Collect a completed worker result without blocking the UI event loop.
     pub fn poll(&mut self) {
         let result = crate::worker::poll(&mut self.receiver)

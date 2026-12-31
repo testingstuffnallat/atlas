@@ -115,7 +115,7 @@ const COMMAND_GROUPS: [&str; 13] = [
     "Other",
 ];
 
-fn command_group(name: &str) -> &'static str {
+pub(super) fn command_group(name: &str) -> &'static str {
     let name = name.to_ascii_lowercase();
     match name.as_str() {
         // Moving the player: teleporting, flying and respawning.
@@ -433,7 +433,7 @@ pub fn parse_commands(bytes: &[u8]) -> Result<(Vec<Command>, usize), String> {
 }
 
 impl Dashboard {
-    fn load_commands(&mut self, root: &Path) {
+    pub(super) fn load_commands(&mut self, root: &Path) {
         let path = root.join("commands.json");
         // Keyed by path, modification time and length, not path
         // alone: a Commands reimport replaces commands.json at the

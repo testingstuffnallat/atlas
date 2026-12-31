@@ -104,9 +104,9 @@ pub struct Encyclopedia {
     tree: Vec<Node>,
     open: HashSet<usize>,
     selected: Option<usize>,
-    search: String,
-    show_unused: bool,
-    show_only_unused: bool,
+    pub(crate) search: String,
+    pub(crate) show_unused: bool,
+    pub(crate) show_only_unused: bool,
     reachability: crate::reachability::Evidence,
     acquisition_coverage: AcquisitionCoverage,
     audio: HashMap<String, Vec<crate::audio::Track>>,
@@ -118,11 +118,11 @@ pub struct Encyclopedia {
     error: Option<String>,
     image: Option<(String, Result<egui::TextureHandle, String>)>,
     enlarged: bool,
-    zoom: f32,
-    fit: bool,
+    pub(crate) zoom: f32,
+    pub(crate) fit: bool,
     details_status: Option<String>,
     loaded: bool,
-    panel: crate::ui_polish::HideablePanel,
+    pub(crate) panel: crate::ui_polish::HideablePanel,
 }
 impl Encyclopedia {
     #[cfg(test)]
@@ -191,6 +191,42 @@ impl Encyclopedia {
             self.selected = selected;
         }
         selected.is_some()
+    }
+    /// Global-search rows: (id, title, category path, unused).
+    /// Empty when the encyclopedia is not imported.
+    pub(crate) fn search_entries(&mut self) -> Vec<(String, String, Vec<String>, bool)> {
+        self.ensure_loaded();
+        if self.error.is_some() {
+            return Vec::new();
+        }
+        self.entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.id.clone(),
+                    entry.title.clone(),
+                    entry.category.clone(),
+                    entry_is_unused(entry, &self.reachability, self.acquisition_coverage),
+                )
+            })
+            .collect()
+    }
+    /// Open one entry, revealing it in the list: clear the
+    /// search and unused filters that could hide it and open
+    /// its category path.
+    pub(crate) fn reveal_entry(&mut self, id: &str) -> bool {
+        if !self.select_entry(id) {
+            return false;
+        }
+        self.search.clear();
+        self.show_only_unused = false;
+        if let Some(entry) = self.entries.iter().find(|entry| entry.id == id)
+            && entry_is_unused(entry, &self.reachability, self.acquisition_coverage)
+        {
+            self.show_unused = true;
+        }
+        self.panel.open = true;
+        true
     }
     pub fn stop_audio(&mut self) {
         self.player.stop();

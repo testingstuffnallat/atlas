@@ -29,7 +29,7 @@ fn category_path(item: &Item, legacy_group: bool) -> Vec<&str> {
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum ViewMode {
+pub(crate) enum ViewMode {
     #[default]
     Hierarchy,
     MaterialsByStep,
@@ -66,9 +66,9 @@ fn crafting_both_rects(rect: egui::Rect) -> (egui::Rect, egui::Rect, bool) {
 
 pub struct Crafting {
     pub snapshot: Option<std::sync::Arc<serde_json::Value>>,
-    use_inventory: bool,
-    player_stock: bool,
-    storage_stock: bool,
+    pub(crate) use_inventory: bool,
+    pub(crate) player_stock: bool,
+    pub(crate) storage_stock: bool,
     stock_key: (usize, bool, bool),
     stock_source: Option<Arc<serde_json::Value>>,
     stock_revision: u64,
@@ -83,19 +83,19 @@ pub struct Crafting {
     error: Option<String>,
     catalog: Catalog,
     plan: Plan,
-    search: String,
-    selected_only: bool,
-    show_legacy: bool,
-    show_only_unused: bool,
-    show_icons: bool,
-    view_mode: ViewMode,
-    categories: bool,
+    pub(crate) search: String,
+    pub(crate) selected_only: bool,
+    pub(crate) show_legacy: bool,
+    pub(crate) show_only_unused: bool,
+    pub(crate) show_icons: bool,
+    pub(crate) view_mode: ViewMode,
+    pub(crate) categories: bool,
     icons: crate::icon_cache::Cache,
     loaded: bool,
     confirm_reset: bool,
     confirm_clear_checklist: bool,
     category_closed: std::collections::BTreeSet<String>,
-    panel: crate::ui_polish::HideablePanel,
+    pub(crate) panel: crate::ui_polish::HideablePanel,
 }
 /// Top level follows progression order (Legacy above Raw
 /// Materials, Raw Materials last); subcategories follow the
@@ -241,6 +241,61 @@ impl Crafting {
         // list hides by, not the raw legacy flag: an unflagged
         // cut recipe is grouped too.
         self.show_legacy = self.browse.is_legacy_group(&item.id);
+        true
+    }
+    /// Global-search catalogue rows: (id, label, tech, category
+    /// path, legacy-group). Empty when recipes are not imported.
+    pub(crate) fn search_items(&mut self) -> Vec<(String, String, String, Vec<String>, bool)> {
+        self.ensure_loaded();
+        if self.error.is_some() {
+            return Vec::new();
+        }
+        self.catalog
+            .items
+            .values()
+            .map(|item| {
+                let legacy = self.browse.is_legacy_group(&item.id);
+                (
+                    item.id.clone(),
+                    item_label(item),
+                    item.tech_type.clone(),
+                    category_path(item, legacy)
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect(),
+                    legacy,
+                )
+            })
+            .collect()
+    }
+    /// Reveal one item in the list without changing the plan:
+    /// search for it and clear filters that could hide it, the
+    /// same reveal `focus_tech` performs for blueprints.
+    pub(crate) fn reveal_item(&mut self, id: &str) -> bool {
+        self.ensure_loaded();
+        let Some(item) = self.catalog.items.get(id) else {
+            return false;
+        };
+        self.search = if item.tech_type.is_empty() {
+            item.name.clone()
+        } else {
+            item.tech_type.clone()
+        };
+        self.selected_only = false;
+        self.show_only_unused = false;
+        self.show_legacy = self.browse.is_legacy_group(id);
+        self.panel.open = true;
+        true
+    }
+    /// Add `quantity` of one item to the plan (the row stepper's
+    /// + action, repeated) and reveal it.
+    pub(crate) fn add_quantity(&mut self, id: &str, quantity: u64) -> bool {
+        if !self.reveal_item(id) {
+            return false;
+        }
+        let count = self.plan.selected.entry(id.to_owned()).or_insert(0);
+        *count = count.saturating_add(quantity.max(1)).min(9999);
+        self.save();
         true
     }
     pub fn ensure_loaded(&mut self) {
