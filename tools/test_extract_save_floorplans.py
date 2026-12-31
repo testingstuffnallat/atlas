@@ -205,7 +205,12 @@ class SaveFloorplanTests(unittest.TestCase):
                 {"id": "b", "prefab": "B/Seamoth.prefab"},
             ]
         }
-        with self.assertRaisesRegex(ValueError, "Expected one Seamoth prefab"):
+        def fail_load(record, tech):
+            raise ValueError("no root")
+        extractor.load_record = fail_load
+        with self.assertRaisesRegex(
+            ValueError, "Expected one Seamoth prefab.*A/Seamoth.prefab.*B/Seamoth.prefab"
+        ):
             extractor.load_tech("Seamoth")
 
     def test_polygon_union_holes_and_deck_clip(self):
@@ -278,6 +283,40 @@ class SaveFloorplanTests(unittest.TestCase):
             self.assertEqual(decks[1]["name"], "Helm")
             self.assertEqual(decks[1]["y_range"], [2.0, 4.0])
             self.assertTrue(all(deck["polygons"] for deck in decks))
+
+    def test_load_tech_disambiguates_same_stem_prefabs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            views = {}
+            for label, component_name in (
+                ("ping", "PingInstance"), ("signal", "Signal"),
+            ):
+                folder = root / label
+                folder.mkdir()
+                views[label] = write_view(folder, [
+                    (1, "Root", "GameObject", game_object("Root")),
+                    (11, "", "Transform", transform(1)),
+                    (21, component_name, "MonoBehaviour", component(1, "")),
+                ])
+            extractor = bare_extractor()
+            extractor.prefab_by_tech = {"Signal": [
+                {"id": "a", "prefab": "Assets/SignalPing/signal.prefab"},
+                {"id": "b", "prefab": "Assets/WorldEntities/signal.prefab"},
+            ]}
+            extractor.load_record = lambda record, tech: (
+                views["ping" if record["id"] == "a" else "signal"],
+                ("test.bundle", 1),
+            )
+            record, _view, _root = extractor.load_tech("Signal")
+            self.assertEqual(record["id"], "b")
+            # Two qualifying candidates fail naming both paths.
+            extractor.load_record = lambda record, tech: (
+                views["signal"], ("test.bundle", 1)
+            )
+            with self.assertRaisesRegex(
+                ValueError, "2 qualified.*signal.prefab.*signal.prefab"
+            ):
+                extractor.load_tech("Signal")
 
     def test_exosuit_arm_right_side_is_mirrored(self):
         with tempfile.TemporaryDirectory() as tmp:

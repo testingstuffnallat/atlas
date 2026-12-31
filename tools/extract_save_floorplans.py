@@ -697,16 +697,44 @@ class Extractor:
     def load_tech(self, tech):
         records = self.prefab_by_tech.get(tech) or []
         # prefab_map can repeat a record through duplicate EntTechData
-        # rows; identity is the classId, not the row count.
+        # rows; identity is the classId, not the row count. It can
+        # also match several distinct prefabs sharing one filename
+        # stem (Signal matches two), so qualify candidates by the
+        # prefab root itself: its TechTag/Constructable TechType, or
+        # a root component named for the TechType.
         unique = {record["id"]: record for record in records}
-        if len(unique) != 1:
+        candidates = [unique[key] for key in sorted(unique)]
+        if len(candidates) == 1:
+            record = candidates[0]
+            view, root = self.load_record(record, tech)
+            return record, view, root
+        qualified = []
+        rejected = []
+        for record in candidates:
+            try:
+                view, root = self.load_record(record, tech)
+            except ValueError as error:
+                rejected.append(f"{record['prefab']} ({error})")
+                continue
+            names = {
+                component["name"].lower()
+                for component in view.components_by_go.get(root, [])
+            }
+            if self.candidate_tech(view, root) == tech or tech.lower() in names:
+                qualified.append((record, view, root))
+            else:
+                rejected.append(record["prefab"])
+        if len(qualified) != 1:
+            paths = ", ".join(
+                record["prefab"] for record, _view, _root in qualified
+            ) or "none"
             raise ValueError(
                 f"Expected one {tech} prefab via TechType/prefabs.db; "
-                f"found {len(unique)}"
+                f"found {len(candidates)} candidates, "
+                f"{len(qualified)} qualified ({paths}); "
+                f"rejected: {', '.join(rejected) or 'none'}"
             )
-        record = next(iter(unique.values()))
-        view, root = self.load_record(record, tech)
-        return record, view, root
+        return qualified[0]
 
     def load_scene(self, scene_name, component_name, predicate, label):
         internal = [
