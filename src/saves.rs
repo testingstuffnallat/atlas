@@ -349,6 +349,15 @@ fn scan_detected_saves(folder: &std::path::Path) -> Vec<DetectedSave> {
     });
     saves
 }
+/// Largest rect with `size`'s aspect ratio centred in `rect`.
+/// PDA ping sprites are not square; painting them into a square
+/// rect stretched them, so thumbnails and presence icons both
+/// fit through here.
+fn fitted_rect(rect: egui::Rect, size: egui::Vec2) -> egui::Rect {
+    let scale = (rect.width() / size.x.max(1.0)).min(rect.height() / size.y.max(1.0));
+    egui::Rect::from_center_size(rect.center(), size * scale)
+}
+
 /// One detected-save card. Returns `(load_clicked, card_rect)`.
 ///
 /// Mirrors the game's load menu (`MainMenuLoadPanel`): screenshot
@@ -416,24 +425,29 @@ fn detected_save_card(
                     egui::Sense::hover(),
                 );
                 let painter = ui.painter_at(thumb_rect);
-                painter.rect_filled(thumb_rect, 4.0, crate::ui_polish::CARD_FILL());
+                // Stroked slot: the fill alone matched the card
+                // fill, so a pending or failed screenshot was an
+                // invisible blank.
+                painter.rect(
+                    thumb_rect,
+                    4.0,
+                    crate::ui_polish::CARD_FILL(),
+                    egui::Stroke::new(1_f32, crate::ui_polish::CARD_STROKE()),
+                    egui::StrokeKind::Inside,
+                );
                 let texture = if save.screenshot {
                     icons.get(ui.ctx(), &save.folder, "screenshot.jpg", 0)
                 } else {
                     None
                 };
                 if let Some(texture) = texture {
-                    let size = texture.size_vec2();
-                    let scale = (thumb_rect.width() / size.x.max(1.0))
-                        .min(thumb_rect.height() / size.y.max(1.0));
-                    let fitted = egui::Rect::from_center_size(thumb_rect.center(), size * scale);
                     painter.image(
                         texture.id(),
-                        fitted,
+                        fitted_rect(thumb_rect, texture.size_vec2()),
                         egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
                         egui::Color32::WHITE,
                     );
-                } else if !save.screenshot {
+                } else if !save.screenshot || icons.is_failed(&save.folder, "screenshot.jpg") {
                     painter.text(
                         thumb_rect.center(),
                         egui::Align2::CENTER_CENTER,
@@ -569,9 +583,14 @@ fn detected_save_card(
                                         if let Some(texture) =
                                             icons.get(ui.ctx(), data_root, &file, 0)
                                         {
+                                            // Aspect-preserved inside
+                                            // the 22pt slot, as the
+                                            // map paints ping icons;
+                                            // the sprites are not
+                                            // square.
                                             ui.painter_at(rect).image(
                                                 texture.id(),
-                                                rect,
+                                                fitted_rect(rect, texture.size_vec2()),
                                                 egui::Rect::from_min_max(
                                                     egui::Pos2::ZERO,
                                                     egui::pos2(1.0, 1.0),
@@ -824,13 +843,23 @@ impl Saves {
             );
             let mut refresh_detected = false;
             detected_header.show_header(ui, |ui| {
+                // Title toggles like the arrow (the custom header
+                // leaves content clicks to the caller, as in the
+                // site cards); Refresh stays its own button.
+                let mut toggle = false;
                 ui.horizontal_wrapped(|ui| {
-                    ui.strong("Detected Saves");
+                    toggle = ui
+                        .add(
+                            egui::Label::new(egui::RichText::new("Detected Saves").strong())
+                                .sense(egui::Sense::click()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked();
                     if ui.button("Refresh Save List").clicked() {
                         refresh_detected = true;
                     }
                 });
-                false
+                toggle
             });
             if refresh_detected {
                 self.refresh_detected();
@@ -1620,6 +1649,21 @@ mod tests {
         );
     }
     #[test]
+    fn fitted_rect_preserves_aspect_inside_the_slot() {
+        // Tall ping sprite in the square 22pt presence slot:
+        // full height, narrower width, centred, never stretched.
+        let slot = super::egui::Rect::from_min_size(
+            super::egui::pos2(10.0, 20.0),
+            super::egui::vec2(22.0, 22.0),
+        );
+        let tall = super::fitted_rect(slot, super::egui::vec2(32.0, 64.0));
+        assert_eq!(tall.size(), super::egui::vec2(11.0, 22.0));
+        assert_eq!(tall.center(), slot.center());
+        let wide = super::fitted_rect(slot, super::egui::vec2(64.0, 32.0));
+        assert_eq!(wide.size(), super::egui::vec2(22.0, 11.0));
+        assert_eq!(wide.center(), slot.center());
+    }
+    #[test]
     fn detected_save_cards_are_uniform_and_only_load_acts() {
         let save = |name: &str| super::DetectedSave {
             name: name.to_owned(),
@@ -1725,6 +1769,8 @@ mod tests {
             "Saved 31 Dec 2026, 18:49",
             "Base",
             "Load",
+            // Screenshot-less slots show the placeholder.
+            "No Screenshot",
         ] {
             assert!(
                 texts.iter().any(|text| text == expected),
@@ -1775,9 +1821,12 @@ mod tests {
             .shapes
             .iter()
             .filter_map(|shape| match &shape.shape {
-                super::egui::Shape::Text(text) if text.galley.job.text == "Load" => Some(
-                    super::egui::pos2(text.pos.x - 9.0, text.pos.y + text.galley.size().y * 0.5),
-                ),
+                super::egui::Shape::Text(text) if text.galley.job.text == "Load" => {
+                    Some(super::egui::pos2(
+                        text.pos.x + text.galley.size().x * 0.5,
+                        text.pos.y + text.galley.size().y * 0.5,
+                    ))
+                }
                 _ => None,
             })
             .nth(1)
@@ -1908,13 +1957,16 @@ mod tests {
             .shapes
             .iter()
             .find_map(|shape| match &shape.shape {
-                super::egui::Shape::Text(text) if text.galley.job.text == "Detected Saves" => Some(
-                    super::egui::pos2(text.pos.x - 9.0, text.pos.y + text.galley.size().y * 0.5),
-                ),
+                super::egui::Shape::Text(text) if text.galley.job.text == "Detected Saves" => {
+                    Some(super::egui::pos2(
+                        text.pos.x + text.galley.size().x * 0.5,
+                        text.pos.y + text.galley.size().y * 0.5,
+                    ))
+                }
                 _ => None,
             })
             .expect("Detected Saves header");
-        // Triangle slot sits left of the header text.
+        // The title text itself toggles, not only the triangle.
         let triangle = header_pos;
         for pressed in [true, false] {
             frame(

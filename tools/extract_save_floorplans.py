@@ -1453,6 +1453,14 @@ class Extractor:
             self.gaps.append(
                 "Missing optional localisation keys: " + ", ".join(missing)
             )
+        # Story/chip signal labels are descriptionKeys such as
+        # Signal_DegasiJellyBase, chosen by goal data at runtime,
+        # so export the whole Signal_* family from the imported
+        # language file rather than a hard-coded key list. Without
+        # this the save reader fell back to the raw key.
+        for key, value in language.items():
+            if key.startswith("Signal_") and isinstance(value, str) and value:
+                result[key] = value
         return result
 
     def extract(self):

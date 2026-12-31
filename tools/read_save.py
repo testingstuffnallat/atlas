@@ -936,11 +936,17 @@ def _ping_metadata(chain, save_map):
                 return record
     components = save_map.get("ping_components") or {}
     if isinstance(components, dict):
-        for node in chain:
-            for name in node.get("components", {}):
-                record = components.get(name)
-                if isinstance(record, dict):
-                    return record
+        # SignalPing first: a dict-order match could otherwise
+        # return Beacon metadata (origin,
+        # colour, manager display) for a story signal.
+        for wanted in ("SignalPing", None):
+            for node in chain:
+                for name in node.get("components", {}):
+                    if wanted is not None and name != wanted:
+                        continue
+                    record = components.get(name)
+                    if isinstance(record, dict):
+                        return record
     return {}
 
 
@@ -1001,10 +1007,14 @@ def extract_signals(objects, labels, stored, save_map, coverage, equipment_objec
             continue
         metadata = _ping_metadata(chain, save_map)
         ping_type, ping_value = _metadata_ping_type(metadata)
-        if any("SignalPing" in node.get("components", {}) for node in chain):
+        if any(
+            node.get("components", {}).keys() & {"SignalPing", "Signal"}
+            for node in chain
+        ):
             # Story signals (wrecked lifepods included) are SignalPing
-            # objects; their PingInstance is PingType.Signal in game,
-            # whatever component metadata the chain also matches.
+            # objects, and Signal chips spawn the Signal ping prefab;
+            # their PingInstance is PingType.Signal in game, whatever
+            # component metadata the chain also matches.
             ping_type, ping_value = "Signal", PING_TYPE_VALUES["Signal"]
         if ping_type is None:
             ping_type = _fallback_ping_type(chain, labels)

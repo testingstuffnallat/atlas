@@ -963,7 +963,7 @@ impl Atlas {
                                         {
                                             crate::ui_polish::badge_wrapped(
                                                 ui,
-                                                "Reimport Vehicle and Lifepod Floor Plans",
+                                                "Reimport Map Objects",
                                                 crate::ui_polish::GOLD(),
                                             );
                                         }

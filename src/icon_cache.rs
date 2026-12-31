@@ -31,6 +31,14 @@ impl Cache {
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty() && self.pending.is_empty()
     }
+    /// True once decoding this file has finished and failed, so
+    /// callers can show a placeholder instead of a blank slot
+    /// while still distinguishing a pending decode.
+    pub fn is_failed(&self, root: &Path, name: &str) -> bool {
+        self.entries
+            .get(&root.join(name))
+            .is_some_and(|entry| entry.image.is_none())
+    }
     pub fn clear(&mut self) {
         self.entries.clear();
         self.pending.clear();
@@ -198,6 +206,32 @@ mod tests {
         assert!(cache.get(&ctx, &root, "icon.png", 2).is_none());
         assert!(cache.entries.is_empty());
         assert!(decode(&root, "../icon.png").is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn jpeg_screenshots_decode_and_failures_are_reported() {
+        // Regression: the `image` crate was built PNG-only, so
+        // every save-slot `screenshot.jpg` failed decoding and
+        // the thumbnail slot stayed blank.
+        let root = crate::common::unique_test_dir("icon-cache-jpeg");
+        std::fs::create_dir_all(&root).unwrap();
+        image::RgbImage::from_pixel(320, 180, image::Rgb([40, 90, 120]))
+            .save(root.join("screenshot.jpg"))
+            .unwrap();
+        let image = decode(&root, "screenshot.jpg").expect("JPEG screenshot decodes");
+        assert_eq!(image.size, [256, 144]);
+        // A corrupt file is remembered as failed, not pending.
+        std::fs::write(root.join("broken.jpg"), b"not a jpeg").unwrap();
+        let ctx = egui::Context::default();
+        let mut cache = Cache::default();
+        assert!(cache.get(&ctx, &root, "broken.jpg", 0).is_none());
+        assert!(!cache.is_failed(&root, "broken.jpg"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !cache.is_failed(&root, "broken.jpg") {
+            assert!(std::time::Instant::now() < deadline);
+            let _ = cache.get(&ctx, &root, "broken.jpg", 0);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]

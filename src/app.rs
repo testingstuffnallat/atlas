@@ -419,6 +419,7 @@ pub(crate) struct MapViewState {
     pub(crate) save_object_icons: bool,
     #[serde(default = "default_true")]
     pub(crate) save_floor_plans: bool,
+    #[serde(default = "default_true")]
     pub(crate) save_show_interior: bool,
     #[serde(default = "default_true")]
     pub(crate) save_pda_signals: bool,
@@ -437,7 +438,7 @@ impl Default for MapViewState {
             scanners: serde_json::Value::Null,
             save_object_icons: true,
             save_floor_plans: true,
-            save_show_interior: false,
+            save_show_interior: true,
             save_pda_signals: true,
             save_show_hidden_signals: true,
         }
@@ -4219,7 +4220,7 @@ mod game_parity_tests {
         assert_eq!(view.center, [0.0, 0.0]);
         assert!(view.save_object_icons);
         assert!(view.save_floor_plans);
-        assert!(!view.save_show_interior);
+        assert!(view.save_show_interior);
         assert!(view.save_pda_signals);
         let view: MapViewState = serde_json::from_value(serde_json::json!({
             "save_object_icons": false,

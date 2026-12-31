@@ -688,7 +688,7 @@ impl Atlas {
             save: None,
             save_object_icons: true,
             save_floor_plans: true,
-            save_show_interior: false,
+            save_show_interior: true,
             save_pda_signals: true,
             save_show_hidden_signals: true,
             save_map: Default::default(),
@@ -2353,7 +2353,7 @@ impl Atlas {
                     if structure.is_base() || structure.kind == "Constructable" {
                         "Reimport Builder Catalogue"
                     } else {
-                        "Reimport Vehicle and Lifepod Floor Plans"
+                        "Reimport Map Objects"
                     },
                     crate::ui_polish::GOLD(),
                 );

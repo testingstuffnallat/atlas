@@ -504,9 +504,18 @@ impl Cache {
                 self.footprints = read_json(&footprint_path);
                 self.geometry_stamp = None;
             }
+            // Only vehicle/Lifepod structures come from
+            // save-floorplans.json. Standalone Constructables
+            // (thermal plants and the like, added by the previous
+            // geometry rebuild) take catalogue footprints, so
+            // counting them prompted a Map Objects reimport that
+            // could never clear the badge.
             self.save_floorplans_missing = self.footprints.is_none()
                 || self.structures.iter().any(|structure| {
-                    !structure.is_base() && self.footprint_for(structure).is_none()
+                    matches!(
+                        structure.kind.as_str(),
+                        "Seamoth" | "PrawnSuit" | "Cyclops" | "Lifepod"
+                    ) && self.footprint_for(structure).is_none()
                 });
 
             let geometry_stamp = (self.catalogue_stamp.clone(), self.footprint_stamp.clone());
@@ -1953,6 +1962,32 @@ mod tests {
         assert_eq!(cache.represented_objects.len(), 2);
         assert_eq!(cache.structures[0].entries.len(), 1);
         assert_eq!(cache.structures[0].entries[0].source_object_index, Some(1));
+    }
+
+    #[test]
+    fn floorplans_badge_ignores_standalone_constructables() {
+        // Regression: a standalone Constructable (catalogue
+        // footprint) counted as missing save-floorplans data, so
+        // the reimport badge showed despite Map Objects being
+        // imported and vehicle floor plans rendering.
+        let root = crate::common::unique_test_dir("save-floorplans-badge");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("save-floorplans.json"),
+            r#"{"version":1,"structures":{"Seamoth":{}}}"#,
+        )
+        .unwrap();
+        let mut cache = Cache {
+            structures: vec![test_structure("Seamoth"), test_structure("Constructable")],
+            ..Default::default()
+        };
+        cache.ensure_imported(&root, true, false);
+        assert!(!cache.save_floorplans_missing);
+        // A vehicle kind with no imported footprint still prompts.
+        cache.structures.push(test_structure("Cyclops"));
+        cache.ensure_imported(&root, true, false);
+        assert!(cache.save_floorplans_missing);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn test_structure(kind: &str) -> Structure {

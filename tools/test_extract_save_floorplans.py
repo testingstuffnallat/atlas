@@ -389,6 +389,9 @@ class SaveFloorplanTests(unittest.TestCase):
                 for name in bare_extractor().ping_enum if name != "None"
             }
             values.update({
+                "Signal_DegasiJellyBase": "Degasi Habitat (Jellyshroom Cave)",
+                "Signal_Lifepod7": "Lifepod 7",
+                "Unrelated": "nope",
                 "SeamothDefaultName": "Seamoth",
                 "ExosuitDefaultName": "Prawn Suit",
                 "MapRoomCameraInfo": "Camera {0}",
@@ -401,6 +404,12 @@ class SaveFloorplanTests(unittest.TestCase):
             extractor.args = SimpleNamespace(language=language)
             result = extractor.localisation()
             self.assertEqual(result["PingBeacon"], "Beacon")
+            self.assertEqual(
+                result["Signal_DegasiJellyBase"],
+                "Degasi Habitat (Jellyshroom Cave)",
+            )
+            self.assertEqual(result["Signal_Lifepod7"], "Lifepod 7")
+            self.assertNotIn("Unrelated", result)
             self.assertNotIn("BeaconDefaultPrefix", result)
             self.assertNotIn("PingBase", result)
             self.assertTrue(
