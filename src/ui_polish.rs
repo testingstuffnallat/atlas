@@ -2400,6 +2400,8 @@ pub struct DialogOptions {
     pub id: Option<&'static str>,
     pub id_owned: Option<String>,
     pub anchor_center: bool,
+    pub hide_title_bar: bool,
+    pub fixed_size: Option<[f32; 2]>,
 }
 impl DialogOptions {
     pub fn resizable(mut self) -> Self {
@@ -2436,6 +2438,16 @@ impl DialogOptions {
         self.anchor_center = true;
         self
     }
+    /// No title bar, for overlays that carry their own heading
+    /// or search field (global search).
+    pub fn hide_title_bar(mut self) -> Self {
+        self.hide_title_bar = true;
+        self
+    }
+    pub fn fixed_size(mut self, size: [f32; 2]) -> Self {
+        self.fixed_size = Some(size);
+        self
+    }
 }
 pub fn dialog_window<R>(
     ctx: &egui::Context,
@@ -2464,6 +2476,12 @@ pub fn dialog_window<R>(
     }
     if options.anchor_center {
         window = window.anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO);
+    }
+    if options.hide_title_bar {
+        window = window.title_bar(false);
+    }
+    if let Some(size) = options.fixed_size {
+        window = window.fixed_size(size);
     }
     if let Some(open) = open {
         window = window.open(open);

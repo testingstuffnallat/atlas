@@ -9,6 +9,7 @@
 //! the numeric TechType id when planning data provides one and
 //! falls back to the TechType name otherwise.
 
+use crate::ui_polish::HoverTextOnce as _;
 use eframe::egui;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -291,7 +292,7 @@ pub(crate) fn inventory_grid(
             egui::StrokeKind::Inside,
         );
         if response
-            .on_hover_text(format!("{} – {}x{}", item.name, item.size[0], item.size[1]))
+            .hover_text_once(format!("{} – {}x{}", item.name, item.size[0], item.size[1]))
             .clicked()
         {
             clicked = Some(item.id.clone());

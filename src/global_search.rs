@@ -281,23 +281,24 @@ impl GlobalSearch {
         let width = (screen.width() * 0.9).min(760.0);
         let height = (screen.height() * 0.85).min(600.0);
         let mut clicked = None;
-        egui::Window::new("Search")
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .fixed_size([width, height])
-            .show(ctx, |ui| {
+        crate::ui_polish::dialog_window(
+            ctx,
+            "Search",
+            None,
+            crate::ui_polish::DialogOptions::default()
+                .anchor_center()
+                .hide_title_bar()
+                .fixed_size([width, height]),
+            |ui| {
                 ui.set_width(width - 16.0);
-                let field = ui.add_sized(
-                    [ui.available_width(), crate::ui_polish::row_height(ui)],
-                    egui::TextEdit::singleline(&mut self.query).hint_text("Search"),
-                );
+                let query_before = self.query.clone();
+                let field =
+                    crate::ui_polish::search_field_clear_only(ui, &mut self.query, "Search");
                 if self.focus_pending {
                     field.request_focus();
                     self.focus_pending = false;
                 }
-                if field.changed() {
+                if field.changed() || self.query != query_before {
                     self.selected = 0;
                 }
                 ui.add_space(crate::ui_polish::SPACE_SM);
@@ -369,7 +370,8 @@ impl GlobalSearch {
                         }
                     }
                 });
-            });
+            },
+        );
         if let Some(entry) = activate.or(clicked) {
             self.activate(app, ctx, &entry, &parsed);
         }

@@ -169,8 +169,8 @@ fn button_only_rows_use_button_group() {
             "button_group(ui, |ui| {\n                    if ui.small_button(\"Expand All\")",
         ),
         (
-            include_str!("map_screen.rs"),
-            "button_group(ui, |ui| {\n                if ui\n                    .button(\"Copy Coordinates\")",
+            include_str!("map_screen/inspect_panel.rs"),
+            "button_group(ui, |ui| {\n            if ui\n                .button(\"Copy Coordinates\")",
         ),
         (
             include_str!("data_manager.rs"),
@@ -394,12 +394,12 @@ fn marker_object_data_shows_coordinate_inputs_without_duplicate_labels() {
     // The editable DragValue fields already carry their X/Y/Z
     // prefixes; a read-only coordinate label row underneath only
     // repeats the same values.
-    let source = include_str!("map_screen.rs");
+    let source = include_str!("map_screen/inspect_panel.rs");
     let marker = source
-        .split("if let Some(Pick::Pin(i)) = self.pick")
+        .split("fn pin_data")
         .nth(1)
         .unwrap()
-        .split("if let Some(Pick::Site(i)) = self.pick")
+        .split("fn site_data")
         .next()
         .unwrap();
     assert!(marker.contains("DragValue::new(&mut pin.position[0]).prefix(\"X \")"));
