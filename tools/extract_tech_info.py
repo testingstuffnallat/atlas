@@ -13,6 +13,13 @@ import json, re, xml.etree.ElementTree as ET, hashlib
 from breakable_resource import breakable_yield_ids, parse_breakable_resource
 from tech_fragment import parse_tech_fragment
 from dump_parse import dump_scalar, goid, strip_json_comments
+from tech_sizes import (
+    container_size,
+    enum_names,
+    enum_value,
+    item_size,
+    merge_container_sizes,
+)
 
 BASE = Path(__file__).resolve().parents[1]
 ROOT = BASE
@@ -72,6 +79,7 @@ def add(d, k, v):
 
 BYTECH = {}
 BYENTITY = {}
+CONTAINER_SIZES_BY_TECH = {}
 EVIDENCE = {}
 used = set()
 # Scanner mapping is serialized PDAData, not a guessed default.
@@ -132,6 +140,20 @@ def _harvest_labels():
 
 
 HARVEST_LABELS = _harvest_labels()
+
+
+def _enum_evidence(name):
+    path = BASE / f"evidence/{name}.cs"
+    if path.is_file():
+        used.add(path)
+        return enum_names(path.read_text(encoding="utf-8-sig"))
+    return {}
+
+
+# EquipmentType/QuickSlotType ordinals from schema evidence when
+# present; without it the raw TechData values are emitted.
+EQUIPMENT_TYPE_NAMES = _enum_evidence("EquipmentType")
+SLOT_TYPE_NAMES = _enum_evidence("QuickSlotType")
 # TechData explicitly provided non-default properties.
 p = ROOT / "work/inspection/textassets/TechData.txt"
 used.add(p)
@@ -163,12 +185,26 @@ for e in techdata:
                 # plus 0.1s; the raw TechData value understates it.
                 v = max(2.7, float(v)) + 0.1
             if key == "itemSize":
-                v = f"{v['x']} × {v['y']}"
+                width, height = item_size(e)
+                v = f"{width} × {height}"
             add(d, label, v)
     if e.get("harvestOutput", 0):
         add(d, "Harvest output", name(e["harvestOutput"]))
     if e.get("harvestType"):
         add(d, "Harvest method", HARVEST_LABELS.get(e["harvestType"], str(e["harvestType"])))
+    if tech:
+        # Normalised numeric fields for Inspect. Every TechData
+        # entry gets an item_size (per-axis default 1, the game's
+        # own default); equipment/slot types stay absent for the
+        # None default. Enum names come from schema evidence;
+        # unknown ordinals keep their raw value.
+        d["item_size"] = item_size(e)
+        equipment = enum_value(e.get("equipmentType"), EQUIPMENT_TYPE_NAMES)
+        if equipment is not None:
+            d["equipment_type"] = equipment
+        slot = enum_value(e.get("slotType"), SLOT_TYPE_NAMES)
+        if slot is not None:
+            d["slot_type"] = slot
 STATS = {
     "daysToGrow": "Alien containment growth (game days)",
     "canBreed": "Can breed in containment",
@@ -284,6 +320,7 @@ for entity in META["types"]:
     }
     info = {}
     raw = {}
+    entity_container_sizes = []
     # Resolve LiveMixin.data pointers so child and unrelated health assets are not confused.
     for p, s in parsed:
         cname = component(p)
@@ -434,11 +471,33 @@ for entity in META["types"]:
                 add(info, key, value)
             used.add(p)
             raw[p.name] = evidence
+        if cname in ("StorageContainer", "SeamothStorageContainer"):
+            # Serialized width/height are the container grid.
+            # Child hosts count too: Cyclops/lifepod built-in
+            # lockers live inside the vehicle prefab. Code-built
+            # containers (player, bioreactor, time capsule,
+            # Prawn) have no such scalars and stay absent here.
+            size = container_size(scalar(s, "width"), scalar(s, "height"))
+            if size is not None:
+                entity_container_sizes.append(size)
+                if entity.get("tech"):
+                    CONTAINER_SIZES_BY_TECH.setdefault(
+                        entity["tech"], []
+                    ).append(size)
+                used.add(p)
+                raw[p.name] = {"width": size[0], "height": size[1]}
 
+    merged = merge_container_sizes(entity_container_sizes)
+    if merged:
+        info[merged[0]] = merged[1]
     if info:
         BYENTITY[entity["id"]] = info
         EVIDENCE[entity["id"]] = {"prefab": entity["prefab"], "component_values": raw}
-BYTECH = {k: v for k, v in BYTECH.items() if v}
+for tech, sizes in CONTAINER_SIZES_BY_TECH.items():
+    merged = merge_container_sizes(sizes)
+    if merged:
+        BYTECH.setdefault(tech, {})[merged[0]] = merged[1]
+BYTECH = {k: v for k, v in BYTECH.items() if v and k}
 manifest = {
     str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest()
     for p in sorted(used)
@@ -454,6 +513,7 @@ result = {
             "Outcrop chance parameters are sequential PlayerEntropy tests, not independent normalized drop percentages.",
             "Deposit totals use exported mesh-piece count and integer Random.Range upper-exclusive bounds; resource spawn restrictions may reduce actual collected yield.",
             "Generic qualified component settings retain their game field meaning. Nested attack components may be included.",
+            "item_size is normalised per TechData entry with the game's 1-cell per-axis default; equipment_type/slot_type are enum names from schema evidence, raw ordinals when evidence is unavailable, and absent for the None default. container_size comes from serialized StorageContainer/SeamothStorageContainer width/height; code-built containers have no entry.",
         ],
     },
 }

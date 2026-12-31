@@ -27,10 +27,25 @@ class TechInfoTests(unittest.TestCase):
                 self.assertTrue(key)
                 for prop, value in values.items():
                     self.assertIsInstance(prop, str)
-                    self.assertIsInstance(value, str)
-                    self.assertTrue(
-                        value or prop == "Deposit resources"
-                    )  # Legacy caches used blank for an unspecified deposit list.
+                    if prop in ("item_size", "container_size"):
+                        self.assertEqual(len(value), 2)
+                        self.assertTrue(
+                            all(isinstance(axis, int) and axis >= 1
+                                for axis in value)
+                        )
+                    elif prop == "container_sizes":
+                        self.assertTrue(value)
+                        for size in value:
+                            self.assertEqual(len(size), 2)
+                    elif prop in ("equipment_type", "slot_type"):
+                        # Enum name, or raw ordinal without evidence.
+                        self.assertIsInstance(value, (str, int))
+                        self.assertTrue(value)
+                    else:
+                        self.assertIsInstance(value, str)
+                        self.assertTrue(
+                            value or prop == "Deposit resources"
+                        )  # Legacy caches used blank for an unspecified deposit list.
 
     def test_health_and_scan(self):
         self.assertEqual(self.entity("Peeper")["Health"], "20")
