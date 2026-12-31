@@ -102,7 +102,25 @@ def code_text(folder, name):
 
 def survival_rules(folder):
     text = code_text(folder, "Survival")
-    result = {"food_per_second": None, "water_per_second": None, "decay_floor": None}
+    result = {
+        "food_per_second": None,
+        "water_per_second": None,
+        "decay_floor": None,
+        "food_cap": None,
+        "water_cap": None,
+    }
+    # Survival clamps food/water to [0, cap] on every change;
+    # the cap is the unique upper clamp bound for that stat.
+    for stat in ("food", "water"):
+        caps = {
+            float(cap)
+            for cap in re.findall(
+                r"Mathf\.Clamp\(\s*" + stat + r"\b[^,]*,\s*0f?,\s*([\d.]+)f?\s*\)",
+                text,
+            )
+        }
+        if len(caps) == 1:
+            result[stat + "_cap"] = next(iter(caps))
     # Associate each temporary with the actual food/water subtraction. This
     # intentionally does not depend on the decompiler's temporary-variable names.
     formulas = list(

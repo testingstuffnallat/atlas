@@ -77,6 +77,9 @@ pub struct SurvivalRules {
     pub food_per_second: Option<f64>,
     pub water_per_second: Option<f64>,
     pub decay_floor: Option<f64>,
+    /// Survival clamp caps, imported from game code.
+    pub food_cap: Option<f64>,
+    pub water_cap: Option<f64>,
 }
 #[derive(Default, Deserialize)]
 #[serde(default)]

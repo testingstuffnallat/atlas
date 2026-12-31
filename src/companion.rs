@@ -1344,7 +1344,7 @@ impl Dashboard {
                     crate::companion_model::meal_nutrition(
                         value,
                         f.decay_rate,
-                        f.decomposes.unwrap_or(true),
+                        f.decomposes,
                         self.age * 60.,
                         scenario.hours * 3600.,
                         packed_uses,

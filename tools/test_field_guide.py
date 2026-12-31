@@ -83,7 +83,13 @@ class FieldGuideTests(unittest.TestCase):
             self.assertIsNone(fruit["land"])
             self.assertEqual(
                 result["survival"],
-                {"food_per_second": 0.05, "water_per_second": 0.1, "decay_floor": -12},
+                {
+                    "food_per_second": 0.05,
+                    "water_per_second": 0.1,
+                    "decay_floor": -12,
+                    "food_cap": 200,
+                    "water_cap": 100,
+                },
             )
             self.assertEqual(
                 next(

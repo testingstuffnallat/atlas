@@ -202,12 +202,15 @@ fn point<const N: usize>(p: &[f32; N]) -> Result<(), String> {
 pub fn nutrition(
     fresh: Option<f64>,
     rate: Option<f64>,
-    decomposes: bool,
+    decomposes: Option<bool>,
     seconds: f64,
     floor: Option<f64>,
 ) -> Option<f64> {
     let fresh = fresh?;
-    if !decomposes {
+    // Unknown decomposes (Eatable default is false) shows the
+    // fresh value; callers flag spoilage as unknown rather than
+    // dropping the axis or assuming decay.
+    if decomposes != Some(true) {
         return Some(fresh);
     }
     Some((fresh - rate? * seconds.max(0.)).max(floor?))
@@ -218,7 +221,7 @@ pub fn nutrition(
 pub fn meal_nutrition(
     fresh: Option<f64>,
     rate: Option<f64>,
-    decomposes: bool,
+    decomposes: Option<bool>,
     age: f64,
     duration: f64,
     count: u32,
@@ -228,7 +231,7 @@ pub fn meal_nutrition(
     if count == 0 {
         return Some(0.);
     }
-    if !decomposes {
+    if decomposes != Some(true) {
         return Some(fresh * count as f64);
     }
     let rate = rate?;
@@ -365,32 +368,35 @@ mod tests {
     #[test]
     fn food_and_water_decay_independently() {
         assert_eq!(
-            nutrition(Some(10.), Some(0.1), true, 200., Some(-25.)),
+            nutrition(Some(10.), Some(0.1), Some(true), 200., Some(-25.)),
             Some(-10.)
         );
         assert_eq!(
-            nutrition(Some(3.), Some(0.1), true, 200., Some(-25.)),
+            nutrition(Some(3.), Some(0.1), Some(true), 200., Some(-25.)),
             Some(-17.)
         );
-        assert_eq!(nutrition(Some(3.), None, false, 200., None), Some(3.));
-        assert_eq!(nutrition(Some(3.), None, true, 200., Some(-25.)), None);
+        assert_eq!(nutrition(Some(3.), None, Some(false), 200., None), Some(3.));
+        assert_eq!(
+            nutrition(Some(3.), None, Some(true), 200., Some(-25.)),
+            None
+        );
     }
     #[test]
     fn meals_spoil_during_trip_and_respect_decay_floor() {
         assert_eq!(
-            meal_nutrition(Some(40.), Some(0.1), true, 0., 400., 2, Some(-25.)),
+            meal_nutrition(Some(40.), Some(0.1), Some(true), 0., 400., 2, Some(-25.)),
             Some(40.)
         ); // 30 + 10
         assert_eq!(
-            meal_nutrition(Some(10.), Some(1.), true, 0., 100., 2, Some(-25.)),
+            meal_nutrition(Some(10.), Some(1.), Some(true), 0., 100., 2, Some(-25.)),
             Some(-40.)
         ); // -15 + -25
         assert_eq!(
-            meal_nutrition(Some(10.), None, false, 0., 100., 2, None),
+            meal_nutrition(Some(10.), None, Some(false), 0., 100., 2, None),
             Some(20.)
         );
         assert_eq!(
-            meal_nutrition(Some(10.), None, true, 0., 100., 2, Some(-25.)),
+            meal_nutrition(Some(10.), None, Some(true), 0., 100., 2, Some(-25.)),
             None
         );
     }

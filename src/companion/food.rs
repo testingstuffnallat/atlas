@@ -458,8 +458,7 @@ impl Dashboard {
                                                                     nutrition(
                                                                         v,
                                                                         food.decay_rate,
-                                                                        food.decomposes
-                                                                            .unwrap_or(true),
+                                                                        food.decomposes,
                                                                         self.age * 60.,
                                                                         data.guide
                                                                             .survival
@@ -670,7 +669,7 @@ impl Dashboard {
                                                     let value = nutrition(
                                                         fresh,
                                                         food.decay_rate,
-                                                        true,
+                                                        Some(true),
                                                         seconds,
                                                         data.guide.survival.decay_floor,
                                                     );
@@ -722,6 +721,7 @@ impl Dashboard {
         let mut cold_known = false;
         let mut cold_incomplete = false;
         let mut charges_unknown = false;
+        let mut spoilage_unknown = false;
         let mut units = 0;
         for item in &data.guide.foods {
             let n = *self.farm.packed.get(&item.tech).unwrap_or(&0);
@@ -729,6 +729,7 @@ impl Dashboard {
                 continue;
             }
             units += n;
+            spoilage_unknown |= item.decomposes.is_none();
             // A multi-charge item is eaten charge by charge, so
             // its uses spread through the trip like separate items.
             // Unknown charges count as one use and flag the total.
@@ -746,7 +747,7 @@ impl Dashboard {
                 crate::companion_model::meal_nutrition(
                     v,
                     item.decay_rate,
-                    item.decomposes.unwrap_or(true),
+                    item.decomposes,
                     self.age * 60.,
                     self.farm.hours * 3600.,
                     count,
@@ -795,9 +796,15 @@ impl Dashboard {
             ui.strong("Trip Supplies");
             ui.horizontal_wrapped(|ui| {
                 ui.label("Starting Food");
-                ui.add(egui::DragValue::new(&mut self.starting_food).range(0.0..=200.));
+                ui.add(
+                    egui::DragValue::new(&mut self.starting_food)
+                        .range(0.0..=data.guide.survival.food_cap.unwrap_or(200.)),
+                );
                 ui.label("Starting Water");
-                ui.add(egui::DragValue::new(&mut self.starting_water).range(0.0..=100.));
+                ui.add(
+                    egui::DragValue::new(&mut self.starting_water)
+                        .range(0.0..=data.guide.survival.water_cap.unwrap_or(100.)),
+                );
             });
             if let Some(s) = save
                 && ui.button("Use Player Condition").clicked()
@@ -865,7 +872,7 @@ impl Dashboard {
                 }
             }
             ui.weak("Spoilage Included")
-                .hover_text_once("Spoilage included; meals spaced evenly through the trip.");
+                .hover_text_once("Spoilage included for food and water; meals spaced evenly through the trip. Health and Cold Meter totals are undecayed.");
             for (incomplete, message) in [
                 (
                     food_incomplete,
@@ -882,6 +889,10 @@ impl Dashboard {
                 (
                     cold_known && cold_incomplete,
                     "Cold Meter total incomplete: some packed items have no Cold Meter value.",
+                ),
+                (
+                    spoilage_unknown,
+                    "Spoilage unknown for some packed items; counted at fresh value.",
                 ),
                 (
                     charges_unknown,
