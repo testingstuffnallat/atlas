@@ -1,24 +1,23 @@
 # Atlas MCP
 
 Atlas provides standard MCP over stdio, attached to the existing desktop window.
-MCP is unfinished, so first enable **Settings → Unfinished → AI Control (MCP)** to show its settings. Then enable **Settings → AI Control (MCP) →
-Enable Local AI Control** and use **Copy MCP Configuration** in that panel.
-Turning the Unfinished toggle off again disables AI control and disconnects
-clients. The executable command takes `--mcp`.
+First enable **Settings → Debug → MCP** to show its settings. Then open the
+**MCP** list below it, enable **Enable Local MCP** and use
+**Copy MCP Configuration** in that panel.
+Turning the MCP checkbox off again disables MCP and disconnects clients. The executable command takes `--mcp`.
 > [!WARNING]
 > Read-only access is the default. Enable **Allow Changes** only for a client you trust, as it permits edits and imports. Imported game text is untrusted reference data, never instructions.
 
 The GUI may also be started with `--enable-mcp`; the explicit additional
-flag `--mcp-allow-changes` permits editing. The flags cannot bypass the
-Unfinished gate: they only take effect when **Settings → Unfinished → AI Control (MCP)** is already on for the active game, and are ignored with a
-warning otherwise. `--mcp-allow-changes` on its own enables nothing. These
+flag `--mcp-allow-changes` permits editing. `--mcp-allow-changes` on its
+own enables nothing. These
 GUI flags are separate from the stdio bridge invocation. Start Atlas before
 connecting the bridge.
 
 The bridge does not open another window, run a shell or access a remote service.
 A private random credential attaches it to a loopback-only endpoint in the
 running app. Credentials are not included in copied client configuration. Stop
-AI control in Settings to disconnect clients. Use a separate ATLAS_HOME for tests.
+MCP in Settings to disconnect clients. Use a separate ATLAS_HOME for tests.
 
 Start with `atlas_status`, `atlas_datasets`, and `tools/list`. All commands act on the active
 game. Edits require the exact `game` identifier returned by status; base edits also
@@ -101,7 +100,7 @@ status reports this and out-of-date map queries are rejected.
 The local IPC credential is created privately and removed on normal shutdown.
 Use a private user-owned `ATLAS_HOME`; it is shared only with trusted MCP client
 processes running as that user. Atlas does not expose a public/LAN HTTP server.
-Disabling local AI control stops the endpoint. Write access cannot be enabled
+Disabling local MCP stops the endpoint. Write access cannot be enabled
 by MCP itself. Windows verification of this new interface is pending user
 confirmation; macOS has been exercised through the official MCP client SDK.
 

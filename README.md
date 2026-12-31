@@ -113,7 +113,7 @@ The **Imported Data Folder** choice in Basic Setup and Settings can change this 
 
 ### Unfinished features
 
-Off by default under **Settings → Unfinished**: **3D Map**, **Object Renders** (import models first), **Precursor Arches**, **Brine Pools**, **Blueprint Fragments**, **Mesh Depth** ([docs](docs/MESH_DEPTH.md)), **Biome Mesh** ([docs](docs/BIOME_MESH.md)), **Temperature** and **AI Control (MCP)** ([docs](docs/MCP.md)). Precursor Arches, Brine Pools and Mesh Depth also need their Unfinished imports. These may be laggy or glitchy. **Progression** is also unfinished and off by default: enable it under **Settings → Unfinished → Progression** to show it in Tools. Events import either way.
+Off by default under **Settings → Unfinished**: **3D Map**, **Object Renders** (import models first), **Precursor Arches**, **Brine Pools**, **Blueprint Fragments**, **Mesh Depth** ([docs](docs/MESH_DEPTH.md)), **Biome Mesh** ([docs](docs/BIOME_MESH.md)), and **Temperature**. Precursor Arches, Brine Pools and Mesh Depth also need their Unfinished imports. **MCP** ([docs](docs/MCP.md)) is off by default under **Settings → Debug**. These may be laggy or glitchy. **Progression** is also unfinished and off by default: enable it under **Settings → Unfinished → Progression** to show it in Tools. Events import either way.
 
 **Settings → Debug → Prefer IDs** shows TechType or internal IDs and names instead of titles in list items and entries where that identity is available, with numeric IDs in brackets, for example `PrecursorIonCrystal [42]`. It only changes labels, search still matches titles and IDs, and your own names for markers, plans and sites stay as written.
 

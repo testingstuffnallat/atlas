@@ -476,11 +476,11 @@ fn requires_write(name: &str, args: &Value) -> bool {
 }
 fn check_access(config: Config, busy: bool, name: &str, args: &Value) -> Result<(), String> {
     if !config.enabled {
-        return Err("AI control is disabled".into());
+        return Err("MCP is disabled".into());
     }
     if requires_write(name, args) {
         if !config.allow_changes {
-            return Err("Read-only AI control: enable Allow changes in Atlas Settings to use this operation".into());
+            return Err("Read-only MCP: enable Allow changes in Atlas Settings to use this operation".into());
         }
         expected_game(args)?;
         if name != "atlas_import_cancel" && busy {
@@ -546,7 +546,7 @@ pub fn dispatch(
     reports: &mut super::reports::Reports,
 ) -> Result<Value, String> {
     if !app.ai_control.enabled {
-        return Err("AI control is disabled in Settings".into());
+        return Err("MCP is disabled in Settings".into());
     }
     let spec = definitions()
         .into_iter()

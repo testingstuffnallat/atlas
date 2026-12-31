@@ -144,19 +144,9 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     if std::env::args().any(|a| a == "--enable-mcp") {
-        // MCP is unfinished: the launch flags cannot bypass the
-        // Settings -> Unfinished -> AI Control (MCP) toggle.
         let allow_changes = std::env::args().any(|a| a == "--mcp-allow-changes");
-        match mcp::apply_cli_flags(
-            mcp::Config::load(),
-            true,
-            allow_changes,
-            mcp::unfinished_enabled(),
-        ) {
-            Some(config) => config.save(),
-            None => eprintln!(
-                "--enable-mcp ignored: enable Settings -> Unfinished -> AI Control (MCP) in Atlas first."
-            ),
+        if let Some(config) = mcp::apply_cli_flags(mcp::Config::load(), true, allow_changes) {
+            config.save();
         }
     }
     if std::env::args().nth(1).as_deref() == Some("--atlas-base-benchmark") {

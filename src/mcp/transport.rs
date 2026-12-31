@@ -60,7 +60,7 @@ fn call_endpoint(ep: &Endpoint, method: &str, params: Value) -> Result<Value, St
     let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, ep.port);
     let mut stream =
         TcpStream::connect_timeout(&address.into(), Duration::from_secs(2)).map_err(|_| {
-            "Atlas is not available. Start Atlas and enable Settings → AI control (MCP)."
+            "Atlas is not available. Start Atlas and enable Settings → Debug → MCP."
                 .to_string()
         })?;
     stream
@@ -83,7 +83,7 @@ fn call_endpoint(ep: &Endpoint, method: &str, params: Value) -> Result<Value, St
 }
 pub fn call(method: &str, params: Value) -> Result<Value, String> {
     let bytes = std::fs::read(endpoint_path()).map_err(|_| {
-        "Start Atlas and enable Settings → AI control (MCP) before connecting.".to_string()
+        "Start Atlas and enable Settings → Debug → MCP before connecting.".to_string()
     })?;
     let ep: Endpoint = serde_json::from_slice(&bytes)
         .map_err(|_| "Invalid Atlas connection metadata".to_string())?;
@@ -102,7 +102,7 @@ impl Service {
             if let Ok(ep) = serde_json::from_slice::<Endpoint>(&bytes)
                 && call_endpoint(&ep, "ping", json!({})).is_ok()
             {
-                return Err("Another Atlas window already provides MCP. Connect to that window or disable its AI control first.".into());
+                return Err("Another Atlas window already provides MCP. Connect to that window or disable its MCP first.".into());
             }
             if std::fs::read(&path).ok().as_deref() == Some(bytes.as_slice()) {
                 std::fs::remove_file(&path).map_err(|e| e.to_string())?;
@@ -177,7 +177,7 @@ impl Service {
                     ctx.request_repaint();
                     loop {
                         if cancel.load(Ordering::Acquire) {
-                            return Err("AI control stopped".into());
+                            return Err("MCP stopped".into());
                         }
                         if Instant::now() >= deadline {
                             return Err("Atlas did not respond before the deadline; inspect status before retrying an edit".into());

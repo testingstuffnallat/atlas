@@ -11,7 +11,7 @@ This guide describes how Atlas is divided up and the contracts that keep importe
 - [BELOW_ZERO_SUPPORT.md](BELOW_ZERO_SUPPORT.md) – historical Below Zero investigation and design evidence.
 - [BIOME_MESH.md](BIOME_MESH.md) – unfinished Biome Mesh behaviour, limits and authored-volume evidence.
 - [GUI_CONSISTENCY.md](GUI_CONSISTENCY.md) – shared chrome, layout rules and on-touch conventions.
-- [MCP.md](MCP.md) – AI Control (MCP) tools, limits and safety rules.
+- [MCP.md](MCP.md) – MCP tools, limits and safety rules.
 - [MESH_DEPTH.md](MESH_DEPTH.md) and [MESH_DEPTH_PROTOTYPE.md](MESH_DEPTH_PROTOTYPE.md) – Mesh Depth feature and its prototype CLI.
 - [MODEL_RENDERING.md](MODEL_RENDERING.md) – static world model extraction and rendering.
 - [RELEASING.md](RELEASING.md) – building, packaging, pushing and publishing releases.

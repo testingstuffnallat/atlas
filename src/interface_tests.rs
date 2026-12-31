@@ -259,6 +259,7 @@ fn settings_menus_group_checkboxes_before_buttons_and_selectors() {
                 "\"Encyclopedia Curve Previews\"",
                 "\"Prefer IDs\"",
                 "\"Enable Show Only Unused\"",
+                "\"MCP\"",
                 "\"Runtime Log\"",
             ][..],
             &[
@@ -273,7 +274,7 @@ fn settings_menus_group_checkboxes_before_buttons_and_selectors() {
         ),
         (
             "\"settings-mcp\"",
-            &["\"Enable Local AI Control\"", "\"Allow Changes\""][..],
+            &["\"Enable Local MCP\"", "\"Allow Changes\""][..],
             &["\"Copy MCP Configuration\""][..],
         ),
     ] {
@@ -454,7 +455,7 @@ fn settings_debug_shows_depth_map_settings_button() {
     let mut render = |events| {
         ctx.run(
             egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1000.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 1600.0))),
                 events,
                 ..Default::default()
             },
@@ -756,7 +757,7 @@ fn unfinished_features_default_off_and_preferences_roundtrip() {
 #[test]
 fn temperature_map_controls_are_gated_by_unfinished_temperature() {
     // The checkbox now lives in Settings → Unfinished, labelled
-    // Temperature, after Biome Mesh and before AI Control (MCP), rather
+    // Temperature, after Biome Mesh, rather
     // than Appearance. Its existing per-game `show_temperature`
     // preference key and false default are unchanged, so an enabled
     // game stays enabled across the move.
@@ -781,16 +782,28 @@ fn temperature_map_controls_are_gated_by_unfinished_temperature() {
         .split("\"settings-unfinished\"")
         .nth(1)
         .unwrap()
-        .split("\"settings-mcp\"")
+        .split("\"settings-debug\"")
         .next()
         .unwrap();
     let biome_mesh = unfinished.find("\"Biome Mesh\"").unwrap();
     let temperature = unfinished.find("\"Temperature\"").unwrap();
-    let mcp = unfinished.find("\"AI Control (MCP)\"").unwrap();
     assert!(
-        biome_mesh < temperature && temperature < mcp,
-        "Temperature sits between Biome Mesh and MCP"
+        biome_mesh < temperature,
+        "Temperature sits after Biome Mesh"
     );
+    // MCP moved out of Unfinished into Debug, grouped with the
+    // Debug checkboxes, with its collapsible list below them.
+    assert!(!unfinished.contains("\"MCP\""));
+    let debug = settings
+        .split("\"settings-debug\"")
+        .nth(1)
+        .unwrap()
+        .split("\"settings-about\"")
+        .next()
+        .unwrap();
+    let mcp_checkbox = debug.find("checkbox(&mut self.unfinished.mcp, \"MCP\")").unwrap();
+    let mcp_list = debug.find("collapsing_header(ui, \"MCP\")").unwrap();
+    assert!(mcp_checkbox < mcp_list, "MCP list below its checkbox");
     assert!(app.contains(
         "show_temperature: preferences[\"show_temperature\"].as_bool().unwrap_or(false)"
     ));

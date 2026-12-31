@@ -960,11 +960,9 @@ impl DistributionApp {
             serde_json::from_value(preferences["unfinished"].clone()).unwrap_or_default();
         let ai_control = crate::mcp::Config::load();
         if ai_control.enabled {
-            // MCP is unfinished and its settings are hidden until enabled
-            // there, but an already enabled setup must never keep running
-            // with its controls hidden. The --enable-mcp launch flag is
-            // gated on this toggle in main, so it cannot create that
-            // state on its own.
+            // MCP settings are hidden until the Debug MCP checkbox
+            // is on, but an already enabled setup must never keep
+            // running with its controls hidden.
             unfinished.mcp = true;
         }
         // Appearance is global across games: per-game preferences made
@@ -2349,65 +2347,8 @@ impl DistributionApp {
                         {
                             atlas.planning.disable_temperature();
                         }
-                        if ui
-                            .checkbox(&mut self.unfinished.mcp, "AI Control (MCP)")
-                            .changed()
-                            && !self.unfinished.mcp
-                        {
-                            // Hiding the MCP settings also stops AI control,
-                            // so nothing keeps running behind hidden controls.
-                            self.ai_control.enabled = false;
-                            self.ai_control.allow_changes = false;
-                            self.ai_control.save();
-                        }
                     },
                 );
-                // MCP settings sit in one stable place, directly
-                // after Unfinished where their toggle lives, and
-                // only while that toggle is on. Enabling them does
-                // not insert a section near the top and shift
-                // every section below it.
-                if self.unfinished.mcp {
-                crate::ui_polish::collapsing_section_state(
-                    ui,
-                    "settings-mcp",
-                    "AI Control (MCP)",
-                    false,
-                    sections_open,
-                    |ui| {
-                        let mut changed = ui
-                            .checkbox(&mut self.ai_control.enabled, "Enable Local AI Control")
-                            .changed();
-                        let allow = ui.add_enabled(
-                            self.ai_control.enabled,
-                            egui::Checkbox::new(
-                                &mut self.ai_control.allow_changes,
-                                "Allow Changes",
-                            ),
-                        );
-                        if !self.ai_control.enabled {
-                            allow
-                                .clone()
-                                .disabled_hover_text_once("Enable local AI control first.");
-                        } else {
-                            allow.clone().hover_text_once(
-                                "Allow changes to plans, markers, settings and imports.",
-                            );
-                        }
-                        changed |= allow.changed();
-                        if changed {
-                            self.ai_control.save();
-                        }
-                        ui.label(&self.ai_control_status);
-                        ui.weak("Client: Atlas --mcp");
-                        if ui.button("Copy MCP Configuration").clicked()
-                            && let Ok(exe) = std::env::current_exe()
-                        {
-                            ui.ctx().copy_text(serde_json::json!({"mcpServers":{"atlas":{"command":exe,"args":["--mcp"],"env":{"ATLAS_HOME":setup::app_dir()}}}}).to_string());
-                        }
-                    },
-                );
-                }
                 crate::ui_polish::collapsing_section_state(
                     ui,
                     "settings-debug",
@@ -2462,6 +2403,57 @@ impl DistributionApp {
                                 self.planning_tools.clear_show_only_unused();
                                 self.companion.clear_show_only_unregistered();
                             }
+                        }
+                        if ui
+                            .checkbox(&mut self.unfinished.mcp, "MCP")
+                            .changed()
+                            && !self.unfinished.mcp
+                        {
+                            // Hiding the MCP settings also stops MCP,
+                            // so nothing keeps running behind hidden controls.
+                            self.ai_control.enabled = false;
+                            self.ai_control.allow_changes = false;
+                            self.ai_control.save();
+                        }
+                        if self.unfinished.mcp {
+                            crate::ui_polish::collapsing_header(ui, "MCP")
+                                .id_salt("settings-mcp")
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    let mut mcp_changed = ui
+                                        .checkbox(
+                                            &mut self.ai_control.enabled,
+                                            "Enable Local MCP",
+                                        )
+                                        .changed();
+                                    let allow = ui.add_enabled(
+                                        self.ai_control.enabled,
+                                        egui::Checkbox::new(
+                                            &mut self.ai_control.allow_changes,
+                                            "Allow Changes",
+                                        ),
+                                    );
+                                    if !self.ai_control.enabled {
+                                        allow
+                                            .clone()
+                                            .disabled_hover_text_once("Enable MCP first.");
+                                    } else {
+                                        allow.clone().hover_text_once(
+                                            "Allow changes to plans, markers, settings and imports.",
+                                        );
+                                    }
+                                    mcp_changed |= allow.changed();
+                                    if mcp_changed {
+                                        self.ai_control.save();
+                                    }
+                                    ui.label(&self.ai_control_status);
+                                    ui.weak("Client: Atlas --mcp");
+                                    if ui.button("Copy MCP Configuration").clicked()
+                                        && let Ok(exe) = std::env::current_exe()
+                                    {
+                                        ui.ctx().copy_text(serde_json::json!({"mcpServers":{"atlas":{"command":exe,"args":["--mcp"],"env":{"ATLAS_HOME":setup::app_dir()}}}}).to_string());
+                                    }
+                                });
                         }
                         if self.debug.small_export_sections {
                             ui.colored_label(
