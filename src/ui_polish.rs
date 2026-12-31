@@ -763,12 +763,12 @@ fn hideable_side_panel_inner<R>(
     Some(response.inner)
 }
 
-/// Arrow-tab rect: a quarter of the available height tall,
-/// centred a quarter of the way down, at the screen edge. The
-/// quarter is the centre position, not just the tab height:
-/// centring the tab vertically put it at half height.
+/// Arrow-tab rect: compact fixed height, centred a quarter of
+/// the way down, at the screen edge. The quarter is the centre
+/// position: centring the tab vertically put it at half height,
+/// and a quarter-height tab was far too large.
 fn edge_tab_rect(available: egui::Rect, side: PanelSide) -> egui::Rect {
-    let size = egui::vec2(24.0, available.height() * 0.25);
+    let size = egui::vec2(24.0, 64.0_f32.min(available.height()));
     let pos = egui::pos2(
         match side {
             PanelSide::Left => available.left(),
@@ -964,6 +964,10 @@ pub fn right_checkbox(ui: &mut egui::Ui, checked: &mut bool, height: f32) -> egu
 /// floats mid-label. Clicking the label toggles too.
 pub fn checkbox_top(ui: &mut egui::Ui, checked: &mut bool, text: &str) -> egui::Response {
     ui.horizontal_top(|ui| {
+        // The empty-label checkbox already carries egui's
+        // icon-to-label gap; default item spacing on top left
+        // these labels indented beside plain checkboxes.
+        ui.spacing_mut().item_spacing.x = 0.0;
         let mut response = ui.checkbox(checked, "");
         let label = ui.add(
             egui::Label::new(text)
@@ -4944,6 +4948,37 @@ pub fn resizable_section_enabled<R>(
 mod tests {
     use super::*;
     #[test]
+    fn checkbox_top_label_aligns_with_plain_checkbox() {
+        let ctx = egui::Context::default();
+        let mut plain = false;
+        let mut topped = false;
+        let mut widths = (0.0, 0.0);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 200.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    widths.0 = ui.checkbox(&mut plain, "Aurora Shape").rect.width();
+                    widths.1 = checkbox_top(ui, &mut topped, "Aurora Shape").rect.width()
+                        + ui.painter()
+                            .layout_no_wrap(
+                                "Aurora Shape".to_owned(),
+                                egui::TextStyle::Body.resolve(ui.style()),
+                                egui::Color32::WHITE,
+                            )
+                            .size()
+                            .x;
+                });
+            },
+        );
+        assert!((widths.0 - widths.1).abs() < 1.0, "{widths:?}");
+    }
+    #[test]
     fn hideable_panel_hides_past_minimum_and_reopens_from_edge_tab() {
         let ctx = egui::Context::default();
         let mut state = HideablePanel::new(360.0);
@@ -5022,13 +5057,13 @@ mod tests {
                 modifiers: Default::default(),
             }],
         );
-        // The arrow tab is a quarter of the height tall and
-        // centred a quarter of the way down, not at half height.
+        // The arrow tab is compact and centred a quarter of
+        // the way down, not at half height.
         let tab = edge_tab_rect(
             egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1450.0, 900.0)),
             PanelSide::Left,
         );
-        assert!((tab.height() - 225.0).abs() < 0.01, "{tab:?}");
+        assert!((tab.height() - 64.0).abs() < 0.01, "{tab:?}");
         assert!((tab.center().y - 225.0).abs() < 0.01, "{tab:?}");
         assert_eq!(PANEL_HIDE_DRAG, 72.0);
         // The edge arrow tab reopens at the pre-drag width.

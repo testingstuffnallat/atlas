@@ -250,6 +250,8 @@ def child_failure_detail(text):
             continue
         if re.match(r"^[A-Za-z_][\w.]*(Error|Exception|Exit|Interrupt)\b", line) or "Error:" in line:
             return concise_failure_message(line)
+        if line.startswith("You must install or update .NET"):
+            return line
     return ""
 
 
@@ -1251,7 +1253,7 @@ class Importer:
             ATLAS_DOTNET=str(fs_ops.normalize_windows_path(args.dotnet)) if args.dotnet else "",
             ATLAS_CATALOG_CACHE=str(self.scratch / "addressables-catalog-cache.json"),
             ATLAS_MODEL_CACHE=str(self.build / "work/model-cache"),
-            DOTNET_ROLL_FORWARD="Minor",
+            DOTNET_ROLL_FORWARD="Major",
             PYTHONUNBUFFERED="1",
             PYTHONUTF8="1",
             PYTHONIOENCODING="utf-8",
