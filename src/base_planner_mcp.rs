@@ -124,6 +124,8 @@ impl Planner {
                     "wall_slot",
                     "charging",
                     "temperature",
+                    "fuel",
+                    "fuel_items",
                 ],
             )?
         }
@@ -332,6 +334,8 @@ impl Planner {
                             "wall_slot",
                             "temperature",
                             "charging",
+                            "fuel",
+                            "fuel_items",
                         ][..]
                     } else {
                         &[
@@ -414,6 +418,8 @@ impl Planner {
                             "charging",
                             "unpowered",
                             "charging_capacity",
+                            "fuel",
+                            "fuel_items",
                         ],
                     )?;
                     let id = operation["id"].as_u64().ok_or("Missing component ID")?;

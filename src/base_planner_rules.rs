@@ -393,6 +393,12 @@ pub struct Attachment {
     pub wall_slot: Option<usize>,
     pub charging: bool,
     pub temperature: f32,
+    /// Reactor fuel TechType chosen for endurance estimates; empty
+    /// means fuel is assumed available without a loaded amount.
+    #[serde(default)]
+    pub fuel: String,
+    #[serde(default)]
+    pub fuel_items: u32,
 }
 fn identity_rotation() -> [f32; 4] {
     [0.0, 0.0, 0.0, 1.0]

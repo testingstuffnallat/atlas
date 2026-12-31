@@ -819,6 +819,7 @@ impl Planner {
                     wall_slot: slot,
                     temperature: 25.,
                     charging: crate::base_planner_energy::is_charger(piece.key()),
+                    ..Default::default()
                 });
                 self.select_components(std::iter::once(id).collect(), false, Some(parent));
                 self.dirty = true;
@@ -2210,6 +2211,121 @@ impl Planner {
                             self.plan.attachments[index].temperature = temperature;
                             self.dirty = true;
                         }
+                    }
+                }
+                // Reactor fuel: chosen fuel and loaded count drive
+                // endurance at full output and fuel depletion in the
+                // day/night simulation. Unset fuel keeps the labelled
+                // fuelled assumption.
+                {
+                    let planning_data = crate::planning::load(&self.root, ui.ctx());
+                    for index in 0..self.plan.attachments.len() {
+                        let kind = match self.plan.attachments[index].tech.as_str() {
+                            "BaseBioReactor" => "bioreactor",
+                            "BaseNuclearReactor" => "nuclear",
+                            _ => continue,
+                        };
+                        let attachment = self.plan.attachments[index].clone();
+                        let name = rules::find_piece(&self.data.pieces, &attachment.tech)
+                            .map(|p| p.display_label())
+                            .unwrap_or_else(|| {
+                                crate::identifiers::tech_label(&attachment.tech, &attachment.tech)
+                            });
+                        let mut fuels: Vec<(String, f64)> = planning_data
+                            .fuels
+                            .get(kind)
+                            .map(|fuels| {
+                                fuels
+                                    .iter()
+                                    .map(|(tech, energy)| (tech.clone(), *energy))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        fuels.sort_by(|a, b| b.1.total_cmp(&a.1));
+                        ui.push_id((attachment.id, "fuel"), |ui| {
+                            ui.label(&name);
+                            if fuels.is_empty() {
+                                ui.weak("Fuel Values – Import Tools Data");
+                            } else {
+                                let selected = if attachment.fuel.is_empty() {
+                                    "Not Set".to_owned()
+                                } else {
+                                    planning_data.display_name(&attachment.fuel)
+                                };
+                                let mut chosen: Option<String> = None;
+                                crate::ui_polish::combo_box(
+                                    ui,
+                                    (attachment.id, "fuel-choice"),
+                                    selected,
+                                    |ui| {
+                                        if ui
+                                            .selectable_label(attachment.fuel.is_empty(), "Not Set")
+                                            .clicked()
+                                        {
+                                            chosen = Some(String::new());
+                                        }
+                                        for (tech, energy) in &fuels {
+                                            let label = format!(
+                                                "{} – {}",
+                                                planning_data.display_name(tech),
+                                                crate::format::power(*energy)
+                                            );
+                                            if ui
+                                                .selectable_label(&attachment.fuel == tech, label)
+                                                .clicked()
+                                            {
+                                                chosen = Some(tech.clone());
+                                            }
+                                        }
+                                    },
+                                );
+                                if let Some(fuel) = chosen {
+                                    self.plan.attachments[index].fuel = fuel;
+                                    self.dirty = true;
+                                }
+                                let mut items = self.plan.attachments[index].fuel_items;
+                                if ui
+                                    .horizontal(|ui| {
+                                        ui.label("Fuel Items");
+                                        ui.add(
+                                            egui::DragValue::new(&mut items)
+                                                .range(0..=100_000)
+                                                .speed(1.0),
+                                        )
+                                        .changed()
+                                    })
+                                    .inner
+                                {
+                                    self.plan.attachments[index].fuel_items = items;
+                                    self.dirty = true;
+                                }
+                                let attachment = &self.plan.attachments[index];
+                                let energy = fuels
+                                    .iter()
+                                    .find(|(tech, _)| tech == &attachment.fuel)
+                                    .map(|(_, energy)| *energy);
+                                let rate = self.data.rules["energy"][kind]["rate"]
+                                    .as_f64()
+                                    .filter(|rate| *rate > 0.);
+                                match (energy, rate) {
+                                    (Some(energy), Some(rate)) if attachment.fuel_items > 0 => {
+                                        ui.weak(format!(
+                                            "Fuel – {}, {} at Full Output",
+                                            crate::format::quantity(
+                                                &planning_data.display_name(&attachment.fuel),
+                                                attachment.fuel_items as u64,
+                                            ),
+                                            crate::format::duration_short(
+                                                energy * attachment.fuel_items as f64 / rate,
+                                            )
+                                        ));
+                                    }
+                                    _ => {
+                                        ui.weak("Fuel – Not Set");
+                                    }
+                                }
+                            }
+                        });
                     }
                 }
                 for index in 0..self.plan.free_placements.len() {

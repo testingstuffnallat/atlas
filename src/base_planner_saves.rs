@@ -370,6 +370,8 @@ pub(super) fn validate(plan: &Plan) -> Result<(), String> {
             || !parents.contains(&item.parent_id)
             || item.tech.is_empty()
             || item.tech.len() > MAX_TECH_NAME_BYTES
+            || item.fuel.len() > MAX_TECH_NAME_BYTES
+            || item.fuel_items > 100_000
         {
             return Err("Invalid interior component or missing parent room.".into());
         }
@@ -1463,6 +1465,7 @@ mod tests {
             wall_slot: None,
             charging: false,
             temperature: 75.,
+            ..Default::default()
         }
     }
 

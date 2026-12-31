@@ -3074,6 +3074,7 @@ impl Tools {
                     capacity: capacity? as f32,
                     constant: constant? as f32,
                     solar: solar? as f32,
+                    fuel_energy: None,
                 };
                 generators.extend(std::iter::repeat_n((kind, generator), count as usize));
                 Some(())
@@ -4795,6 +4796,11 @@ pub struct GeneratorForecast {
     pub capacity: f32,
     pub constant: f32,
     pub solar: f32,
+    /// Total loaded fuel energy; generation stops when the energy
+    /// accepted into this generator's own storage reaches it, which
+    /// is how reactor fuel is consumed in game. None is unfuelled
+    /// generation (solar, thermal) or an unchosen fuel amount.
+    pub fuel_energy: Option<f32>,
 }
 /// Integrate energy in game seconds. Each generator fills only its
 /// own storage; demand then drains generators in slice order. Solar
@@ -4853,6 +4859,10 @@ pub fn forecast_generators_from_charges(
                 .clamp(0., generator.capacity.max(0.))
         })
         .collect();
+    let mut fuel_left: Vec<Option<f32>> = generators
+        .iter()
+        .map(|generator| generator.fuel_energy.map(|energy| energy.max(0.)))
+        .collect();
     let mut out = Forecast {
         stored: vec![stored.iter().sum()],
         unmet: 0.,
@@ -4869,17 +4879,28 @@ pub fn forecast_generators_from_charges(
         out.used += remaining;
         for (index, (generator, charge)) in generators.iter().zip(&mut stored).enumerate() {
             let production = (generator.constant + generator.solar * daylight).max(0.);
-            out.generated += production * dt;
+            // Loaded fuel caps the energy this generator can still
+            // accept into its own storage; output wasted at full
+            // storage does not burn fuel.
+            let produced = match fuel_left[index] {
+                Some(left) => (production * dt).min(left),
+                None => production * dt,
+            };
+            out.generated += produced;
             let before = *charge;
             // Generation and demand are simultaneous within a step:
             // a full generator whose output covers the demand drained
             // from it stays full, while unused output above its own
             // capacity is still wasted rather than filling another.
-            let available = *charge + production * dt;
+            let available = *charge + produced;
             let drained = remaining.min(available);
             remaining -= drained;
             *charge = (available - drained).clamp(0., generator.capacity.max(0.));
-            out.accepted[index] += (*charge - before + drained).max(0.);
+            let accepted = (*charge - before + drained).max(0.);
+            out.accepted[index] += accepted;
+            if let Some(left) = &mut fuel_left[index] {
+                *left = (*left - accepted).max(0.);
+            }
         }
         if remaining > 0. {
             out.unmet += remaining;
@@ -4962,6 +4983,14 @@ impl PowerSimulation {
                             capacity: generator.capacity.unwrap_or(0.),
                             constant: generator.production,
                             solar: (light_production - generator.production).max(0.),
+                            fuel_energy: if generator.fuel.is_empty() || generator.fuel_items == 0 {
+                                None
+                            } else {
+                                data.fuels
+                                    .get(&generator.kind)
+                                    .and_then(|fuels| fuels.get(&generator.fuel))
+                                    .map(|energy| *energy as f32 * generator.fuel_items as f32)
+                            },
                         }
                     })
                     .collect();
@@ -5637,6 +5666,7 @@ mod tests {
                 capacity,
                 constant,
                 solar,
+                fuel_energy: None,
             }]
         };
         let charged = forecast_generators(&one(4., 0., 20.), 1., 0., 0., 1, 100., 0.25, 0.75);
@@ -5655,11 +5685,13 @@ mod tests {
                     capacity: 10.,
                     constant: 10.,
                     solar: 0.,
+                    fuel_energy: None,
                 },
                 GeneratorForecast {
                     capacity: 100.,
                     constant: 0.,
                     solar: 0.,
+                    fuel_energy: None,
                 },
             ],
             0.,
@@ -5679,11 +5711,13 @@ mod tests {
                     capacity: 10.,
                     constant: 1.,
                     solar: 0.,
+                    fuel_energy: None,
                 },
                 GeneratorForecast {
                     capacity: 10.,
                     constant: 0.,
                     solar: 0.,
+                    fuel_energy: None,
                 },
             ],
             0.5,
@@ -5700,11 +5734,13 @@ mod tests {
                     capacity: 10.,
                     constant: 0.,
                     solar: 0.,
+                    fuel_energy: None,
                 },
                 GeneratorForecast {
                     capacity: 10.,
                     constant: 1.,
                     solar: 0.,
+                    fuel_energy: None,
                 },
             ],
             0.5,
@@ -5722,6 +5758,47 @@ mod tests {
         // 10 meets demand first and only 40 is burned.
         assert!((generating_first.accepted[0] - 50.).abs() < 0.01);
         assert!((generating_last.accepted[1] - 40.).abs() < 0.01);
+    }
+    #[test]
+    fn forecast_stops_generating_when_loaded_fuel_is_spent() {
+        // 10 fuel energy at 1/s with 1/s demand: storage never
+        // fills, generation stops after 10 s of the 100 s day.
+        let result = forecast_generators(
+            &[GeneratorForecast {
+                capacity: 100.,
+                constant: 1.,
+                solar: 0.,
+                fuel_energy: Some(10.),
+            }],
+            1.,
+            0.,
+            0.,
+            1,
+            100.,
+            0.25,
+            0.75,
+        );
+        assert!((result.accepted[0] - 10.).abs() < 0.01);
+        assert!(result.unmet > 89. && result.unmet < 91.);
+        // Output wasted at full storage does not burn fuel: with no
+        // demand the reactor fills its 5 capacity and stops there.
+        let idle = forecast_generators(
+            &[GeneratorForecast {
+                capacity: 5.,
+                constant: 1.,
+                solar: 0.,
+                fuel_energy: Some(10.),
+            }],
+            0.,
+            0.,
+            0.,
+            1,
+            100.,
+            0.25,
+            0.75,
+        );
+        assert!((idle.accepted[0] - 5.).abs() < 0.01);
+        assert_eq!(*idle.stored.last().unwrap(), 5.);
     }
     #[test]
     fn thermal_plants_sum_individual_temperatures() {

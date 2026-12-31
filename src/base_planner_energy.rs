@@ -17,6 +17,11 @@ pub struct Generator {
     pub id: u64,
     pub production: f32,
     pub capacity: Option<f32>,
+    /// Generator kind (`solar`, `thermal`, `bioreactor`, `nuclear`)
+    /// and, for reactors, the chosen fuel and loaded item count.
+    pub kind: String,
+    pub fuel: String,
+    pub fuel_items: u32,
 }
 #[derive(Clone, Debug, Default)]
 pub struct Summary {
@@ -253,6 +258,8 @@ fn power_piece(
     temperature: f32,
     unpowered: bool,
     charging_capacity: Option<f32>,
+    fuel: &str,
+    fuel_items: u32,
 ) {
     if unpowered && piece.power["room_power_controlled"].as_bool() == Some(true) {
         return;
@@ -328,7 +335,9 @@ fn power_piece(
                 })
         }
         "bioreactor" | "nuclear" => {
-            summary.assumptions.push("Reactors \u{2013} Fuelled".into());
+            if fuel.is_empty() || fuel_items == 0 {
+                summary.assumptions.push("Reactors \u{2013} Fuelled".into());
+            }
             read("rate")
         }
         "filtration" => {
@@ -396,6 +405,9 @@ fn power_piece(
                 id,
                 production: amount,
                 capacity: generator_capacity,
+                kind: kind.to_owned(),
+                fuel: fuel.to_owned(),
+                fuel_items,
             });
         } else {
             summary.consumption += amount;
@@ -504,6 +516,8 @@ pub fn totals_with_free(
             placement.temperature,
             placement.unpowered,
             placement.charging_capacity,
+            "",
+            0,
         );
     }
     // A linked bulkhead is one constructed face. The opposite connection
@@ -578,6 +592,8 @@ pub fn totals_with_free(
             attachment.temperature,
             placement.unpowered,
             None,
+            &attachment.fuel,
+            attachment.fuel_items,
         );
     }
     let mut owner_by_base: BTreeMap<u64, &Placement> = BTreeMap::new();
@@ -626,6 +642,8 @@ pub fn totals_with_free(
             free.temperature,
             owner.is_some_and(|placement| placement.unpowered),
             None,
+            "",
+            0,
         );
     }
     // Plan IDs increase in placement order. That is the only order
