@@ -261,25 +261,29 @@ fn is_slot_folder_name(name: &str) -> bool {
 }
 
 /// Sort key matching the game's load menu: `dateTicks`
-/// descending, with file mtime converted to .NET ticks only
-/// as a fallback for slots whose gameinfo has no date.
-fn detected_sort_ticks(save: &DetectedSave) -> i64 {
+/// descending. Slots with no readable date sort after dated
+/// ones, by file mtime among themselves: `dateTicks` is
+/// local wall-clock time, so converting an mtime to ticks
+/// would mix timezones in one comparison.
+fn detected_sort_key(save: &DetectedSave) -> (bool, i64) {
     if let Some(ticks) = save.date_ticks.filter(|ticks| *ticks > 0) {
-        return ticks;
+        return (true, ticks);
     }
-    save.modified
+    let mtime = save
+        .modified
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|elapsed| {
-            (elapsed.as_secs() as i64 + 62_135_596_800) * 10_000_000
+            elapsed.as_secs() as i64 * 10_000_000
                 + i64::from(elapsed.subsec_nanos() / 100)
         })
-        .unwrap_or(0)
+        .unwrap_or(0);
+    (false, mtime)
 }
 
 fn sort_detected_saves(saves: &mut [DetectedSave]) {
     saves.sort_by(|a, b| {
-        detected_sort_ticks(b)
-            .cmp(&detected_sort_ticks(a))
+        detected_sort_key(b)
+            .cmp(&detected_sort_key(a))
             .then_with(|| a.name.cmp(&b.name))
     });
 }
@@ -1773,8 +1777,11 @@ mod tests {
         // dateTicks order, as the game's load menu: the backup
         // copy saved latest first, the old slot last, whatever
         // the file mtimes say.
-        assert_eq!(names[0], "backup-copy", "{names:?}");
-        assert_eq!(names[3], "slot0001", "oldest save sorts last: {names:?}");
+        assert_eq!(
+            names,
+            ["backup-copy", "slot0000", "slot0001", "slot0002"],
+            "dateTicks order, undated damaged slot last"
+        );
         let backup = saves.iter().find(|save| save.name == "backup-copy").unwrap();
         assert!(backup.non_slot_folder);
         assert!(backup.load_block.is_none(), "valid backup stays loadable");
