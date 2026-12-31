@@ -1364,6 +1364,12 @@ impl Data {
     fn entity_json(&self, entity: usize) -> Option<Vec<u8>> {
         let record = self.meta.types.get(entity)?;
         let mut properties = BTreeMap::new();
+        // Same Technical Details provenance rules as desktop:
+        // raw Inspect keys never show, only scalar values show,
+        // and prefab/path fields stay behind the desktop Object
+        // Information display options (off by default; the web
+        // map has no such toggles).
+        let display = crate::identifiers::DisplayOptions::default();
         for source in [
             self.tech_info["by_tech"].get(&record.tech),
             self.tech_info["by_entity"].get(&record.id),
@@ -1373,8 +1379,21 @@ impl Data {
         {
             if let Some(values) = source.as_object() {
                 for (key, value) in values {
-                    if value.as_str().is_none_or(|value| !value.trim().is_empty()) {
-                        properties.insert(key.clone(), value.clone());
+                    if crate::inspect::is_raw_inspect_key(key) {
+                        continue;
+                    }
+                    let text = match value {
+                        serde_json::Value::String(text) if !text.trim().is_empty() => {
+                            text.clone()
+                        }
+                        serde_json::Value::Number(number) => number.to_string(),
+                        serde_json::Value::Bool(flag) => {
+                            if *flag { "Yes" } else { "No" }.to_owned()
+                        }
+                        _ => continue,
+                    };
+                    if display.allows_field(key, &text) {
+                        properties.insert(key.clone(), serde_json::Value::String(text));
                     }
                 }
             }

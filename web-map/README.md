@@ -9,8 +9,9 @@ Map with Options, Grids, Overlays and Scanner Room Coverage
 subsections, Object Filters, Objects, and Go To pinned below the
 scrolling sections), centre map with a one-row footer (Fit Map at
 the left, Objects/Spawn Slots/Shown counter centred, no Export Map PNG because
-export is desktop-only), and Information Panel (Object Data, Biome,
-Marker Colours, Biome Legend). Objects use the desktop
+export is desktop-only), and Information Panel (Object Data with Back/Forward Inspect history
+and Technical Details for Object, Slot and Site-Pin picks, Biome,
+Marker Colours, Biome Legend). Saved-data Inspect is desktop-only. Objects use the desktop
 category grouping, merged variants, placed/spawn-slot counts, search,
 capability filters and category checkboxes. Authored sites follow
 the selected object prefabs, as on desktop; there is no separate

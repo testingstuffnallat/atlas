@@ -109,6 +109,7 @@ const state = {
   searchSavedOpen: null,
   inspectEntity: null,
   pick: null,
+  inspectHistory: { back: [], forward: [] },
   selectedBiome: null,
   selectedBiomePoint: null,
   hoverBiomeRegion: null,
@@ -231,6 +232,22 @@ function slotCandidates(slot) {
 }
 function slotEligible(candidate, slot) {
   return slot.density > 0 && (slot.mask & (1 << candidate.slot)) !== 0;
+}
+// Desktop spawn probabilities: each compatible weight divided by
+// density, preserving an empty outcome below total 1 and
+// normalizing above it. Count-zero entries still consume roll
+// weight; callers displaying contents filter them out.
+function slotProbabilities(slot) {
+  if (!Number.isFinite(slot.density) || slot.density <= 0) return [];
+  const compatible = slotCandidates(slot).filter((candidate) =>
+    candidate.slot < 32 && (slot.mask & (1 << candidate.slot)) !== 0 &&
+    Number.isFinite(candidate.weight) && candidate.weight > 0);
+  const denominator = Math.max(1,
+    compatible.reduce((sum, candidate) => sum + candidate.weight / slot.density, 0));
+  return compatible.map((candidate) => ({
+    candidate,
+    probability: candidate.weight / slot.density / denominator,
+  }));
 }
 function visibleSlotIndices() {
   if (!$("opt-slots").checked) return [];
@@ -1543,10 +1560,61 @@ function renderMarkers() {
   placing.classList.toggle("active", state.placingMarker);
   placing.setAttribute("aria-pressed", String(state.placingMarker));
 }
+// Browser-style Inspect history, mirroring desktop: a new
+// navigation records the state it leaves and clears forward;
+// navigating to the current state is a no-op. Saved-data
+// Inspect stays desktop-only, so web states are Object, Slot,
+// Site-Pin, marker and entity selections only.
+function navState() {
+  return {
+    pick: state.pick ? { ...state.pick } : null,
+    inspectEntity: state.inspectEntity,
+  };
+}
+function sameNav(a, b) {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+function navigateTo(next) {
+  const current = navState();
+  if (sameNav(current, next)) return;
+  state.inspectHistory.back.push(current);
+  state.inspectHistory.forward = [];
+  state.pick = next.pick;
+  state.inspectEntity = next.inspectEntity;
+}
+function applyNav(next) {
+  state.pick = next.pick;
+  state.inspectEntity = next.inspectEntity;
+  renderMarkers(); renderObjectData(); renderObjectList(); scheduleDraw();
+}
+function historyBack() {
+  const previous = state.inspectHistory.back.pop();
+  if (!previous) return;
+  state.inspectHistory.forward.push(navState());
+  applyNav(previous);
+}
+function historyForward() {
+  const next = state.inspectHistory.forward.pop();
+  if (!next) return;
+  state.inspectHistory.back.push(navState());
+  applyNav(next);
+}
+function historyRow() {
+  const row = element("div", undefined, "button-row");
+  const back = element("button", "Back");
+  back.type = "button";
+  back.disabled = state.inspectHistory.back.length === 0;
+  back.addEventListener("click", historyBack);
+  const forward = element("button", "Forward");
+  forward.type = "button";
+  forward.disabled = state.inspectHistory.forward.length === 0;
+  forward.addEventListener("click", historyForward);
+  row.append(back, forward);
+  return row;
+}
 function selectMarker(index, reveal = true) {
   if (!state.markers[index]) return;
-  state.pick = { type: "marker", index };
-  state.inspectEntity = null;
+  navigateTo({ pick: { type: "marker", index }, inspectEntity: null });
   if (reveal) $("markers-section").open = true;
   renderMarkers();
   renderObjectData();
@@ -1556,6 +1624,14 @@ function selectMarker(index, reveal = true) {
 function removeMarker(index) {
   const next = state.markers.filter((_, other) => other !== index);
   if (!saveMarkers(next)) return;
+  const fixMarkerPick = (nav) => {
+    if (nav?.pick?.type !== "marker") return nav;
+    if (nav.pick.index === index) return { pick: null, inspectEntity: null };
+    if (nav.pick.index > index) nav.pick.index -= 1;
+    return nav;
+  };
+  state.inspectHistory.back = state.inspectHistory.back.map(fixMarkerPick);
+  state.inspectHistory.forward = state.inspectHistory.forward.map(fixMarkerPick);
   if (state.pick?.type === "marker") {
     if (state.pick.index === index) state.pick = null;
     else if (state.pick.index > index) state.pick.index -= 1;
@@ -1584,7 +1660,7 @@ function visitedCheckbox(key) {
     if (input.checked) state.visited.add(key); else state.visited.delete(key);
     saveVisited(); scheduleDraw();
   });
-  label.append(input, document.createTextNode(" Visited / Collected"));
+  label.append(input, document.createTextNode(" Visited and Collected"));
   return label;
 }
 function copyButton(position) {
@@ -1648,7 +1724,7 @@ function renderTechnicalDetails(container, entity) {
           .replace("DropTool · Bleeder damage", "Damage to attached bleeders");
         const keyNode = element("div", label.replaceAll(" · ", ", "));
         keyNode.title = key.replaceAll(" · ", ", ");
-        grid.append(keyNode, element("div", typeof value === "string" ? value : JSON.stringify(value)));
+        grid.append(keyNode, element("div", String(value)));
       }
       body.append(grid);
     }
@@ -1663,11 +1739,12 @@ function renderTechnicalDetails(container, entity) {
 function renderObjectData() {
   const container = $("object-data");
   container.textContent = "";
+  container.append(historyRow());
   if (state.pick?.type === "marker") {
     const index = state.pick.index;
     const marker = state.markers[index];
     if (!marker) { container.textContent = "Select a marker to inspect it."; return; }
-    container.append(element("h3", marker.name), element("span", "Marker", "badge"));
+    container.append(element("h3", marker.name), element("span", "Site-Pin", "badge"));
     const nameRow = element("div", undefined, "marker-edit-row");
     const nameInput = document.createElement("input");
     nameInput.type = "text"; nameInput.value = marker.name; nameInput.maxLength = MAX_MARKER_NAME;
@@ -1719,7 +1796,8 @@ function renderObjectData() {
   if (state.pick?.type === "site") {
     const site = state.sites[state.pick.index];
     if (!site) { container.textContent = "Select a marker to inspect it."; return; }
-    container.append(element("h3", siteName(site)));
+    container.append(element("h3", siteName(site)),
+      element("span", "Site-Pin", "badge"));
     container.append(element("div",
       `X ${site.position_xyz[0].toFixed(1)}, Y ${site.position_xyz[1].toFixed(1)}, Z ${site.position_xyz[2].toFixed(1)}`));
     container.append(visitedCheckbox(siteVisitKey(site)), copyButton(site.position_xyz));
@@ -1739,14 +1817,15 @@ function renderObjectData() {
   if (state.pick?.type === "object") {
     const object = state.objects[state.pick.index];
     container.append(element("h3", entityName(object.entity)),
-      element("span", "Placed Object", "badge"));
+      element("span", "Object", "badge"));
     container.append(element("div",
       `X ${object.x.toFixed(1)}, Y ${object.y.toFixed(1)}, Z ${object.z.toFixed(1)}`));
     container.append(visitedCheckbox(`object:${state.pick.index}`),
       copyButton([object.x, object.y, object.z]));
   } else if (state.pick?.type === "slot") {
     const slot = state.slots[state.pick.index];
-    container.append(element("h3", "Possible Spawn Slot"));
+    container.append(element("h3", "Possible Spawn Slot"),
+      element("span", "Slot", "badge"));
     container.append(element("div", biomeLabel(
       state.meta.slot_biomes[String(slot.biome)] || String(slot.biome), slot.biome)));
     const allowed = ["Small", "Medium", "Large", "Tall", "Creature"]
@@ -1754,38 +1833,37 @@ function renderObjectData() {
     container.append(element("div", `Allowed Types: ${allowed}, Density ${slot.density.toFixed(3)}`));
     container.append(element("div",
       `X ${slot.x.toFixed(1)}, Y ${slot.y.toFixed(1)}, Z ${slot.z.toFixed(1)}`));
-    container.append(visitedCheckbox(`slot:${state.pick.index}`),
-      copyButton([slot.x, slot.y, slot.z]));
+    container.append(copyButton([slot.x, slot.y, slot.z]));
     container.append(element("hr"));
     const heading = element("strong", "Possible Contents");
     heading.style.color = GOLD;
     container.append(heading);
-    container.append(element("div",
-      "Weights below are source weight ÷ slot density, before normalisation and player-progress restrictions. These are possibilities, not guaranteed objects.",
-      "note"));
-    for (const candidate of slotCandidates(slot).filter((item) => slotEligible(item, slot))) {
+    container.append(element("span", "Unrestricted, Fresh-World", "badge"));
+    const probabilities = slotProbabilities(slot);
+    const total = probabilities.reduce((sum, entry) => sum + entry.probability, 0);
+    for (const { candidate, probability } of probabilities) {
+      if (candidate.count <= 0) continue;
       const name = entityName(candidate.entity);
       const quantity = candidate.count > 1 ? `${name} × ${candidate.count}` : name;
       const button = element("button",
-        `${quantity}, Relative Weight ${(candidate.weight / slot.density).toFixed(4)}`);
+        `${quantity}, Spawn Chance ${(probability * 100).toFixed(1)}%, ` +
+        `Expected ${(probability * candidate.count).toFixed(2)}`);
       button.type = "button";
       if (state.inspectEntity === candidate.entity) button.classList.add("selected");
       button.addEventListener("click", () => {
-        state.inspectEntity = candidate.entity;
+        navigateTo({ pick: state.pick, inspectEntity: candidate.entity });
         renderObjectData(); renderObjectList(); scheduleDraw();
       });
       container.append(button);
+    }
+    if (total < 0.999) {
+      container.append(element("div",
+        `Empty, Spawn Chance ${((1 - total) * 100).toFixed(1)}%`, "note"));
     }
   } else if (state.inspectEntity !== null) {
     container.append(element("h3", entityName(state.inspectEntity)));
   }
   if (state.inspectEntity !== null) renderTechnicalDetails(container, state.inspectEntity);
-  else if (state.pick?.type === "slot") {
-    const details = element("details", undefined, "technical-details");
-    details.append(element("summary", "Technical Details"),
-      element("div", "Select an object.", "note"));
-    container.append(details);
-  }
 }
 
 const FILTER_HELP = {
@@ -1877,7 +1955,7 @@ function objectRowElement(row) {
   name.type = "button";
   name.title = `${label}\nClick name to inspect; checkbox shows or hides on the map`;
   name.addEventListener("click", () => {
-    state.inspectEntity = row.ids[0];
+    navigateTo({ pick: state.pick, inspectEntity: row.ids[0] });
     renderObjectData(); renderObjectList(); renderBiome(); scheduleDraw();
   });
   const checkbox = document.createElement("input");
@@ -1886,7 +1964,7 @@ function objectRowElement(row) {
   checkbox.title = "Click name to inspect; checkbox shows or hides on the map";
   checkbox.setAttribute("aria-label", `Show or hide ${row.displayName || row.name}`);
   checkbox.addEventListener("change", () => {
-    state.inspectEntity = row.ids[0];
+    navigateTo({ pick: state.pick, inspectEntity: row.ids[0] });
     for (const id of row.ids) {
       if (checkbox.checked) state.visible.add(id); else state.visible.delete(id);
     }
@@ -2067,7 +2145,7 @@ async function setLayer(id) {
   if (!state.meta.layers.some((layer) => layer.id === id)) return;
   state.layer = id;
   updateLayerControls();
-  state.pick = null;
+  navigateTo({ pick: null, inspectEntity: null });
   state.selectedBiome = null;
   state.selectedBiomePoint = null;
   state.hoverBiomeRegion = null;
@@ -2230,13 +2308,14 @@ canvas.addEventListener("pointerup", async (event) => {
     }
     return;
   }
-  state.pick = nearestPick(px, py);
-  if (state.pick?.type === "object") {
-    state.inspectEntity = state.objects[state.pick.index].entity;
-  } else if (state.pick?.type === "marker" || state.pick?.type === "site") {
-    state.inspectEntity = null;
-    if (state.pick.type === "marker") $("markers-section").open = true;
-  }
+  const pick = nearestPick(px, py);
+  navigateTo({
+    pick,
+    inspectEntity: pick?.type === "object"
+      ? state.objects[pick.index].entity
+      : null,
+  });
+  if (state.pick?.type === "marker") $("markers-section").open = true;
   renderMarkers();
   renderObjectData();
   renderObjectList();
@@ -2541,8 +2620,7 @@ $("clear-selection").addEventListener("click", () => {
   state.selectedBiome = null;
   state.selectedBiomePoint = null;
   state.hoverBiomeRegion = null;
-  state.pick = null;
-  state.inspectEntity = null;
+  navigateTo({ pick: null, inspectEntity: null });
   renderObjectList(); renderBiome(); renderObjectData(); renderMarkers(); scheduleDraw();
 });
 $("expand-objects").addEventListener("click", () => {
@@ -2598,7 +2676,7 @@ $("layer-resolution").addEventListener("change", () => {
   scheduleSaveView();
 });
 $("opt-current-layer").addEventListener("change", () => {
-  state.pick = null;
+  navigateTo({ pick: null, inspectEntity: null });
   state.selectedBiome = null;
   state.selectedBiomePoint = null;
   state.hoverBiomeRegion = null;
