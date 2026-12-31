@@ -378,16 +378,23 @@ fn goto_second_coordinate_is_z_on_desktop_and_web() {
     assert!(script.contains("state.gotoMarker = [x, z];"));
 }
 #[test]
-fn object_data_sits_above_biome_on_desktop_and_web() {
+fn inspect_sits_above_biome_on_desktop_and_web() {
+    // Guardrail: the collapsible section header is "Inspect"
+    // on desktop and web, above Biome; the entity kind is a
+    // subheading inside it, not the section title.
     let desktop = include_str!("map_screen/interaction.rs");
-    let object_data = desktop.find("\"map-object-data\"").unwrap();
+    let inspect = desktop.find("\"map-object-data\"").unwrap();
     let biome = desktop.find("\"map-biome\"").unwrap();
-    assert!(object_data < biome, "desktop Object Data above Biome");
+    assert!(inspect < biome, "desktop Inspect above Biome");
+    assert!(
+        desktop.contains("\"map-object-data\",\n                        \"Inspect\""),
+        "desktop section header is Inspect"
+    );
 
     let web = include_str!("../web-map/index.html");
-    let object_data = web.find("<summary>Object Data</summary>").unwrap();
+    let inspect = web.find("<summary>Inspect</summary>").unwrap();
     let biome = web.find("<summary>Biome</summary>").unwrap();
-    assert!(object_data < biome, "web Object Data above Biome");
+    assert!(inspect < biome, "web Inspect above Biome");
 }
 #[test]
 fn marker_object_data_shows_coordinate_inputs_without_duplicate_labels() {

@@ -722,7 +722,13 @@ fn build_index(
             let name = atlas.site_name(site);
             entries.push(Entry::new(
                 name.clone(),
-                breadcrumb(&["Map", "Inspect", site_kind_label(&site.kind), &name]),
+                breadcrumb(&[
+                    "Map",
+                    "Inspect",
+                    "Site/Pin",
+                    site_kind_label(&site.kind),
+                    &name,
+                ]),
                 Section::Content,
                 None,
                 false,
@@ -733,7 +739,7 @@ fn build_index(
         for (index, pin) in atlas.pins.iter().enumerate() {
             entries.push(Entry::new(
                 pin.name.clone(),
-                breadcrumb(&["Map", "Markers", &pin.name]),
+                breadcrumb(&["Map", "Inspect", "Site/Pin", &pin.name]),
                 Section::Content,
                 None,
                 false,

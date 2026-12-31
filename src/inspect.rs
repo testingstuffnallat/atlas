@@ -224,9 +224,10 @@ pub(crate) fn resolve_container_size(
         .or_else(|| container_size(tech_info, tech))
 }
 
-/// Draw one packed container grid. Icons span the item's whole
-/// footprint. Returns the clicked item id, including overflow
-/// rows listed below the grid.
+/// Draw one packed container grid. Icons only in cells,
+/// spanning the item's whole footprint; the tooltip is the item
+/// name. Returns the clicked item id, including overflow rows
+/// listed below the grid.
 pub(crate) fn inventory_grid(
     ui: &mut egui::Ui,
     id_salt: &str,
@@ -276,14 +277,6 @@ pub(crate) fn inventory_grid(
         );
         if let Some(texture) = icon(item) {
             crate::ui_polish::paint_icon_aspect(ui, &texture, inset.shrink(2.0));
-        } else {
-            painter.text(
-                inset.center(),
-                egui::Align2::CENTER_CENTER,
-                item.name.chars().take(2).collect::<String>(),
-                egui::FontId::proportional((cell * 0.38).clamp(10.0, 20.0)),
-                crate::ui_polish::TEXT(),
-            );
         }
         painter.rect_stroke(
             inset,
@@ -291,22 +284,13 @@ pub(crate) fn inventory_grid(
             egui::Stroke::new(1.0_f32, crate::ui_polish::ACCENT().gamma_multiply(0.65)),
             egui::StrokeKind::Inside,
         );
-        if response
-            .hover_text_once(format!("{} – {}x{}", item.name, item.size[0], item.size[1]))
-            .clicked()
-        {
+        if response.hover_text_once(item.name.clone()).clicked() {
             clicked = Some(item.id.clone());
         }
     }
     for index in &packed.overflow {
         let item = &items[*index];
-        if ui
-            .selectable_label(
-                false,
-                format!("{} – {}x{}", item.name, item.size[0], item.size[1]),
-            )
-            .clicked()
-        {
+        if ui.selectable_label(false, &item.name).clicked() {
             clicked = Some(item.id.clone());
         }
     }

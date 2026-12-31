@@ -1614,8 +1614,8 @@ function renderMarkers() {
 // Browser-style Inspect history, mirroring desktop: a new
 // navigation records the state it leaves and clears forward;
 // navigating to the current state is a no-op. Saved-data
-// Inspect stays desktop-only, so web states are Object, Slot,
-// Site-Pin, marker and entity selections only.
+// Inspect stays desktop-only, so web states are Object Data,
+// Slot Data, Site/Pin Data, marker and entity selections only.
 function navState() {
   return {
     pick: state.pick ? { ...state.pick } : null,
@@ -1650,14 +1650,21 @@ function historyForward() {
   state.inspectHistory.back.push(navState());
   applyNav(next);
 }
-function historyRow() {
+// Subheading beneath the Inspect header, as text never a
+// badge, with Back/Forward arrow buttons beside it.
+function historyRow(subheading) {
   const row = element("div", undefined, "button-row");
-  const back = element("button", "Back");
+  if (subheading) row.append(element("strong", subheading));
+  const back = element("button", "←");
   back.type = "button";
+  back.title = "Back";
+  back.setAttribute("aria-label", "Back");
   back.disabled = state.inspectHistory.back.length === 0;
   back.addEventListener("click", historyBack);
-  const forward = element("button", "Forward");
+  const forward = element("button", "→");
   forward.type = "button";
+  forward.title = "Forward";
+  forward.setAttribute("aria-label", "Forward");
   forward.disabled = state.inspectHistory.forward.length === 0;
   forward.addEventListener("click", historyForward);
   row.append(back, forward);
@@ -1790,12 +1797,14 @@ function renderTechnicalDetails(container, entity) {
 function renderObjectData() {
   const container = $("object-data");
   container.textContent = "";
-  container.append(historyRow());
   if (state.pick?.type === "marker") {
     const index = state.pick.index;
     const marker = state.markers[index];
-    if (!marker) { container.textContent = "Select a marker to inspect it."; return; }
-    container.append(element("h3", marker.name), element("span", "Site-Pin", "badge"));
+    if (!marker) {
+      container.append(historyRow(), element("div", "Select a marker to inspect it."));
+      return;
+    }
+    container.append(historyRow("Site/Pin Data"), element("h3", marker.name));
     const nameRow = element("div", undefined, "marker-edit-row");
     const nameInput = document.createElement("input");
     nameInput.type = "text"; nameInput.value = marker.name; nameInput.maxLength = MAX_MARKER_NAME;
@@ -1846,9 +1855,11 @@ function renderObjectData() {
   }
   if (state.pick?.type === "site") {
     const site = state.sites[state.pick.index];
-    if (!site) { container.textContent = "Select a marker to inspect it."; return; }
-    container.append(element("h3", siteName(site)),
-      element("span", "Site-Pin", "badge"));
+    if (!site) {
+      container.append(historyRow(), element("div", "Select a marker to inspect it."));
+      return;
+    }
+    container.append(historyRow("Site/Pin Data"), element("h3", siteName(site)));
     container.append(element("div",
       `X ${site.position_xyz[0].toFixed(1)}, Y ${site.position_xyz[1].toFixed(1)}, Z ${site.position_xyz[2].toFixed(1)}`));
     container.append(visitedCheckbox(siteVisitKey(site)), copyButton(site.position_xyz));
@@ -1862,21 +1873,21 @@ function renderObjectData() {
     return;
   }
   if (!state.pick && state.inspectEntity === null) {
-    container.textContent = "Select a marker to inspect it.";
+    container.append(historyRow(), element("div", "Select a marker to inspect it."));
     return;
   }
   if (state.pick?.type === "object") {
     const object = state.objects[state.pick.index];
-    container.append(element("h3", entityName(object.entity)),
-      element("span", "Object", "badge"));
+    container.append(historyRow("Object Data"),
+      element("h3", entityName(object.entity)));
     container.append(element("div",
       `X ${object.x.toFixed(1)}, Y ${object.y.toFixed(1)}, Z ${object.z.toFixed(1)}`));
     container.append(visitedCheckbox(`object:${state.pick.index}`),
       copyButton([object.x, object.y, object.z]));
   } else if (state.pick?.type === "slot") {
     const slot = state.slots[state.pick.index];
-    container.append(element("h3", "Possible Spawn Slot"),
-      element("span", "Slot", "badge"));
+    container.append(historyRow("Slot Data"),
+      element("h3", "Possible Spawn Slot"));
     container.append(element("div", biomeLabel(
       state.meta.slot_biomes[String(slot.biome)] || String(slot.biome), slot.biome)));
     const allowed = ["Small", "Medium", "Large", "Tall", "Creature"]
@@ -1912,7 +1923,10 @@ function renderObjectData() {
         `Empty, Spawn Chance ${((1 - total) * 100).toFixed(1)}%`, "note"));
     }
   } else if (state.inspectEntity !== null) {
-    container.append(element("h3", entityName(state.inspectEntity)));
+    container.append(historyRow("Object Data"),
+      element("h3", entityName(state.inspectEntity)));
+  } else {
+    container.append(historyRow());
   }
   if (state.inspectEntity !== null) renderTechnicalDetails(container, state.inspectEntity);
 }

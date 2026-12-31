@@ -3435,6 +3435,131 @@ pub fn stat_grid_capped<R>(
         .inner
 }
 
+/// Label/value rows with unequal columns: the label column takes
+/// the larger share, sized to its longest label where the panel
+/// allows, so a two-word label such as "Power Production" stays
+/// on one line at narrow panel widths instead of wrapping per
+/// word beside a short numeric value. An optional badge sits
+/// beside the label, wrapping below it inside the label column
+/// when the panel is too narrow for both. Used by Inspect, whose
+/// values are mostly short; `stat_grid` keeps its equal columns
+/// for the screens already using it.
+pub fn stat_rows(ui: &mut egui::Ui, rows: &[(String, Option<&str>, String)]) {
+    if rows.is_empty() {
+        return;
+    }
+    let gap = ROW_GAP;
+    let available = ui.available_width().max(64.0);
+    let usable = (available - gap - 8.0).max(48.0);
+    // Longest label cell, including its badge when it has one,
+    // so the badge sits beside the label whenever the panel
+    // allows both.
+    let longest_label = rows
+        .iter()
+        .map(|(label, badge_text, _)| {
+            text_width(ui, label)
+                + badge_text.map_or(0.0, |text| {
+                    SPACE_SM + text_width(ui, text) + BADGE_HORIZONTAL_PADDING
+                })
+        })
+        .fold(0.0_f32, f32::max);
+    // At least the larger share for labels, more when the longest
+    // label needs it, but always leave a usable value column.
+    let label_share = usable * 0.58;
+    let label_cap = (usable - 36.0).max(label_share);
+    let label_width = (longest_label + TEXT_PAD).max(label_share).min(label_cap);
+    let value_width = (usable - label_width).max(24.0);
+    for (index, (label, badge_text, value)) in rows.iter().enumerate() {
+        let label_text_width = text_width(ui, label).min(label_width);
+        let label_height = wrapped_text_height(
+            ui,
+            egui::WidgetText::from(label.as_str()),
+            label_width,
+            egui::TextStyle::Body,
+        );
+        let value_height = wrapped_text_height(
+            ui,
+            egui::WidgetText::from(value.as_str()),
+            value_width,
+            egui::TextStyle::Body,
+        );
+        // Badge beside the label when both fit the label column,
+        // below it when they do not; never squeezed.
+        let badge_width = badge_text.map(|text| text_width(ui, text) + BADGE_HORIZONTAL_PADDING);
+        let badge_beside =
+            badge_width.is_some_and(|width| label_text_width + SPACE_SM + width <= label_width);
+        let badge_height = if badge_text.is_some() {
+            wrapped_text_height(
+                ui,
+                egui::WidgetText::from(RichText::new(badge_text.unwrap()).small().strong()),
+                label_width,
+                egui::TextStyle::Small,
+            ) + 6.0
+        } else {
+            0.0
+        };
+        let label_cell_height = if badge_text.is_some() && !badge_beside {
+            label_height + SPACE_XS + badge_height
+        } else {
+            label_height.max(badge_height)
+        };
+        let row_height = label_cell_height.max(value_height) + 4.0;
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(available, row_height), egui::Sense::hover());
+        if index % 2 == 1 {
+            ui.painter()
+                .rect_filled(rect, 2.0, ui.visuals().faint_bg_color);
+        }
+        let inner = rect.shrink2(egui::vec2(4.0, 2.0));
+        let label_rect = egui::Rect::from_min_size(
+            inner.min,
+            egui::vec2(
+                if badge_beside {
+                    label_text_width
+                } else {
+                    label_width
+                },
+                label_height,
+            ),
+        );
+        ui.put(
+            label_rect,
+            egui::Label::new(label.as_str())
+                .wrap_mode(egui::TextWrapMode::Wrap)
+                .halign(egui::Align::Min),
+        );
+        if let Some(badge_text) = badge_text {
+            let badge_rect = if badge_beside {
+                egui::Rect::from_min_size(
+                    egui::pos2(inner.left() + label_text_width + SPACE_SM, inner.top()),
+                    egui::vec2(badge_width.unwrap_or(label_width), badge_height),
+                )
+            } else {
+                egui::Rect::from_min_size(
+                    egui::pos2(inner.left(), inner.top() + label_height + SPACE_XS),
+                    egui::vec2(label_width, badge_height),
+                )
+            };
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(badge_rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Min)),
+            );
+            badge(&mut child, badge_text, MUTED());
+        }
+        let value_rect = egui::Rect::from_min_size(
+            egui::pos2(inner.left() + label_width + gap, inner.top()),
+            egui::vec2(value_width, value_height),
+        );
+        ui.put(
+            value_rect,
+            egui::Label::new(value.as_str())
+                .wrap_mode(egui::TextWrapMode::Wrap)
+                .halign(egui::Align::Min),
+        );
+    }
+}
+
 /// Measure one line of body text without wrapping.
 pub fn text_width(ui: &egui::Ui, text: &str) -> f32 {
     ui.painter()
@@ -5638,6 +5763,83 @@ mod tests {
             assert!(
                 (fit.y - counter.y).abs() < 3.0 && (export.y - counter.y).abs() < 3.0,
                 "footer not one row at {width}: {fit:?} {counter:?} {export:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stat_rows_keep_two_word_labels_on_one_line_at_narrow_width() {
+        // Guardrail: Inspect's unequal label/value columns must
+        // keep "Power Production" on one line in a narrow panel,
+        // with the Reconstructed badge and the value still inside
+        // the panel. Shapes are checked, not a screenshot.
+        let ctx = egui::Context::default();
+        crate::apply_atlas_theme(&ctx, 18.0);
+        let mut output = None;
+        for _ in 0..3 {
+            output = Some(ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(232., 400.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        stat_rows(
+                            ui,
+                            &[
+                                (
+                                    "Power Production".to_owned(),
+                                    Some("Reconstructed"),
+                                    "12".to_owned(),
+                                ),
+                                (
+                                    "Power Consumption".to_owned(),
+                                    Some("Reconstructed"),
+                                    "3".to_owned(),
+                                ),
+                            ],
+                        );
+                    });
+                },
+            ));
+        }
+        let output = output.unwrap();
+        let texts: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => {
+                    Some((text.galley.text().to_owned(), text.pos, text.galley.size()))
+                }
+                _ => None,
+            })
+            .collect();
+        for label in ["Power Production", "Power Consumption"] {
+            let (_, pos, size) = texts
+                .iter()
+                .find(|(text, _, _)| text == label)
+                .unwrap_or_else(|| panic!("{label} shape in {texts:?}"));
+            assert!(size.y < 30., "{label} wrapped per word: {size:?}");
+            assert!(
+                pos.x + size.x <= 232.,
+                "{label} past panel: {pos:?} {size:?}"
+            );
+        }
+        assert_eq!(
+            texts
+                .iter()
+                .filter(|(text, _, _)| text == "Reconstructed")
+                .count(),
+            2,
+            "badge beside each label: {texts:?}"
+        );
+        for (text, pos, size) in &texts {
+            assert!(
+                pos.x + size.x <= 233.,
+                "{text:?} past panel edge: {pos:?} {size:?}"
             );
         }
     }

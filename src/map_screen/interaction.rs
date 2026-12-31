@@ -314,7 +314,7 @@ impl Atlas {
                                                 pin.color32(),
                                             );
                                             // Clicking the name selects the
-                                            // marker (same Object Data as a
+                                            // marker (same Inspect panel as a
                                             // map click); no separate Select
                                             // button.
                                             if crate::ui_polish::list_label(
@@ -1193,7 +1193,7 @@ impl Atlas {
                     crate::ui_polish::resizable_section_state(
                         ui,
                         "map-object-data",
-                        "Object Data",
+                        "Inspect",
                         crate::ui_polish::SECTION_HEIGHT_LG,
                         crate::ui_polish::SECTION_MIN_HEIGHT,
                         true,

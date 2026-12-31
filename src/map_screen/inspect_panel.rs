@@ -1,14 +1,35 @@
-//! Inspect panel: one subheading per entity kind, storage
-//! grids belonging to their host, and browser-style history.
-//! Left-aligned, no explainer text; unknown sizes fall back to
-//! a list rather than an invented grid.
+//! Inspect panel: the "Inspect" section header, one subheading
+//! per entity kind beneath it, storage grids belonging to their
+//! host, and browser-style history. Left-aligned, no explainer
+//! text. A known-size container keeps its exact-repack icon
+//! grid; only items with an unknown size fall back to a list
+//! below the grid, never the whole container.
 
 use super::*;
 use crate::inspect::{CodeContainer, GridItem, inventory_grid, item_size, resolve_container_size};
 use serde_json::Value;
 
 type LayerGroups = Vec<(Option<i32>, Vec<(usize, String)>)>;
-type StorageSections = Vec<(String, String, Vec<ItemRef>, Option<[u32; 2]>)>;
+/// (deck name, level, Y range, polygons) for deck derivation.
+type DeckEntry<'a> = (
+    &'a str,
+    Option<i32>,
+    [f32; 2],
+    &'a [crate::save_map::Polygon],
+);
+type CyclopsPieceGroups = Vec<(Option<String>, Vec<(usize, String)>)>;
+
+/// One storage section: title, salt, items, grid size, host id
+/// and TechType, and the container's world position when saved.
+struct StorageSection {
+    title: String,
+    salt: String,
+    items: Vec<ItemRef>,
+    size: Option<[u32; 2]>,
+    host_id: String,
+    tech: String,
+    position: Option<[f32; 3]>,
+}
 
 /// TechTypes the player deploys rather than builds into a base.
 const DEPLOYABLE_TECH: &[&str] = &[
@@ -46,6 +67,156 @@ fn fmt_number(value: f64) -> String {
     }
 }
 
+/// Subheading for a saved structure. Exactly one of the Inspect
+/// subheadings; the category is a subheading, never a badge.
+fn structure_subheading(kind: &str, tech: &str) -> &'static str {
+    match kind {
+        "Base" => "Base Data",
+        "Seamoth" | "PrawnSuit" | "Cyclops" => "Vehicle Data",
+        "Lifepod" => "Lifepod Data",
+        "Constructable" if DEPLOYABLE_TECH.contains(&tech) => "Deployable Data",
+        _ => "Object Data",
+    }
+}
+
+/// Subheading for a saved map object.
+fn save_object_subheading(kind: &str, category: &str, tech: &str) -> &'static str {
+    if category == "Player" || kind == "Player" {
+        "Player Data"
+    } else if kind == "Vehicle" || matches!(tech, "Seamoth" | "Exosuit" | "Cyclops") {
+        "Vehicle Data"
+    } else if kind == "Lifepod" || category == "Lifepod" {
+        "Lifepod Data"
+    } else if DEPLOYABLE_TECH.contains(&tech) {
+        "Deployable Data"
+    } else {
+        "Object Data"
+    }
+}
+
+/// Deck names arrive joined by commas (the rooms on one deck
+/// level); split them back into separate names for display
+/// instead of one comma paragraph.
+fn split_deck_names(deck: &str) -> Vec<&str> {
+    deck.split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// Whether a saved object was player-built, from its saved
+/// components. Built-in Cyclops lockers are child hosts without
+/// a Constructable component; a locker the player built inside
+/// the Cyclops carries one.
+fn is_constructable(components: &[String]) -> bool {
+    components
+        .iter()
+        .any(|component| component == "Constructable" || component == "ConstructableBase")
+}
+
+fn point_in_polygon_xz(point: [f32; 3], polygon: &crate::save_map::Polygon) -> bool {
+    let inside = |ring: &[[f32; 3]]| {
+        let mut inside = false;
+        let mut previous = ring.last();
+        for current in ring {
+            if let Some(previous) = previous
+                && (current[2] > point[2]) != (previous[2] > point[2])
+            {
+                let x = current[0]
+                    + (point[2] - current[2]) * (previous[0] - current[0])
+                        / (previous[2] - current[2]);
+                if point[0] < x {
+                    inside = !inside;
+                }
+            }
+            previous = Some(current);
+        }
+        inside
+    };
+    inside(&polygon.exterior) && !polygon.holes.iter().any(|hole| inside(hole))
+}
+
+/// Deck label for a world position, derived from the structure's
+/// deck entries (name, level, Y range, polygons): the smallest
+/// deck polygon containing the point at a matching height, else
+/// the one deck whose height range contains it. `None` when the
+/// deck cannot be derived, so callers fall back to position.
+fn deck_for_position(position: [f32; 3], decks: &[DeckEntry<'_>]) -> Option<String> {
+    let label = |deck: &str, level: Option<i32>| match level {
+        Some(level) => format!("Level {level}"),
+        None if !deck.is_empty() => deck.to_owned(),
+        None => String::new(),
+    };
+    let height_matches =
+        |y_range: [f32; 2]| position[1] >= y_range[0] - 1.0 && position[1] <= y_range[1] + 1.0;
+    let mut polygon_match: Option<(f32, String)> = None;
+    for (deck, level, y_range, polygons) in decks {
+        if !height_matches(*y_range) {
+            continue;
+        }
+        for polygon in *polygons {
+            if !point_in_polygon_xz(position, polygon) {
+                continue;
+            }
+            let area = polygon.exterior.iter().fold(
+                [
+                    f32::INFINITY,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                ],
+                |mut bounds, point| {
+                    bounds[0] = bounds[0].min(point[0]);
+                    bounds[1] = bounds[1].min(point[2]);
+                    bounds[2] = bounds[2].max(point[0]);
+                    bounds[3] = bounds[3].max(point[2]);
+                    bounds
+                },
+            );
+            let area = (area[2] - area[0]).abs() * (area[3] - area[1]).abs();
+            let text = label(deck, *level);
+            if !text.is_empty() && polygon_match.as_ref().is_none_or(|(best, _)| area < *best) {
+                polygon_match = Some((area, text));
+            }
+        }
+    }
+    if let Some((_, text)) = polygon_match {
+        return Some(text);
+    }
+    let mut labels: Vec<String> = Vec::new();
+    for (deck, level, y_range, _) in decks {
+        if height_matches(*y_range) {
+            let text = label(deck, *level);
+            if !text.is_empty() && !labels.contains(&text) {
+                labels.push(text);
+            }
+        }
+    }
+    match labels.as_slice() {
+        [only] => Some(only.clone()),
+        _ => None,
+    }
+}
+
+/// Title for one of several same-named lockers: deck and world
+/// position when known, deck or position alone when only one is
+/// known, and the occurrence number only when neither is.
+fn disambiguated_title(
+    name: &str,
+    deck: Option<&str>,
+    position: Option<[f32; 3]>,
+    occurrence: usize,
+) -> String {
+    let position = position
+        .map(|position| format!("{:.1}, {:.1}, {:.1}", position[0], position[1], position[2]));
+    match (deck, position) {
+        (Some(deck), Some(position)) => format!("{name} – {deck}, {position}"),
+        (Some(deck), None) => format!("{name} – {deck}"),
+        (None, Some(position)) => format!("{name} – {position}"),
+        (None, None) => format!("{name} {occurrence}"),
+    }
+}
+
 /// (id, tech, name, order) for one inspect item.
 type ItemRef = (String, String, String, usize);
 
@@ -75,9 +246,50 @@ impl Atlas {
             .map_or(&[], Vec::as_slice)
     }
 
-    fn header(&self, ui: &mut egui::Ui, title: &str, subheading: &str, position: Option<[f32; 3]>) {
+    /// Back/Forward arrow buttons with tooltips; disabled states
+    /// follow the history, as the old text buttons did.
+    fn history_arrows(&mut self, ui: &mut egui::Ui) {
+        let can_back = self.inspect_history.can_back();
+        let back = ui.add_enabled(can_back, egui::Button::new("←"));
+        let back = if can_back {
+            back.hover_text_once("Back")
+        } else {
+            back.disabled_hover_text_once("Back")
+        };
+        if back.clicked() {
+            self.history_back();
+        }
+        let can_forward = self.inspect_history.can_forward();
+        let forward = ui.add_enabled(can_forward, egui::Button::new("→"));
+        let forward = if can_forward {
+            forward.hover_text_once("Forward")
+        } else {
+            forward.disabled_hover_text_once("Forward")
+        };
+        if forward.clicked() {
+            self.history_forward();
+        }
+    }
+
+    /// Subheading row directly beneath the "Inspect" section
+    /// header: the subheading as text, never a badge, with the
+    /// history arrows beside it.
+    fn subheading_row(&mut self, ui: &mut egui::Ui, subheading: &str) {
+        ui.horizontal(|ui| {
+            ui.strong(subheading);
+            self.history_arrows(ui);
+        });
+    }
+
+    fn header(
+        &mut self,
+        ui: &mut egui::Ui,
+        title: &str,
+        subheading: &str,
+        position: Option<[f32; 3]>,
+    ) {
+        self.subheading_row(ui, subheading);
         crate::ui_polish::heading(ui, title);
-        crate::ui_polish::badge(ui, subheading, crate::ui_polish::MUTED());
         if let Some(position) = position {
             crate::ui_polish::coordinates(ui, position);
             if ui.button("Copy Coordinates").clicked() {
@@ -89,24 +301,13 @@ impl Atlas {
         }
     }
 
-    fn history_row(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            let back = ui.add_enabled(self.inspect_history.can_back(), egui::Button::new("Back"));
-            if back.clicked() {
-                self.history_back();
-            }
-            let forward = ui.add_enabled(
-                self.inspect_history.can_forward(),
-                egui::Button::new("Forward"),
-            );
-            if forward.clicked() {
-                self.history_forward();
-            }
-        });
-    }
-
-    /// One storage grid or list fallback. Returns a clicked
-    /// item id for the caller to navigate to.
+    /// One storage section. Known-size items draw in the exact
+    /// repack icon grid; unknown-size items list below it. One
+    /// unknown item never demotes the whole grid to a list. An
+    /// unknown container size still lists every item, since no
+    /// grid dimensions are known to repack into. Returns a
+    /// clicked item id for the caller to navigate to.
+    #[allow(clippy::too_many_arguments)]
     fn container_section(
         &mut self,
         ui: &mut egui::Ui,
@@ -115,6 +316,7 @@ impl Atlas {
         size: Option<[u32; 2]>,
         salt: &str,
         expandable: bool,
+        default_open: bool,
     ) -> Option<String> {
         let mut clicked = None;
         let mut body = |ui: &mut egui::Ui, this: &mut Self| {
@@ -123,10 +325,12 @@ impl Atlas {
                 return;
             }
             let planning = crate::planning::load(&crate::storage::data_dir(), ui.ctx());
-            let grid_items: Option<Vec<GridItem>> = items
-                .iter()
-                .map(|(id, tech, name, order)| {
-                    Some(GridItem {
+            let mut grid_items: Vec<GridItem> = Vec::new();
+            let mut listed: Vec<&ItemRef> = Vec::new();
+            for item in items {
+                let (id, tech, name, order) = item;
+                match (size, item_size(&this.tech_info, tech)) {
+                    (Some(_), Some(item_size)) => grid_items.push(GridItem {
                         id: id.clone(),
                         tech: tech.clone(),
                         name: if name.is_empty() {
@@ -134,39 +338,38 @@ impl Atlas {
                         } else {
                             name.clone()
                         },
-                        size: item_size(&this.tech_info, tech)?,
+                        size: item_size,
                         tech_id: planning.tech_ids.get(tech).copied(),
                         order: *order,
-                    })
-                })
-                .collect();
-            match (size, grid_items) {
-                (Some(size), Some(grid_items)) => {
-                    let root = crate::storage::data_dir();
-                    let revision = planning.icons_revision;
-                    let ctx = ui.ctx().clone();
-                    let cache = &mut this.inspect_icons;
-                    clicked = inventory_grid(ui, salt, size, &grid_items, |item| {
-                        let path = planning.item_icon(&item.tech)?;
-                        cache.get(&ctx, &root, path, revision)
-                    });
+                    }),
+                    _ => listed.push(item),
                 }
-                _ => {
-                    // Unknown container or item size: a list, not
-                    // an invented grid.
-                    for (id, tech, name, _) in items {
-                        let label = if name.is_empty() { tech } else { name };
-                        if ui.selectable_label(false, label).clicked() {
-                            clicked = Some(id.clone());
-                        }
-                    }
+            }
+            if let Some(size) = size
+                && !grid_items.is_empty()
+            {
+                let root = crate::storage::data_dir();
+                let revision = planning.icons_revision;
+                let ctx = ui.ctx().clone();
+                let cache = &mut this.inspect_icons;
+                if let Some(id) = inventory_grid(ui, salt, size, &grid_items, |item| {
+                    let path = planning.item_icon(&item.tech)?;
+                    cache.get(&ctx, &root, path, revision)
+                }) {
+                    clicked = Some(id);
+                }
+            }
+            for (id, tech, name, _) in listed {
+                let label = if name.is_empty() { tech } else { name };
+                if ui.selectable_label(false, label).clicked() {
+                    clicked = Some(id.clone());
                 }
             }
         };
         if expandable {
             crate::ui_polish::collapsing_header(ui, title)
                 .id_salt(("inspect-container", salt))
-                .default_open(true)
+                .default_open(default_open)
                 .show(ui, |ui| body(ui, self));
         } else {
             ui.strong(title);
@@ -175,101 +378,127 @@ impl Atlas {
         clicked
     }
 
-    /// Storage sections for containers owned by one host.
-    /// `owner_match` also takes containers whose owner is the
-    /// host (vehicle/lifepod attached storage); base pieces use
-    /// host match only, so a locker grid belongs to the locker.
-    fn storage_sections(
-        &mut self,
-        ui: &mut egui::Ui,
+    /// Owned storage section data for containers owned by one
+    /// host. `owner_match` also takes containers whose owner is
+    /// the host (vehicle/lifepod attached storage); base pieces
+    /// use host match only, so a locker grid belongs to the
+    /// locker. Rendering is separate because it navigates.
+    fn storage_section_data(
+        &self,
         host_id: &str,
         owner_match: bool,
         size_override: Option<CodeContainer>,
-        expandable: bool,
-    ) {
+    ) -> Vec<StorageSection> {
         if host_id.is_empty() {
-            return;
+            return Vec::new();
         }
-        // Owned section data first; rendering navigates.
-        let sections: StorageSections = {
-            let containers: Vec<&Value> = self
-                .snapshot_containers()
+        let containers: Vec<&Value> = self
+            .snapshot_containers()
+            .iter()
+            .filter(|container| {
+                text(container, "host_id") == host_id
+                    || (owner_match && text(container, "owner_id") == host_id)
+            })
+            .collect();
+        let all_items = self.snapshot_items();
+        if containers.is_empty() {
+            // Code-built containers (bioreactor, planter) have
+            // no container record; items group by host.
+            let item_ids: BTreeSet<String> =
+                all_items.iter().map(|item| text(item, "id")).collect();
+            let direct: Vec<ItemRef> = all_items
                 .iter()
-                .filter(|container| {
-                    text(container, "host_id") == host_id
-                        || (owner_match && text(container, "owner_id") == host_id)
-                })
+                .filter(|item| text(item, "container_id") == host_id)
+                .filter(|item| !item_ids.contains(&text(item, "parent_id")))
+                .map(item_ref)
                 .collect();
-            let all_items = self.snapshot_items();
-            if containers.is_empty() {
-                // Code-built containers (bioreactor, planter)
-                // have no container record; items group by host.
-                let item_ids: BTreeSet<String> =
-                    all_items.iter().map(|item| text(item, "id")).collect();
-                let direct: Vec<ItemRef> = all_items
-                    .iter()
-                    .filter(|item| text(item, "container_id") == host_id)
-                    .filter(|item| !item_ids.contains(&text(item, "parent_id")))
-                    .map(item_ref)
-                    .collect();
-                if direct.is_empty() {
-                    Vec::new()
-                } else {
-                    let tech = self
-                        .save_map
-                        .objects
-                        .iter()
-                        .find(|object| object.id == host_id)
-                        .map(|object| object.tech.clone())
-                        .unwrap_or_default();
-                    let code = size_override.or_else(|| code_container(&tech, ""));
-                    let size = resolve_container_size(&self.tech_info, &tech, code);
-                    vec![("Storage".to_owned(), host_id.to_owned(), direct, size)]
-                }
-            } else {
-                let wanted: BTreeSet<&str> = containers
-                    .iter()
-                    .flat_map(|container| {
-                        container["item_ids"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|id| id.as_str())
-                    })
-                    .collect();
-                let by_id: BTreeMap<String, ItemRef> = all_items
-                    .iter()
-                    .filter(|item| wanted.contains(text(item, "id").as_str()))
-                    .map(|item| (text(item, "id"), item_ref(item)))
-                    .collect();
-                containers
-                    .iter()
-                    .map(|container| {
-                        let items: Vec<ItemRef> = container["item_ids"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|id| id.as_str())
-                            .filter_map(|id| by_id.get(id).cloned())
-                            .collect();
-                        let tech = text(container, "tech");
-                        let component = text(container, "component");
-                        let code = size_override.or_else(|| code_container(&tech, &component));
-                        let size = resolve_container_size(&self.tech_info, &tech, code);
-                        let name = text(container, "name");
-                        let title = if name.is_empty() {
-                            "Storage".to_owned()
-                        } else {
-                            name
-                        };
-                        (title, text(container, "id"), items, size)
-                    })
-                    .collect()
+            if direct.is_empty() {
+                return Vec::new();
             }
-        };
+            let tech = self
+                .save_map
+                .objects
+                .iter()
+                .find(|object| object.id == host_id)
+                .map(|object| object.tech.clone())
+                .unwrap_or_default();
+            let code = size_override.or_else(|| code_container(&tech, ""));
+            let size = resolve_container_size(&self.tech_info, &tech, code);
+            return vec![StorageSection {
+                title: "Storage".to_owned(),
+                salt: host_id.to_owned(),
+                items: direct,
+                size,
+                host_id: host_id.to_owned(),
+                tech,
+                position: None,
+            }];
+        }
+        let wanted: BTreeSet<&str> = containers
+            .iter()
+            .flat_map(|container| {
+                container["item_ids"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|id| id.as_str())
+            })
+            .collect();
+        let by_id: BTreeMap<String, ItemRef> = all_items
+            .iter()
+            .filter(|item| wanted.contains(text(item, "id").as_str()))
+            .map(|item| (text(item, "id"), item_ref(item)))
+            .collect();
+        containers
+            .iter()
+            .map(|container| {
+                let items: Vec<ItemRef> = container["item_ids"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|id| id.as_str())
+                    .filter_map(|id| by_id.get(id).cloned())
+                    .collect();
+                let tech = text(container, "tech");
+                let component = text(container, "component");
+                let code = size_override.or_else(|| code_container(&tech, &component));
+                let size = resolve_container_size(&self.tech_info, &tech, code);
+                let name = text(container, "name");
+                StorageSection {
+                    title: if name.is_empty() {
+                        "Storage".to_owned()
+                    } else {
+                        name
+                    },
+                    salt: text(container, "id"),
+                    items,
+                    size,
+                    host_id: text(container, "host_id"),
+                    tech,
+                    position: position_of(&container["position"]),
+                }
+            })
+            .collect()
+    }
+
+    fn render_storage_sections(
+        &mut self,
+        ui: &mut egui::Ui,
+        sections: &[StorageSection],
+        expandable: bool,
+        default_open: bool,
+    ) {
         let mut clicked = None;
-        for (title, salt, items, size) in &sections {
-            if let Some(id) = self.container_section(ui, title, items, *size, salt, expandable) {
+        for section in sections {
+            if let Some(id) = self.container_section(
+                ui,
+                &section.title,
+                &section.items,
+                section.size,
+                &section.salt,
+                expandable,
+                default_open,
+            ) {
                 clicked = Some(id);
             }
         }
@@ -278,22 +507,34 @@ impl Atlas {
         }
     }
 
+    fn storage_sections(
+        &mut self,
+        ui: &mut egui::Ui,
+        host_id: &str,
+        owner_match: bool,
+        size_override: Option<CodeContainer>,
+        expandable: bool,
+    ) {
+        let sections = self.storage_section_data(host_id, owner_match, size_override);
+        self.render_storage_sections(ui, &sections, expandable, true);
+    }
+
     fn state_rows(&self, ui: &mut egui::Ui, state: &Value) {
-        let rows = item_state_rows(state);
-        if rows.is_empty() {
-            return;
-        }
-        crate::ui_polish::stat_grid(ui, "inspect-state", |ui| {
-            for (label, value) in rows {
-                ui.label(label);
-                ui.label(value);
-                ui.end_row();
-            }
+        let rows: Vec<(String, Option<&str>, String)> = item_state_rows(state)
+            .into_iter()
+            .map(|(label, value)| (label, None, value))
+            .collect();
+        crate::ui_polish::stat_rows(ui, &rows);
+    }
+
+    fn no_selection(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            self.history_arrows(ui);
         });
+        ui.label("Select a marker to inspect it.");
     }
 
     pub(crate) fn inspect_details(&mut self, ui: &mut egui::Ui) {
-        self.history_row(ui);
         if let Some(item_id) = self.inspect_item.clone() {
             if self.item_data(ui, &item_id) {
                 return;
@@ -313,19 +554,30 @@ impl Atlas {
             }
             Some(Pick::SaveObject(index)) => self.save_object_data(ui, index),
             None => {
-                ui.label("Select a marker to inspect it.");
+                // An entity chosen from search or a slot's
+                // contents is Object Data; Technical Details
+                // below carries its properties.
+                let title = self
+                    .inspect_entity
+                    .and_then(|entity| self.meta.types.get(entity))
+                    .map(|entity| self.names.label(entity));
+                match title {
+                    Some(title) => self.header(ui, &title, "Object Data", None),
+                    None => self.no_selection(ui),
+                }
             }
         }
     }
 
     fn pin_data(&mut self, ui: &mut egui::Ui, index: usize) {
-        let Some(pin) = self.pins.get_mut(index) else {
+        if index >= self.pins.len() {
             self.pick = None;
-            ui.label("Select a marker to inspect it.");
+            self.no_selection(ui);
             return;
-        };
+        }
+        self.subheading_row(ui, "Site/Pin Data");
+        let pin = &mut self.pins[index];
         crate::ui_polish::heading(ui, pin.name.clone());
-        crate::ui_polish::badge(ui, "Site-Pin", crate::ui_polish::MUTED());
         ui.text_edit_singleline(&mut pin.name);
         ui.horizontal(|ui| {
             ui.label("Colour");
@@ -364,7 +616,7 @@ impl Atlas {
     fn site_data(&mut self, ui: &mut egui::Ui, index: usize) {
         let Some(site) = self.overlays.sites.get(index) else {
             self.pick = None;
-            ui.label("Select a marker to inspect it.");
+            self.no_selection(ui);
             return;
         };
         let name = self.site_name(site);
@@ -372,7 +624,7 @@ impl Atlas {
         let key = site.visit_key();
         let source = site.source.clone();
         let prefab = site.prefab.clone();
-        self.header(ui, &name, "Site-Pin", Some(position));
+        self.header(ui, &name, "Site/Pin Data", Some(position));
         let mut seen = self.visited.contains(&key);
         if ui.checkbox(&mut seen, "Visited and Collected").changed() {
             if seen {
@@ -397,7 +649,7 @@ impl Atlas {
             return;
         };
         let title = self.names.label(&self.meta.types[placement.entity]);
-        self.header(ui, &title, "Object", Some(placement.position));
+        self.header(ui, &title, "Object Data", Some(placement.position));
         let key = atlas_core::assets::object_key(index);
         let mut seen = self.visited.contains(&key);
         if ui.checkbox(&mut seen, "Visited and Collected").changed() {
@@ -414,7 +666,7 @@ impl Atlas {
             self.pick = None;
             return;
         };
-        self.header(ui, "Possible Spawn Slot", "Slot", Some(slot.position));
+        self.header(ui, "Possible Spawn Slot", "Slot Data", Some(slot.position));
         ui.label(match self.meta.slot_biomes.get(&slot.biome.to_string()) {
             Some(name) => identifiers::preferred_label(name, Some(&slot.biome.to_string()), None),
             None if identifiers::prefer_ids() => slot.biome.to_string(),
@@ -479,7 +731,7 @@ impl Atlas {
         self.header(
             ui,
             "Loaded Spawn Slot",
-            "Slot",
+            "Slot Data",
             position_of(&slot["position"]),
         );
         let biome = slot["biome"].as_u64();
@@ -520,7 +772,7 @@ impl Atlas {
             self.pick = None;
             return;
         };
-        self.header(ui, &signal.label, "Signal", Some(signal.position));
+        self.header(ui, &signal.label, "Signal Data", Some(signal.position));
         if let Some(custom) = &signal.custom_name
             && custom != &signal.label
         {
@@ -597,24 +849,20 @@ impl Atlas {
             .parent_id
             .clone()
             .or_else(|| structure.owner_id.clone());
-        let decks: Vec<String> = {
-            let mut decks = Vec::new();
+        let decks: Vec<(Option<i32>, String)> = {
+            let mut decks: Vec<(Option<i32>, String)> = Vec::new();
             for entry in &structure.entries {
-                if let Some(deck) = &entry.deck
-                    && !decks.contains(deck)
-                {
-                    decks.push(deck.clone());
+                if let Some(deck) = &entry.deck {
+                    let item = (entry.level, deck.clone());
+                    if !decks.contains(&item) {
+                        decks.push(item);
+                    }
                 }
             }
+            decks.sort_by_key(|(level, _)| *level);
             decks
         };
-        let subheading = match kind.as_str() {
-            "Base" => "Base",
-            "Seamoth" | "PrawnSuit" | "Cyclops" => "Vehicle",
-            "Lifepod" => "Lifepod",
-            "Constructable" if DEPLOYABLE_TECH.contains(&tech.as_str()) => "Deployable",
-            _ => "Object",
-        };
+        let subheading = structure_subheading(&kind, &tech);
         self.header(ui, &label, subheading, Some(position));
         if let Some(custom) = &custom
             && custom != &label
@@ -664,8 +912,15 @@ impl Atlas {
                 }
                 if !decks.is_empty() {
                     ui.strong("Decks");
-                    for deck in &decks {
-                        ui.label(deck);
+                    for (level, deck) in &decks {
+                        if let Some(level) = level {
+                            ui.label(format!("Level {level}"));
+                        }
+                        ui.indent(("inspect-deck", level, deck), |ui| {
+                            for name in split_deck_names(deck) {
+                                ui.label(name);
+                            }
+                        });
                     }
                 }
                 self.module_rows(ui, &modules);
@@ -681,9 +936,11 @@ impl Atlas {
                 } else {
                     None
                 };
-                self.storage_sections(ui, &id, true, code, true);
                 if kind == "Cyclops" {
+                    self.cyclops_storage(ui, index, &id);
                     self.cyclops_pieces(ui, index);
+                } else {
+                    self.storage_sections(ui, &id, true, code, true);
                 }
             }
             "Lifepod" => {
@@ -764,34 +1021,233 @@ impl Atlas {
         }
     }
 
-    fn cyclops_pieces(&mut self, ui: &mut egui::Ui, structure_index: usize) {
-        let pieces: Vec<(usize, String)> = self
+    /// Deck entries of one structure, for deriving a deck label
+    /// from a world position.
+    fn deck_entries(structure: &crate::save_map::Structure) -> Vec<DeckEntry<'_>> {
+        structure
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .deck
+                    .as_deref()
+                    .map(|deck| (deck, entry.level, entry.y_range, entry.polygons.as_slice()))
+            })
+            .collect()
+    }
+
+    /// Whether one Cyclops interior entry is a built-in locker
+    /// rather than a built piece: its source object hosts a
+    /// container without a Constructable component, or it is
+    /// authored deck geometry matching such a container by
+    /// TechType and position.
+    fn is_builtin_locker_entry(
+        &self,
+        entry: &crate::save_map::GeometryEntry,
+        sections: &[StorageSection],
+    ) -> bool {
+        let builtin = |section: &StorageSection| {
+            self.save_map
+                .objects
+                .iter()
+                .find(|object| object.id == section.host_id)
+                .is_none_or(|object| !is_constructable(&object.components))
+        };
+        if let Some(source) = &entry.source_object_id
+            && sections
+                .iter()
+                .any(|section| &section.host_id == source && builtin(section))
+        {
+            return true;
+        }
+        entry.deck.is_some()
+            && sections.iter().any(|section| {
+                builtin(section)
+                    && !section.tech.is_empty()
+                    && section.tech == entry.tech
+                    && section.position.is_some_and(|position| {
+                        let distance = ((position[0] - entry.position[0]).powi(2)
+                            + (position[1] - entry.position[1]).powi(2)
+                            + (position[2] - entry.position[2]).powi(2))
+                        .sqrt();
+                        distance < 3.0
+                    })
+            })
+    }
+
+    /// Built Pieces entries for a Cyclops: interior entries
+    /// other than built-in lockers, each with its derived deck
+    /// label when position and deck data allow.
+    fn cyclops_built_pieces(
+        &self,
+        structure_index: usize,
+        sections: &[StorageSection],
+    ) -> Vec<(usize, String, Option<String>)> {
+        let Some(structure) = self.save_map.structures.get(structure_index) else {
+            return Vec::new();
+        };
+        let decks = Self::deck_entries(structure);
+        structure
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                entry.class == crate::save_map::EntryClass::Interior
+                    && !entry.tech.is_empty()
+                    && !self.is_builtin_locker_entry(entry, sections)
+            })
+            .map(|(index, entry)| {
+                let deck = entry
+                    .deck
+                    .as_ref()
+                    .map(|deck| match entry.level {
+                        Some(level) => format!("Level {level}"),
+                        None => deck.clone(),
+                    })
+                    .or_else(|| deck_for_position(entry.position, &decks));
+                (index, entry.name.clone(), deck)
+            })
+            .collect()
+    }
+
+    /// Cyclops storage: built-in lockers in their own collapsed
+    /// group, each locker expandable inside it. Storage of a
+    /// locker the player built is reached through Built Pieces,
+    /// so it is not repeated here; built storage with no piece
+    /// entry stays listed below the group rather than hidden.
+    fn cyclops_storage(&mut self, ui: &mut egui::Ui, structure_index: usize, id: &str) {
+        let mut sections = self.storage_section_data(id, true, None);
+        if sections.is_empty() {
+            return;
+        }
+        let built_sources: BTreeSet<String> = self
             .save_map
             .structures
             .get(structure_index)
             .map(|structure| {
+                let pieces = self.cyclops_built_pieces(structure_index, &sections);
+                let piece_indexes: BTreeSet<usize> =
+                    pieces.iter().map(|(index, _, _)| *index).collect();
                 structure
                     .entries
                     .iter()
                     .enumerate()
-                    .filter(|(_, entry)| {
-                        entry.class == crate::save_map::EntryClass::Interior
-                            && !entry.tech.is_empty()
-                    })
-                    .map(|(index, entry)| (index, entry.name.clone()))
+                    .filter(|(index, _)| piece_indexes.contains(index))
+                    .filter_map(|(_, entry)| entry.source_object_id.clone())
                     .collect()
             })
             .unwrap_or_default();
+        // Disambiguate same-named built-in lockers by deck and
+        // position before partitioning, while deck entries are
+        // still borrowed.
+        let deck_labels: Vec<Option<String>> = self
+            .save_map
+            .structures
+            .get(structure_index)
+            .map(|structure| {
+                let decks = Self::deck_entries(structure);
+                sections
+                    .iter()
+                    .map(|section| {
+                        section
+                            .position
+                            .and_then(|position| deck_for_position(position, &decks))
+                    })
+                    .collect()
+            })
+            .unwrap_or_else(|| vec![None; sections.len()]);
+        let mut title_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for section in &sections {
+            *title_counts.entry(section.title.clone()).or_default() += 1;
+        }
+        let mut occurrences: BTreeMap<String, usize> = BTreeMap::new();
+        for (section, deck) in sections.iter_mut().zip(&deck_labels) {
+            if title_counts.get(&section.title).copied().unwrap_or(0) > 1 {
+                let occurrence = occurrences.entry(section.title.clone()).or_default();
+                *occurrence += 1;
+                section.title = disambiguated_title(
+                    &section.title.clone(),
+                    deck.as_deref(),
+                    section.position,
+                    *occurrence,
+                );
+            }
+        }
+        let mut built_in: Vec<StorageSection> = Vec::new();
+        let mut other: Vec<StorageSection> = Vec::new();
+        for section in sections {
+            let constructable = self
+                .save_map
+                .objects
+                .iter()
+                .find(|object| object.id == section.host_id)
+                .is_some_and(|object| is_constructable(&object.components));
+            if constructable {
+                if !built_sources.contains(&section.host_id) {
+                    other.push(section);
+                }
+            } else {
+                built_in.push(section);
+            }
+        }
+        if !built_in.is_empty() {
+            crate::ui_polish::collapsing_header(ui, "Built-in Lockers")
+                .id_salt(("inspect-cyclops-lockers", id))
+                .default_open(false)
+                .show(ui, |ui| {
+                    self.render_storage_sections(ui, &built_in, true, false);
+                });
+        }
+        self.render_storage_sections(ui, &other, true, false);
+    }
+
+    fn cyclops_pieces(&mut self, ui: &mut egui::Ui, structure_index: usize) {
+        let Some(id) = self
+            .save_map
+            .structures
+            .get(structure_index)
+            .map(|structure| structure.id.clone())
+        else {
+            return;
+        };
+        let sections = self.storage_section_data(&id, true, None);
+        let pieces = self.cyclops_built_pieces(structure_index, &sections);
         if pieces.is_empty() {
             return;
         }
-        ui.strong("Built Pieces");
-        let mut clicked = None;
-        for (entry, name) in pieces {
-            if ui.selectable_label(false, name).clicked() {
-                clicked = Some(entry);
+        // Group by derived deck where known, preserving entry
+        // order within each deck; pieces without a deck list
+        // after the grouped ones.
+        let mut groups: CyclopsPieceGroups = Vec::new();
+        for (entry, name, deck) in pieces {
+            match groups.iter_mut().find(|(group, _)| *group == deck) {
+                Some((_, group)) => group.push((entry, name)),
+                None => groups.push((deck, vec![(entry, name)])),
             }
         }
+        groups.sort_by(|a, b| match (&a.0, &b.0) {
+            (Some(a), Some(b)) => a.cmp(b),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        });
+        let grouped = groups.iter().any(|(deck, _)| deck.is_some());
+        let mut clicked = None;
+        crate::ui_polish::collapsing_header(ui, "Built Pieces")
+            .id_salt(("inspect-cyclops-pieces", &id))
+            .default_open(false)
+            .show(ui, |ui| {
+                for (deck, group) in &groups {
+                    if grouped && let Some(deck) = deck {
+                        ui.strong(deck);
+                    }
+                    for (entry, name) in group {
+                        if ui.selectable_label(false, name).clicked() {
+                            clicked = Some(*entry);
+                        }
+                    }
+                }
+            });
         if let Some(entry) = clicked {
             self.navigate_pick(Some(Pick::BasePiece {
                 structure: structure_index,
@@ -807,35 +1263,6 @@ impl Atlas {
         piece_count: usize,
         interior_count: usize,
     ) {
-        let layers: Vec<(Option<i32>, usize)> = {
-            let mut counts: BTreeMap<Option<i32>, usize> = BTreeMap::new();
-            if let Some(structure) = self.save_map.structures.get(index) {
-                for entry in &structure.entries {
-                    if entry.class != crate::save_map::EntryClass::Join {
-                        *counts.entry(entry.level).or_default() += 1;
-                    }
-                }
-            }
-            counts.into_iter().collect()
-        };
-        crate::ui_polish::stat_grid(ui, "inspect-base-counts", |ui| {
-            ui.label("Pieces");
-            ui.label(piece_count.to_string());
-            ui.end_row();
-            ui.label("Interior");
-            ui.label(interior_count.to_string());
-            ui.end_row();
-            for (level, count) in &layers {
-                ui.label(match level {
-                    Some(level) => format!("Layer {level}"),
-                    None => "Layer –".to_owned(),
-                });
-                ui.label(count.to_string());
-                ui.end_row();
-            }
-        });
-        self.base_reconstruction(ui, index);
-        // Piece dropdown grouped by layer.
         let groups: LayerGroups = {
             let mut groups: BTreeMap<Option<i32>, Vec<(usize, String)>> = BTreeMap::new();
             if let Some(structure) = self.save_map.structures.get(index) {
@@ -854,24 +1281,46 @@ impl Atlas {
             }
             groups.into_iter().collect()
         };
+        let mut rows: Vec<(String, Option<&str>, String)> = vec![
+            ("Pieces".to_owned(), None, piece_count.to_string()),
+            ("Interior".to_owned(), None, interior_count.to_string()),
+        ];
+        for (level, pieces) in &groups {
+            rows.push((
+                match level {
+                    Some(level) => format!("Layer {level}"),
+                    None => "Layer –".to_owned(),
+                },
+                None,
+                pieces.len().to_string(),
+            ));
+        }
+        crate::ui_polish::stat_rows(ui, &rows);
+        self.base_reconstruction(ui, index);
         if groups.is_empty() {
             return;
         }
-        ui.weak("Piece");
+        // Clickable list grouped by layer, every piece listed;
+        // each layer group collapses, closed by default so a
+        // large base does not fill the panel.
+        ui.strong("Pieces");
         let mut clicked = None;
-        crate::ui_polish::combo_box(ui, "inspect-base-piece", "Select Piece", |ui| {
-            for (level, pieces) in &groups {
-                ui.strong(match level {
-                    Some(level) => format!("Layer {level}"),
-                    None => "Layer –".to_owned(),
-                });
-                for (entry, name) in pieces {
-                    if ui.selectable_label(false, name).clicked() {
-                        clicked = Some(*entry);
+        for (level, pieces) in &groups {
+            let title = match level {
+                Some(level) => format!("Layer {level} ({})", pieces.len()),
+                None => format!("Layer – ({})", pieces.len()),
+            };
+            crate::ui_polish::collapsing_header(ui, &title)
+                .id_salt(("inspect-base-layer", index, level))
+                .default_open(false)
+                .show(ui, |ui| {
+                    for (entry, name) in pieces {
+                        if ui.selectable_label(false, name).clicked() {
+                            clicked = Some(*entry);
+                        }
                     }
-                }
-            }
-        });
+                });
+        }
         if let Some(entry) = clicked {
             self.navigate_pick(Some(Pick::BasePiece {
                 structure: index,
@@ -930,32 +1379,43 @@ impl Atlas {
             night.capacity,
             night.unknown.len(),
         );
-        crate::ui_polish::stat_grid(ui, "inspect-base-power", |ui| {
-            ui.label("Integrity (Reconstructed)");
-            ui.label(if known {
-                fmt_number(f64::from(integrity))
-            } else {
-                format!("{}+", fmt_number(f64::from(integrity)))
-            });
-            ui.end_row();
-            ui.label("Power Production (Reconstructed)");
-            ui.label(if (production.0 - production.1).abs() < 0.001 {
-                fmt_number(f64::from(production.0))
-            } else {
-                format!(
-                    "{}–{}",
-                    fmt_number(f64::from(production.0)),
-                    fmt_number(f64::from(production.1))
-                )
-            });
-            ui.end_row();
-            ui.label("Power Consumption (Reconstructed)");
-            ui.label(fmt_number(f64::from(consumption)));
-            ui.end_row();
-            ui.label("Power Capacity (Reconstructed)");
-            ui.label(fmt_number(f64::from(capacity)));
-            ui.end_row();
-        });
+        crate::ui_polish::stat_rows(
+            ui,
+            &[
+                (
+                    "Integrity".to_owned(),
+                    Some("Reconstructed"),
+                    if known {
+                        fmt_number(f64::from(integrity))
+                    } else {
+                        format!("{}+", fmt_number(f64::from(integrity)))
+                    },
+                ),
+                (
+                    "Power Production".to_owned(),
+                    Some("Reconstructed"),
+                    if (production.0 - production.1).abs() < 0.001 {
+                        fmt_number(f64::from(production.0))
+                    } else {
+                        format!(
+                            "{}–{}",
+                            fmt_number(f64::from(production.0)),
+                            fmt_number(f64::from(production.1))
+                        )
+                    },
+                ),
+                (
+                    "Power Consumption".to_owned(),
+                    Some("Reconstructed"),
+                    fmt_number(f64::from(consumption)),
+                ),
+                (
+                    "Power Capacity".to_owned(),
+                    Some("Reconstructed"),
+                    fmt_number(f64::from(capacity)),
+                ),
+            ],
+        );
         if unknown > 0 {
             crate::ui_polish::badge(
                 ui,
@@ -986,7 +1446,7 @@ impl Atlas {
         let integrity = entry.integrity;
         let power = entry.power.clone();
         let source_id = entry.source_object_id.clone();
-        self.header(ui, &name, "Base Piece", Some(position));
+        self.header(ui, &name, "Base Piece Data", Some(position));
         ui.horizontal(|ui| {
             if !icon.is_empty() {
                 let root = crate::storage::data_dir();
@@ -1002,33 +1462,27 @@ impl Atlas {
                 self.navigate_pick(Some(Pick::SaveStructure(structure_index)));
             }
         });
-        crate::ui_polish::stat_grid(ui, "inspect-piece", |ui| {
-            if let Some(level) = level {
-                ui.label("Layer");
-                ui.label(level.to_string());
-                ui.end_row();
-            }
-            if let Some(deck) = &deck {
-                ui.label("Deck");
-                ui.label(deck);
-                ui.end_row();
-            }
-            if !category.is_empty() {
-                ui.label("Category");
-                ui.label(category.join(", "));
-                ui.end_row();
-            }
-            if integrity != 0.0 {
-                ui.label("Integrity");
-                ui.label(fmt_number(f64::from(integrity)));
-                ui.end_row();
-            }
-            for (label, value) in power_rows(&power) {
-                ui.label(label);
-                ui.label(value);
-                ui.end_row();
-            }
-        });
+        let mut rows: Vec<(String, Option<&str>, String)> = Vec::new();
+        if let Some(level) = level {
+            rows.push(("Layer".to_owned(), None, level.to_string()));
+        }
+        if let Some(deck) = &deck {
+            rows.push(("Deck".to_owned(), None, deck.clone()));
+        }
+        if !category.is_empty() {
+            rows.push(("Category".to_owned(), None, category.join(", ")));
+        }
+        if integrity != 0.0 {
+            rows.push((
+                "Integrity".to_owned(),
+                None,
+                fmt_number(f64::from(integrity)),
+            ));
+        }
+        for (label, value) in power_rows(&power) {
+            rows.push((label, None, value));
+        }
+        crate::ui_polish::stat_rows(ui, &rows);
         // Saved state from the source object, when linked.
         if let Some(source) = &source_id
             && let Some(object) = self
@@ -1101,16 +1555,7 @@ impl Atlas {
                     raw_name.clone()
                 }
             });
-        let subheading =
-            if kind == "Vehicle" || matches!(tech.as_str(), "Seamoth" | "Exosuit" | "Cyclops") {
-                "Vehicle"
-            } else if kind == "Lifepod" || category == "Lifepod" {
-                "Lifepod"
-            } else if DEPLOYABLE_TECH.contains(&tech.as_str()) {
-                "Deployable"
-            } else {
-                "Object"
-            };
+        let subheading = save_object_subheading(&kind, &category, &tech);
         self.header(ui, &title, subheading, position_of(&object["position"]));
         if object["active"].as_bool() == Some(false) {
             crate::ui_polish::badge(ui, "Inactive", crate::ui_polish::GOLD());
@@ -1131,7 +1576,7 @@ impl Atlas {
             .snapshot_containers()
             .iter()
             .any(|container| text(container, "host_id") == id || text(container, "owner_id") == id);
-        self.storage_sections(ui, &id, true, None, subheading != "Object");
+        self.storage_sections(ui, &id, true, None, subheading != "Object Data");
         if !had_containers {
             let inventory: Vec<String> = object["inventory"]
                 .as_array()
@@ -1167,7 +1612,7 @@ impl Atlas {
             .as_ref()
             .and_then(|save| position_of(&save["player"]["position"]))
             .or_else(|| position_of(&object["position"]));
-        self.header(ui, "Player", "Player", position);
+        self.header(ui, "Player", "Player Data", position);
         let condition = self
             .save
             .as_ref()
@@ -1181,15 +1626,15 @@ impl Atlas {
             .unwrap_or(Value::Null);
         if let Some(fields) = condition.as_object().filter(|fields| !fields.is_empty()) {
             ui.strong("Condition");
-            crate::ui_polish::stat_grid(ui, "inspect-player-condition", |ui| {
-                for (name, value) in fields {
-                    if let Some(value) = value.as_f64() {
-                        ui.label(name);
-                        ui.label(fmt_number(value));
-                        ui.end_row();
-                    }
-                }
-            });
+            let rows: Vec<(String, Option<&str>, String)> = fields
+                .iter()
+                .filter_map(|(name, value)| {
+                    value
+                        .as_f64()
+                        .map(|value| (name.clone(), None, fmt_number(value)))
+                })
+                .collect();
+            crate::ui_polish::stat_rows(ui, &rows);
         }
         // Equipment by saved slot name, clickable to Item Data.
         let equipment: Vec<Value> = self
@@ -1239,13 +1684,21 @@ impl Atlas {
             Some(CodeContainer::Player.size()),
             "player-inventory",
             false,
+            true,
         ) {
             self.navigate_item(id);
             return;
         }
         if !pending.is_empty()
-            && let Some(id) =
-                self.container_section(ui, "Pending Items", &pending, None, "player-pending", false)
+            && let Some(id) = self.container_section(
+                ui,
+                "Pending Items",
+                &pending,
+                None,
+                "player-pending",
+                false,
+                true,
+            )
         {
             self.navigate_item(id);
         }
@@ -1275,7 +1728,7 @@ impl Atlas {
         let tech = text(&item, "tech");
         let name = text(&item, "name");
         let title = if name.is_empty() { tech.clone() } else { name };
-        self.header(ui, &title, "Item", None);
+        self.header(ui, &title, "Item Data", None);
         let planning = crate::planning::load(&crate::storage::data_dir(), ui.ctx());
         if let Some(path) = planning.item_icon(&tech).map(str::to_owned) {
             let root = crate::storage::data_dir();
@@ -1288,33 +1741,25 @@ impl Atlas {
                 crate::ui_polish::paint_icon_aspect(ui, &texture, rect);
             }
         }
-        crate::ui_polish::stat_grid(ui, "inspect-item", |ui| {
-            if let Some(size) = item_size(&self.tech_info, &tech) {
-                ui.label("Slot Size");
-                ui.label(format!("{}x{}", size[0], size[1]));
-                ui.end_row();
-            }
-            for (label, value) in item_state_rows(&item["state"]) {
-                ui.label(label);
-                ui.label(value);
-                ui.end_row();
-            }
-            for (label, value) in item_tech_rows(&self.tech_info, &tech) {
-                ui.label(label);
-                ui.label(value);
-                ui.end_row();
-            }
-            for (label, value) in item_nutrition_rows(&self.tech_info, &tech, &item["state"]) {
-                ui.label(label);
-                ui.label(value);
-                ui.end_row();
-            }
-            if let Some(age) = freshness_age(&item["state"], self.save.as_deref()) {
-                ui.label("Age");
-                ui.label(age);
-                ui.end_row();
-            }
-        });
+        let mut rows: Vec<(String, Option<&str>, String)> = Vec::new();
+        if let Some(size) = item_size(&self.tech_info, &tech) {
+            rows.push((
+                "Slot Size".to_owned(),
+                None,
+                format!("{}x{}", size[0], size[1]),
+            ));
+        }
+        for (label, value) in item_state_rows(&item["state"])
+            .into_iter()
+            .chain(item_tech_rows(&self.tech_info, &tech))
+            .chain(item_nutrition_rows(&self.tech_info, &tech, &item["state"]))
+        {
+            rows.push((label, None, value));
+        }
+        if let Some(age) = freshness_age(&item["state"], self.save.as_deref()) {
+            rows.push(("Age".to_owned(), None, age));
+        }
+        crate::ui_polish::stat_rows(ui, &rows);
         // Equipment slot, when worn.
         if let Some(slot) = self
             .save
@@ -1573,6 +2018,78 @@ mod tests {
             None
         );
         assert_eq!(freshness_age(&serde_json::json!({}), Some(&save)), None);
+    }
+
+    #[test]
+    fn subheadings_are_exactly_the_inspect_set() {
+        // Guardrail: every structure/save-object kind maps to
+        // one of the approved subheadings, never a bare category.
+        assert_eq!(structure_subheading("Base", "Base"), "Base Data");
+        assert_eq!(structure_subheading("Cyclops", "Cyclops"), "Vehicle Data");
+        assert_eq!(structure_subheading("Lifepod", "Lifepod"), "Lifepod Data");
+        assert_eq!(
+            structure_subheading("Constructable", "Beacon"),
+            "Deployable Data"
+        );
+        assert_eq!(
+            structure_subheading("Constructable", "Chair"),
+            "Object Data"
+        );
+        assert_eq!(save_object_subheading("Player", "", ""), "Player Data");
+        assert_eq!(save_object_subheading("", "", "Exosuit"), "Vehicle Data");
+        assert_eq!(save_object_subheading("", "Lifepod", ""), "Lifepod Data");
+        assert_eq!(save_object_subheading("", "", "Flare"), "Deployable Data");
+        assert_eq!(save_object_subheading("", "", "Peeper"), "Object Data");
+    }
+
+    #[test]
+    fn duplicate_lockers_disambiguate_by_deck_then_position() {
+        // Guardrail: duplicate locker titles carry deck and
+        // position, position alone when the deck is unknown, and
+        // an occurrence number only when neither is known.
+        assert_eq!(
+            disambiguated_title("Locker", Some("Level 0"), Some([1.0, -2.0, 3.0]), 1),
+            "Locker – Level 0, 1.0, -2.0, 3.0"
+        );
+        assert_eq!(
+            disambiguated_title("Locker", None, Some([1.0, -2.0, 3.0]), 2),
+            "Locker – 1.0, -2.0, 3.0"
+        );
+        assert_eq!(disambiguated_title("Locker", None, None, 2), "Locker 2");
+        assert_eq!(split_deck_names("Helm, Build Room"), ["Helm", "Build Room"]);
+        assert!(is_constructable(&["Constructable".to_owned()]));
+        assert!(!is_constructable(&["StorageContainer".to_owned()]));
+    }
+
+    #[test]
+    fn deck_derives_from_polygon_and_height() {
+        // Guardrail: a locker position inside one deck polygon
+        // at that deck's height derives that deck; outside every
+        // deck it derives none, so the title uses position alone.
+        let square = |min: f32, max: f32| crate::save_map::Polygon {
+            exterior: vec![
+                [min, 0.0, min],
+                [max, 0.0, min],
+                [max, 0.0, max],
+                [min, 0.0, max],
+            ],
+            holes: Vec::new(),
+        };
+        let lower = vec![square(-10.0, 10.0)];
+        let upper = vec![square(-10.0, 10.0)];
+        let decks: Vec<DeckEntry<'_>> = vec![
+            ("Lower Deck", Some(0), [-4.0, -1.0], &lower),
+            ("Helm, Build Room", Some(1), [-1.0, 2.0], &upper),
+        ];
+        assert_eq!(
+            deck_for_position([0.0, -2.0, 0.0], &decks),
+            Some("Level 0".to_owned())
+        );
+        assert_eq!(
+            deck_for_position([0.0, 0.5, 0.0], &decks),
+            Some("Level 1".to_owned())
+        );
+        assert_eq!(deck_for_position([50.0, 20.0, 50.0], &decks), None);
     }
 
     #[test]
