@@ -1495,12 +1495,13 @@ impl Atlas {
         // In Biome Mesh mode the highlight is drawn from the cached
         // polygons, so no raster highlight texture is built. The
         // map draw rebuilds it if mesh mode is turned off later.
+        let existing = self.highlight.take();
         self.highlight = if self.biome_mesh_effective() {
             None
+        } else if self.biome_highlights {
+            self.highlight_texture(ctx, region, 55, existing)
         } else {
-            self.biome_highlights
-                .then(|| self.highlight_texture(ctx, region, 55))
-                .flatten()
+            None
         };
     }
 
@@ -1516,11 +1517,13 @@ impl Atlas {
             self.hover_highlight = None;
             self.highlight = None;
         } else if enabled {
-            self.hover_highlight = self
+            let existing_hover = self.hover_highlight.take();
+            let hover_region = self
                 .hover_biome
-                .filter(|region| Some(*region) != self.selected_biome)
-                .and_then(|region| self.highlight_texture(ctx, Some(region), 22));
-            self.highlight = self.highlight_texture(ctx, self.selected_biome, 55);
+                .filter(|region| Some(*region) != self.selected_biome);
+            self.hover_highlight = self.highlight_texture(ctx, hover_region, 22, existing_hover);
+            let existing = self.highlight.take();
+            self.highlight = self.highlight_texture(ctx, self.selected_biome, 55, existing);
         } else {
             self.hover_highlight = None;
             self.highlight = None;
@@ -1834,6 +1837,7 @@ impl Atlas {
         ctx: &egui::Context,
         region: Option<usize>,
         alpha: u8,
+        existing: Option<egui::TextureHandle>,
     ) -> Option<egui::TextureHandle> {
         region.map(|selected| {
             let map = &self.maps[self.layer.index()];
@@ -1849,11 +1853,21 @@ impl Atlas {
                     })
                 })
                 .collect();
-            ctx.load_texture(
-                format!("Biome highlight {alpha}"),
-                egui::ColorImage::new([self.meta.width, self.meta.height], pixels),
-                egui::TextureOptions::LINEAR,
-            )
+            // Reuse the previous full-map texture in place: hover
+            // crossing biome boundaries otherwise allocates and
+            // frees a whole-map GPU texture per boundary.
+            let image = egui::ColorImage::new([self.meta.width, self.meta.height], pixels);
+            match existing {
+                Some(mut handle) => {
+                    handle.set(image, egui::TextureOptions::LINEAR);
+                    handle
+                }
+                None => ctx.load_texture(
+                    format!("Biome highlight {alpha}"),
+                    image,
+                    egui::TextureOptions::LINEAR,
+                ),
+            }
         })
     }
     pub(crate) fn filtered_row(

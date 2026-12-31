@@ -76,6 +76,7 @@ pub struct Viewer {
     root: PathBuf,
     tile_view_key: Option<(Option<ViewKey>, bool, bool, bool)>,
     tile_failed: std::collections::HashSet<String>,
+    tile_budget_dropped: usize,
     tile_index: Vec<TileEntry>,
     tile_index_loaded: bool,
     tile_receiver: Option<mpsc::Receiver<DetailLoad>>,
@@ -135,6 +136,7 @@ impl Viewer {
             base_attempted: Default::default(),
             root,
             tile_failed: Default::default(),
+            tile_budget_dropped: 0,
             tile_view_key: None,
             tile_index: Vec::new(),
             tile_index_loaded: false,
@@ -422,6 +424,7 @@ impl Viewer {
             self.tile_receiver = None;
             self.tile_pending = None;
             self.tile_failed.clear();
+            self.tile_budget_dropped = 0;
             self.tile_view_key = Some(key);
         }
         if full_detail {
@@ -504,7 +507,48 @@ impl Viewer {
                         g.terrain_colours.as_ref(),
                     )
                 }) {
-                    Ok(tile) => g.tiles.push(tile),
+                    Ok(tile) => {
+                        // Full-detail retention was unbounded: a 1 m
+                        // Full Terrain import keeps every tile's GPU
+                        // buffers resident, which on unified-memory
+                        // machines can exhaust GPU memory outright.
+                        // Bound retained tile bytes, evicting the
+                        // farthest tiles first; nearer tiles always
+                        // win, and the status line reports any drops
+                        // rather than silently reducing quality.
+                        const FULL_DETAIL_TILE_BUDGET: usize = 1024 * 1024 * 1024;
+                        let distance = |b: [f32; 6]| {
+                            (0..3)
+                                .map(|i| (focus[i] - focus[i].clamp(b[i], b[i + 3])).powi(2))
+                                .sum::<f32>()
+                                .sqrt()
+                        };
+                        let incoming = distance(tile.bounds);
+                        let mut retained: usize = g.tiles.iter().map(|t| t.bytes).sum();
+                        while retained + tile.bytes > FULL_DETAIL_TILE_BUDGET {
+                            let Some((index, _)) = g
+                                .tiles
+                                .iter()
+                                .enumerate()
+                                .max_by(|(_, a), (_, b)| {
+                                    distance(a.bounds).total_cmp(&distance(b.bounds))
+                                })
+                                .filter(|(_, t)| distance(t.bounds) > incoming)
+                            else {
+                                break;
+                            };
+                            let evicted = g.tiles.remove(index);
+                            retained -= evicted.bytes;
+                            self.tile_budget_dropped += 1;
+                            evicted.destroy(gl);
+                        }
+                        if retained + tile.bytes <= FULL_DETAIL_TILE_BUDGET {
+                            g.tiles.push(tile);
+                        } else {
+                            self.tile_budget_dropped += 1;
+                            tile.destroy(gl);
+                        }
+                    }
                     Err(error) => {
                         crate::runtime_log::event(
                             "map.tile.load_failed",
@@ -520,14 +564,24 @@ impl Viewer {
             }
             if self.tile_failed.is_empty() {
                 self.detail_status = format!(
-                    "{}, fixed resolution, {} / {} sections, {} triangles",
+                    "{}, fixed resolution, {} / {} sections, {} triangles{}",
                     self.detail_label,
                     g.tiles.len(),
                     self.tile_index.len(),
-                    g.tiles.iter().map(|t| t.count as usize / 3).sum::<usize>()
+                    g.tiles.iter().map(|t| t.count as usize / 3).sum::<usize>(),
+                    if self.tile_budget_dropped > 0 {
+                        format!(
+                            ", {} sections over the 1 GiB tile budget",
+                            self.tile_budget_dropped
+                        )
+                    } else {
+                        String::new()
+                    }
                 );
             }
-            if g.tiles.len() + self.tile_failed.len() < self.tile_index.len() {
+            if g.tiles.len() + self.tile_failed.len() + self.tile_budget_dropped
+                < self.tile_index.len()
+            {
                 ctx.request_repaint_after(std::time::Duration::from_millis(16));
             }
             return;
@@ -641,6 +695,7 @@ impl Viewer {
         self.detail_status.clear();
         self.tile_view_key = None;
         self.tile_failed.clear();
+        self.tile_budget_dropped = 0;
         self.tile_index.clear();
         self.tile_index_loaded = false;
         self.tile_receiver = None;
@@ -663,6 +718,18 @@ impl Viewer {
         self.fixed_receiver = None;
         if let Some(gpu) = self.gpu.take() {
             gpu.lock().unwrap().destroy(gl);
+        }
+    }
+    /// Free invalidated GPU state now rather than on the next map
+    /// paint. Reload is triggered by imports landing, and the user
+    /// may stay on Import Data through further imports; retaining
+    /// the full terrain, palette and tile buffers until they next
+    /// open the map keeps gigabytes resident on unified-memory
+    /// machines exactly while import workers need the RAM.
+    pub(crate) fn destroy_invalidated(&mut self, gl: &glow::Context) {
+        if self.invalidated {
+            self.destroy(gl);
+            self.invalidated = false;
         }
     }
     pub(crate) fn reset(&mut self) {

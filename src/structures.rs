@@ -2,7 +2,7 @@
 use crate::{Atlas, MapLayer, aurora};
 use eframe::egui;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::Path,
     sync::{OnceLock, mpsc},
 };
@@ -161,6 +161,7 @@ pub struct Models {
     attempted: bool,
     index: Option<mpsc::Receiver<Result<Vec<Record>, String>>>,
     images: BTreeMap<String, (aurora::Projection, egui::TextureHandle)>,
+    image_order: VecDeque<String>,
     attempted_images: BTreeSet<String>,
     image: Option<mpsc::Receiver<(String, Result<aurora::Projection, String>)>>,
     pub error: Option<String>,
@@ -204,7 +205,29 @@ impl Models {
                     );
                     let texture =
                         ctx.load_texture(format!("base-{id}"), image, egui::TextureOptions::LINEAR);
+                    // Bound retained projection images: each holds
+                    // CPU pixels plus a GPU texture, and the map
+                    // otherwise keeps every structure ever shown.
+                    const MAX_IMAGES: usize = 32;
+                    const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+                    self.image_order.retain(|key| key != &id);
+                    self.image_order.push_back(id.clone());
                     self.images.insert(id, (p, texture));
+                    let bytes =
+                        |images: &BTreeMap<String, (aurora::Projection, egui::TextureHandle)>| {
+                            images
+                                .values()
+                                .map(|(p, _)| p.pixels.as_raw().len() * 2)
+                                .sum::<usize>()
+                        };
+                    while self.images.len() > MAX_IMAGES || bytes(&self.images) > MAX_IMAGE_BYTES {
+                        let Some(old) = self.image_order.pop_front() else {
+                            break;
+                        };
+                        if self.images.remove(&old).is_some() {
+                            self.attempted_images.remove(&old);
+                        }
+                    }
                 }
                 Err(e) => self.error = Some(e),
             }

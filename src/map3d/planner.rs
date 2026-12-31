@@ -1833,6 +1833,11 @@ impl Graphics {
             for (_, texture) in self.textures.drain() {
                 gl.delete_texture(texture);
             }
+            if let Some((_, textures)) = self.cardinal_textures.take() {
+                for texture in textures {
+                    gl.delete_texture(texture);
+                }
+            }
             gl.delete_program(self.program);
             gl.delete_program(self.background_program);
             gl.delete_program(self.cardinal_program);

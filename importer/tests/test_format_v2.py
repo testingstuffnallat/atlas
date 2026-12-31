@@ -466,6 +466,29 @@ class DatasetTests(unittest.TestCase):
             (self.root / "sections/recipes/recipes.json").read_bytes(), b"old"
         )
 
+    def test_publish_ignores_os_metadata_in_staging(self):
+        # Finder drops .DS_Store into staging folders; it must not
+        # fail the exact-contents validation or be published.
+        self.ready()
+        section = self.registry.sections["recipes"]
+        staging = Path(self.tmp.name) / "staging"
+        staging.mkdir()
+        (staging / "recipes.json").write_bytes(b"new")
+        (staging / ".DS_Store").write_bytes(b"metadata")
+        (staging / "Thumbs.db").write_bytes(b"metadata")
+        (staging / "desktop.ini").write_bytes(b"metadata")
+        manifest = dataset.publish_section(
+            self.root, section, staging, game_id="subnautica",
+            source_fingerprint="fp", script_id=section["script"],
+            fingerprint="x",
+        )
+        published = self.root / "sections/recipes"
+        self.assertEqual(
+            sorted(path.name for path in published.iterdir()),
+            ["recipes.json", "section.json"],
+        )
+        self.assertEqual(manifest["bytes"], 3)
+
     def test_status_partial_stale_and_failed(self):
         self.ready()
         publish(self.root, self.registry, "recipes")

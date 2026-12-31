@@ -3018,6 +3018,13 @@ impl eframe::App for DistributionApp {
         if let Some(message) = self.base_planner.poll_model_export(ctx) {
             self.companion.report(message);
         }
+        // Imports landing invalidate the map and planner GPU state;
+        // free it this frame instead of retaining it until those
+        // screens next paint (unified-memory pressure during imports).
+        if let Some(gl) = frame.gl() {
+            self.map3d.destroy_invalidated(gl);
+            self.base_planner.destroy_invalidated(gl);
+        }
         #[cfg(all(debug_assertions, feature = "game-data-tests"))]
         if let Some(path) = std::env::var_os("ATLAS_REVIEW_STATE") {
             if let Ok(bytes) = std::fs::read(&path)

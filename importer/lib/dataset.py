@@ -26,6 +26,29 @@ from pathlib import Path
 
 FORMAT_VERSION = 2
 
+# OS metadata dropped into folders by Finder/Explorer. It is never
+# imported data: staging validation must not fail on it, and it must
+# not be published or counted in section hashes.
+OS_METADATA_NAMES = frozenset({
+    ".ds_store", ".localized", "icon\r", ".fseventsd",
+    ".spotlight-v100", ".trashes", ".temporaryitems", "thumbs.db",
+    "ehthumbs.db", "desktop.ini", "$recycle.bin",
+    "system volume information",
+})
+
+
+def _is_os_metadata(path: Path) -> bool:
+    return path.name.lower() in OS_METADATA_NAMES or path.name.startswith("._")
+
+
+def _strip_os_metadata(folder: Path) -> None:
+    for path in sorted(folder.rglob("*"), reverse=True):
+        if _is_os_metadata(path):
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                path.unlink(missing_ok=True)
+
 def replace_with_retry(source, target) -> None:
     """os.replace with a bounded retry: on Windows a rename can
     transiently fail with PermissionError while antivirus or an
@@ -137,7 +160,10 @@ def _file_facts(folder: Path, names: list[str]) -> list[dict]:
             total = 0
             count = 0
             digest = hashlib.sha256()
-            for child in sorted(p for p in path.rglob("*") if p.is_file()):
+            for child in sorted(
+                    p for p in path.rglob("*")
+                    if p.is_file() and not _is_os_metadata(p)
+                ):
                 data = child.read_bytes()
                 total += len(data)
                 count += 1
@@ -187,6 +213,7 @@ def publish_section(
     """
     root = Path(root)
     staging = Path(staging)
+    _strip_os_metadata(staging)
     present = {path.name for path in staging.iterdir() if path.name != "section.json"}
     if present != set(section["files"]):
         raise ValueError(

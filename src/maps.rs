@@ -126,7 +126,7 @@ impl MapView {
     /// biome borders.
     pub(crate) fn rerender_depth(
         &mut self,
-        ctx: &egui::Context,
+        _ctx: &egui::Context,
         meta: &Metadata,
         params: DepthParams,
     ) {
@@ -134,8 +134,9 @@ impl MapView {
         if self.depth_params == params {
             return;
         }
-        self.depth = ctx.load_texture(
-            "Depth debug",
+        // Update in place rather than allocating a fresh full-map
+        // texture on every parameter change.
+        self.depth.set(
             egui::ColorImage::new(
                 [meta.width, meta.height],
                 depth_pixels(

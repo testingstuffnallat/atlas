@@ -378,6 +378,16 @@ impl Planner {
     }
     pub fn invalidate(&mut self) {
         self.loaded = false;
+        self.invalidated = true;
+    }
+    /// Free invalidated planner GPU state now rather than on the
+    /// next Base Planning paint, for the same unified-memory
+    /// reason as the map viewer's `destroy_invalidated`.
+    pub(crate) fn destroy_invalidated(&mut self, gl: &eframe::glow::Context) {
+        if self.invalidated {
+            self.view.invalidate(Some(gl));
+            self.invalidated = false;
+        }
     }
     pub fn reload(&mut self) {
         self.loaded = true;

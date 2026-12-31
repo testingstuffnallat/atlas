@@ -1338,12 +1338,12 @@ impl Atlas {
                     .filter(|r| Some(*r) != self.selected_biome);
                 if hovered != self.hover_biome {
                     self.hover_biome = hovered;
-                    self.hover_highlight = if self.biome_mesh_effective() {
+                    let existing = self.hover_highlight.take();
+                    self.hover_highlight = if self.biome_mesh_effective() || !self.biome_highlights
+                    {
                         None
                     } else {
-                        self.biome_highlights
-                            .then(|| self.highlight_texture(ctx, hovered, 22))
-                            .flatten()
+                        self.highlight_texture(ctx, hovered, 22, existing)
                     };
                 }
                 painter.rect_filled(rect, 0.0, crate::ui_polish::TEXT_EDIT_FILL());
@@ -1496,12 +1496,12 @@ impl Atlas {
                     if self.hover_highlight.is_none()
                         && let Some(region) = self.hover_biome
                     {
-                        self.hover_highlight = self.highlight_texture(ctx, Some(region), 22);
+                        self.hover_highlight = self.highlight_texture(ctx, Some(region), 22, None);
                     }
                     if self.highlight.is_none()
                         && let Some(region) = self.selected_biome
                     {
-                        self.highlight = self.highlight_texture(ctx, Some(region), 55);
+                        self.highlight = self.highlight_texture(ctx, Some(region), 55, None);
                     }
                     if let Some(texture) = &self.hover_highlight {
                         painter.image(
