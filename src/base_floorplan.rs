@@ -2172,9 +2172,7 @@ fn floorplan_geometry(
                 } else {
                     crate::ui_polish::ACCENT()
                 };
-                if (entry.missing_shape && !entry.unknown)
-                    || (entry.polygons.is_empty() && !entry.unknown)
-                {
+                if !entry.unknown && (entry.missing_shape || entry.polygons.is_empty()) {
                     continue;
                 }
                 if entry.polygons.is_empty() {

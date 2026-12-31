@@ -318,6 +318,24 @@ class SaveFloorplanTests(unittest.TestCase):
             ):
                 extractor.load_tech("Signal")
 
+    def test_external_pointer_resolves_outside_view(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            view = write_view(folder, [
+                (1, "Tracker", "GameObject", game_object("Tracker")),
+                (11, "", "Transform", transform(1)),
+            ])
+            view.refs = {"test.bundle": ["signalping.bundle"]}
+            component = {"source": "test.bundle"}
+            pointer = {"file_id": 1, "path_id": 42}
+            self.assertEqual(
+                view.resolve_pointer(component, pointer),
+                ("signalping.bundle", 42),
+            )
+            self.assertIsNone(view.resolve_pointer(
+                component, {"file_id": 2, "path_id": 42}
+            ))
+
     def test_exosuit_arm_right_side_is_mirrored(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

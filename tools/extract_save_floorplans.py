@@ -340,9 +340,12 @@ def clip_triangles_y(triangles, y_min, y_max):
 class View:
     """One BundleCache view: hierarchy, components and colliders."""
 
-    def __init__(self, folder, links):
+    def __init__(self, folder, links, refs=None):
         self.folder = Path(folder)
         self.links = links or {}
+        # Raw external references per bundle basename, including
+        # bundles outside this view (scene signal prefabs).
+        self.refs = refs or {}
         self.rows = index(self.folder)
         self.primary = None
         marker = self.folder / "primary-source"
@@ -599,7 +602,13 @@ class View:
         if pointer["file_id"] == 0:
             return (component["source"], pointer["path_id"])
         source = self.links.get((component["source"], pointer["file_id"]))
-        return (source, pointer["path_id"]) if source else None
+        if source:
+            return (source, pointer["path_id"])
+        externals = self.refs.get(Path(str(component["source"])).name, [])
+        index = pointer["file_id"] - 1
+        if 0 <= index < len(externals):
+            return (externals[index], pointer["path_id"])
+        return None
 
     def transform_go(self, component, pointer):
         target = self.resolve_pointer(component, pointer)
@@ -664,7 +673,7 @@ class Extractor:
             ).hexdigest()[:20]
             folder = self.work / "views" / digest
             refs = self.cache.view(names, folder, prefab_path)
-            self.views[key] = View(folder, source_links(folder, refs))
+            self.views[key] = View(folder, source_links(folder, refs), refs)
         return self.views[key]
 
     def root_by_class_id(self, view, class_id, label):
