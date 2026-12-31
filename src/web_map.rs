@@ -297,6 +297,42 @@ fn bounded_number(value: &serde_json::Value, max: f64) -> bool {
 /// request and never read here. An optional overlay whose file is
 /// missing or malformed is reported as null (unavailable) rather
 /// than failing the whole map, matching the desktop toggles.
+/// One imported section file for the overlays payload. Grid
+/// rasters come from the selected profile root; everything else
+/// is a core section file read from the game's data directory,
+/// where the desktop reads it. The asset cache only holds the
+/// required world files, so section files it never loads (for
+/// example scanner-rules.json) must not read as "not imported"
+/// here when the desktop import includes them. Mesh, texture and
+/// Mesh Depth files are never served.
+fn overlay_file_bytes(
+    core: &std::path::Path,
+    root: &std::path::Path,
+    profile: bool,
+    name: &str,
+) -> Option<Vec<u8>> {
+    if name.starts_with("mesh3d/")
+        || name.starts_with("terrain-colours/")
+        || name.starts_with("mesh-depth/")
+        || name.contains('/')
+        || name.contains('\\')
+    {
+        return None;
+    }
+    let read_capped = |path: &std::path::Path| {
+        std::fs::metadata(path)
+            .ok()
+            .filter(|meta| meta.is_file() && meta.len() <= 256 * 1024 * 1024)
+            .and_then(|_| std::fs::read(path).ok())
+    };
+    if profile && assets::GRID_FILES.contains(&name) {
+        return read_capped(&root.join(name));
+    }
+    assets::optional_bytes(name)
+        .map(<[u8]>::to_vec)
+        .or_else(|| read_capped(&core.join(name)))
+}
+
 fn overlays_payload(
     meta: &Metadata,
     biomes: &[u8],
@@ -458,6 +494,11 @@ fn overlays_payload(
         "floating_island": capabilities.floating_island,
         "aurora_available": capabilities.aurora,
         "lifepod_available": capabilities.lifepod_start,
+        // Vehicle Bay placement files are Subnautica-only; other
+        // games must not be told to import them.
+        "vehicle_available": meta
+            .game()
+            .is_ok_and(|game| game.requires_file("mvb-placement.json")),
         "hazards": hazards,
         "treaders": treaders,
         "aurora": aurora,
@@ -1069,21 +1110,9 @@ impl Data {
         let tech_info: serde_json::Value = serde_json::from_str(asset_text("tech-info.json")?)
             .map_err(|e| format!("Imported tech info is unreadable: {e}"))?;
         let sites_json = sites_json(asset_text("overlay-sites.json")?, &meta, &batches)?;
+        let core = crate::storage::data_dir_for(game);
         let overlays_json = serde_json::to_vec(&overlays_payload(&meta, biomes, |name| {
-            // Grids only: mesh, texture and Mesh Depth files are
-            // never read, even if present in the composed view.
-            if name.starts_with("mesh3d/")
-                || name.starts_with("terrain-colours/")
-                || name.starts_with("mesh-depth/")
-            {
-                return None;
-            }
-            if profile && assets::GRID_FILES.contains(&name) {
-                return std::fs::read(root.join(name))
-                    .ok()
-                    .filter(|bytes| bytes.len() <= 256 * 1024 * 1024);
-            }
-            assets::optional_bytes(name).map(<[u8]>::to_vec)
+            overlay_file_bytes(&core, &root, profile, name)
         }))
         .map_err(|e| e.to_string())?;
         Ok(Self {
@@ -3376,6 +3405,28 @@ mod tests {
         assert!(!INDEX_HTML.contains("cover the cell centre"));
         let text = payload.to_string();
         assert!(!text.contains("brine") && !text.contains("temperature") && !text.contains("arch"));
+        assert_eq!(payload["vehicle_available"], true);
+        // Section files the asset cache never loads (scanner
+        // rules) still read from the core data directory, so an
+        // imported Scanner section is not gated as missing; mesh
+        // and texture paths stay unserved.
+        let core = std::env::temp_dir().join(format!(
+            "atlas-web-overlay-core-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&core).unwrap();
+        std::fs::write(
+            core.join("scanner-rules.json"),
+            br#"{"schema_version":1,"scanner":{"range":[500,100,10],"interval":[10,30,1],"upgrade_slots":4}}"#,
+        )
+        .unwrap();
+        let payload = overlays_payload(&meta, &[0; 16], |name| {
+            overlay_file_bytes(&core, &core, true, name)
+        });
+        assert_eq!(payload["scanner"]["upgrade_slots"], 4);
+        assert!(overlay_file_bytes(&core, &core, true, "mesh3d/terrain.bin").is_none());
+        assert!(overlay_file_bytes(&core, &core, true, "../scanner-rules.json").is_none());
+        std::fs::remove_dir_all(&core).unwrap();
         // Malformed optional overlays are unavailable, not fatal.
         let payload = overlays_payload(&meta, &[0; 16], |_| Some(b"nope".to_vec()));
         assert!(payload["hazards"].is_null() && payload["scanner"].is_null());

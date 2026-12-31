@@ -933,7 +933,8 @@ function applyOverlays(overlays) {
   $("lifepod-row").hidden = !overlays.lifepod_available;
   $("opt-lifepod").disabled = !overlays.lifepod;
   $("vehicle-controls").hidden = !overlays.vehicle;
-  $("vehicle-unavailable").hidden = Boolean(overlays.vehicle);
+  $("vehicle-unavailable").hidden =
+    Boolean(overlays.vehicle) || !overlays.vehicle_available;
   $("aurora-controls-wrap").hidden = !overlays.aurora_available;
   $("opt-aurora").disabled = !overlays.aurora;
   $("opt-aurora").checked = Boolean(overlays.aurora);
