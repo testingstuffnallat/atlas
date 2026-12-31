@@ -240,7 +240,23 @@ impl GlobalSearch {
         }
         self.ensure_index(app, ctx);
         let parsed = crate::global_search_query::parse(&self.query);
-        let results = rank(&self.entries, &parsed);
+        let mut results = rank(&self.entries, &parsed);
+        if let Some(coords) = parsed.coords {
+            results.insert(
+                0,
+                Entry::new(
+                    format!("Go to {}, {}", coords[0], coords[1]),
+                    breadcrumb(&["Map", "Go To"]),
+                    Section::Actions,
+                    None,
+                    false,
+                    "coordinates",
+                    Target::Action(crate::global_search_actions::ActionTarget::Button(
+                        crate::global_search_actions::ButtonId::GoToCoords(coords),
+                    )),
+                ),
+            );
+        }
         self.selected = self.selected.min(results.len().saturating_sub(1));
         // Keyboard first, before the text field can consume it.
         let mut activate = None;
