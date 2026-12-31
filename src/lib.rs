@@ -1685,6 +1685,18 @@ pub struct CaveBatch {
     pub biome: String,
     pub layer: Option<String>,
 }
+/// Batch override biome at a point, when the override names a
+/// surface biome. The game checks the batch override before the 2D
+/// biome map; an override naming a cave biome is not a surface
+/// region, so the raster stays authoritative there.
+pub fn surface_batch_biome(
+    meta: &Metadata,
+    batches: &BTreeMap<[i32; 3], String>,
+    pos: [f32; 3],
+) -> Option<usize> {
+    let name = batches.get(&batch_at(meta, pos))?;
+    meta.biomes.iter().position(|biome| biome == name)
+}
 pub fn batch_at(meta: &Metadata, pos: [f32; 3]) -> [i32; 3] {
     std::array::from_fn(|i| ((pos[i] - meta.origin[i]) / 160.0).floor() as i32)
 }

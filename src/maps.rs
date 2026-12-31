@@ -322,7 +322,21 @@ fn prepare_datasets(
                     let mut regions = vec![REGION_NONE; heights.len()];
                     for (i, h) in heights.iter().enumerate() {
                         if layer == MapLayer::Surface {
-                            regions[i] = biomes[i] as u16;
+                            // Batch override wins over the 2D biome
+                            // map in the game, sampled at terrain
+                            // height like the cave layers below.
+                            regions[i] = if h.is_finite() {
+                                let x = meta.origin[0]
+                                    + ((i % meta.width) as f32 + 0.5)
+                                        * (meta.world_size / meta.width as f32);
+                                let z = meta.origin[2]
+                                    + ((i / meta.width) as f32 + 0.5)
+                                        * (meta.world_size / meta.height as f32);
+                                atlas_core::surface_batch_biome(meta, batches, [x, *h + 0.01, z])
+                                    .unwrap_or(biomes[i] as usize)
+                            } else {
+                                biomes[i] as usize
+                            } as u16;
                             continue;
                         }
                         if !h.is_finite() {

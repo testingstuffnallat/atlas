@@ -924,6 +924,12 @@ impl Dashboard {
                             .map(|name| (*name).to_owned())
                     })
                     .or_else(|| {
+                        atlas
+                            .batches
+                            .get(&atlas_core::batch_at(&atlas.meta, site.position))
+                            .cloned()
+                    })
+                    .or_else(|| {
                         index.and_then(|i| {
                             let layers: Vec<(f32, &str)> = atlas
                                 .maps

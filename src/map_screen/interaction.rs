@@ -1253,6 +1253,12 @@ impl Atlas {
                         false,
                         None,
                         |ui| {
+                            crate::ui_polish::badge(
+                                ui,
+                                "2D + Batch Biome",
+                                crate::ui_polish::MUTED(),
+                            )
+                            .hover_text_once("Atmosphere volumes are not modelled.");
                             if !self.grids_available {
                                 ui.weak("No Terrain Grid");
                             }

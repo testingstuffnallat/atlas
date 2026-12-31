@@ -121,6 +121,7 @@ struct World {
     conversions: Vec<Conversion>,
     small_caves: BTreeMap<([u32; 3], Option<u32>), String>,
     authored_regions: BTreeMap<(MapLayer, u32), String>,
+    batches: BTreeMap<[i32; 3], String>,
 }
 #[derive(Clone)]
 struct Region {
@@ -324,6 +325,7 @@ impl World {
                 })
                 .collect(),
             small_caves,
+            batches: a.batches.clone(),
             crafting,
             conversions,
             areas,
@@ -364,6 +366,17 @@ impl World {
                 name: name.clone(),
                 layer,
                 method: "authored_spawn_biome_or_vertical_cave_interval",
+                resolved: true,
+            };
+        }
+        // The game checks the batch override before the 2D biome
+        // map. AtmosphereVolumes outrank both and are not modelled.
+        if let Some(name) = self.batches.get(&atlas_core::batch_at(&self.meta, pos)) {
+            return Region {
+                id: format!("layer{}:{}", layer.index(), norm(name)),
+                name: name.clone(),
+                layer,
+                method: "batch_override_biome",
                 resolved: true,
             };
         }
@@ -1119,19 +1132,28 @@ pub(super) fn location_region(
         layer
     };
     let i = atlas_core::map_index(&a.meta, pos[0], pos[2]);
-    let surface = atlas_core::biome_at(&a.meta, &a.map_biomes, pos[0], pos[2])
-        .and_then(|i| a.meta.biomes.get(i));
+    let batch_override = a.batches.get(&atlas_core::batch_at(&a.meta, pos));
+    let surface = atlas_core::surface_batch_biome(&a.meta, &a.batches, pos)
+        .and_then(|i| a.meta.biomes.get(i))
+        .or_else(|| {
+            atlas_core::biome_at(&a.meta, &a.map_biomes, pos[0], pos[2])
+                .and_then(|i| a.meta.biomes.get(i))
+        });
     let map = a.maps.get(layer.index());
     let region =
         i.and_then(|i| map.and_then(|m| m.regions.get(i).and_then(|r| m.names.get(*r as usize))));
     let small_owned = small.map(str::to_string);
     let authored = raw.and_then(|raw| map.and_then(|m| authored_region(raw, &m.names)));
     let raster_region = region;
-    let region = small_owned.as_ref().or(authored).or(region);
+    let region = small_owned
+        .as_ref()
+        .or(batch_override)
+        .or(authored)
+        .or(region);
     let height = i
         .and_then(|i| map.and_then(|m| m.heights.get(i)))
         .filter(|v| v.is_finite());
-    json!({"region_id":format!("layer{}:{}",layer.index(),region.map(|s|norm(s)).unwrap_or("unresolved".into())),"biome":region.cloned().unwrap_or("Unresolved".into()),"surface_biome":surface,"raster_biome":raster_region,"layer":layer.index(),"layer_name":a.meta.layer_name(layer),"spawn_biome_id":spawn,"spawn_biome":raw,"attribution_method":if small.is_some(){"authored_spawn_biome_or_vertical_cave_interval"}else if authored.is_some(){"authored_spawn_biome"}else if region.is_some(){"layer_region_raster"}else{"unresolved_no_region_evidence"},"confidence":if authored.is_some(){"Authored spawn habitat matched to this layer's imported region vocabulary"}else{"Horizontal region sampled in independently classified layer, not exact volumetric membership"},"terrain_height_metres":height})
+    json!({"region_id":format!("layer{}:{}",layer.index(),region.map(|s|norm(s)).unwrap_or("unresolved".into())),"biome":region.cloned().unwrap_or("Unresolved".into()),"surface_biome":surface,"raster_biome":raster_region,"layer":layer.index(),"layer_name":a.meta.layer_name(layer),"spawn_biome_id":spawn,"spawn_biome":raw,"attribution_method":if small.is_some(){"authored_spawn_biome_or_vertical_cave_interval"}else if batch_override.is_some(){"batch_override_biome"}else if authored.is_some(){"authored_spawn_biome"}else if region.is_some(){"layer_region_raster"}else{"unresolved_no_region_evidence"},"confidence":if authored.is_some(){"Authored spawn habitat matched to this layer's imported region vocabulary"}else{"Horizontal region sampled in independently classified layer, not exact volumetric membership"},"terrain_height_metres":height})
 }
 pub fn region_at(app: &DistributionApp, args: &Value) -> Result<Value, String> {
     let a = atlas(app)?;
@@ -1288,6 +1310,7 @@ mod tests {
             conversions: vec![],
             small_caves: BTreeMap::new(),
             authored_regions: BTreeMap::new(),
+            batches: BTreeMap::new(),
         }
     }
     #[test]

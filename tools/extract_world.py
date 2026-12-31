@@ -244,10 +244,10 @@ _EXCLUDED_CIDS = {
 # The streamed trees decoded here do carry placement, so _ingest_tree
 # records each placed volume (classId, source, world position and
 # scale, and its raw component fields) and run() aggregates them into
-# extraction-report.json. Field numbers are reported, not interpreted:
-# which field is overrideBiome and which is priority must be identified
-# from the aggregated values against prefab evidence before any biome
-# geometry is derived from them. Nothing here changes map outputs.
+# extraction-report.json. Decompiled AtmosphereVolume identifies the
+# fields: 1 priority, 11 overrideBiome, 14 affectsVisuals. The summary
+# names them; collider geometry is still not derived here, so map
+# biome remains 2D raster plus batch override.
 _ATMOSPHERE_REPORT_VALUE_CAP = 512
 
 
@@ -329,6 +329,7 @@ def _atmosphere_summary(instances, prefabs):
             byte_lengths={str(k): v for k, v in sorted(entry["byte_lengths"].items())},
         )
     return dict(
+        named_fields={"1": "priority", "11": "overrideBiome", "14": "affectsVisuals"},
         placed=len(instances),
         by_source=dict(by_source),
         by_cid={

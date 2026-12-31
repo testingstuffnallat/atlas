@@ -540,6 +540,20 @@ fn bake_highlight_png(
     let region_at = |x: usize, y: usize| -> Option<usize> {
         let index = y * meta.width + x;
         if layer == MapLayer::Surface {
+            let height = height_at(index);
+            if height.is_finite() {
+                let world_x =
+                    meta.origin[0] + ((x as f32 + 0.5) * (meta.world_size / meta.width as f32));
+                let world_z =
+                    meta.origin[2] + ((y as f32 + 0.5) * (meta.world_size / meta.height as f32));
+                if let Some(biome) = crate::surface_batch_biome(
+                    meta,
+                    batches,
+                    [world_x, height + 0.01, world_z],
+                ) {
+                    return Some(biome);
+                }
+            }
             return biomes
                 .get(index)
                 .map(|biome| *biome as usize)
@@ -630,7 +644,18 @@ fn layer_regions(
     let mut regions = vec![REGION_NONE; heights.len()];
     for (index, height) in heights.iter().enumerate() {
         if layer == MapLayer::Surface {
-            regions[index] = biomes[index] as u16;
+            regions[index] = if height.is_finite() {
+                let x = meta.origin[0]
+                    + ((index % meta.width) as f32 + 0.5)
+                        * (meta.world_size / meta.width as f32);
+                let z = meta.origin[2]
+                    + ((index / meta.width) as f32 + 0.5)
+                        * (meta.world_size / meta.height as f32);
+                crate::surface_batch_biome(meta, batches, [x, *height + 0.01, z])
+                    .unwrap_or(biomes[index] as usize)
+            } else {
+                biomes[index] as usize
+            } as u16;
             continue;
         }
         if !height.is_finite() {
