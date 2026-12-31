@@ -846,7 +846,7 @@ fn paint_destination_icon(
                 slot.center(),
                 egui::Align2::CENTER_CENTER,
                 "%",
-                egui::FontId::proportional(20.0),
+                egui::TextStyle::Heading.resolve(ui.style()),
                 colour,
             );
         }
