@@ -1121,6 +1121,7 @@ impl DistributionApp {
         // dataset. The tab underneath is the map, so Back from
         // setup and a completed first import both land there.
         let debug = debug::Options::load(&setup::app_dir());
+        maps::set_nearest_neighbour_map(debug.nearest_neighbour_map);
         let show_setup_screen = !data_ready;
         let map_expected =
             atlas.is_some() || background_map_load && data_ready && profile_error.is_none();
@@ -2398,6 +2399,17 @@ impl DistributionApp {
                             .checkbox(&mut self.debug.show_counts, "Show Counts")
                             .hover_text_once("Show object and spawn slot counts in the map footer and Display panel.")
                             .changed();
+                        if ui
+                            .checkbox(
+                                &mut self.debug.nearest_neighbour_map,
+                                "Nearest Neighbour Map",
+                            )
+                            .hover_text_once("Sample the map terrain with nearest neighbour instead of smoothing, so imported raster cells have hard pixel edges. Map viewport only; PNG export and the web map are unchanged.")
+                            .changed()
+                        {
+                            changed = true;
+                            maps::set_nearest_neighbour_map(self.debug.nearest_neighbour_map);
+                        }
                         changed |= ui
                             .checkbox(&mut self.debug.prefer_ids, "Prefer IDs")
                             .hover_text_once("Use TechType or internal IDs and names instead of titles in list items and entries where available. Numeric IDs are shown in [brackets].")

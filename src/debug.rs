@@ -180,6 +180,10 @@ pub(crate) struct Options {
     /// Map object/slot counts in the footer and Display panel.
     /// Off by default; the counts are diagnostics, not map data.
     pub(crate) show_counts: bool,
+    /// Nearest-neighbour sampling for the desktop map viewport
+    /// terrain textures instead of linear filtering, for inspecting
+    /// exact imported raster cells. Export and web are unaffected.
+    pub(crate) nearest_neighbour_map: bool,
     /// Structured runtime log (`atlas-runtime.log`). Also set by
     /// launching with `--log`; persisted either way.
     pub(crate) runtime_log: bool,
@@ -248,6 +252,7 @@ mod tests {
         assert!(!options.show_only_unused_enabled);
         assert!(!options.prefer_ids);
         assert!(!options.show_counts);
+        assert!(!options.nearest_neighbour_map);
         assert!(!options.runtime_log);
         assert_eq!(options.test_area, TestArea::default());
         assert!(!options.test_area.show_button);

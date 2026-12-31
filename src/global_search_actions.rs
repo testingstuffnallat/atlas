@@ -150,6 +150,7 @@ pub(crate) enum ToggleId {
     SmallerExportSections,
     EncyclopediaCurvePreviews,
     ShowCounts,
+    NearestNeighbourMap,
     PreferIds,
     TestAreaButton,
     ShowOnlyUnusedEnabled,
@@ -424,6 +425,7 @@ pub(crate) fn toggle_state(app: &DistributionApp, id: &ToggleId) -> Option<bool>
         SmallerExportSections => app.debug.small_export_sections,
         EncyclopediaCurvePreviews => app.debug.encyclopedia_curve_previews,
         ShowCounts => app.debug.show_counts,
+        NearestNeighbourMap => app.debug.nearest_neighbour_map,
         PreferIds => app.debug.prefer_ids,
         TestAreaButton => app.debug.test_area.show_button,
         ShowOnlyUnusedEnabled => app.debug.show_only_unused_enabled,
@@ -857,6 +859,11 @@ fn flip_toggle(app: &mut DistributionApp, ctx: &egui::Context, id: &ToggleId) {
         }
         ShowCounts => {
             app.debug.show_counts = !app.debug.show_counts;
+            app.debug.save(&crate::setup::app_dir());
+        }
+        NearestNeighbourMap => {
+            app.debug.nearest_neighbour_map = !app.debug.nearest_neighbour_map;
+            crate::maps::set_nearest_neighbour_map(app.debug.nearest_neighbour_map);
             app.debug.save(&crate::setup::app_dir());
         }
         PreferIds => {
@@ -2413,6 +2420,14 @@ pub(crate) fn action_entries(app: &mut DistributionApp, ctx: &egui::Context) -> 
             app,
             T::ShowCounts,
             "Show Counts",
+            &path,
+            false,
+        );
+        push_toggle(
+            &mut entries,
+            app,
+            T::NearestNeighbourMap,
+            "Nearest Neighbour Map",
             &path,
             false,
         );

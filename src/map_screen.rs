@@ -1480,7 +1480,7 @@ impl Atlas {
                         ctx.load_texture(
                             "Mesh Depth",
                             egui::ColorImage::new([side, side], pixels),
-                            egui::TextureOptions::LINEAR,
+                            maps::map_texture_options(),
                         ),
                     ));
                     self.mesh_failed = None;
@@ -1516,11 +1516,16 @@ impl Atlas {
         let side = sidecar
             .resolution()
             .min(ctx.input(|input| input.max_texture_side).max(1));
+        // Sampling is part of the key: egui cannot change texture
+        // options in place, so toggling Nearest Neighbour Map
+        // reshades once in the background (previous texture stays
+        // up meanwhile) and uploads with the new options.
         let key = format!(
-            "{}|{}|{neutral}|{side}|{}",
+            "{}|{}|{neutral}|{side}|{}|{}",
             sidecar.cache_key(),
             params.cache_key(),
-            maps::biome_shading()
+            maps::biome_shading(),
+            maps::nearest_neighbour_map()
         );
         if let Some((texture_key, texture_neutral, texture)) = &self.mesh_texture
             && *texture_key == key

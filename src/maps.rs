@@ -53,6 +53,10 @@ pub struct MapView {
     neutral: Option<egui::TextureHandle>,
     depth_params: DepthParams,
     biome_shading: f32,
+    /// Sampling the depth/neutral textures were uploaded with, so a
+    /// debug toggle re-uploads once instead of leaving stale options
+    /// (egui has no options-only texture update).
+    nearest: bool,
 }
 impl MapView {
     pub(crate) fn estimated_bytes(&self) -> usize {
@@ -90,14 +94,20 @@ impl MapView {
     /// stale until shown, so Refresh never rebuilds every layer.
     pub fn depth_texture(&mut self, ctx: &egui::Context, meta: &Metadata) -> egui::TextureId {
         let params = depth_params();
-        if self.depth_params != params || self.biome_shading != biome_shading() {
+        if self.depth_params != params
+            || self.biome_shading != biome_shading()
+            || self.nearest != nearest_neighbour_map()
+        {
             self.rerender_depth(ctx, meta, params);
         }
         self.depth.id()
     }
     pub fn neutral_depth(&mut self, ctx: &egui::Context, meta: &Metadata) -> egui::TextureId {
         let params = depth_params();
-        if self.depth_params != params || self.biome_shading != biome_shading() {
+        if self.depth_params != params
+            || self.biome_shading != biome_shading()
+            || self.nearest != nearest_neighbour_map()
+        {
             self.rerender_depth(ctx, meta, params);
         }
         // The depth texture is the Biome Map render, tinted for
@@ -117,7 +127,7 @@ impl MapView {
                 ctx.load_texture(
                     "Neutral terrain",
                     egui::ColorImage::new([meta.width, meta.height], pixels),
-                    egui::TextureOptions::LINEAR,
+                    map_texture_options(),
                 )
             })
             .id()
@@ -132,7 +142,10 @@ impl MapView {
         params: DepthParams,
     ) {
         let params = params.sanitized();
-        if self.depth_params == params && self.biome_shading == biome_shading() {
+        if self.depth_params == params
+            && self.biome_shading == biome_shading()
+            && self.nearest == nearest_neighbour_map()
+        {
             return;
         }
         // Update in place rather than allocating a fresh full-map
@@ -149,11 +162,12 @@ impl MapView {
                     true,
                 ),
             ),
-            egui::TextureOptions::LINEAR,
+            map_texture_options(),
         );
         self.neutral = None;
         self.depth_params = params;
         self.biome_shading = biome_shading();
+        self.nearest = nearest_neighbour_map();
     }
 }
 fn profile_pixels(meta: &Metadata) -> Result<usize, String> {
@@ -1150,6 +1164,29 @@ impl ColourDepthState {
 /// flat fill). Shared desktop and web state like the depth
 /// parameters, and changing it bumps the same version the web map
 /// polls so an open web map rebakes its layer images.
+/// Debug nearest-neighbour sampling for the desktop map viewport
+/// terrain textures (depth, neutral depth, Mesh Depth). Off is the
+/// original linear filtering. Viewport only: PNG export and the web
+/// map keep their own sampling, so changing this never bumps the
+/// depth version the web map polls.
+static NEAREST_NEIGHBOUR_MAP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+pub(crate) fn nearest_neighbour_map() -> bool {
+    NEAREST_NEIGHBOUR_MAP.load(std::sync::atomic::Ordering::Relaxed)
+}
+pub(crate) fn set_nearest_neighbour_map(on: bool) {
+    NEAREST_NEIGHBOUR_MAP.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+/// Texture options for viewport terrain textures under the current
+/// debug sampling choice.
+pub(crate) fn map_texture_options() -> egui::TextureOptions {
+    if nearest_neighbour_map() {
+        egui::TextureOptions::NEAREST
+    } else {
+        egui::TextureOptions::LINEAR
+    }
+}
+
 static BIOME_SHADING: std::sync::RwLock<f32> = std::sync::RwLock::new(1.0);
 pub(crate) fn biome_shading() -> f32 {
     BIOME_SHADING
@@ -1983,6 +2020,7 @@ impl PreparedView {
         MapView {
             depth_params: depth_params(),
             biome_shading: biome_shading(),
+            nearest: nearest_neighbour_map(),
             neutral: None,
             borders: self.borders,
             names: self.names,
@@ -1997,7 +2035,7 @@ impl PreparedView {
             depth: ctx.load_texture(
                 format!("Depth {label}"),
                 egui::ColorImage::new([meta.width, meta.height], self.depth),
-                egui::TextureOptions::LINEAR,
+                map_texture_options(),
             ),
         }
     }
