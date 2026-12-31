@@ -101,6 +101,37 @@ for block in re.split(r"\n\t\t\t\[\d+\]\n", section)[1:]:
         add(d, "Destroyed after scan", True)
     if vals.get("encyclopedia", '""') != '""':
         add(d, "Encyclopedia entry", json.loads(vals["encyclopedia"]))
+# HarvestType ordinals from schema evidence when present; the
+# fallback labels are the established SN/BZ enum order.
+def _harvest_labels():
+    labels = {
+        1: "Break",
+        2: "Pick",
+        3: "Damage while alive",
+        4: "Damage when dead",
+        5: "Click",
+    }
+    evidence = BASE / "evidence/HarvestType.cs"
+    if evidence.is_file():
+        members = {
+            int(n): name
+            for name, n in re.findall(
+                r"^\s*(\w+)\s*=\s*(\d+)", evidence.read_text(encoding="utf-8-sig"), re.M
+            )
+        }
+        pretty = {
+            "Break": "Break",
+            "Pick": "Pick",
+            "DamageAlive": "Damage while alive",
+            "DamageDead": "Damage when dead",
+            "Click": "Click",
+        }
+        for ordinal, member in members.items():
+            labels[ordinal] = pretty.get(member, re.sub(r"(?<=[a-z])(?=[A-Z])", " ", member))
+    return labels
+
+
+HARVEST_LABELS = _harvest_labels()
 # TechData explicitly provided non-default properties.
 p = ROOT / "work/inspection/textassets/TechData.txt"
 used.add(p)
@@ -138,37 +169,6 @@ for e in techdata:
         add(d, "Harvest output", name(e["harvestOutput"]))
     if e.get("harvestType"):
         add(d, "Harvest method", HARVEST_LABELS.get(e["harvestType"], str(e["harvestType"])))
-# HarvestType ordinals from schema evidence when present; the
-# fallback labels are the established SN/BZ enum order.
-def _harvest_labels():
-    labels = {
-        1: "Break",
-        2: "Pick",
-        3: "Damage while alive",
-        4: "Damage when dead",
-        5: "Click",
-    }
-    evidence = BASE / "evidence/HarvestType.cs"
-    if evidence.is_file():
-        members = {
-            int(n): name
-            for name, n in re.findall(
-                r"^\s*(\w+)\s*=\s*(\d+)", evidence.read_text(encoding="utf-8-sig"), re.M
-            )
-        }
-        pretty = {
-            "Break": "Break",
-            "Pick": "Pick",
-            "DamageAlive": "Damage while alive",
-            "DamageDead": "Damage when dead",
-            "Click": "Click",
-        }
-        for ordinal, member in members.items():
-            labels[ordinal] = pretty.get(member, re.sub(r"(?<=[a-z])(?=[A-Z])", " ", member))
-    return labels
-
-
-HARVEST_LABELS = _harvest_labels()
 STATS = {
     "daysToGrow": "Alien containment growth (game days)",
     "canBreed": "Can breed in containment",

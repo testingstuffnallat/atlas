@@ -2990,8 +2990,7 @@ def _extract(args):
             variant_parts = [(model_paths[key], position, variant_yaw)]
             if combine(variant_parts, model_output / variant_path):
                 mesh_variants[owner] = variant_path
-                if owner != "UnderDome":
-                    floorplan_variants[owner] = floorplan_from_geometry(variant_parts)
+                floorplan_variants[owner] = floorplan_from_geometry(variant_parts)
         if tech == "BaseWaterPark":
             # Ceiling/floor piece depends on stacking and dome state
             # (Base.BuildRoomGeometry/BuildLargeRoomGeometry): a tank

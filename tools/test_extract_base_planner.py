@@ -711,6 +711,9 @@ class AssemblyVariantTests(unittest.TestCase):
         self.assertIn(
             '"BaseNuclearReactor": {"UnderDome": "RoomNuclearReactorUnderDome"}', source
         )
+        # Every mesh variant needs a floorplan variant with the same
+        # key (validate_floorplans); UnderDome must not be excluded.
+        self.assertNotIn('owner != "UnderDome"', source)
 
 
 class CorridorFaceSlotsTests(unittest.TestCase):
