@@ -378,10 +378,27 @@ def build(
                     "source": "PDAData.scanner",
                 }
             )
-    # The serialized PDAData.encyclopedia unlocked flag is dead:
-    # it does not grant the entry by default (default blueprint
-    # ownership via defaultTech is a separate, live route below),
-    # so no Default acquisition is published from it.
+    # PDAEncyclopedia.Initialize silently adds every entry whose
+    # serialized unlocked flag is set: a live available-from-start
+    # route, separate from defaultTech blueprint ownership.
+    if want_acquisition:
+        ency_section = re.search(
+            r"^\tList`1 encyclopedia\n(.*?)(?=^\t[^\t]|\Z)", pda_text, re.M | re.S
+        )
+        if ency_section:
+            for block in re.split(r"^\t{3}\[\d+\]\n", ency_section[1], flags=re.M)[1:]:
+                key_match = re.search(r'string key = ("(?:\\.|[^"\\])*")', block)
+                if not key_match or not re.search(r"bool unlocked = True\b", block):
+                    continue
+                entry_key = json.loads(key_match[1])
+                if entry_key in entries:
+                    entries[entry_key]["acquisition"].append(
+                        {
+                            "method": "Available From Start",
+                            "description": "Entry is unlocked when the game starts.",
+                            "source": "PDAData.encyclopedia / PDAEncyclopedia.Initialize",
+                        }
+                    )
     # AnalysisTech story goals fire when the trigger TechType is
     # first known (KnownTech.Analyze). An encyclopedia-type goal, or
     # a goal key naming an entry, is an acquisition route for that

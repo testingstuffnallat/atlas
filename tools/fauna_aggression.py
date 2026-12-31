@@ -91,14 +91,28 @@ def aggression_evidence(scalars, documents=None):
             retaliatory = retaliatory or component_retaliatory
         elif name.startswith(DAMAGE_PLAYER_PREFIXES):
             components.append(name)
-            targets.add("player")
+            if "touch" in name.lower() or "contact" in name.lower():
+                # Contact damage only hurts on touch: defensive,
+                # not proactive hostility.
+                targets.add("attacker")
+                retaliatory = True
+            else:
+                targets.add("player")
+        elif name.startswith("Aggressive"):
+            components.append(name)
+            targets.add("target")
         elif name.endswith(ATTACK_SUFFIXES):
             # Attack behaviour only counts beside aggression evidence;
             # recorded so damage values stay attributable.
             components.append(name)
     hostile = any(
         (name in AGGRESSION_COMPONENTS and name != "AggressiveOnDamage")
-        or name.startswith(DAMAGE_PLAYER_PREFIXES)
+        or (
+            name.startswith(DAMAGE_PLAYER_PREFIXES)
+            and "touch" not in name.lower()
+            and "contact" not in name.lower()
+        )
+        or (name.startswith("Aggressive") and name != "AggressiveOnDamage")
         for name in components
     )
     defensive = bool(not hostile and retaliatory and targets == {"attacker"})

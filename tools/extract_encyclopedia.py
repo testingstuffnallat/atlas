@@ -43,8 +43,8 @@ def entries_from_dump(text):
                 image_file=int(image[1]),
                 image_id=int(image[2]),
                 kind=int(re.search(r"SInt32 kind = (\d+)", block)[1]),
-                # Parsed for completeness only: the flag is dead
-                # and is never published as default availability.
+                # Live flag: PDAEncyclopedia.Initialize adds every
+                # unlocked entry at startup.
                 unlocked=bool(re.search(r"bool unlocked = True\b", block)),
             )
         )
@@ -93,6 +93,7 @@ def extract(dump, textures, language, output, only=None):
                 category_ids=parts,
                 body=localized("EncyDesc_" + key),
                 kind=record["kind"],
+                available_from_start=record["unlocked"],
             )
             if record["image_id"]:
                 entry["image"] = (

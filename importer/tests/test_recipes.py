@@ -47,7 +47,8 @@ class RecipesTests(unittest.TestCase):
             ]
         )
         by = {item["id"]: item for item in result}
-        self.assertEqual(set(by), {"made", "raw"})
+        self.assertEqual(set(by), {"made", "raw", "cycle"})
+        self.assertTrue(by["cycle"]["cyclic"])
         self.assertEqual(by["made"]["output"], 4)
         self.assertEqual(by["made"]["ingredients"], [dict(item="raw", quantity=1)])
         self.assertEqual(by["made"]["linked_items"], ["Raw"])

@@ -160,7 +160,7 @@ def material_sampling_summary(report, tile_reports=()):
 
 REFERENCE_TYPES = "Warper,WarperSpawner,WarperMeleeAttack,WarperLastTarget,WarpBall,Base,BaseHullStrength,SolarPanel,ThermalPlant,BaseBioReactor,BaseNuclearReactor,KnownTech,PDAEncyclopedia,PDAScanner,Knife,HeatBlade,StasisRifle,RepulsionCannon,PropulsionCannon,PowerSource"
 PLANNING_TYPES = "MapRoomFunctionality,BaseBioReactor,BaseNuclearReactor,DayNightCycle,WaterTemperatureSimulation"
-FIELD_GUIDE_TYPES = "Eatable,Survival,GrowingPlant,Plantable,FruitPlant,PickPrefab,WaterParkCreature,WaterParkCreatureData,WaterPark,CreatureDeath,Stalker,SeaTreader,SeaTreaderSounds"
+FIELD_GUIDE_TYPES = "HarvestType,Eatable,Survival,GrowingPlant,Plantable,FruitPlant,PickPrefab,WaterParkCreature,WaterParkCreatureData,WaterPark,CreatureDeath,Stalker,SeaTreader,SeaTreaderSounds"
 EVENT_TYPES = "Story.StoryGoal,Story.StoryGoalManager,Story.StoryGoalScheduler,Story.ItemGoal,Story.ItemGoalTracker,Story.BiomeGoal,Story.BiomeGoalTracker,Story.LocationGoal,Story.LocationGoalTracker,Story.CompoundGoal,Story.OnGoalUnlock,StoryGoalCustomEventHandler,CrashedShipExploder,SeaEmperor,SeaEmperorTeleporterTrigger,PrecursorGunStoryEvents,Radio,Story.GoalType,LeakingRadiation,Story.UnlockBlueprintData,Story.UnlockItemData,Story.UnlockSignalData,Incubator,IntroLifepodDirector,LaunchRocket,SubFire"
 
 
@@ -3251,6 +3251,7 @@ class Importer:
         """Prerequisites shared by terrain and catalog: profile, resources,
         placements/slots/biomes/metadata, cave batches."""
         self.world_profile()
+        self.schema(types="SpawnRestrictionEnforcer")
         self.step("Exporting world definitions")
         self.prepare_resources()
         self.step("Decoding placements and spawn slots")

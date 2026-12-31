@@ -84,8 +84,11 @@ for block in re.split(r"\n\t\t\t\[\d+\]\n", section)[1:]:
     d = BYTECH.setdefault(tech, {})
     add(d, "Scan time (s)", float(vals["scanTime"]))
     if vals["isFragment"] == "True":
-        add(d, "Fragments to unlock", int(vals["totalFragments"]))
-        add(d, "Blueprint unlocked", name(int(vals["blueprint"])))
+        add(d, "Fragments to unlock", max(1, int(vals["totalFragments"])))
+    # Non-fragment scans can also grant a blueprint directly.
+    blueprint = int(vals.get("blueprint") or 0)
+    if blueprint:
+        add(d, "Blueprint unlocked", name(blueprint))
     if vals.get("encyclopedia", '""') != '""':
         add(d, "Encyclopedia entry", json.loads(vals["encyclopedia"]))
 # TechData explicitly provided non-default properties.
@@ -104,7 +107,7 @@ for e in techdata:
     for key, label in [
         ("maxCharge", "Energy capacity"),
         ("charge", "Starting charge"),
-        ("energyCost", "Craft energy cost"),
+        ("energyCost", "Vehicle module energy cost"),
         ("craftTime", "Craft time (s)"),
         ("harvestFinalCutBonus", "Final harvest bonus"),
         ("bioReactorCharge", "Bioreactor energy"),
@@ -118,17 +121,38 @@ for e in techdata:
     if e.get("harvestOutput", 0):
         add(d, "Harvest output", name(e["harvestOutput"]))
     if e.get("harvestType"):
-        add(
-            d,
-            "Harvest method",
-            {
-                1: "Break",
-                2: "Pick",
-                3: "Damage while alive",
-                4: "Damage when dead",
-                5: "Click",
-            }.get(e["harvestType"], str(e["harvestType"])),
-        )
+        add(d, "Harvest method", HARVEST_LABELS.get(e["harvestType"], str(e["harvestType"])))
+# HarvestType ordinals from schema evidence when present; the
+# fallback labels are the established SN/BZ enum order.
+def _harvest_labels():
+    labels = {
+        1: "Break",
+        2: "Pick",
+        3: "Damage while alive",
+        4: "Damage when dead",
+        5: "Click",
+    }
+    evidence = BASE / "evidence/HarvestType.cs"
+    if evidence.is_file():
+        members = {
+            int(n): name
+            for name, n in re.findall(
+                r"^\s*(\w+)\s*=\s*(\d+)", evidence.read_text(encoding="utf-8-sig"), re.M
+            )
+        }
+        pretty = {
+            "Break": "Break",
+            "Pick": "Pick",
+            "DamageAlive": "Damage while alive",
+            "DamageDead": "Damage when dead",
+            "Click": "Click",
+        }
+        for ordinal, member in members.items():
+            labels[ordinal] = pretty.get(member, re.sub(r"(?<=[a-z])(?=[A-Z])", " ", member))
+    return labels
+
+
+HARVEST_LABELS = _harvest_labels()
 STATS = {
     "daysToGrow": "Alien containment growth (game days)",
     "canBreed": "Can breed in containment",
@@ -190,7 +214,7 @@ STATS = {
     "aggressiveRange": "Aggression range",
     "regenerationRate": "Regeneration rate",
     "maxCharge": "Maximum charge",
-    "energyCost": "Energy cost",
+    "energyCost": "Vehicle module energy cost",
     "eatEnergy": "Bioreactor energy",
 }
 for entity in META["types"]:

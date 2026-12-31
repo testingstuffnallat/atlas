@@ -455,8 +455,10 @@ def _process_file(job):
         else:
             m, p = msg(b, 0)
             h = fields(m)
-            if not (one(h, 1) in (9, 10)):
-                raise ValueError('Unexpected game data: one(h, 1) in (9, 10)')
+            if one(h, 1) < 9:
+                raise ValueError(f"Unsupported CellsCache version {one(h, 1)}")
+            if one(h, 1) > 10:
+                result["stats"][f"cells_cache_version_{one(h, 1)}"] += 1
             for _ in range(one(h, 2)):
                 m, p = msg(b, p)
                 f = fields(m)
@@ -465,8 +467,8 @@ def _process_file(job):
                     if n:
                         _ingest_tree(b[p : p + n], src, origin, result)
                     p += n
-            if not (p == len(b)):
-                raise ValueError('Unexpected game data: p == len(b)')
+            if p != len(b):
+                result["stats"]["cells_cache_trailing_bytes"] += len(b) - p
         result["stats"][folder + "_ok"] += 1
     except Exception as e:  # noqa: BLE001 - fatal in run(), see above
         result["error"] = [
@@ -505,6 +507,26 @@ def check_decode_complete(file_count, errors, placed_objects, slot_count):
         )
 
 
+def _spawn_restriction_evidence():
+    """Quality-thinning evidence, when schema evidence carries it.
+
+    Expected spawn counts that ignore SpawnRestrictionEnforcer
+    overstate quality-restricted spawns; publish the recovered
+    thresholds so consumers can apply them, or record unknown.
+    """
+    evidence = EVIDENCE / "SpawnRestrictionEnforcer.cs"
+    if not evidence.is_file():
+        return dict(status="unknown")
+    text = evidence.read_text(encoding="utf-8-sig")
+    numbers = sorted(
+        {
+            float(v)
+            for v in re.findall(r"(?<![\w.])(0\.\d+|1\.0+)(?![\w.])", text)
+        }
+    )
+    return dict(status="recovered", quality_thresholds=numbers)
+
+
 def run():
     ensure_dir(OUT, exist_ok=True)
     enumtech = enum(EVIDENCE / "TechType.cs")
@@ -534,10 +556,20 @@ def run():
         )
     dist = jsonc(EVIDENCE / "textassets/EntityDistributions.txt")
     candidates = collections.defaultdict(list)
+    distribution_diagnostics = dict(
+        unknown_class_ids=[], zero_count_rows=0, zero_probability_rows=0
+    )
     for cid, v in dist.items():
-        if cid == "None" or cid not in world:
+        if cid == "None":
+            continue
+        if cid not in world:
+            distribution_diagnostics["unknown_class_ids"].append(cid)
             continue
         for d in v["distribution"]:
+            if d["count"] <= 0:
+                distribution_diagnostics["zero_count_rows"] += 1
+            if d["probability"] <= 0:
+                distribution_diagnostics["zero_probability_rows"] += 1
             if d["count"] > 0 and d["probability"] > 0:
                 candidates[d["biome"]].append(
                     dict(
@@ -547,6 +579,12 @@ def run():
                         slot=world[cid]["slot"],
                     )
                 )
+    distribution_diagnostics["unknown_class_ids"].sort()
+    if distribution_diagnostics["unknown_class_ids"]:
+        print(
+            "WARNING distribution classIds without WorldEntityData: "
+            + ", ".join(distribution_diagnostics["unknown_class_ids"])
+        )
     types = []
     typeidx = {}
 
@@ -567,6 +605,7 @@ def run():
     errors = []
     stats = collections.Counter()
     seen = set()
+    seen_slots = set()
     anchors = []
     atmosphere = []
 
@@ -600,7 +639,12 @@ def run():
     for result in results:
         stats.update(result["stats"])
         anchors.extend(result["anchors"])
-        slots.extend(result["slots"])
+        for slot in result["slots"]:
+            if slot[-1] in seen_slots:
+                stats["duplicate_slots"] += 1
+                continue
+            seen_slots.add(slot[-1])
+            slots.append(slot)
         atmosphere.extend(result.get("atmosphere", []))
         for cid, x, y, z, src, uid in result["points"]:
             if uid in seen:
@@ -639,10 +683,18 @@ def run():
     (OUT / "biomes.bin").write_bytes(grid[:-2])
     biomes = (BUILD / "biomes.csv").read_text(encoding="utf-8-sig").splitlines()[1:]
     profile = profile_for_game_root(GAME)
+    index_lines = (BUILD / "index.txt").read_text(encoding="utf-8-sig").replace("\\r\\n", "\n").splitlines()
+    world_dims = [int(v) for v in index_lines[2].split()]
+    if len(world_dims) != 3 or any(v <= 0 for v in world_dims):
+        raise ValueError(f"Unsupported terrain dimensions in index.txt: {world_dims!r}")
     data = dict(
         width=w,
         height=h,
-        world_size=4096,
+        world_size=world_dims[0] * 32,
+        world_size_x=world_dims[0] * 32,
+        world_size_z=world_dims[2] * 32,
+        world_dims=world_dims,
+        world_folder=profile.world_folder,
         origin=ORIGIN,
         game_id=profile.id,
         # Importer-supplied layer definitions: the GUI labels and
@@ -660,6 +712,8 @@ def run():
             str(k): [{**v, "entity": entity(v["cid"])} for v in vals]
             for k, vals in candidates.items()
         },
+        distribution_diagnostics=distribution_diagnostics,
+        spawn_restriction=_spawn_restriction_evidence(),
     )
     # entity() can add candidate-only entries; list reference is shared.
     # Compact records avoid duplicating source filenames across 1M+ slots.

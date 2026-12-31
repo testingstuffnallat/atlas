@@ -22,7 +22,14 @@ for p in (e.BUILD / "BatchObjectsCache").glob("*.bin"):
             a = e.text(f, 12)
             strings[s] += 1
             atmos[(a, names.get(a, ""))] += 1
-            index = profile_for_game_root(e.GAME).major_layer(s)
+            profile = profile_for_game_root(e.GAME)
+            index = profile.major_layer(s)
+            layer_source = "override-biome"
+            if index is None and names.get(a):
+                # Atmosphere prefab is the game's other authored
+                # layer signal when overrideBiome is unmapped.
+                index = profile.major_layer(names[a])
+                layer_source = "atmosphere-prefab"
             layer = STORAGE_LAYERS[index] if index is not None else None
             results.append(
                 dict(
@@ -31,6 +38,7 @@ for p in (e.BUILD / "BatchObjectsCache").glob("*.bin"):
                     biome=s,
                     atmosphere=a,
                     prefab=names.get(a, ""),
+                    layer_source=layer_source if layer else None,
                 )
             )
 (BASE / "data/cave-batches.json").write_text(
@@ -38,3 +46,6 @@ for p in (e.BUILD / "BatchObjectsCache").glob("*.bin"):
 )
 print("biomes", strings)
 print("atmospheres", atmos)
+unmapped = sum(1 for row in results if row["layer"] is None)
+if unmapped:
+    print(f"WARNING cave batches without a layer: {unmapped} of {len(results)}")
