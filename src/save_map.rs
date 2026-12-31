@@ -229,7 +229,6 @@ pub(crate) struct SaveObject {
     pub(crate) stored: bool,
     pub(crate) attached: bool,
     pub(crate) components: Vec<String>,
-    pub(crate) inventory: Vec<String>,
     pub(crate) layer: MapLayer,
 }
 
@@ -303,6 +302,10 @@ impl Cache {
             return;
         };
 
+        // Structure contents, keyed by the structure's map
+        // object id; the snapshot emits them only there.
+        let mut object_inventories: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
         for (index, object) in snapshot["map_objects"]
             .as_array()
             .into_iter()
@@ -312,6 +315,12 @@ impl Cache {
             let Some(position) = vec3(&object["position"]) else {
                 continue;
             };
+            let inventory = string_list(&object["inventory"]);
+            if !inventory.is_empty() {
+                if let Some(id) = id_string(&object["id"]) {
+                    object_inventories.insert(id, inventory);
+                }
+            }
             self.objects.push(SaveObject {
                 index,
                 id: id_string(&object["id"]).unwrap_or_default(),
@@ -328,7 +337,6 @@ impl Cache {
                 stored: object["stored"].as_bool().unwrap_or(false),
                 attached: object["attached"].as_bool().unwrap_or(false),
                 components: string_list(&object["components"]),
-                inventory: string_list(&object["inventory"]),
                 layer: layer_for(position),
             });
         }
@@ -418,12 +426,8 @@ impl Cache {
                 // Contents live on the structure's map object;
                 // the duplicated structure list is only a
                 // fallback for older snapshots.
-                inventory: self
-                    .objects
-                    .iter()
-                    .find(|object| object.id == id_string(&structure["id"]).unwrap_or_default())
-                    .map(|object| object.inventory.clone())
-                    .filter(|inventory| !inventory.is_empty())
+                inventory: id_string(&structure["id"])
+                    .and_then(|id| object_inventories.get(&id).cloned())
                     .unwrap_or_else(|| string_list(&structure["inventory"])),
                 modules: module_list(&structure["modules"]),
                 layer: layer_for(position),
