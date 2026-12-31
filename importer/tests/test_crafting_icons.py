@@ -232,3 +232,76 @@ class UiIconTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PingIcons(unittest.TestCase):
+    def _export(self, root, names, transparent=()):
+        entries = []
+        for i, name in enumerate(names, 1):
+            entries.append(
+                "<Asset><Name>%s</Name>"
+                "<Container>Assets/Atlases/Pings.spriteatlas</Container>"
+                "<Type>Sprite</Type><PathID>%d</PathID></Asset>" % (name, i)
+            )
+            image = Image.new("RGBA", (5, 4), (0, 0, 0, 0))
+            if name not in transparent:
+                image.putpixel((2, 1), (255, 255, 255, 128))
+            image.save(root / f"{name} @{i}.png")
+        (root / "assets.xml").write_text(
+            "<Assets>" + "".join(entries) + "</Assets>"
+        )
+
+    def test_exact_ping_sprites_full_rect_and_optional_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._export(root, list(m.REQUIRED_PING_TYPES))
+            document = m.export_ping_icons(root, root)
+            self.assertEqual(document["version"], 1)
+            self.assertEqual(
+                document["missing_optional"], ["Sunbeam", "Base", "ControlRoom"]
+            )
+            self.assertEqual(document["icons"]["Lifepod"]["value"], 1)
+            self.assertNotIn("Base", document["icons"])
+            icon = document["icons"]["Beacon"]
+            self.assertEqual((icon["width"], icon["height"]), (5, 4))
+            self.assertEqual(icon["sprite"], "Beacon")
+            with Image.open(root / icon["file"]) as image:
+                self.assertEqual(image.size, (5, 4))
+                self.assertEqual(image.getpixel((0, 0)), (0, 0, 0, 0))
+                self.assertEqual(image.getpixel((2, 1)), (255, 255, 255, 128))
+            saved = json.loads((root / "ping-icons.json").read_text())
+            self.assertEqual(saved, document)
+
+    def test_optional_ping_sprites_included_when_present(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._export(
+                root,
+                list(m.REQUIRED_PING_TYPES) + ["Sunbeam", "Base", "ControlRoom"],
+            )
+            document = m.export_ping_icons(root, root)
+            self.assertEqual(document["missing_optional"], [])
+            self.assertEqual(document["icons"]["Sunbeam"]["value"], 9)
+            self.assertEqual(document["icons"]["Base"]["value"], 10)
+            self.assertEqual(document["icons"]["ControlRoom"]["value"], 20)
+
+    def test_missing_or_transparent_required_ping_sprite_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._export(root, list(m.REQUIRED_PING_TYPES[:-1]))
+            with self.assertRaisesRegex(ValueError, "MapRoomCamera"):
+                m.export_ping_icons(root, root)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._export(
+                root, list(m.REQUIRED_PING_TYPES), transparent=("Signal",)
+            )
+            with self.assertRaisesRegex(ValueError, "Transparent.*Signal"):
+                m.export_ping_icons(root, root)
+
+    def test_ambiguous_ping_sprite_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._export(root, ["Beacon", "beacon"])
+            with self.assertRaisesRegex(ValueError, "Ambiguous Pings Sprite"):
+                m.sprite_index(root, atlas="Pings")

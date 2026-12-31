@@ -59,6 +59,7 @@ mod reference_cache;
 mod relaunch;
 mod resource_estimates;
 mod runtime_log;
+mod save_map;
 mod saves;
 mod setup;
 mod split_data;

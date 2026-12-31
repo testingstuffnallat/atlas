@@ -8,10 +8,10 @@
 //! Interior. There are no door markers.
 
 use crate::base_planner_rules::{
-    Attachment, CELL_SIZE, FLOORPLAN_VERSION, Floorplan, FloorplanClass, Piece, PieceLookup,
-    Placement, attachment_transform, find_piece, ladder_render_transform, occupied_cells,
-    partition_visual, placement_render_yaw, ring_area, rotate, sanitize_floorplan, sanitize_ring,
-    world,
+    Attachment, CELL_SIZE, FLOORPLAN_VERSION, Floorplan, FloorplanClass, FreePlacement, Piece,
+    PieceLookup, Placement, attachment_transform, find_piece, ladder_render_transform,
+    normalize_quaternion, occupied_cells, partition_visual, placement_render_yaw, ring_area,
+    rotate, rotate_quaternion, sanitize_floorplan, sanitize_ring, world,
 };
 use crate::ui_polish::HoverTextOnce as _;
 use eframe::egui::{self, Color32, Pos2, Rect};
@@ -28,47 +28,46 @@ pub struct FloorplanState {
     pub show_interior: bool,
 }
 
-type Polygons = Vec<(Vec<[f32; 2]>, Vec<Vec<[f32; 2]>>)>;
+pub(crate) type Polygons = Vec<(Vec<[f32; 2]>, Vec<Vec<[f32; 2]>>)>;
 
 #[derive(Clone, Debug)]
-struct ConnectionShape {
-    position: [f32; 3],
-    normal: [f32; 3],
-    polygons: Polygons,
+pub(crate) struct ConnectionShape {
+    pub(crate) position: [f32; 3],
+    pub(crate) normal: [f32; 3],
+    pub(crate) polygons: Polygons,
 }
 
 #[derive(Clone, Debug)]
-struct Entry {
-    name: String,
-    #[cfg_attr(not(test), allow(dead_code))]
-    tech: String,
-    cell_type: String,
-    class: FloorplanClass,
+pub(crate) struct Entry {
+    pub(crate) name: String,
+    pub(crate) tech: String,
+    pub(crate) cell_type: String,
+    pub(crate) class: FloorplanClass,
     /// Hatch silhouettes are structural teal, not exterior gold.
-    hatch: bool,
-    unknown: bool,
-    missing_shape: bool,
-    placement_id: Option<u64>,
-    base_id: u64,
-    position: [f32; 3],
-    levels: BTreeSet<i32>,
-    polygons: Polygons,
-    ports: Vec<([f32; 3], [f32; 3])>,
-    walls: Vec<([f32; 3], [f32; 3])>,
-    cells: BTreeSet<[i32; 3]>,
-    connection_shapes: Vec<ConnectionShape>,
+    pub(crate) hatch: bool,
+    pub(crate) unknown: bool,
+    pub(crate) missing_shape: bool,
+    pub(crate) placement_id: Option<u64>,
+    pub(crate) base_id: u64,
+    pub(crate) position: [f32; 3],
+    pub(crate) levels: BTreeSet<i32>,
+    pub(crate) polygons: Polygons,
+    pub(crate) ports: Vec<([f32; 3], [f32; 3])>,
+    pub(crate) walls: Vec<([f32; 3], [f32; 3])>,
+    pub(crate) cells: BTreeSet<[i32; 3]>,
+    pub(crate) connection_shapes: Vec<ConnectionShape>,
 }
 impl Entry {
-    fn interior(&self) -> bool {
+    pub(crate) fn interior(&self) -> bool {
         self.class == FloorplanClass::Interior
     }
-    fn exterior(&self) -> bool {
+    pub(crate) fn exterior(&self) -> bool {
         self.class == FloorplanClass::Exterior
     }
     /// Draw layer within one level: structure, joins, exterior
     /// (including hatch above its parent), then interior pieces
     /// (bulkhead above the connection bridge).
-    fn layer(&self) -> u8 {
+    pub(crate) fn layer(&self) -> u8 {
         match self.class {
             FloorplanClass::Structural => 0,
             FloorplanClass::Exterior => 2,
@@ -78,40 +77,40 @@ impl Entry {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum JoinSource {
+pub(crate) enum JoinSource {
     Cell,
     Wall,
     Exact,
 }
 
 #[derive(Clone, Debug)]
-struct Join {
+pub(crate) struct Join {
     /// Stable route identity: only duplicates of the same route
     /// merge, never merely nearby routes.
-    key: String,
-    position: [f32; 3],
-    normal: [f32; 3],
-    levels: BTreeSet<i32>,
-    vertical: bool,
+    pub(crate) key: String,
+    pub(crate) position: [f32; 3],
+    pub(crate) normal: [f32; 3],
+    pub(crate) levels: BTreeSet<i32>,
+    pub(crate) vertical: bool,
     /// Bridge width in world metres, from the narrower silhouette
     /// opening at the socket.
-    width: f32,
-    endpoints: Option<[[f32; 2]; 2]>,
+    pub(crate) width: f32,
+    pub(crate) endpoints: Option<[[f32; 2]; 2]>,
     /// Authored connection-collar silhouette when imported.
-    collar: Polygons,
-    entries: Option<(usize, usize)>,
-    source: JoinSource,
+    pub(crate) collar: Polygons,
+    pub(crate) entries: Option<(usize, usize)>,
+    pub(crate) source: JoinSource,
 }
 
 #[derive(Clone, Debug, Default)]
-struct Composed {
-    entries: Vec<Entry>,
-    joins: Vec<Join>,
-    levels: Vec<i32>,
-    needs_reimport: bool,
+pub(crate) struct Composed {
+    pub(crate) entries: Vec<Entry>,
+    pub(crate) joins: Vec<Join>,
+    pub(crate) levels: Vec<i32>,
+    pub(crate) needs_reimport: bool,
     /// Placements/attachments omitted by the safety cap or missing
     /// parents; counted and shown as a badge, never silently dropped.
-    omitted: usize,
+    pub(crate) omitted: usize,
 }
 
 fn level_of_y(y: f32) -> i32 {
@@ -765,6 +764,103 @@ fn transformed_floorplan(record: &Floorplan, position: [f32; 3], yaw_degrees: f3
         .collect()
 }
 
+/// Project a catalogue footprint through a full quaternion. The
+/// imported footprint is an XZ silhouette with Y bounds, so its
+/// centre height is the plane transformed and projected; level
+/// assignment separately uses the transformed Y extent.
+fn transformed_floorplan_quaternion(
+    record: &Floorplan,
+    position: [f32; 3],
+    rotation: [f32; 4],
+) -> Polygons {
+    let mut floorplan = record.clone();
+    sanitize_floorplan(&mut floorplan);
+    if !floorplan.is_valid() || normalize_quaternion(rotation).is_none() {
+        return Vec::new();
+    }
+    let centre_y = (floorplan.y_bounds[0] + floorplan.y_bounds[1]) * 0.5;
+    floorplan
+        .polygons
+        .iter()
+        .map(|polygon| {
+            let transform = |ring: &[[f32; 2]]| {
+                ring.iter()
+                    .map(|point| {
+                        let rotated = rotate_quaternion([point[0], centre_y, point[1]], rotation);
+                        [rotated[0] + position[0], rotated[2] + position[2]]
+                    })
+                    .collect::<Vec<_>>()
+            };
+            (
+                transform(&polygon.exterior),
+                polygon.holes.iter().map(|hole| transform(hole)).collect(),
+            )
+        })
+        .collect()
+}
+
+fn free_placement_levels(piece: Option<&Piece>, free: &FreePlacement) -> BTreeSet<i32> {
+    let (mut min_y, mut max_y) = (free.position[1], free.position[1]);
+    if let Some(piece) = piece {
+        let bounds = if piece.floorplan.polygons.is_empty() {
+            [piece.bounds[1], piece.bounds[4]]
+        } else {
+            piece.floorplan.y_bounds
+        };
+        let xs = if piece.floorplan.polygons.is_empty() {
+            [piece.bounds[0], piece.bounds[3]]
+        } else {
+            let mut range = [f32::INFINITY, f32::NEG_INFINITY];
+            for polygon in &piece.floorplan.polygons {
+                for point in &polygon.exterior {
+                    range[0] = range[0].min(point[0]);
+                    range[1] = range[1].max(point[0]);
+                }
+            }
+            range
+        };
+        let zs = if piece.floorplan.polygons.is_empty() {
+            [piece.bounds[2], piece.bounds[5]]
+        } else {
+            let mut range = [f32::INFINITY, f32::NEG_INFINITY];
+            for polygon in &piece.floorplan.polygons {
+                for point in &polygon.exterior {
+                    range[0] = range[0].min(point[1]);
+                    range[1] = range[1].max(point[1]);
+                }
+            }
+            range
+        };
+        if [bounds, xs, zs]
+            .iter()
+            .flatten()
+            .all(|value| value.is_finite())
+        {
+            min_y = f32::INFINITY;
+            max_y = f32::NEG_INFINITY;
+            for x in xs {
+                for y in bounds {
+                    for z in zs {
+                        let rotated = rotate_quaternion([x, y, z], free.rotation);
+                        min_y = min_y.min(free.position[1] + rotated[1]);
+                        max_y = max_y.max(free.position[1] + rotated[1]);
+                    }
+                }
+            }
+        }
+    }
+    if !min_y.is_finite() || !max_y.is_finite() || max_y < min_y {
+        return BTreeSet::from([level_of_y(free.position[1])]);
+    }
+    let low = level_of_y(min_y);
+    let high = level_of_y(max_y);
+    if high - low > 32 {
+        BTreeSet::from([level_of_y((min_y + max_y) * 0.5)])
+    } else {
+        (low..=high).collect()
+    }
+}
+
 fn transformed_polygons(piece: &Piece, position: [f32; 3], yaw_degrees: f32) -> Polygons {
     transformed_floorplan(&piece.floorplan, position, yaw_degrees)
 }
@@ -881,15 +977,17 @@ fn is_hatch(piece: &Piece) -> bool {
     piece.is_hatch()
 }
 
-fn compose(
+pub(crate) fn compose(
     pieces: &(impl PieceLookup + ?Sized),
     placements: &[Placement],
     attachments: &[Attachment],
+    free_placements: &[FreePlacement],
     show_interior: bool,
     floorplan_version: u64,
 ) -> Composed {
-    let mut omitted =
-        placements.len().saturating_sub(5000) + attachments.len().saturating_sub(5000);
+    let mut omitted = placements.len().saturating_sub(5000)
+        + attachments.len().saturating_sub(5000)
+        + free_placements.len().saturating_sub(5000);
     let mut entries: Vec<Entry> = Vec::new();
     for placement in placements.iter().take(5000) {
         if !placement.position.iter().all(|value| value.is_finite()) {
@@ -1529,6 +1627,53 @@ fn compose(
         });
     }
 
+    // Free placements already carry their exact local transform.
+    // They never create structural joins; interior pieces remain
+    // behind Show Interior and exterior pieces draw normally.
+    for free in free_placements.iter().take(5000) {
+        if !free.position.iter().all(|value| value.is_finite())
+            || free.normalized_rotation().is_none()
+        {
+            omitted += 1;
+            continue;
+        }
+        let piece = find_piece(pieces, &free.tech);
+        // Unknown tech is not known to be interior: keep its exact
+        // marker visible with the floor plan instead of hiding it
+        // solely behind Show Interior. Known interiors still gate.
+        let class = piece.map_or(FloorplanClass::Exterior, |piece| piece.floorplan_class());
+        if class == FloorplanClass::Interior && !show_interior {
+            continue;
+        }
+        // Variants are owner/slot-specific; a free placement has
+        // neither, so use only the default catalogue footprint.
+        let polygons = piece.map_or_else(Vec::new, |piece| {
+            transformed_floorplan_quaternion(&piece.floorplan, free.position, free.rotation)
+        });
+        let missing_shape =
+            polygons.is_empty() && piece.is_none_or(|piece| piece.has_usable_geometry());
+        entries.push(Entry {
+            name: piece.map_or_else(|| free.tech.clone(), |piece| piece.display_label()),
+            tech: free.tech.clone(),
+            cell_type: piece.map_or_else(String::new, |piece| piece.cell_type.clone()),
+            class,
+            hatch: piece.is_some_and(is_hatch),
+            // A missing catalogue footprint uses the existing
+            // crossed-disc marker at the exact saved position.
+            unknown: polygons.is_empty(),
+            missing_shape,
+            placement_id: Some(free.id),
+            base_id: free.base_id,
+            position: free.position,
+            levels: free_placement_levels(piece, free),
+            polygons,
+            ports: Vec::new(),
+            walls: Vec::new(),
+            cells: BTreeSet::new(),
+            connection_shapes: Vec::new(),
+        });
+    }
+
     let levels = entries
         .iter()
         .flat_map(|entry| entry.levels.iter().copied())
@@ -2027,7 +2172,9 @@ fn floorplan_geometry(
                 } else {
                     crate::ui_polish::ACCENT()
                 };
-                if entry.missing_shape || (entry.polygons.is_empty() && !entry.unknown) {
+                if (entry.missing_shape && !entry.unknown)
+                    || (entry.polygons.is_empty() && !entry.unknown)
+                {
                     continue;
                 }
                 if entry.polygons.is_empty() {
@@ -2306,6 +2453,7 @@ pub fn show(
     pieces: &(impl PieceLookup + ?Sized),
     placements: &[Placement],
     attachments: &[Attachment],
+    free_placements: &[FreePlacement],
     state: &mut FloorplanState,
     height: f32,
     floorplan_version: u64,
@@ -2318,6 +2466,7 @@ pub fn show(
         pieces,
         placements,
         attachments,
+        free_placements,
         state,
         height,
         floorplan_version,
@@ -2331,6 +2480,7 @@ fn show_with_layout(
     pieces: &(impl PieceLookup + ?Sized),
     placements: &[Placement],
     attachments: &[Attachment],
+    free_placements: &[FreePlacement],
     state: &mut FloorplanState,
     height: f32,
     floorplan_version: u64,
@@ -2340,10 +2490,11 @@ fn show_with_layout(
         pieces,
         placements,
         attachments,
+        free_placements,
         state.show_interior,
         floorplan_version,
     );
-    if placements.is_empty() && attachments.is_empty() {
+    if placements.is_empty() && attachments.is_empty() && free_placements.is_empty() {
         return ShowLayout::default();
     }
     if state
@@ -2573,9 +2724,109 @@ mod tests {
             pieces,
             placements,
             attachments,
+            &[],
             show_interior,
             FLOORPLAN_VERSION,
         )
+    }
+
+    #[test]
+    fn free_placements_use_quaternion_level_and_interior_visibility() {
+        use crate::base_planner_rules::{axis_angle_quaternion, multiply_quaternions};
+        let mut interior = piece("Fabricator", "InteriorModules", "module");
+        interior.floorplan.polygons[0].exterior =
+            vec![[0.0, 0.0], [2.0, 0.0], [2.0, 1.0], [0.0, 1.0]];
+        interior.floorplan.y_bounds = [0.0, 2.0];
+        let exterior = piece("SolarPanel", "ExteriorModules", "exterior");
+        let mut missing = piece("MissingShape", "ExteriorModules", "exterior");
+        missing.floorplan.polygons.clear();
+        let pieces = vec![interior, exterior, missing];
+        let rotation = multiply_quaternions(
+            axis_angle_quaternion([0.0, 1.0, 0.0], 90.0),
+            axis_angle_quaternion([1.0, 0.0, 0.0], 90.0),
+        );
+        let free = vec![
+            FreePlacement {
+                id: 10,
+                base_id: 1,
+                tech: "Fabricator".into(),
+                position: [10.0, CELL_SIZE[1], 20.0],
+                rotation,
+                ..Default::default()
+            },
+            FreePlacement {
+                id: 11,
+                base_id: 1,
+                tech: "SolarPanel".into(),
+                position: [0.0, 0.0, 8.0],
+                ..Default::default()
+            },
+            FreePlacement {
+                id: 12,
+                base_id: 1,
+                tech: "MissingShape".into(),
+                position: [5.0, 0.0, 8.0],
+                ..Default::default()
+            },
+            FreePlacement {
+                id: 13,
+                base_id: 1,
+                tech: "UnknownModdedPiece".into(),
+                position: [7.0, 0.0, 8.0],
+                ..Default::default()
+            },
+        ];
+        let hidden = compose(&pieces, &[], &[], &free, false, FLOORPLAN_VERSION);
+        assert!(
+            !hidden
+                .entries
+                .iter()
+                .any(|entry| entry.tech == "Fabricator")
+        );
+        assert!(
+            hidden
+                .entries
+                .iter()
+                .any(|entry| entry.tech == "SolarPanel")
+        );
+        let missing = hidden
+            .entries
+            .iter()
+            .find(|entry| entry.tech == "MissingShape")
+            .unwrap();
+        assert!(missing.unknown && missing.missing_shape && missing.polygons.is_empty());
+        let unknown = hidden
+            .entries
+            .iter()
+            .find(|entry| entry.tech == "UnknownModdedPiece")
+            .expect("unknown free placement marker stays visible without Show Interior");
+        assert!(unknown.unknown && unknown.polygons.is_empty());
+        assert_eq!(unknown.position, [7.0, 0.0, 8.0]);
+        assert!(!unknown.interior());
+        assert!(hidden.needs_reimport);
+        let geometry = floorplan_geometry(
+            &hidden,
+            Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0)),
+            None,
+        );
+        assert!(!geometry.mesh.indices.is_empty());
+
+        let shown = compose(&pieces, &[], &[], &free, true, FLOORPLAN_VERSION);
+        let fabricator = shown
+            .entries
+            .iter()
+            .find(|entry| entry.tech == "Fabricator")
+            .unwrap();
+        assert!(fabricator.levels.contains(&1), "{:?}", fabricator.levels);
+        let points = &fabricator.polygons[0].0;
+        // Local [2, centre-y 1, 1] through pitch then yaw projects
+        // to plan [10 + 1, 20 - 2].
+        assert!(
+            points
+                .iter()
+                .any(|point| (point[0] - 11.0).abs() < 0.001 && (point[1] - 18.0).abs() < 0.001),
+            "{points:?}"
+        );
     }
 
     #[test]
@@ -3315,6 +3566,7 @@ mod tests {
                                         &pieces,
                                         &placements,
                                         &[],
+                                        &[],
                                         &mut state,
                                         height,
                                         FLOORPLAN_VERSION,
@@ -3347,10 +3599,10 @@ mod tests {
     fn obsolete_floorplan_version_requests_reimport_with_shapes() {
         let pieces = vec![piece("BaseRoom", "BasePieces", "base_cell")];
         let placements = vec![placed(1, "BaseRoom", [0.0, 0.0, 0.0], 0)];
-        let current = compose(&pieces, &placements, &[], false, FLOORPLAN_VERSION);
+        let current = compose(&pieces, &placements, &[], &[], false, FLOORPLAN_VERSION);
         assert!(!current.needs_reimport);
         assert!(!current.entries[0].polygons.is_empty());
-        let obsolete = compose(&pieces, &placements, &[], false, FLOORPLAN_VERSION - 1);
+        let obsolete = compose(&pieces, &placements, &[], &[], false, FLOORPLAN_VERSION - 1);
         assert!(obsolete.needs_reimport);
         assert!(!obsolete.entries[0].polygons.is_empty());
     }
@@ -3445,6 +3697,7 @@ mod tests {
                     wall_slot: Some(0),
                     ..Default::default()
                 }],
+                &[],
                 false,
                 prepared.floorplan_version,
             );
@@ -4049,6 +4302,7 @@ mod tests {
                             ui,
                             &[radio.clone()],
                             &[placed(1, "Radio", [0.0, 0.0, 0.0], 0)],
+                            &[],
                             &[],
                             &mut state,
                             260.0,

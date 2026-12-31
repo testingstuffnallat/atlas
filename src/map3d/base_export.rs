@@ -2,7 +2,7 @@
 //!
 //! Imported planner meshes use Unity coordinates. glTF is right-handed
 //! with Y up, so export reflects Z, reverses triangle winding and
-//! converts each instance yaw to the equivalent glTF rotation. Unique
+//! converts each instance rotation to the equivalent glTF rotation. Unique
 //! meshes, materials and PNG textures are shared between instances.
 
 use super::planner::{Instance, planner_material_policy};
@@ -437,13 +437,17 @@ pub(crate) fn write_glb(
             skipped += 1;
             continue;
         };
-        let half_yaw = -instance.yaw.to_radians() / 2.;
+        // Reflecting Z conjugates the Unity rotation: x/y quaternion
+        // components change sign, z/w do not. This preserves pitch and
+        // roll for free placements as well as ordinary yaw.
+        let [x, y, z, w] = crate::base_planner_rules::normalize_quaternion(instance.rotation)
+            .unwrap_or([0.0, 0.0, 0.0, 1.0]);
         children.push(nodes.len() + 1);
         nodes.push(json!({
             "name": if instance.name.is_empty() { "Base Piece" } else { &instance.name },
             "mesh": mesh,
             "translation": [instance.position[0], instance.position[1], -instance.position[2]],
-            "rotation": [0.0, half_yaw.sin(), 0.0, half_yaw.cos()],
+            "rotation": [-x, -y, z, w],
         }));
     }
     if children.is_empty() {
@@ -616,7 +620,7 @@ mod tests {
             name: "Multipurpose Room".into(),
             mesh: "base-planner-models/room.bin".into(),
             position,
-            yaw,
+            rotation: Instance::yaw_rotation(yaw),
             bounds: [0.; 6],
             color: [1.; 3],
         }

@@ -19,11 +19,14 @@ struct Clipboard {
     version: u32,
     plan: Plan,
     interiors: Vec<rules::Attachment>,
+    #[serde(default)]
+    free_placements: Vec<rules::FreePlacement>,
 }
 /// Selection and focus are not edits; changing them must not wipe redo history.
 fn content_changed(a: &Plan, b: &Plan) -> bool {
     a.placements != b.placements
         || a.attachments != b.attachments
+        || a.free_placements != b.free_placements
         || a.disabled_partitions != b.disabled_partitions
         || a.base_names != b.base_names
         || a.depth != b.depth
@@ -66,6 +69,12 @@ impl Planner {
                     .map(|a| a.id),
             )
             .chain(self.plan.placements.iter().map(|p| p.base_id))
+            .chain(
+                self.plan
+                    .free_placements
+                    .iter()
+                    .flat_map(|item| [item.id, item.base_id]),
+            )
             .max()
             .unwrap_or(0);
         self.next_id = self.next_id.max(max.saturating_add(1));
@@ -142,11 +151,27 @@ impl Planner {
             .filter(|a| self.selected_ids.contains(&a.id) && !copied.contains(&a.parent_id))
             .cloned()
             .collect();
+        let snapshot = self.snapshot(Some(&members));
+        let snapshot_free: BTreeSet<_> = snapshot
+            .free_placements
+            .iter()
+            .map(|item| item.id)
+            .collect();
+        let free_placements = self
+            .plan
+            .free_placements
+            .iter()
+            .filter(|item| {
+                self.selected_ids.contains(&item.id) && !snapshot_free.contains(&item.id)
+            })
+            .cloned()
+            .collect();
         let record = Clipboard {
             format: "atlas-base-components".into(),
             version: 1,
-            plan: self.snapshot(Some(&members)),
+            plan: snapshot,
             interiors,
+            free_placements,
         };
         match serde_json::to_string(&record) {
             Ok(text) => {
@@ -174,13 +199,16 @@ impl Planner {
         let before = self.plan.clone();
         // Apply as one transaction: a rejected interior paste leaves no partial base.
         let result = (|| {
-            if !record.plan.placements.is_empty() {
-                self.apply_saved_plan(record.plan, false)?;
+            let mut incoming = record.plan;
+            incoming.free_placements.extend(record.free_placements);
+            if !incoming.placements.is_empty() || !incoming.free_placements.is_empty() {
+                self.apply_saved_plan(incoming, false)?;
                 let old: BTreeSet<_> = before
                     .placements
                     .iter()
                     .map(|p| p.id)
                     .chain(before.attachments.iter().map(|a| a.id))
+                    .chain(before.free_placements.iter().map(|item| item.id))
                     .collect();
                 self.selected_ids = self
                     .plan
@@ -188,6 +216,7 @@ impl Planner {
                     .iter()
                     .map(|p| p.id)
                     .chain(self.plan.attachments.iter().map(|a| a.id))
+                    .chain(self.plan.free_placements.iter().map(|item| item.id))
                     .filter(|id| !old.contains(id))
                     .collect();
                 self.selected = self

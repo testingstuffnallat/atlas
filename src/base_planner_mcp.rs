@@ -90,6 +90,7 @@ impl Planner {
             &[
                 "placements",
                 "attachments",
+                "free_placements",
                 "disabled_partitions",
                 "depth",
                 "daylight",
@@ -126,9 +127,23 @@ impl Planner {
                 ],
             )?
         }
+        for item in value["free_placements"].as_array().into_iter().flatten() {
+            strict_keys(
+                item,
+                &[
+                    "id",
+                    "base_id",
+                    "tech",
+                    "position",
+                    "rotation",
+                    "charging",
+                    "temperature",
+                ],
+            )?
+        }
         let plan: Plan =
             serde_json::from_value(self.check_shared(value)?).map_err(|e| e.to_string())?;
-        if plan.placements.len() + plan.attachments.len() > 2000 {
+        if plan.placements.len() + plan.attachments.len() + plan.free_placements.len() > 2000 {
             return Err("AI edits are limited to 2000 components per request".into());
         }
         if !plan.disabled_partitions.is_empty()
@@ -189,11 +204,26 @@ impl Planner {
             .map_err(|e| format!("{} (#{}): {e}", piece.name, attachment.id))?;
             attachments.push(attachment.clone());
         }
-        let totals = crate::base_planner_energy::totals(
+        for item in &plan.free_placements {
+            rules::find_piece(&self.data.pieces, &item.tech)
+                .ok_or("Unknown free-standing piece")?;
+            if item.base_id != 0
+                && !plan.placements.iter().any(|placement| {
+                    placement.base_id == item.base_id || placement.id == item.base_id
+                })
+            {
+                return Err(format!(
+                    "Free-standing piece #{} has no base in this design",
+                    item.id
+                ));
+            }
+        }
+        let totals = crate::base_planner_energy::totals_with_free(
             &self.data.rules,
             &self.data.pieces,
             &plan.placements,
             &plan.attachments,
+            &plan.free_placements,
             plan.depth,
             plan.daylight,
         );
@@ -203,6 +233,7 @@ impl Planner {
             .iter()
             .map(|p| &p.tech)
             .chain(plan.attachments.iter().map(|a| &a.tech))
+            .chain(plan.free_placements.iter().map(|item| &item.tech))
         {
             let piece = rules::find_piece(&self.data.pieces, tech).unwrap();
             if !piece.recipe_id.is_empty() {
@@ -238,7 +269,7 @@ impl Planner {
             self.record_edit(before);
         }
         Ok(
-            json!({"applied":apply,"valid":true,"revision":if apply{revision(&self.plan)}else{before_revision},"plan":plan,"summary":summary_value(&totals),"raw_materials":materials,"limitations":"Validation uses Atlas's imported offline placement rules. It does not simulate live game terrain, dynamic obstructions or Unity physics. Power depends on the explicit depth, sunlight, temperature and charging assumptions."}),
+            json!({"applied":apply,"valid":true,"revision":if apply{revision(&self.plan)}else{before_revision},"plan":plan,"summary":summary_value(&totals),"raw_materials":materials,"limitations":"Validation uses Atlas's imported offline placement rules for structural and slot components. Free placements are preserved at their stated transform without game-accurate placement validation. It does not simulate live game terrain, dynamic obstructions or Unity physics. Power depends on the explicit depth, sunlight, temperature and charging assumptions."}),
         )
     }
     pub(crate) fn mcp_view(&mut self, args: &Value) -> Result<Value, String> {
@@ -248,8 +279,13 @@ impl Planner {
             self.view.automation_view(
                 &json!({"first_person":args["first_person"].as_bool().unwrap_or(false)}),
             )?;
-            self.view
-                .frame_plan(self.plan.placements.iter().map(|p| p.position));
+            self.view.frame_plan(
+                self.plan
+                    .placements
+                    .iter()
+                    .map(|p| p.position)
+                    .chain(self.plan.free_placements.iter().map(|item| item.position)),
+            );
         }
         self.view.automation_view(args)
     }
@@ -284,7 +320,7 @@ impl Planner {
         for operation in operations {
             let op = operation["op"].as_str().ok_or("Each edit needs an op")?;
             match op {
-                "place" | "attach" => {
+                "place" | "attach" | "free" => {
                     let allowed = if op == "place" {
                         &[
                             "op",
@@ -298,13 +334,24 @@ impl Planner {
                             "unpowered",
                             "charging_capacity",
                         ][..]
-                    } else {
+                    } else if op == "attach" {
                         &[
                             "op",
                             "id",
                             "parent_id",
                             "tech",
                             "wall_slot",
+                            "temperature",
+                            "charging",
+                        ][..]
+                    } else {
+                        &[
+                            "op",
+                            "id",
+                            "base_id",
+                            "tech",
+                            "position",
+                            "rotation",
                             "temperature",
                             "charging",
                         ][..]
@@ -319,13 +366,16 @@ impl Planner {
                     };
                     next = next.max(id.checked_add(1).ok_or("Component ID overflow")?);
                     piece["id"] = json!(id);
-                    if op == "place" && piece.get("position").is_none() {
+                    if matches!(op, "place" | "free") && piece.get("position").is_none() {
                         return Err("A placed piece needs world-local position [x,y,z]".into());
                     }
-                    value[if op == "place" {
-                        "placements"
-                    } else {
-                        "attachments"
+                    if op == "free" && piece.get("rotation").is_none() {
+                        return Err("A free-standing piece needs rotation [x,y,z,w]".into());
+                    }
+                    value[match op {
+                        "place" => "placements",
+                        "attach" => "attachments",
+                        _ => "free_placements",
                     }]
                     .as_array_mut()
                     .unwrap()
@@ -335,13 +385,16 @@ impl Planner {
                 "remove" => {
                     strict_keys(operation, &["op", "id"])?;
                     let id = operation["id"].as_u64().ok_or("Missing component ID")?;
-                    let exists = ["placements", "attachments"].iter().any(|key| {
-                        value[*key]
-                            .as_array()
-                            .unwrap()
+                    let exists =
+                        ["placements", "attachments", "free_placements"]
                             .iter()
-                            .any(|p| p["id"] == id)
-                    });
+                            .any(|key| {
+                                value[*key]
+                                    .as_array()
+                                    .unwrap()
+                                    .iter()
+                                    .any(|p| p["id"] == id)
+                            });
                     if !exists {
                         return Err(format!("Unknown component #{id}"));
                     }
@@ -353,6 +406,10 @@ impl Planner {
                         .as_array_mut()
                         .unwrap()
                         .retain(|p| p["id"] != id && p["parent_id"] != id);
+                    value["free_placements"]
+                        .as_array_mut()
+                        .unwrap()
+                        .retain(|p| p["id"] != id);
                 }
                 "update" => {
                     strict_keys(
@@ -362,6 +419,8 @@ impl Planner {
                             "id",
                             "position",
                             "yaw",
+                            "rotation",
+                            "base_id",
                             "temperature",
                             "charging",
                             "unpowered",
@@ -376,6 +435,13 @@ impl Planner {
                         .any(|p| p["id"] == id)
                     {
                         "placements"
+                    } else if value["free_placements"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|p| p["id"] == id)
+                    {
+                        "free_placements"
                     } else {
                         "attachments"
                     };
@@ -491,6 +557,70 @@ mod tests {
             .unwrap();
         assert_eq!(f.planner.plan.placements.len(), 1);
     }
+    #[test]
+    fn free_placements_are_preserved_costed_and_editable() {
+        let mut f = Fixture::new("free");
+        f.planner.data.pieces = vec![
+            Piece {
+                id: "room".into(),
+                tech: "BaseRoom".into(),
+                name: "Room".into(),
+                kind: "base_cell".into(),
+                cell_type: "Room".into(),
+                grid_cells: vec![[0, 0, 0]],
+                recipe_id: "room-recipe".into(),
+                ..Default::default()
+            },
+            Piece {
+                id: "fabricator".into(),
+                tech: "Fabricator".into(),
+                name: "Fabricator".into(),
+                recipe_id: "fabricator-recipe".into(),
+                ..Default::default()
+            },
+        ]
+        .into();
+        f.planner.catalog = Catalog::parse(r#"[{"id":"room-recipe","name":"Room","tech_type":"BaseRoom","category":"Builder","ingredients":[{"item":"ti","quantity":2}]},{"id":"fabricator-recipe","name":"Fabricator","tech_type":"Fabricator","category":"Builder","ingredients":[{"item":"ti","quantity":3}]},{"id":"ti","name":"Titanium","category":"Raw"}]"#).unwrap();
+        let mut value = design();
+        value["free_placements"] = json!([{
+            "id":2,"base_id":1,"tech":"Fabricator","position":[1,2,3],
+            "rotation":[0,std::f32::consts::FRAC_1_SQRT_2,0,std::f32::consts::FRAC_1_SQRT_2],"charging":false,"temperature":20
+        }]);
+        let preview = f.planner.mcp_apply(&value, false, None).unwrap();
+        assert_eq!(preview["raw_materials"]["ti"], 5);
+        assert_eq!(preview["plan"]["free_placements"][0]["id"], 2);
+        let revision = f.planner.mcp_state()["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        f.planner.mcp_apply(&value, true, Some(&revision)).unwrap();
+        assert_eq!(f.planner.plan.free_placements.len(), 1);
+        let revision = f.planner.mcp_state()["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        f.planner
+            .mcp_edit(
+                &[json!({"op":"update","id":2,"position":[4,5,6],"rotation":[0,0,0,1]})],
+                true,
+                Some(&revision),
+            )
+            .unwrap();
+        assert_eq!(f.planner.plan.free_placements[0].position, [4.0, 5.0, 6.0]);
+        assert_eq!(
+            f.planner.plan.free_placements[0].rotation,
+            [0.0, 0.0, 0.0, 1.0]
+        );
+        let revision = f.planner.mcp_state()["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        f.planner
+            .mcp_edit(&[json!({"op":"remove","id":2})], true, Some(&revision))
+            .unwrap();
+        assert!(f.planner.plan.free_placements.is_empty());
+    }
+
     #[test]
     fn invalid_layout_unknown_fields_and_failed_persistence_do_not_change_the_plan() {
         let mut f = Fixture::new("rollback");

@@ -725,10 +725,14 @@ fn unreadable_saved_base_shows_unavailable_metrics_not_zeroes() {
         "warnings": ["Atlas could not read this saved base."]
     });
     assert_eq!(
-        saved_base_metrics(&unreadable),
+        saved_base_metrics(
+            &unreadable,
+            &crate::base_planner_rules::PieceCatalog::default()
+        ),
         [
             ("Base Pieces", "–".into()),
             ("Interiors", "–".into()),
+            ("Free-standing", "–".into()),
             ("Depth", "–".into()),
         ]
     );
@@ -740,11 +744,57 @@ fn unreadable_saved_base_shows_unavailable_metrics_not_zeroes() {
         "warnings": []
     });
     assert_eq!(
-        saved_base_metrics(&empty),
+        saved_base_metrics(&empty, &crate::base_planner_rules::PieceCatalog::default()),
         [
             ("Base Pieces", "0".into()),
             ("Interiors", "0".into()),
+            ("Free-standing", "0".into()),
             ("Depth", "0 m".into()),
+        ]
+    );
+
+    // Exterior free-standing pieces and hatches are not interiors;
+    // unknown tech is not assumed interior either.
+    use crate::base_planner_rules::{Piece, PieceCatalog};
+    let catalogue = PieceCatalog::from(vec![
+        Piece {
+            tech: "Fabricator".into(),
+            kind: "module".into(),
+            ..Default::default()
+        },
+        Piece {
+            tech: "SolarPanel".into(),
+            kind: "exterior".into(),
+            ..Default::default()
+        },
+        Piece {
+            tech: "BaseHatch".into(),
+            occupancy: "wall".into(),
+            ..Default::default()
+        },
+    ]);
+    let mixed = serde_json::json!({
+        "name": "Base 2",
+        "plan": {
+            "placements": [{"tech": "BaseRoom"}],
+            "attachments": [{"tech": "Fabricator"}, {"tech": "BaseHatch"}],
+            "free_placements": [
+                {"tech": "SolarPanel"},
+                {"tech": "Fabricator"},
+                {"tech": "UnknownModdedPiece"}
+            ],
+            "depth": 42.0
+        },
+        "world_origin": [0.0, -42.0, 0.0],
+        "warnings": []
+    });
+    assert_eq!(
+        saved_base_metrics(&mixed, &catalogue),
+        [
+            ("Base Pieces", "1".into()),
+            ("Interiors", "2".into()),
+            ("Free-standing", "3".into()),
+            ("Depth", "42 m".into()),
         ]
     );
 
@@ -776,7 +826,7 @@ fn unreadable_saved_base_shows_unavailable_metrics_not_zeroes() {
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(texts.iter().filter(|text| text.as_str() == "–").count(), 3);
+    assert_eq!(texts.iter().filter(|text| text.as_str() == "–").count(), 4);
     assert!(!texts.iter().any(|text| text == "0" || text == "0 m"));
     assert!(
         texts

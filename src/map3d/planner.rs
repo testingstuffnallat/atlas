@@ -288,9 +288,45 @@ pub(crate) struct Instance {
     pub name: String,
     pub mesh: String,
     pub position: V3,
-    pub yaw: f32,
+    /// Authoritative rotation, quaternion `[x, y, z, w]`.
+    pub rotation: [f32; 4],
     pub bounds: [f32; 6],
     pub color: [f32; 3],
+}
+impl Instance {
+    pub fn yaw_rotation(yaw_degrees: f32) -> [f32; 4] {
+        crate::base_planner_rules::axis_angle_quaternion([0.0, 1.0, 0.0], yaw_degrees)
+    }
+    fn rotate(&self, point: V3) -> V3 {
+        crate::base_planner_rules::rotate_quaternion(point, self.rotation)
+    }
+    fn inverse_rotate(&self, point: V3) -> V3 {
+        let [x, y, z, w] = self.rotation;
+        crate::base_planner_rules::rotate_quaternion(point, [-x, -y, -z, w])
+    }
+    fn transform(&self) -> [f32; 16] {
+        let [x, y, z, w] = crate::base_planner_rules::normalize_quaternion(self.rotation)
+            .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+        let p = self.position;
+        [
+            1.0 - 2.0 * (y * y + z * z),
+            2.0 * (x * y + w * z),
+            2.0 * (x * z - w * y),
+            0.0,
+            2.0 * (x * y - w * z),
+            1.0 - 2.0 * (x * x + z * z),
+            2.0 * (y * z + w * x),
+            0.0,
+            2.0 * (x * z + w * y),
+            2.0 * (y * z - w * x),
+            1.0 - 2.0 * (x * x + y * y),
+            0.0,
+            p[0],
+            p[1],
+            p[2],
+            1.0,
+        ]
+    }
 }
 pub(crate) struct Interaction {
     pub rect: egui::Rect,
@@ -385,8 +421,8 @@ impl PickGeometry {
         }
     }
     fn hit(&self, origin: V3, direction: V3, instance: &Instance) -> Option<f32> {
-        let origin = yaw_point(sub(origin, instance.position), -instance.yaw);
-        let direction = yaw_point(direction, -instance.yaw);
+        let origin = instance.inverse_rotate(sub(origin, instance.position));
+        let direction = instance.inverse_rotate(direction);
         self.triangles
             .iter()
             .filter_map(|t| {
@@ -950,13 +986,9 @@ fn mesh_names(instances: &[Instance]) -> BTreeSet<String> {
         .filter(|s| !s.is_empty())
         .collect()
 }
-fn yaw_point(p: V3, yaw: f32) -> V3 {
-    let (s, c) = yaw.to_radians().sin_cos();
-    [p[0] * c + p[2] * s, p[1], -p[0] * s + p[2] * c]
-}
 fn hit_box(origin: V3, direction: V3, instance: &Instance) -> Option<f32> {
-    let o = yaw_point(sub(origin, instance.position), -instance.yaw);
-    let d = yaw_point(direction, -instance.yaw);
+    let o = instance.inverse_rotate(sub(origin, instance.position));
+    let d = instance.inverse_rotate(direction);
     let mut low = 0.0f32;
     let mut high = f32::INFINITY;
     for k in 0..3 {
@@ -1517,7 +1549,7 @@ impl Graphics {
                         mesh.bounds[if bits & 2 == 0 { 1 } else { 4 }],
                         mesh.bounds[if bits & 4 == 0 { 2 } else { 5 }],
                     ];
-                    let world = add(yaw_point(local, instance.yaw), instance.position);
+                    let world = add(instance.rotate(local), instance.position);
                     std::array::from_fn(|r| {
                         matrix[r] * world[0]
                             + matrix[4 + r] * world[1]
@@ -1538,7 +1570,7 @@ impl Graphics {
                         if policy.hidden {
                             continue;
                         }
-                        let center = add(yaw_point(batch.center, instance.yaw), instance.position);
+                        let center = add(instance.rotate(batch.center), instance.position);
                         let clip = [
                             matrix[2] * center[0]
                                 + matrix[6] * center[1]
@@ -1576,11 +1608,7 @@ impl Graphics {
                 })
             });
             for (instance, mesh, batch, transparent, _) in draws {
-                let (s, c) = instance.yaw.to_radians().sin_cos();
-                let p = instance.position;
-                let transform = [
-                    c, 0., -s, 0., 0., 1., 0., 0., s, 0., c, 0., p[0], p[1], p[2], 1.,
-                ];
+                let transform = instance.transform();
                 gl.uniform_matrix_4_f32_slice(self.transform.as_ref(), false, &transform);
                 gl.uniform_3_f32_slice(self.tint.as_ref(), &instance.color);
                 let (texture, material, policy) = batch
@@ -1901,7 +1929,6 @@ mod native_tests {
                 let viewport = info.viewport_in_pixels();
                 let background_rays = Camera {
                     pitch: 0.,
-                    yaw: 0.,
                     ..Default::default()
                 }
                 .background_rays(80. / 64.);
@@ -2100,7 +2127,7 @@ mod native_tests {
                 name: "Square".into(),
                 mesh: "square".into(),
                 position: [0.; 3],
-                yaw: 0.,
+                rotation: Instance::yaw_rotation(0.),
                 bounds: mesh.bounds,
                 color: [1.; 3],
             };
@@ -2133,7 +2160,6 @@ mod native_tests {
                     matrix,
                     Camera {
                         pitch: 0.,
-                        yaw: 0.,
                         ..Default::default()
                     }
                     .background_rays(1.),
@@ -2222,7 +2248,6 @@ mod native_tests {
                     matrix,
                     Camera {
                         pitch: 0.,
-                        yaw: 0.,
                         ..Default::default()
                     }
                     .background_rays(1.),
@@ -2263,7 +2288,6 @@ mod native_tests {
             let expected_water = background_color_for_ndc(
                 Camera {
                     pitch: 0.,
-                    yaw: 0.,
                     ..Default::default()
                 }
                 .background_rays(1.),
@@ -2562,10 +2586,29 @@ mod ghost_preview_tests {
             name: String::new(),
             mesh: mesh.into(),
             position: [0.; 3],
-            yaw: 0.,
+            rotation: Instance::yaw_rotation(0.),
             bounds: [0.; 6],
             color: [1.; 3],
         }
+    }
+
+    #[test]
+    fn instance_transform_uses_full_quaternion() {
+        let mut item = instance(1, "mesh");
+        item.position = [10., 20., 30.];
+        item.rotation = crate::base_planner_rules::axis_angle_quaternion([1., 0., 0.], 90.);
+        let rotated = item.rotate([0., 1., 0.]);
+        assert!(rotated[0].abs() < 0.001);
+        assert!(rotated[1].abs() < 0.001);
+        assert!((rotated[2] - 1.).abs() < 0.001);
+        let inverse = item.inverse_rotate(rotated);
+        assert!((inverse[1] - 1.).abs() < 0.001);
+        let transform = item.transform();
+        assert_eq!(&transform[12..15], &[10., 20., 30.]);
+        // Column-major Y basis is the rotated local +Y axis.
+        assert!(transform[4].abs() < 0.001);
+        assert!(transform[5].abs() < 0.001);
+        assert!((transform[6] - 1.).abs() < 0.001);
     }
 
     #[test]

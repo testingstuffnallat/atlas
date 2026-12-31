@@ -245,6 +245,25 @@ def concise_failure_message(message, label=None):
     return line or f"{label or 'Import'} failed"
 
 
+def child_failure_detail(text):
+    """Last exception/error line from a child process log tail.
+
+    The full traceback stays in the raw import log; this one line is
+    what reaches the orchestrator log and failure summary, so a child
+    dying on an import error names the missing module instead of
+    leaving only an exit code.
+    """
+    lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
+    if "Traceback (most recent call last):" in lines:
+        lines = lines[lines.index("Traceback (most recent call last):") + 1:]
+    for line in reversed(lines):
+        if line.startswith(('File "', "COMMAND ", "[")) or set(line) <= {"^", "~", " "}:
+            continue
+        if re.match(r"^[A-Za-z_][\w.]*(Error|Exception|Exit|Interrupt)\b", line) or "Error:" in line:
+            return concise_failure_message(line)
+    return ""
+
+
 def game_id(root):
     return profile_for_game_root(root).id
 
@@ -1548,16 +1567,18 @@ class Importer:
                 ]
                 # Full output is already in import.log; the raised
                 # message is the concise root cause for summaries.
-                error = RuntimeError(
-                    concise_failure_message(
-                        tail, label or self.stage
-                    )
-                    if (
-                        "assembly architecture is not compatible" in tail
-                        or "filename, directory name, or volume label syntax is incorrect" in tail
-                    )
-                    else f"{label or self.stage} failed (exit {process.returncode})"
-                )
+                if (
+                    "assembly architecture is not compatible" in tail
+                    or "filename, directory name, or volume label syntax is incorrect" in tail
+                    or fs_ops.is_transient_child_failure(returncode=process.returncode)
+                ):
+                    message = concise_failure_message(tail, label or self.stage)
+                else:
+                    message = f"{label or self.stage} failed (exit {process.returncode})"
+                    detail = child_failure_detail(tail)
+                    if detail and detail not in message:
+                        message += f": {detail}"
+                error = RuntimeError(message)
                 error.child_returncode = process.returncode
                 error.child_elapsed = time.monotonic() - started
                 raise error
@@ -2239,8 +2260,17 @@ class Importer:
             shutil.rmtree(fake)
         for name in ("tools", "data", "work"):
             fs_ops.ensure_dir(fake / name, parents=True)
-        for name in ("build_small_caves.py", "game_world.py", "game_profile.py"):
-            shutil.copy2(self.build / "tools" / name, fake / "tools" / name)
+        # Copy the entrypoint's whole sibling-module closure, not a
+        # hand-maintained list: build_small_caves gained an fs_utils
+        # import during the Windows-path work and the old list left
+        # the isolated child dying with ModuleNotFoundError.
+        closure, _ = cache_key.code_closure(
+            [self.build / "tools/build_small_caves.py"],
+            search_dirs=[self.build / "tools"],
+        )
+        for source in sorted(closure):
+            if source.suffix == ".py" and source.parent == self.build / "tools":
+                shutil.copy2(source, fake / "tools" / source.name)
         for path in sorted(folder.iterdir()):
             if path.is_file():
                 try:

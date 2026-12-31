@@ -21,6 +21,17 @@ pub(crate) fn derive_map_layer(
 /// spacing above it. Detail-tile and terrain-texture status lines
 /// overlay the map only while they have something to say, instead
 /// of reserving two permanently blank lines under it.
+type SaveCandidate = (u8, f32, Pick, String);
+
+fn better_candidate(current: &mut Option<SaveCandidate>, candidate: SaveCandidate) {
+    if current
+        .as_ref()
+        .is_none_or(|old| (candidate.0, candidate.1) < (old.0, old.1))
+    {
+        *current = Some(candidate);
+    }
+}
+
 fn map_bottom_reserve(ui: &egui::Ui) -> f32 {
     crate::ui_polish::map_bottom_bar_height(ui) + ui.spacing().item_spacing.y
 }
@@ -54,6 +65,9 @@ impl Atlas {
         }
         if !self.terrain_textures_available {
             self.terrain_colours = false;
+        }
+        if view.is_none() {
+            self.ensure_save_map_imported();
         }
         self.refresh_biome_mesh(ctx);
         if self.object_renders_enabled
@@ -838,11 +852,43 @@ impl Atlas {
                             |ui| {
                             let active = self.save.is_some();
                             ui.add_enabled_ui(active, |ui| {
+                                ui.checkbox(&mut self.save_object_icons, "Object Icons");
+                                ui.checkbox(&mut self.save_floor_plans, "Floor Plans");
+                                ui.add_enabled_ui(self.save_floor_plans, |ui| {
+                                    ui.checkbox(&mut self.save_show_interior, "Show Interior");
+                                });
+                                ui.checkbox(&mut self.save_pda_signals, "PDA Signals");
+                                if self.save_floor_plans
+                                    && self.save_map.builder_catalogue_missing
+                                {
+                                    crate::ui_polish::badge(
+                                        ui,
+                                        "Reimport Builder Catalogue",
+                                        crate::ui_polish::GOLD(),
+                                    );
+                                }
+                                if self.save_floor_plans
+                                    && self.save_map.save_floorplans_missing
+                                {
+                                    crate::ui_polish::badge(
+                                        ui,
+                                        "Reimport Vehicle and Lifepod Floor Plans",
+                                        crate::ui_polish::GOLD(),
+                                    );
+                                }
+                                if self.save_pda_signals && self.save_map.ping_icons_missing {
+                                    crate::ui_polish::badge(
+                                        ui,
+                                        "Reimport PDA Signal Icons",
+                                        crate::ui_polish::GOLD(),
+                                    );
+                                }
                                 ui.checkbox(&mut self.save_player, "Player");
                                 ui.checkbox(&mut self.save_lifepod, "Lifepod");
                                 ui.checkbox(&mut self.save_vehicles, "Vehicles");
                                 ui.checkbox(&mut self.save_bases, "Base Parts");
                                 ui.checkbox(&mut self.save_storage, "Storage");
+                                ui.checkbox(&mut self.save_capsules, "Time Capsules");
                                 ui.checkbox(&mut self.locators_across_layers, "Across Layers")
                                     .hover_text_once(
                                         "Show player and vehicles across layers.",
@@ -1448,6 +1494,8 @@ impl Atlas {
                 }
                 self.paint_grids(ctx, &painter, rect, screen, scale);
                 let mouse = response.hover_pos();
+                let floor_candidate =
+                    self.paint_save_floor_plans(&painter, rect, screen, scale, mouse);
                 let (site_nearest, site_count, site_objects) = self.overlays.paint_sites(
                     &painter,
                     screen,
@@ -1456,8 +1504,9 @@ impl Atlas {
                     &self.visited,
                     |p| !self.layer.is_major() || self.in_layer(p, self.layer, None),
                 );
-                let mut nearest: Option<(f32, Pick)> =
-                    site_nearest.map(|(d, i)| (d, Pick::Site(i)));
+                let site_candidate =
+                    site_nearest.map(|(d, i)| (5, d, Pick::Site(i), String::new()));
+                let mut nearest: Option<(f32, Pick)> = None;
                 let mut drawn = site_count;
                 let mut saved_drawn = 0;
                 let mut saved_cells = std::collections::HashSet::new();
@@ -1530,15 +1579,30 @@ impl Atlas {
                 }
                 if let Some(save) = &self.save {
                     let objects = save["map_objects"].as_array();
-                    for &i in self.save_regular_indices.iter().chain(
-                        self.selected_loaded_types
-                            .iter()
-                            .filter_map(|key| self.loaded_indices.get(key))
-                            .flatten(),
-                    ) {
+                    for &i in self
+                        .save_object_icons
+                        .then_some(&self.save_regular_indices)
+                        .into_iter()
+                        .flatten()
+                        .chain(
+                            self.save_object_icons
+                                .then_some(&self.selected_loaded_types)
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|key| self.loaded_indices.get(key))
+                                .flatten(),
+                        )
+                    {
                         let Some(object) = objects.and_then(|objects| objects.get(i)) else {
                             continue;
                         };
+                        if self.save_floor_plans
+                            && self.save_map.represented_objects.contains(&i)
+                            && (self.save_show_interior
+                                || !self.save_map.represented_interior_objects.contains(&i))
+                        {
+                            continue;
+                        }
                         let category = object["category"].as_str().unwrap_or("Other");
                         let semantic_kind = object["object_kind"].as_str().unwrap_or(category);
                         if !self.saved_kind_enabled(semantic_kind)
@@ -1645,8 +1709,12 @@ impl Atlas {
                         );
                     }
                 }
+                let (signal_candidate, signal_drawn) =
+                    self.paint_save_signals(ctx, &painter, rect, screen, mouse);
+                saved_drawn += signal_drawn;
                 // Custom markers are drawn on top, so they win ties
                 // against object/slot/save markers underneath.
+                let mut pin_candidate = None;
                 if self.show_markers
                     && let Some(mouse) = mouse
                 {
@@ -1654,10 +1722,42 @@ impl Atlas {
                         let tip = screen(pin.position[0], pin.position[1]);
                         let head = tip - Vec2::new(0.0, 10.0);
                         let d = mouse.distance_sq(tip).min(mouse.distance_sq(head));
-                        if d < 144.0 && nearest.is_none_or(|(old, _)| d <= old) {
-                            nearest = Some((d, Pick::Pin(i)));
+                        if d < 144.0 {
+                            better_candidate(
+                                &mut pin_candidate,
+                                (0, d, Pick::Pin(i), pin.name.clone()),
+                            );
                         }
                     }
+                }
+                let hover_candidate = [
+                    pin_candidate.clone(),
+                    signal_candidate.clone(),
+                    nearest.map(|(d, pick)| (2, d, pick, String::new())),
+                    floor_candidate.clone(),
+                    site_candidate.clone(),
+                ]
+                .into_iter()
+                .flatten()
+                .min_by(|a, b| {
+                    (a.0, a.1)
+                        .partial_cmp(&(b.0, b.1))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                if let (Some(mouse), Some((_, _, _, label))) = (mouse, &hover_candidate)
+                    && !label.is_empty()
+                    && !response.dragged()
+                    && !self.placing_pin
+                    && !self.placing_site
+                    && !self.planning.placing
+                {
+                    crate::ui_polish::map_caption(
+                        &painter,
+                        mouse + Vec2::new(12.0, -12.0),
+                        egui::Align2::LEFT_BOTTOM,
+                        label,
+                        egui::TextStyle::Small.resolve(ui.style()),
+                    );
                 }
                 if response.clicked() && self.placing_site {
                     if let Some(mouse) = mouse {
@@ -1695,10 +1795,15 @@ impl Atlas {
                         self.placing_pin = false;
                     }
                 } else if response.clicked() {
-                    self.pick = nearest.map(|(_, p)| p);
+                    self.pick = hover_candidate.map(|(_, _, pick, _)| pick);
                     match self.pick {
                         Some(Pick::Object(i)) => self.inspect_entity = Some(self.objects[i].entity),
-                        Some(Pick::Pin(_)) | Some(Pick::Site(_)) => self.inspect_entity = None,
+                        Some(
+                            Pick::Pin(_)
+                            | Pick::Site(_)
+                            | Pick::SaveStructure(_)
+                            | Pick::SaveSignal(_),
+                        ) => self.inspect_entity = None,
                         _ => {}
                     }
                     if let Some(mouse) = mouse {
@@ -1792,6 +1897,18 @@ impl Atlas {
                             .map(|v| v.as_f64().unwrap_or_default() as f32)
                             .collect::<Vec<_>>()
                             .try_into()
+                            .unwrap_or([0.0; 3]),
+                        Pick::SaveStructure(i) => self
+                            .save_map
+                            .structures
+                            .get(i)
+                            .map(|structure| structure.position)
+                            .unwrap_or([0.0; 3]),
+                        Pick::SaveSignal(i) => self
+                            .save_map
+                            .signals
+                            .get(i)
+                            .map(|signal| signal.position)
                             .unwrap_or([0.0; 3]),
                     };
                     let point = screen(p[0], p[2]);
@@ -2004,6 +2121,369 @@ impl Atlas {
         });
         false
     }
+
+    fn paint_save_floor_plans(
+        &self,
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        screen: impl Fn(f32, f32) -> egui::Pos2,
+        scale: f32,
+        mouse: Option<egui::Pos2>,
+    ) -> Option<SaveCandidate> {
+        if !self.save_floor_plans || self.save.is_none() {
+            return None;
+        }
+        let mut candidate = None;
+        let id_index: std::collections::HashMap<&str, usize> = self
+            .save_map
+            .structures
+            .iter()
+            .enumerate()
+            .map(|(index, structure)| (structure.id.as_str(), index))
+            .collect();
+        let owner_depth = |mut index: usize| {
+            let mut depth = 0usize;
+            let mut seen = std::collections::HashSet::new();
+            while seen.insert(index) {
+                let Some(owner) = self.save_map.structures[index].owner_id.as_deref().or(self
+                    .save_map
+                    .structures[index]
+                    .parent_id
+                    .as_deref())
+                else {
+                    break;
+                };
+                let Some(next) = id_index.get(owner).copied() else {
+                    break;
+                };
+                if next == index {
+                    break;
+                }
+                depth += 1;
+                index = next;
+            }
+            depth
+        };
+        let mut order: Vec<usize> = (0..self.save_map.structures.len()).collect();
+        order.sort_by(|a, b| {
+            owner_depth(*a).cmp(&owner_depth(*b)).then_with(|| {
+                let area = |index: usize| {
+                    let bounds = self.save_map.structures[index].bounds_xz;
+                    (bounds[2] - bounds[0]).abs() * (bounds[3] - bounds[1]).abs()
+                };
+                area(*b).total_cmp(&area(*a))
+            })
+        });
+
+        for index in order {
+            let structure = &self.save_map.structures[index];
+            let min = screen(structure.bounds_xz[0], structure.bounds_xz[3]);
+            let max = screen(structure.bounds_xz[2], structure.bounds_xz[1]);
+            let bounds = egui::Rect::from_min_max(
+                egui::pos2(min.x.min(max.x), min.y.min(max.y)),
+                egui::pos2(min.x.max(max.x), min.y.max(max.y)),
+            )
+            .expand(18.0);
+            if !rect.intersects(bounds) {
+                continue;
+            }
+            let selected = self.pick == Some(Pick::SaveStructure(index));
+            let structure_alpha = self.save_dim_alpha(
+                structure.position,
+                structure.y_range,
+                structure.layer,
+                false,
+                selected,
+            );
+            let lod = crate::save_map::lod_for_span(
+                structure.span_points(scale),
+                self.save_show_interior,
+            );
+            if lod == crate::save_map::Lod::Marker || structure.entries.is_empty() {
+                let point = screen(structure.position[0], structure.position[2]);
+                if rect.expand(18.0).contains(point) {
+                    let colour = crate::ui_polish::ACCENT();
+                    let colour = Color32::from_rgba_unmultiplied(
+                        colour.r(),
+                        colour.g(),
+                        colour.b(),
+                        (structure_alpha * 255.0).round() as u8,
+                    );
+                    painter.circle_filled(point, 4.5 * self.marker_scale, colour);
+                    painter.circle_stroke(
+                        point,
+                        7.0 * self.marker_scale,
+                        Stroke::new(1.4_f32, colour),
+                    );
+                    crate::ui_polish::map_caption(
+                        painter,
+                        point + Vec2::new(10.0, 0.0),
+                        egui::Align2::LEFT_CENTER,
+                        &structure.label,
+                        egui::FontId::proportional(11.0),
+                    );
+                    if let Some(mouse) = mouse {
+                        let distance = mouse.distance_sq(point);
+                        if distance < 144.0 {
+                            better_candidate(
+                                &mut candidate,
+                                (
+                                    4,
+                                    distance,
+                                    Pick::SaveStructure(index),
+                                    structure.label.clone(),
+                                ),
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let depth_centre = (self.min_y + self.max_y) * 0.5;
+            let deck_ranges: Vec<[f32; 2]> = structure
+                .entries
+                .iter()
+                .filter(|entry| entry.class == crate::save_map::EntryClass::Deck)
+                .map(|entry| entry.y_range)
+                .collect();
+            let nearest_deck = deck_ranges
+                .iter()
+                .min_by(|a, b| {
+                    let distance = |range: &[f32; 2]| {
+                        if depth_centre < range[0] {
+                            range[0] - depth_centre
+                        } else if depth_centre > range[1] {
+                            depth_centre - range[1]
+                        } else {
+                            0.0
+                        }
+                    };
+                    distance(a).total_cmp(&distance(b))
+                })
+                .copied();
+            let levels: Vec<i32> = structure
+                .entries
+                .iter()
+                .filter_map(|entry| entry.level)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let nearest_level = levels.iter().copied().min_by(|a, b| {
+                ((*a as f32 * 3.5) - depth_centre)
+                    .abs()
+                    .total_cmp(&((*b as f32 * 3.5) - depth_centre).abs())
+            });
+
+            let mut entry_order: Vec<usize> = (0..structure.entries.len()).collect();
+            entry_order.sort_by(|a, b| {
+                let entry_a = &structure.entries[*a];
+                let entry_b = &structure.entries[*b];
+                (entry_a.y_range[0] + entry_a.y_range[1])
+                    .total_cmp(&(entry_b.y_range[0] + entry_b.y_range[1]))
+                    .then_with(|| entry_a.class.cmp(&entry_b.class))
+            });
+            for entry_index in entry_order {
+                let entry = &structure.entries[entry_index];
+                if entry.class.interior() && lod != crate::save_map::Lod::Interior {
+                    continue;
+                }
+                let mut alpha = self.save_dim_alpha(
+                    entry.position,
+                    entry.y_range,
+                    structure.layer,
+                    false,
+                    selected,
+                );
+                if entry.class == crate::save_map::EntryClass::Deck
+                    && deck_ranges.len() > 1
+                    && nearest_deck.is_some_and(|range| range != entry.y_range)
+                {
+                    alpha *= 0.45;
+                }
+                if levels.len() > 1 && entry.level.is_some() && entry.level != nearest_level {
+                    alpha *= 0.55;
+                }
+                let base = match entry.class {
+                    crate::save_map::EntryClass::Interior => crate::ui_polish::PINK(),
+                    crate::save_map::EntryClass::Exterior => crate::ui_polish::GOLD(),
+                    crate::save_map::EntryClass::Structural
+                    | crate::save_map::EntryClass::Join
+                    | crate::save_map::EntryClass::Deck => crate::ui_polish::ACCENT(),
+                };
+                let fill_alpha = if entry.class.interior() {
+                    alpha * 0.72
+                } else {
+                    alpha * 0.42
+                };
+                let fill = Color32::from_rgba_unmultiplied(
+                    base.r(),
+                    base.g(),
+                    base.b(),
+                    (fill_alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
+                );
+                let stroke = Color32::from_rgba_unmultiplied(
+                    base.r(),
+                    base.g(),
+                    base.b(),
+                    (alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
+                );
+                if entry.polygons.is_empty() {
+                    let point = screen(entry.position[0], entry.position[2]);
+                    if rect.expand(12.0).contains(point) {
+                        painter.circle_filled(point, 3.2 * self.marker_scale, fill);
+                        painter.circle_stroke(
+                            point,
+                            5.0 * self.marker_scale,
+                            Stroke::new(1.2_f32, stroke),
+                        );
+                        if let Some(mouse) = mouse {
+                            let distance = mouse.distance_sq(point);
+                            if distance < 100.0 {
+                                better_candidate(
+                                    &mut candidate,
+                                    (
+                                        if entry.class.interior() { 3 } else { 4 },
+                                        distance,
+                                        Pick::SaveStructure(index),
+                                        entry.name.clone(),
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let mut mesh = egui::Mesh::default();
+                for triangle in &entry.triangles {
+                    let base_index = mesh.vertices.len() as u32;
+                    for point in triangle {
+                        mesh.colored_vertex(screen(point[0], point[1]), fill);
+                    }
+                    mesh.indices
+                        .extend([base_index, base_index + 1, base_index + 2]);
+                }
+                if !mesh.indices.is_empty() {
+                    painter.add(egui::Shape::mesh(mesh));
+                }
+                if lod != crate::save_map::Lod::Simplified {
+                    for polygon in &entry.polygons {
+                        for ring in std::iter::once(&polygon.exterior).chain(polygon.holes.iter()) {
+                            for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+                                painter.line_segment(
+                                    [screen(a[0], a[2]), screen(b[0], b[2])],
+                                    Stroke::new(1.2_f32, stroke),
+                                );
+                            }
+                        }
+                    }
+                }
+                if let Some(mouse) = mouse
+                    && rect.contains(mouse)
+                {
+                    let world = [
+                        structure.position[0]
+                            + (mouse.x - screen(structure.position[0], structure.position[2]).x)
+                                / scale,
+                        structure.position[2]
+                            - (mouse.y - screen(structure.position[0], structure.position[2]).y)
+                                / scale,
+                    ];
+                    if entry
+                        .polygons
+                        .iter()
+                        .any(|polygon| crate::save_map::point_in_polygon(world, polygon))
+                    {
+                        let point = screen(entry.position[0], entry.position[2]);
+                        better_candidate(
+                            &mut candidate,
+                            (
+                                if entry.class.interior() { 3 } else { 4 },
+                                mouse.distance_sq(point),
+                                Pick::SaveStructure(index),
+                                entry.name.clone(),
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        candidate
+    }
+
+    fn paint_save_signals(
+        &mut self,
+        ctx: &egui::Context,
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        screen: impl Fn(f32, f32) -> egui::Pos2,
+        mouse: Option<egui::Pos2>,
+    ) -> (Option<SaveCandidate>, usize) {
+        if !self.save_pda_signals || self.save.is_none() {
+            return (None, 0);
+        }
+        let root = crate::storage::data_dir();
+        let revision = self.save_map.icon_revision;
+        let mut candidate = None;
+        let mut drawn = 0usize;
+        for index in 0..self.save_map.signals.len() {
+            let signal = self.save_map.signals[index].clone();
+            let point = screen(signal.position[0], signal.position[2]);
+            if !rect.expand(20.0).contains(point) {
+                continue;
+            }
+            let selected = self.pick == Some(Pick::SaveSignal(index));
+            let alpha = self.save_dim_alpha(
+                signal.position,
+                [signal.position[1], signal.position[1]],
+                signal.layer,
+                !signal.visible,
+                selected,
+            );
+            let colour = crate::save_map::pda_colour(signal.color_index, alpha);
+            let icon = self.save_map.ping_icon(&signal.ping_type).cloned();
+            let texture = icon.as_ref().and_then(|icon| {
+                let file = if icon.file.contains('/') {
+                    icon.file.clone()
+                } else {
+                    format!("ping-icons/{}", icon.file)
+                };
+                self.save_icons.get(ctx, &root, &file, revision)
+            });
+            let max_size = 24.0 * self.marker_scale;
+            let size = icon.as_ref().map_or(Vec2::splat(max_size), |icon| {
+                if icon.width == 0 || icon.height == 0 {
+                    Vec2::splat(max_size)
+                } else {
+                    let scale = max_size / icon.width.max(icon.height) as f32;
+                    Vec2::new(icon.width as f32 * scale, icon.height as f32 * scale)
+                }
+            });
+            if let Some(texture) = texture {
+                painter.image(
+                    texture.id(),
+                    egui::Rect::from_center_size(point, size),
+                    egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    colour,
+                );
+            } else {
+                painter.circle_stroke(point, max_size * 0.34, Stroke::new(1.6_f32, colour));
+                painter.circle_filled(point, 2.2 * self.marker_scale, colour);
+            }
+            drawn += 1;
+            if let Some(mouse) = mouse {
+                let distance = mouse.distance_sq(point);
+                if distance < (14.0 * self.marker_scale).powi(2) {
+                    better_candidate(
+                        &mut candidate,
+                        (1, distance, Pick::SaveSignal(index), signal.label.clone()),
+                    );
+                }
+            }
+        }
+        (candidate, drawn)
+    }
+
     /// Paint the enabled Grids section overlays. Lines are one
     /// screen point wide at every zoom, matching the web map, and
     /// labels only appear once cells are wide enough on screen to

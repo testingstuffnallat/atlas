@@ -109,6 +109,9 @@ Thumbs.db
 
 # Locally imported game media
 **/crafting-icons/
+**/save-floorplans.json
+**/ping-icons/
+**/ping-icons.json
 **/event-audio/
 *.bank
 *.wav

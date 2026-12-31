@@ -11,7 +11,7 @@ mod tracked;
 use crate::ui_polish::HoverTextOnce as _;
 use tracked::Tracked;
 
-use crate::base_planner_rules::{self as rules, Attachment, Piece, Placement};
+use crate::base_planner_rules::{self as rules, Attachment, FreePlacement, Piece, Placement};
 use crate::crafting_model::{Catalog, Checklist, Node, Plan as MaterialPlan};
 use crate::map3d::planner::{Instance, View};
 use eframe::{egui, glow};
@@ -33,6 +33,9 @@ fn full_daylight() -> f32 {
 struct Plan {
     placements: Tracked<Vec<Placement>>,
     attachments: Tracked<Vec<Attachment>>,
+    /// Older Atlas plans default this to empty.
+    #[serde(default)]
+    free_placements: Tracked<Vec<FreePlacement>>,
     /// Retain unfinished partition plans without applying them to the base.
     disabled_partitions: Tracked<Vec<Attachment>>,
     depth: f32,
@@ -50,6 +53,7 @@ impl Default for Plan {
         Self {
             placements: Default::default(),
             attachments: Default::default(),
+            free_placements: Default::default(),
             disabled_partitions: Default::default(),
             depth: 0.,
             daylight: full_daylight(),
@@ -113,7 +117,10 @@ fn load_workspace(path: &Path) -> (Plan, u64, bool) {
             .and_then(|items| items.as_array())
             .map_or(0, Vec::len)
     };
-    if count("placements") + count("attachments") + count("disabled_partitions")
+    if count("placements")
+        + count("attachments")
+        + count("free_placements")
+        + count("disabled_partitions")
         > saves::MAX_PLAN_COMPONENTS
     {
         return invalid("too many components".into());
@@ -143,6 +150,11 @@ fn load_workspace(path: &Path) -> (Plan, u64, bool) {
                 .iter()
                 .chain(&plan.disabled_partitions)
                 .map(|item| item.id),
+        )
+        .chain(
+            plan.free_placements
+                .iter()
+                .map(|item| item.id.max(item.base_id)),
         )
         .chain(plan.base_names.keys().copied())
         .max()
@@ -182,10 +194,10 @@ impl Branch {
 }
 #[derive(Default)]
 struct DerivedCache {
-    geometry_key: Option<(u64, u64)>,
+    geometry_key: Option<(u64, u64, u64)>,
     group_key: Option<u64>,
-    summary_key: Option<(u64, u64, u32, u32)>,
-    curves_key: Option<(u64, u64, u32, u32, u64)>,
+    summary_key: Option<(u64, u64, u64, u32, u32)>,
+    curves_key: Option<(u64, u64, u64, u32, u32, u64)>,
     /// (selection hash, recoloured instances) – Arc so a frame with an
     /// unchanged selection clones a pointer, not every Instance/String.
     instances: Option<(u64, Arc<[Instance]>)>,
@@ -230,12 +242,13 @@ pub struct Planner {
     floorplan_state: crate::base_floorplan::FloorplanState,
     view_path: PathBuf,
     material_steps: bool,
-    material_key: Option<(u64, u64)>,
+    material_key: Option<(u64, u64, u64)>,
     material_selected: BTreeMap<String, u64>,
     material_calculation: crate::crafting_model_cache::CalculationCache,
     material_checklist: std::cell::RefCell<crate::crafting_model_cache::ChecklistCache>,
     slot: usize,
     auto_slot: bool,
+    free_rotation_step: f32,
     message: crate::ui_polish::TransientStatus,
     icons: crate::icon_cache::Cache,
     view: View,
@@ -317,6 +330,7 @@ impl Planner {
             material_checklist: Default::default(),
             slot: 0,
             auto_slot: true,
+            free_rotation_step: 15.0,
             message,
             icons: Default::default(),
             next_id,
@@ -410,6 +424,16 @@ impl Planner {
         self.view.destroy(gl);
     }
     fn rotate_selection(&mut self) {
+        if self.selected_piece.is_none()
+            && self
+                .plan
+                .free_placements
+                .iter()
+                .any(|item| self.selected_ids.contains(&item.id))
+        {
+            self.rotate_free_selection([0.0, 1.0, 0.0], 90.0);
+            return;
+        }
         let count = self
             .selected_piece
             .as_deref()
@@ -429,6 +453,35 @@ impl Planner {
         {
             self.slot = self.slot / 4 * 4 + [0, 2, 1, 3][self.yaw as usize % 4];
         }
+    }
+    fn rotate_free_selection(&mut self, axis: [f32; 3], degrees: f32) {
+        let rotation = rules::axis_angle_quaternion(axis, degrees);
+        for item in &mut self.plan.free_placements {
+            if self.selected_ids.contains(&item.id) {
+                item.rotation = rules::multiply_quaternions(rotation, item.rotation);
+            }
+        }
+        self.dirty = true;
+    }
+    fn free_for_base(&self, base_id: u64, members: &[u64]) -> Vec<FreePlacement> {
+        let member_ids: BTreeSet<_> = members.iter().copied().collect();
+        let member_bases: BTreeSet<_> = self
+            .plan
+            .placements
+            .iter()
+            .filter(|placement| member_ids.contains(&placement.id) && placement.base_id != 0)
+            .map(|placement| placement.base_id)
+            .collect();
+        self.plan
+            .free_placements
+            .iter()
+            .filter(|item| {
+                item.base_id == base_id
+                    || member_ids.contains(&item.base_id)
+                    || member_bases.contains(&item.base_id)
+            })
+            .cloned()
+            .collect()
     }
     fn id(&mut self) -> u64 {
         let id = self.next_id;
@@ -761,10 +814,27 @@ impl Planner {
         }
     }
     fn remove_components(&mut self, ids: &BTreeSet<u64>) {
+        // Removing every structural placement of a base removes its
+        // free placements too; removing one room does not.
+        let removed_bases: BTreeSet<u64> =
+            self.plan
+                .placements
+                .iter()
+                .filter(|p| ids.contains(&p.id))
+                .map(|p| if p.base_id == 0 { p.id } else { p.base_id })
+                .filter(|base_id| {
+                    !self.plan.placements.iter().any(|p| {
+                        !ids.contains(&p.id) && (p.base_id == *base_id || p.id == *base_id)
+                    })
+                })
+                .collect();
         self.plan.placements.retain(|p| !ids.contains(&p.id));
         self.plan
             .attachments
             .retain(|a| !ids.contains(&a.id) && !ids.contains(&a.parent_id));
+        self.plan
+            .free_placements
+            .retain(|item| !ids.contains(&item.id) && !removed_bases.contains(&item.base_id));
         self.plan
             .disabled_partitions
             .retain(|a| !ids.contains(&a.id) && !ids.contains(&a.parent_id));
@@ -787,10 +857,12 @@ impl Planner {
         let geometry = (
             self.plan.placements.version(),
             self.plan.attachments.version(),
+            self.plan.free_placements.version(),
         );
         let summary = (
             geometry.0,
             geometry.1,
+            geometry.2,
             self.plan.depth.to_bits(),
             self.plan.daylight.to_bits(),
         );
@@ -799,6 +871,7 @@ impl Planner {
             summary.1,
             summary.2,
             summary.3,
+            summary.4,
             self.plan.base_names.version(),
         );
         if cache.geometry_key != Some(geometry) {
@@ -845,6 +918,7 @@ impl Planner {
             .iter()
             .map(|p| &p.tech)
             .chain(plan.attachments.iter().map(|p| &p.tech))
+            .chain(plan.free_placements.iter().map(|p| &p.tech))
         {
             if rules::find_piece(&self.data.pieces, tech).is_none() {
                 return Err(format!(
@@ -878,6 +952,10 @@ impl Planner {
             && saves::component_count(&self.plan)
                 + checked["placements"].as_array().map(Vec::len).unwrap_or(0)
                 + checked["attachments"].as_array().map(Vec::len).unwrap_or(0)
+                + checked["free_placements"]
+                    .as_array()
+                    .map(Vec::len)
+                    .unwrap_or(0)
                 + checked["disabled_partitions"]
                     .as_array()
                     .map(Vec::len)
@@ -911,6 +989,7 @@ impl Planner {
                     })
                     .map(|a| a.id),
             )
+            .chain(plan.free_placements.iter().map(|item| item.id))
             .filter(|id| !represented.contains(id))
             .count()
             + plan.disabled_partitions.len();
@@ -1145,11 +1224,12 @@ impl Planner {
         if let Some(summary) = &self.derived.borrow().summary {
             return summary.clone();
         }
-        let summary = crate::base_planner_energy::totals(
+        let summary = crate::base_planner_energy::totals_with_free(
             &self.data.rules,
             &self.data.pieces,
             &self.plan.placements,
             &self.plan.attachments,
+            &self.plan.free_placements,
             self.plan.depth,
             self.plan.daylight,
         );
@@ -1184,12 +1264,14 @@ impl Planner {
                 .filter(|a| ids.contains(&a.parent_id))
                 .cloned()
                 .collect();
+            let free_placements = self.free_for_base(id, &members);
             let compute = |sun| {
-                crate::base_planner_energy::totals(
+                crate::base_planner_energy::totals_with_free(
                     &self.data.rules,
                     &self.data.pieces,
                     &placed,
                     &attachments,
+                    &free_placements,
                     self.plan.depth,
                     sun,
                 )
@@ -1265,15 +1347,17 @@ impl Planner {
         ui.horizontal(|ui| {
             ui.weak(format!(
                 "{} pieces",
-                self.plan.placements.len() + self.plan.attachments.len()
+                self.plan.placements.len()
+                    + self.plan.attachments.len()
+                    + self.plan.free_placements.len()
             ));
         });
         ui.add_space(crate::ui_polish::SPACE_XS);
         let remove_all = ui.add_enabled(
-            !self.plan.placements.is_empty(),
+            !self.plan.placements.is_empty() || !self.plan.free_placements.is_empty(),
             crate::ui_polish::danger_button("Remove All\u{2026}"),
         );
-        if self.plan.placements.is_empty() {
+        if self.plan.placements.is_empty() && self.plan.free_placements.is_empty() {
             remove_all.disabled_hover_text_once("The plan is already empty.");
         } else if remove_all.clicked() {
             self.confirm_remove_all = true;
@@ -1281,7 +1365,9 @@ impl Planner {
         if self.confirm_remove_all {
             // Whole-plan destructive action: confirm first. The edit is
             // still recorded in history, so Ctrl/Cmd+Z undoes it.
-            let pieces = self.plan.placements.len() + self.plan.attachments.len();
+            let pieces = self.plan.placements.len()
+                + self.plan.attachments.len()
+                + self.plan.free_placements.len();
             match crate::ui_polish::confirm_window(
                 ui.ctx(),
                 "Remove All Pieces?",
@@ -1294,6 +1380,7 @@ impl Planner {
                     self.confirm_remove_all = false;
                     self.plan.placements.clear();
                     self.plan.attachments.clear();
+                    self.plan.free_placements.clear();
                     self.plan.disabled_partitions.clear();
                     self.selected_ids.clear();
                     self.selected = None;
@@ -1307,6 +1394,7 @@ impl Planner {
         ui.separator();
         let groups = self.base_groups();
         let mut remove = BTreeSet::new();
+        let mut grouped_free = BTreeSet::new();
         for (index, (base_id, members)) in groups.into_iter().enumerate() {
             let name = self
                 .plan
@@ -1314,9 +1402,12 @@ impl Planner {
                 .get(&base_id)
                 .cloned()
                 .unwrap_or_else(|| format!("Base {}", index + 1));
+            let free = self.free_for_base(base_id, &members);
+            grouped_free.extend(free.iter().map(|item| item.id));
             let ids: BTreeSet<_> = members
                 .iter()
                 .flat_map(|id| self.descendants(*id))
+                .chain(free.iter().map(|item| item.id))
                 .collect();
             let selected = !ids.is_empty() && ids.iter().all(|id| self.selected_ids.contains(id));
             let mut base_header =
@@ -1467,7 +1558,45 @@ impl Planner {
                         }
                     });
                 }
+                for item in &free {
+                    let name = rules::find_piece(&self.data.pieces, &item.tech)
+                        .map(|p| p.display_label())
+                        .unwrap_or_else(|| crate::identifiers::tech_label(&item.tech, &item.tech));
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.allocate_exact_size(
+                            egui::vec2(
+                                crate::ui_polish::COLLAPSING_INDENT,
+                                crate::ui_polish::row_height(ui),
+                            ),
+                            egui::Sense::hover(),
+                        );
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing = crate::ui_polish::ITEM_SPACING;
+                            ui.set_width(ui.available_width().max(0.0));
+                            if self.planned_piece_row(
+                                ui,
+                                item.id,
+                                &name,
+                                &std::iter::once(item.id).collect(),
+                            ) {
+                                remove.insert(item.id);
+                            }
+                        });
+                    });
+                }
             });
+        }
+        for item in self.plan.free_placements.clone() {
+            if grouped_free.contains(&item.id) {
+                continue;
+            }
+            let name = rules::find_piece(&self.data.pieces, &item.tech)
+                .map(|p| p.display_label())
+                .unwrap_or_else(|| crate::identifiers::tech_label(&item.tech, &item.tech));
+            if self.planned_piece_row(ui, item.id, &name, &std::iter::once(item.id).collect()) {
+                remove.insert(item.id);
+            }
         }
         if !remove.is_empty() {
             self.remove_components(&remove);
@@ -1513,6 +1642,7 @@ impl Planner {
         let key = (
             self.plan.placements.version(),
             self.plan.attachments.version(),
+            self.plan.free_placements.version(),
         );
         if self.material_key != Some(key) {
             self.material_selected.clear();
@@ -1522,6 +1652,7 @@ impl Planner {
                 .iter()
                 .map(|p| &p.tech)
                 .chain(self.plan.attachments.iter().map(|p| &p.tech))
+                .chain(self.plan.free_placements.iter().map(|p| &p.tech))
             {
                 if let Some(piece) = rules::find_piece(&self.data.pieces, key)
                     && self.catalog.items.contains_key(&piece.recipe_id)
@@ -2033,6 +2164,35 @@ impl Planner {
                         }
                     }
                 }
+                for index in 0..self.plan.free_placements.len() {
+                    let piece = &self.plan.free_placements[index];
+                    if crate::base_planner_energy::is_thermal(&piece.tech) {
+                        let name = rules::find_piece(&self.data.pieces, &piece.tech)
+                            .map(|p| p.display_label())
+                            .unwrap_or_else(|| {
+                                crate::identifiers::tech_label(&piece.tech, &piece.tech)
+                            });
+                        let mut temperature = piece.temperature;
+                        let changed = ui
+                            .push_id(piece.id, |ui| {
+                                ui.label(&name);
+                                crate::ui_polish::slider(
+                                    ui,
+                                    egui::Slider::new(&mut temperature, 0.0..=100.0)
+                                        .text("Thermal plant temperature")
+                                        .suffix(" °C"),
+                                    "Thermal plant temperature",
+                                    "100 °C",
+                                )
+                                .changed()
+                            })
+                            .inner;
+                        if changed {
+                            self.plan.free_placements[index].temperature = temperature;
+                            self.dirty = true;
+                        }
+                    }
+                }
                 let summary = self.summary();
                 crate::ui_polish::card(ui, |ui| {
                     crate::ui_polish::stat(
@@ -2364,7 +2524,7 @@ impl Planner {
                     name: piece.display_label(),
                     mesh: mesh.into(),
                     position: p.position,
-                    yaw: render_yaw,
+                    rotation: Instance::yaw_rotation(render_yaw),
                     bounds: piece.bounds,
                     color,
                 });
@@ -2407,7 +2567,7 @@ impl Planner {
                             .unwrap_or_else(|| visual.piece_key.clone()),
                         mesh: mesh.into(),
                         position: visual.position,
-                        yaw: visual.yaw,
+                        rotation: Instance::yaw_rotation(visual.yaw),
                         bounds: [-2.5, -1.75, -2.5, 2.5, 1.75, 2.5],
                         color: [1.; 3],
                     });
@@ -2430,15 +2590,14 @@ impl Planner {
                             .unwrap_or_else(|| "PartitionDoor".into()),
                         mesh: mesh.into(),
                         position: visual.door_position,
-                        yaw: visual.door_yaw,
+                        rotation: Instance::yaw_rotation(visual.door_yaw),
                         bounds: [-2.5, -1.75, -2.5, 2.5, 1.75, 2.5],
                         color: [1.; 3],
                     });
                 }
             }
         }
-        // Structural wall pieces can be placed from outside. Free furniture is a
-        // list/count only: it has no fabricated position inside the room.
+        // Structural wall pieces can be placed from outside.
         for a in &self.plan.attachments {
             let Some(piece) = rules::find_piece(&self.data.pieces, &a.tech) else {
                 continue;
@@ -2471,11 +2630,29 @@ impl Planner {
                     )
                     .to_owned(),
                     position,
-                    yaw,
+                    rotation: Instance::yaw_rotation(yaw),
                     bounds: piece.bounds,
                     color: [1.; 3],
                 });
             }
+        }
+
+        for item in &self.plan.free_placements {
+            let Some(piece) = rules::find_piece(&self.data.pieces, &item.tech) else {
+                continue;
+            };
+            if piece.mesh.is_empty() {
+                continue;
+            }
+            result.push(Instance {
+                id: item.id,
+                name: piece.display_label(),
+                mesh: piece.mesh.clone(),
+                position: item.position,
+                rotation: item.rotation,
+                bounds: piece.bounds,
+                color: [1.; 3],
+            });
         }
 
         result
@@ -2613,6 +2790,70 @@ impl Planner {
                 } else if remove_selected.clicked() {
                     self.remove_selected();
                 }
+                let selected_free: Vec<_> = self
+                    .plan
+                    .free_placements
+                    .iter()
+                    .filter(|item| self.selected_ids.contains(&item.id))
+                    .cloned()
+                    .collect();
+                if let Some(first) = selected_free.first() {
+                    ui.separator();
+                    let name = if selected_free.len() == 1 {
+                        rules::find_piece(&self.data.pieces, &first.tech)
+                            .map(|piece| piece.display_label())
+                            .unwrap_or_else(|| {
+                                crate::identifiers::tech_label(&first.tech, &first.tech)
+                            })
+                    } else {
+                        format!("{} selected", selected_free.len())
+                    };
+                    ui.strong(name);
+                    for (axis, label) in [(0, "X"), (1, "Y"), (2, "Z")] {
+                        let mut value = first.position[axis];
+                        let changed = ui
+                            .horizontal_wrapped(|ui| {
+                                ui.label(label);
+                                ui.add(
+                                    egui::DragValue::new(&mut value)
+                                        .range(-100_000.0..=100_000.0)
+                                        .speed(0.1)
+                                        .suffix(" m"),
+                                )
+                                .changed()
+                            })
+                            .inner;
+                        if changed {
+                            let delta = value - first.position[axis];
+                            for item in &mut self.plan.free_placements {
+                                if self.selected_ids.contains(&item.id) {
+                                    item.position[axis] += delta;
+                                }
+                            }
+                            self.dirty = true;
+                        }
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Rotation");
+                        ui.add(
+                            egui::DragValue::new(&mut self.free_rotation_step)
+                                .range(1.0..=90.0)
+                                .speed(1.0)
+                                .suffix("º"),
+                        );
+                    });
+                    crate::ui_polish::button_group(ui, |ui| {
+                        if ui.button("Yaw").clicked() {
+                            self.rotate_free_selection([0.0, 1.0, 0.0], self.free_rotation_step);
+                        }
+                        if ui.button("Pitch").clicked() {
+                            self.rotate_free_selection([1.0, 0.0, 0.0], self.free_rotation_step);
+                        }
+                        if ui.button("Roll").clicked() {
+                            self.rotate_free_selection([0.0, 0.0, 1.0], self.free_rotation_step);
+                        }
+                    });
+                }
                 import = ui.button("Manage Data").clicked();
             },
         );
@@ -2743,16 +2984,17 @@ impl Planner {
             self.view.controls(ui);
             let instances = self.instances();
             let mut ghost_instances: Vec<Instance> = Vec::new();
-            let floorplan_rect =
-                (self.show_floor_plan && !self.plan.placements.is_empty()).then(|| {
-                    let available = ui.available_rect_before_wrap();
-                    let width = 300.0_f32.min((available.width() - 24.0).max(120.0));
-                    let height = 272.0_f32.min((available.height() - 24.0).max(120.0));
-                    egui::Rect::from_min_size(
-                        egui::pos2(available.right() - width - 12.0, available.top() + 12.0),
-                        egui::vec2(width, height),
-                    )
-                });
+            let floorplan_rect = (self.show_floor_plan
+                && (!self.plan.placements.is_empty() || !self.plan.free_placements.is_empty()))
+            .then(|| {
+                let available = ui.available_rect_before_wrap();
+                let width = 300.0_f32.min((available.width() - 24.0).max(120.0));
+                let height = 272.0_f32.min((available.height() - 24.0).max(120.0));
+                egui::Rect::from_min_size(
+                    egui::pos2(available.right() - width - 12.0, available.top() + 12.0),
+                    egui::vec2(width, height),
+                )
+            });
             let input = self.view.interact_excluding(
                 ui,
                 &instances,
@@ -2774,6 +3016,13 @@ impl Planner {
                             .iter()
                             .find(|a| a.id == id)
                             .map(|a| a.parent_id)
+                    })
+                    .or_else(|| {
+                        self.plan
+                            .free_placements
+                            .iter()
+                            .find(|item| item.id == id)
+                            .map(|item| item.id)
                     })
             });
             if input.inspect || (self.inspect || self.selected_piece.is_none()) && input.place {
@@ -2973,7 +3222,7 @@ impl Planner {
                                 name: piece.display_label(),
                                 mesh: ghost_mesh,
                                 position,
-                                yaw,
+                                rotation: Instance::yaw_rotation(yaw),
                                 bounds: piece.bounds,
                                 color: if valid.is_ok() {
                                     crate::ui_polish::color_tint(crate::ui_polish::GREEN())
@@ -3112,7 +3361,7 @@ impl Planner {
                                 name: piece.display_label(),
                                 mesh: mesh.to_owned(),
                                 position: candidate.position,
-                                yaw: candidate.yaw as f32 * 90.,
+                                rotation: Instance::yaw_rotation(candidate.yaw as f32 * 90.),
                                 bounds: piece.bounds,
                                 color: if valid.is_ok() {
                                     crate::ui_polish::color_tint(crate::ui_polish::GREEN())
@@ -3170,6 +3419,7 @@ impl Planner {
                         &self.data.pieces,
                         &self.plan.placements,
                         &self.plan.attachments,
+                        &self.plan.free_placements,
                         &mut self.floorplan_state,
                         inner.height(),
                         self.data.floorplan_version,
@@ -3249,10 +3499,10 @@ pub(crate) fn benchmark_cpu(args: Vec<PathBuf>) -> Result<(), String> {
     for limit in [
         100usize,
         400,
-        full.placements.len() + full.attachments.len(),
+        full.placements.len() + full.attachments.len() + full.free_placements.len(),
     ] {
         app.plan = full.clone();
-        if limit < full.placements.len() + full.attachments.len() {
+        if limit < full.placements.len() + full.attachments.len() + full.free_placements.len() {
             let room_count = (limit / 8).max(1);
             let members: Vec<_> = full
                 .placements
@@ -3304,7 +3554,7 @@ pub(crate) fn benchmark_cpu(args: Vec<PathBuf>) -> Result<(), String> {
             }
             app.record_edit(before);
             if frame == 7 {
-                cases.push(serde_json::json!({"components":app.plan.placements.len()+app.plan.attachments.len(),"instances":count,"scene_ms":scenes,"panels_ms":panels,"snapshot_ms":snapshots}));
+                cases.push(serde_json::json!({"components":app.plan.placements.len()+app.plan.attachments.len()+app.plan.free_placements.len(),"instances":count,"scene_ms":scenes,"panels_ms":panels,"snapshot_ms":snapshots}));
             }
         }
     }

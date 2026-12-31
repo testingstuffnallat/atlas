@@ -45,6 +45,9 @@ MAP_SECTIONS = [
     "aurora-hazards",
     "sea-treader",
     "vehicle-bay",
+    "save-floorplans",
+    "pda-signal-icons",
+    "builder-catalogue",
 ]
 
 
@@ -54,12 +57,13 @@ class RegistryExpansionTests(unittest.TestCase):
 
     def test_registry_shape_has_no_legacy_sections(self):
         keys = [row["key"] for row in self.registry.data["sections"]]
-        self.assertEqual(len(keys), 34)
+        self.assertEqual(len(keys), 36)
         for legacy in ("terrain", "mesh3d", "terrain-colours", "planning",
                        "field-guide", "base-planner", "map", "crafting"):
             self.assertNotIn(legacy, keys)
         for split in ("aurora-shape", "aurora-hazards", "builder-catalogue",
-                      "placement-rules", "builder-models"):
+                      "placement-rules", "builder-models",
+                      "save-floorplans", "pda-signal-icons"):
             self.assertIn(split, keys)
 
     def test_gitignore_covers_every_registry_generated_name(self):
@@ -144,13 +148,48 @@ class RegistryExpansionTests(unittest.TestCase):
         self.assertIn({"kind": "mesh", "id": "full-quarter"}, ultra["artifacts"])
         self.assertIn({"kind": "grids", "id": "full-1m"}, ultra["artifacts"])
 
+    def test_save_map_sections_are_default_subnautica_map_objects(self):
+        for key, label, files in (
+            ("save-floorplans", "Vehicle and Lifepod Floor Plans",
+             ["save-floorplans.json"]),
+            ("pda-signal-icons", "PDA Signal Icons",
+             ["ping-icons", "ping-icons.json"]),
+        ):
+            section = self.registry.sections[key]
+            self.assertEqual(section["group"], "Map")
+            self.assertEqual(section["label"], label)
+            self.assertEqual(section["files"], files)
+            self.assertEqual(section["games"], ["subnautica"])
+            self.assertTrue(section["default"])
+            self.assertFalse(section["unfinished"])
+            script = self.registry.scripts[section["script"]]
+            self.assertTrue(script["fingerprint_files"])
+            for name in script["fingerprint_files"]:
+                self.assertTrue((BASE.parent / name).is_file(), name)
+        expanded = self.registry.expand_selection(
+            {"checkboxes": ["map-objects"]}, "subnautica"
+        )
+        self.assertEqual(
+            expanded["sections"],
+            ["world", "item-data", "sites",
+             "save-floorplans", "pda-signal-icons"],
+        )
+        nodes = self.registry.script_plan(expanded)
+        planned = {n["section"] for n in nodes if n["kind"] == "section"}
+        self.assertTrue({"save-floorplans", "pda-signal-icons"} <= planned)
+        for node in nodes:
+            if node.get("section") in ("save-floorplans", "pda-signal-icons"):
+                self.assertTrue(node["fingerprint_files"])
+
     def test_below_zero_has_no_mini2_or_subnautica_only_sections(self):
         for preset in ("low", "standard", "ultra"):
             expanded = self.registry.expand_selection(
                 {"basic_preset": preset}, "below-zero"
             )
             self.assertEqual(
-                expanded["sections"], ["world", "item-data", "sites"], preset
+                expanded["sections"],
+                ["world", "item-data", "sites", "builder-catalogue"],
+                preset,
             )
             self.assertTrue(
                 all(not a["id"].startswith("mini2")

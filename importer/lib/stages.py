@@ -491,6 +491,49 @@ def extract_vehicle_bay(context, node):
     return _stage_files(context, node, ["mvb-placement.json", "mvb-placement-mask.bin"])
 
 
+def extract_save_floorplans(context, node):
+    importer = _imp(context)
+    importer.schema(types="PingType,CyclopsRooms")
+    staging = context.staging(node["id"])
+    importer.tool(
+        "extract_save_floorplans.py",
+        "--game", importer.game,
+        "--output", staging / "save-floorplans.json",
+        "--work", importer.build / "work/save-floorplans",
+        "--assetstudio", importer.args.assetstudio,
+        "--dotnet", importer.args.dotnet,
+        "--schema-probe", importer.schema_probe_path(),
+        "--model-cache", importer.model_cache_path(),
+        "--enttech", importer.build / "evidence/EntTechData.txt",
+        "--evidence", importer.build / "evidence",
+        "--language", _language(importer),
+    )
+    return staging
+
+
+def extract_pda_signal_icons(context, node):
+    importer = _imp(context)
+    config = importer.build / "work/media-tools.json"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(
+        json.dumps(
+            dict(dotnet=str(importer.args.dotnet),
+                 assetstudio=str(importer.args.assetstudio))
+        ),
+        encoding="utf-8",
+    )
+    staging = context.staging(node["id"])
+    importer.tool(
+        "extract_crafting_icons.py",
+        "--mode", "pings",
+        "--game", importer.game,
+        "--tool-config", config,
+        "--output", staging,
+        "--work", importer.build / "work/ping-icons",
+    )
+    return staging
+
+
 # ---------------------------------------------------------------- artifacts
 
 def extract_palette(context, node):

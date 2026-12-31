@@ -218,8 +218,12 @@ impl Library {
                 .map_or(0, Vec::len)
         };
         if count("placements") > MAX_PLAN_COMPONENTS
-            || count("attachments") + count("disabled_partitions") > MAX_PLAN_COMPONENTS
-            || count("placements") + count("attachments") + count("disabled_partitions")
+            || count("attachments") + count("free_placements") + count("disabled_partitions")
+                > MAX_PLAN_COMPONENTS
+            || count("placements")
+                + count("attachments")
+                + count("free_placements")
+                + count("disabled_partitions")
                 > MAX_PLAN_COMPONENTS
         {
             return Err("This plan contains too many components.".into());
@@ -348,7 +352,10 @@ pub(super) fn suspend_partitions(plan: &mut Plan) -> usize {
 /// Every component that counts against the plan limit, disabled
 /// partitions included, so merge/load checks cannot disagree.
 pub(super) fn component_count(plan: &Plan) -> usize {
-    plan.placements.len() + plan.attachments.len() + plan.disabled_partitions.len()
+    plan.placements.len()
+        + plan.attachments.len()
+        + plan.free_placements.len()
+        + plan.disabled_partitions.len()
 }
 
 pub(super) fn validate(plan: &Plan) -> Result<(), String> {
@@ -400,6 +407,24 @@ pub(super) fn validate(plan: &Plan) -> Result<(), String> {
             || item.tech.len() > MAX_TECH_NAME_BYTES
         {
             return Err("Invalid interior component or missing parent room.".into());
+        }
+    }
+    for item in &plan.free_placements {
+        if item.id == 0
+            || item.id > u64::MAX / 2
+            || item.base_id > u64::MAX / 2
+            || !ids.insert(item.id)
+            || item.tech.is_empty()
+            || item.tech.len() > MAX_TECH_NAME_BYTES
+            || !item
+                .position
+                .iter()
+                .all(|value| value.is_finite() && value.abs() < 1_000_000.)
+            || item.normalized_rotation().is_none()
+            || !item.temperature.is_finite()
+            || item.temperature.abs() > 10_000.
+        {
+            return Err("Invalid free-standing component record.".into());
         }
     }
     Ok(())
@@ -467,8 +492,56 @@ fn subset(
             .retain(|p| ids.contains(&p.parent_id));
         copy.gathered.clear();
     }
+    let groups = groups(&copy, pieces);
+    // Resolve each free placement to its base group before group
+    // membership rewrites placement base IDs. A zero base ID is
+    // unambiguous only when the copied plan has one base.
+    let mut group_by_base = BTreeMap::new();
+    for (base, ids) in &groups {
+        group_by_base.insert(*base, *base);
+        for id in ids {
+            group_by_base.entry(*id).or_insert(*base);
+        }
+    }
+    let placement_group: BTreeMap<u64, u64> = groups
+        .iter()
+        .flat_map(|(base, ids)| ids.iter().map(move |id| (*id, *base)))
+        .collect();
+    for placement in &copy.placements {
+        if placement.base_id != 0
+            && let Some(base) = placement_group.get(&placement.id)
+        {
+            group_by_base.entry(placement.base_id).or_insert(*base);
+        }
+    }
+    let mut free_groups: Vec<Option<u64>> = copy
+        .free_placements
+        .iter()
+        .map(|free| {
+            if free.base_id == 0 {
+                (groups.len() == 1).then(|| groups[0].0)
+            } else {
+                group_by_base.get(&free.base_id).copied()
+            }
+        })
+        .collect();
+    if members.is_some() {
+        let mut retained = Vec::new();
+        for (free, group) in copy.free_placements.iter().zip(&free_groups) {
+            if group.is_some() {
+                retained.push(free.clone());
+            }
+        }
+        copy.free_placements = retained.into();
+        free_groups.retain(|group| group.is_some());
+    }
+    for (free, group) in copy.free_placements.iter_mut().zip(&free_groups) {
+        if let Some(base) = group {
+            free.base_id = *base;
+        }
+    }
     let mut names = BTreeMap::new();
-    for (index, (base, ids)) in groups(&copy, pieces).into_iter().enumerate() {
+    for (index, (base, _ids)) in groups.into_iter().enumerate() {
         names.insert(
             base,
             plan.base_names
@@ -476,10 +549,10 @@ fn subset(
                 .cloned()
                 .unwrap_or_else(|| format!("Base {}", index + 1)),
         );
-        for p in &mut copy.placements {
-            if ids.contains(&p.id) {
-                p.base_id = base;
-            }
+    }
+    for p in &mut copy.placements {
+        if let Some(base) = placement_group.get(&p.id) {
+            p.base_id = *base;
         }
     }
     copy.base_names = names.into();
@@ -623,6 +696,12 @@ impl Planner {
                             .chain(&self.plan.disabled_partitions)
                             .map(|a| a.id),
                     )
+                    .chain(
+                        self.plan
+                            .free_placements
+                            .iter()
+                            .map(|item| item.id.max(item.base_id)),
+                    )
                     .max()
                     .unwrap_or(0)
                     .saturating_add(1),
@@ -639,6 +718,12 @@ impl Planner {
                         .map(|a| a.id),
                 )
                 .chain(incoming.placements.iter().map(|p| p.base_id))
+                .chain(
+                    incoming
+                        .free_placements
+                        .iter()
+                        .flat_map(|item| [item.id, item.base_id]),
+                )
                 .filter(|id| *id != 0)
             {
                 if let std::collections::btree_map::Entry::Vacant(entry) = remap.entry(id) {
@@ -649,24 +734,35 @@ impl Planner {
                 }
             }
             // Place beside the current footprint, on the same five-metre grid.
-            let offset = if self.plan.placements.is_empty() || incoming.placements.is_empty() {
+            let offset = if (self.plan.placements.is_empty()
+                && self.plan.free_placements.is_empty())
+                || (incoming.placements.is_empty() && incoming.free_placements.is_empty())
+            {
                 0.
             } else {
                 let right = self
                     .plan
                     .placements
                     .iter()
-                    .map(|p| {
-                        let extra = rules::find_piece(&self.data.pieces, &p.tech)
+                    .map(|p| (p.tech.as_str(), p.position[0]))
+                    .chain(
+                        self.plan
+                            .free_placements
+                            .iter()
+                            .map(|p| (p.tech.as_str(), p.position[0])),
+                    )
+                    .map(|(tech, x)| {
+                        let extra = rules::find_piece(&self.data.pieces, tech)
                             .map(|piece| piece.bounds[3].abs().max(piece.bounds[5].abs()))
                             .unwrap_or(30.);
-                        p.position[0] + extra
+                        x + extra
                     })
                     .fold(f32::NEG_INFINITY, f32::max);
                 let left = incoming
                     .placements
                     .iter()
                     .map(|p| p.position[0])
+                    .chain(incoming.free_placements.iter().map(|p| p.position[0]))
                     .fold(f32::INFINITY, f32::min);
                 ((right + 20. - left) / rules::CELL_SIZE[0]).ceil() * rules::CELL_SIZE[0]
             };
@@ -691,6 +787,18 @@ impl Planner {
                     a.charging = true;
                 }
             }
+            for item in &mut incoming.free_placements {
+                item.id = remap[&item.id];
+                item.base_id = if item.base_id == 0 {
+                    0
+                } else {
+                    remap[&item.base_id]
+                };
+                item.position[0] += offset;
+                if crate::base_planner_energy::is_charger(&item.tech) {
+                    item.charging = true;
+                }
+            }
             for (id, name) in incoming.base_names {
                 if let Some(&new) = remap.get(&id) {
                     self.plan.base_names.insert(new, name);
@@ -698,6 +806,7 @@ impl Planner {
             }
             self.plan.placements.extend(incoming.placements);
             self.plan.attachments.extend(incoming.attachments);
+            self.plan.free_placements.extend(incoming.free_placements);
             self.plan
                 .disabled_partitions
                 .extend(incoming.disabled_partitions);
@@ -713,6 +822,12 @@ impl Planner {
                         .iter()
                         .chain(&self.plan.disabled_partitions)
                         .map(|a| a.id),
+                )
+                .chain(
+                    self.plan
+                        .free_placements
+                        .iter()
+                        .map(|item| item.id.max(item.base_id)),
                 )
                 .chain(self.plan.base_names.keys().copied())
                 .max()
@@ -817,7 +932,9 @@ impl Planner {
                 |ui| {
                     ui.label(format!(
                         "{} components",
-                        draft.plan.placements.len() + draft.plan.attachments.len()
+                        draft.plan.placements.len()
+                            + draft.plan.attachments.len()
+                            + draft.plan.free_placements.len()
                     ));
                     ui.add(
                         egui::TextEdit::singleline(&mut draft.name)
@@ -967,7 +1084,7 @@ impl Planner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rules::{Attachment, Placement};
+    use rules::{Attachment, FreePlacement, Placement};
 
     fn placement(id: u64, base_id: u64) -> Placement {
         Placement {
@@ -1006,6 +1123,57 @@ mod tests {
         assert_eq!(plan.depth, 42.0);
         // Legacy files predate daylight; they were made at full daylight.
         assert_eq!(plan.daylight, 1.0);
+        assert!(plan.free_placements.is_empty());
+    }
+
+    fn free(id: u64, base_id: u64) -> FreePlacement {
+        FreePlacement {
+            id,
+            base_id,
+            tech: "Fabricator".into(),
+            position: [1.0, 2.0, 3.0],
+            rotation: [
+                0.0,
+                std::f32::consts::FRAC_1_SQRT_2,
+                0.0,
+                std::f32::consts::FRAC_1_SQRT_2,
+            ],
+            charging: true,
+            temperature: 20.0,
+        }
+    }
+
+    #[test]
+    fn free_placements_round_trip_and_validate() {
+        let mut plan = plan_with(vec![placement(1, 10)]);
+        plan.free_placements = vec![free(2, 10)].into();
+        let value = serde_json::to_value(&plan).unwrap();
+        assert!(
+            (value["free_placements"][0]["rotation"][1].as_f64().unwrap()
+                - std::f64::consts::FRAC_1_SQRT_2)
+                .abs()
+                < 0.000001
+        );
+        let decoded: Plan = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.free_placements[0], free(2, 10));
+        assert!(validate(&decoded).is_ok());
+        assert_eq!(component_count(&decoded), 2);
+
+        let mut invalid = decoded.clone();
+        invalid.free_placements[0].id = 1;
+        assert!(validate(&invalid).is_err());
+        let mut invalid = decoded.clone();
+        invalid.free_placements[0].rotation = [0.0; 4];
+        assert!(validate(&invalid).is_err());
+        let mut invalid = decoded.clone();
+        invalid.free_placements[0].position[0] = f32::NAN;
+        assert!(validate(&invalid).is_err());
+        let mut invalid = decoded;
+        invalid.free_placements = (0..MAX_PLAN_COMPONENTS)
+            .map(|index| free(index as u64 + 100, 10))
+            .collect::<Vec<_>>()
+            .into();
+        assert!(validate(&invalid).is_err());
     }
 
     #[test]
@@ -1123,6 +1291,24 @@ mod tests {
     }
 
     #[test]
+    fn merge_remaps_and_offsets_free_placements() {
+        let root = seed_dir("merge-free");
+        let mut planner = Planner::new(root.join("data"), root.join("state"));
+        planner.plan = plan_with(vec![placement(1, 10)]);
+        planner.next_id = 100;
+        let mut incoming = plan_with(vec![placement(1, 10)]);
+        incoming.free_placements = vec![free(2, 10)].into();
+        planner.apply_saved_plan(incoming, false).unwrap();
+        assert_eq!(planner.plan.free_placements.len(), 1);
+        let item = &planner.plan.free_placements[0];
+        assert!(item.id >= 100);
+        assert!(item.base_id >= 100);
+        assert!(item.position[0] > 1.0);
+        assert_eq!(item.rotation, free(2, 10).rotation);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn groups_use_base_id_and_legacy_zero_stays_separate() {
         let pieces: &[rules::Piece] = &[];
         // Legacy plan: every base_id is 0, so nothing is merged by
@@ -1162,6 +1348,7 @@ mod tests {
             },
         ]
         .into();
+        plan.free_placements = vec![free(6, 10), free(7, 20)].into();
         plan.base_names = BTreeMap::from([(10, "Home".to_owned())]).into();
         plan.gathered = BTreeSet::from(["Titanium".to_owned()]).into();
 
@@ -1172,6 +1359,14 @@ mod tests {
             vec![4]
         );
         assert_eq!(copy.base_names.get(&10).map(String::as_str), Some("Home"));
+        assert_eq!(
+            copy.free_placements
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>(),
+            vec![6]
+        );
+        assert_eq!(copy.free_placements[0].base_id, 10);
         assert!(copy.gathered.is_empty());
 
         // Unnamed bases get a generated name in a whole-plan snapshot.
@@ -1181,6 +1376,7 @@ mod tests {
             whole.base_names.get(&20).map(String::as_str),
             Some("Base 2")
         );
+        assert_eq!(whole.free_placements.len(), 2);
     }
 
     fn attachment(id: u64, tech: &str) -> Attachment {

@@ -1646,8 +1646,11 @@ impl Setup {
     /// Checking a grid, mesh, mapping or Mesh Depth auto-selects
     /// Map Objects and Map Overlays.
     fn seed_map_sections(&mut self) {
-        for key in crate::data_manager::MAP_OBJECTS_KEYS {
-            self.setup_sections.insert(key.to_owned());
+        for part in crate::data_manager::parts_for_keys(
+            self.profile,
+            &crate::data_manager::MAP_OBJECTS_KEYS,
+        ) {
+            self.setup_sections.insert(part.key.clone());
         }
         for part in crate::data_manager::parts_for_keys(
             self.profile,
@@ -2141,9 +2144,12 @@ impl Setup {
             ImportMode::Section(key) if key == "map-objects" => "Map Objects".into(),
             ImportMode::Section(key) if key == "map-overlays" => "Map Overlays".into(),
             ImportMode::Sections(keys)
-                if crate::data_manager::MAP_OBJECTS_KEYS
-                    .iter()
-                    .all(|key| keys.contains(*key)) =>
+                if crate::data_manager::parts_for_keys(
+                    self.profile,
+                    &crate::data_manager::MAP_OBJECTS_KEYS,
+                )
+                .iter()
+                .all(|part| keys.contains(&part.key)) =>
             {
                 "Map Objects".into()
             }
@@ -3098,6 +3104,10 @@ impl Setup {
         };
         add(&mut sections, &crate::data_manager::MAP_OBJECTS_KEYS);
         add(&mut sections, &crate::data_manager::MAP_OVERLAYS_KEYS);
+        // Base and free-placement floor plans on the map need the
+        // Builder Catalogue after every Basic import, even when the
+        // Base Planning card is off.
+        add(&mut sections, &["builder-catalogue"]);
         let cards: [&[&str]; 5] = [
             &crate::data_manager::CRAFTING_KEYS,
             &crate::data_manager::BASE_KEYS,
@@ -3753,9 +3763,13 @@ impl Setup {
             }
             // Map Objects: world, item data and sites composite.
             let objects_info = self.keys_info(&crate::data_manager::MAP_OBJECTS_KEYS, statuses);
-            let mut objects = crate::data_manager::MAP_OBJECTS_KEYS
+            let object_parts = crate::data_manager::parts_for_keys(
+                self.profile,
+                &crate::data_manager::MAP_OBJECTS_KEYS,
+            );
+            let mut objects = object_parts
                 .iter()
-                .all(|key| self.setup_sections.contains(*key));
+                .all(|part| self.setup_sections.contains(&part.key));
             let mut objects_changed = false;
             crate::data_manager::columns_row(
                 ui,
@@ -3780,8 +3794,8 @@ impl Setup {
             );
             if objects_changed {
                 if objects {
-                    for key in crate::data_manager::MAP_OBJECTS_KEYS {
-                        self.setup_sections.insert(key.to_owned());
+                    for part in &object_parts {
+                        self.setup_sections.insert(part.key.clone());
                     }
                 } else {
                     // Unchecking Objects unchecks dependents,
@@ -4563,6 +4577,13 @@ mod tests {
                 for key in crate::data_manager::MAP_OVERLAYS_KEYS {
                     assert!(setup.setup_sections.contains(key), "{key} overlay");
                 }
+                for key in ["save-floorplans", "pda-signal-icons"] {
+                    assert!(setup.setup_sections.contains(key), "{key} save map");
+                }
+            } else {
+                for key in ["save-floorplans", "pda-signal-icons"] {
+                    assert!(!setup.setup_sections.contains(key), "{key} Subnautica only");
+                }
             }
         }
         // Cards off removes their data; map objects/overlays stay.
@@ -4570,6 +4591,9 @@ mod tests {
         setup.basic_cards = [false; 5];
         setup.apply_basic_selection();
         assert!(setup.setup_sections.contains("world"));
+        assert!(setup.setup_sections.contains("builder-catalogue"));
+        assert!(setup.setup_sections.contains("save-floorplans"));
+        assert!(setup.setup_sections.contains("pda-signal-icons"));
         assert!(!setup.setup_sections.contains("recipes"));
         assert!(!setup.setup_sections.contains("event-entries"));
     }

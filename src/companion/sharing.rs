@@ -86,6 +86,16 @@ impl Dashboard {
                 .and_then(|i| i.base["placements"].as_array())
                 .map(Vec::len)
                 .unwrap_or(0);
+            let attachments = input
+                .as_ref()
+                .and_then(|i| i.base["attachments"].as_array())
+                .map(Vec::len)
+                .unwrap_or(0);
+            let free_placements = input
+                .as_ref()
+                .and_then(|i| i.base["free_placements"].as_array())
+                .map(Vec::len)
+                .unwrap_or(0);
             card(ui, |ui| {
                 ui.strong("Share a Base Design");
                 ui.add(
@@ -93,7 +103,14 @@ impl Dashboard {
                         .hint_text("Base Plan Name")
                         .desired_width(ui.available_width()),
                 );
-                metrics(ui, &[("Base Pieces", pieces.to_string())]);
+                metrics(
+                    ui,
+                    &[
+                        ("Base Pieces", pieces.to_string()),
+                        ("Attachments", attachments.to_string()),
+                        ("Free-standing", free_placements.to_string()),
+                    ],
+                );
             });
             card(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -199,16 +216,18 @@ impl Dashboard {
                         &[
                             ("Base Pieces", count("placements")),
                             ("Attachments", count("attachments")),
+                            ("Free-standing", count("free_placements")),
                         ],
                     );
                     let preview_error = crate::companion_model::validate_base_value(base).err();
                     let floorplan_key = match &preview_error {
                         Some(error) => format!("invalid:{error}"),
                         None => format!(
-                            "{}:{}:{}:{}",
+                            "{}:{}:{}:{}:{}",
                             plan.name,
                             count("placements"),
                             count("attachments"),
+                            count("free_placements"),
                             floorplan_plan_key(base)
                         ),
                     };
@@ -345,6 +364,16 @@ fn without_suspended_partitions(
     (kept, suspended)
 }
 
+fn parse_free_placements(
+    plan: &Value,
+) -> Result<Vec<crate::base_planner_rules::FreePlacement>, String> {
+    match plan.get("free_placements") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(value) => serde_json::from_value(value.clone())
+            .map_err(|error| format!("Could not read this base design: {error}")),
+    }
+}
+
 pub(super) fn base_floorplan(
     ui: &mut egui::Ui,
     catalog: &crate::base_planner_rules::PieceCatalog,
@@ -383,6 +412,13 @@ pub(super) fn base_floorplan(
             }
         },
     };
+    let free_placements = match parse_free_placements(plan) {
+        Ok(free_placements) => free_placements,
+        Err(error) => {
+            ui.colored_label(crate::ui_polish::RED(), error);
+            return;
+        }
+    };
     // Suspended partitions never render in previews, matching the
     // planner: legacy partition attachments and the plan's
     // disabled_partitions are counted in the omitted badge instead.
@@ -398,6 +434,7 @@ pub(super) fn base_floorplan(
         catalog,
         &placements,
         &attachments,
+        &free_placements,
         state,
         height,
         floorplan_version,
@@ -444,6 +481,28 @@ mod tests {
         );
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn shared_free_placements_round_trip_and_parse_for_preview() {
+        let mut plan = SharedPlan::empty("Free".into());
+        plan.base = Some(serde_json::json!({
+            "placements":[{"id":1,"base_id":10,"tech":"BaseRoom","position":[0,0,0],"yaw":0}],
+            "attachments":[],
+            "free_placements":[{"id":2,"base_id":10,"tech":"Fabricator","position":[1,2,3],"rotation":[0,std::f32::consts::FRAC_1_SQRT_2,0,std::f32::consts::FRAC_1_SQRT_2],"charging":false,"temperature":20}]
+        }));
+        let decoded = SharedPlan::decode(&plan.encode().unwrap()).unwrap();
+        let base = base_only(decoded).unwrap().base.unwrap();
+        let free = parse_free_placements(&base).unwrap();
+        assert_eq!(free.len(), 1);
+        assert_eq!(free[0].tech, "Fabricator");
+        assert_eq!(free[0].position, [1.0, 2.0, 3.0]);
+        assert!((free[0].rotation[1] - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.000001);
+        assert!(
+            parse_free_placements(&serde_json::json!({}))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

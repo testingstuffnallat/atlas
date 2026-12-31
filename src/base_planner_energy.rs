@@ -3,7 +3,7 @@
 //! Imported numeric rules are extracted from the selected game. There are no
 //! fallback generation rates or storage capacities: unknown imports are surfaced
 //! in the summary. Power values use units per game second, not per rendered frame.
-use crate::base_planner_rules::{self, Attachment, Piece, Placement};
+use crate::base_planner_rules::{self, Attachment, FreePlacement, Piece, Placement};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -403,11 +403,24 @@ fn power_piece(
 /// Disconnected bases have separate initial hull reserves. Their energy totals
 /// are still shown as an inventory-wide planning estimate, not a simulated relay
 /// network or a prediction of fuel endurance/day-night duty cycles.
+#[cfg(test)]
 pub fn totals(
     rules: &Value,
     pieces: &(impl base_planner_rules::PieceLookup + ?Sized),
     placed: &[Placement],
     attachments: &[Attachment],
+    depth: f32,
+    daylight: f32,
+) -> Summary {
+    totals_with_free(rules, pieces, placed, attachments, &[], depth, daylight)
+}
+
+pub fn totals_with_free(
+    rules: &Value,
+    pieces: &(impl base_planner_rules::PieceLookup + ?Sized),
+    placed: &[Placement],
+    attachments: &[Attachment],
+    free_placements: &[FreePlacement],
     depth: f32,
     daylight: f32,
 ) -> Summary {
@@ -557,6 +570,54 @@ pub fn totals(
             daylight,
             attachment.temperature,
             placement.unpowered,
+            None,
+        );
+    }
+    let mut owner_by_base: BTreeMap<u64, &Placement> = BTreeMap::new();
+    for placement in placed {
+        owner_by_base.entry(placement.id).or_insert(placement);
+        if placement.base_id != 0 {
+            owner_by_base.entry(placement.base_id).or_insert(placement);
+        }
+    }
+    for free in free_placements {
+        let Some(piece) = base_planner_rules::find_piece(pieces, &free.tech) else {
+            summary
+                .unknown
+                .push(format!("Missing catalogue entry {}", free.tech));
+            continue;
+        };
+        let owner = (free.base_id != 0)
+            .then(|| owner_by_base.get(&free.base_id).copied())
+            .flatten();
+        let effective_depth = (depth - free.position[1]).max(0.0);
+        // Only an explicit imported per-piece integrity value proves
+        // a free placement changes hull strength. Cell/face table
+        // values describe fitted structural faces, not furniture.
+        if piece.integrity != 0.0 {
+            match owner
+                .and_then(|placement| network.get(&root(&parent, placement.id)))
+                .copied()
+                .zip(depth_scaled(piece.integrity, effective_depth, rules))
+            {
+                Some((index, value)) => summary.networks[index].integrity += value,
+                None => {
+                    summary.integrity_known = false;
+                    summary
+                        .unknown
+                        .push(format!("{} has no base network in this plan", piece.name));
+                }
+            }
+        }
+        power_piece(
+            &mut summary,
+            free.id,
+            rules,
+            piece,
+            effective_depth,
+            daylight,
+            free.temperature,
+            owner.is_some_and(|placement| placement.unpowered),
             None,
         );
     }
@@ -957,6 +1018,43 @@ mod tests {
             totals(&r, &pieces, &placed, &[], 5.0, 1.0).consumption,
             12.0,
         );
+    }
+
+    #[test]
+    fn free_placements_contribute_power_and_explicit_integrity_only() {
+        let mut solar = piece("SolarPanel");
+        solar.integrity = 2.0;
+        let catalog = [room(), solar, piece("BatteryCharger"), piece("Chair")];
+        let mut room = placed(1, "Room");
+        room.base_id = 10;
+        let free = vec![
+            FreePlacement {
+                id: 2,
+                base_id: 10,
+                tech: "SolarPanel".into(),
+                position: [0.0, 25.0, 0.0],
+                ..Default::default()
+            },
+            FreePlacement {
+                id: 3,
+                base_id: 10,
+                tech: "BatteryCharger".into(),
+                charging: true,
+                ..Default::default()
+            },
+            FreePlacement {
+                id: 4,
+                base_id: 10,
+                tech: "Chair".into(),
+                ..Default::default()
+            },
+        ];
+        let result = totals_with_free(&rules(), &catalog, &[room], &[], &free, 50.0, 1.0);
+        close(result.production, 1.5);
+        close(result.consumption, 4.0);
+        // Initial 6 + room -6 at depth + explicit free integrity 2.
+        close(result.integrity, 2.0);
+        assert!(result.unknown.is_empty(), "{:?}", result.unknown);
     }
 
     #[test]

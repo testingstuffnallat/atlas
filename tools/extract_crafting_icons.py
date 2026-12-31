@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export the game's Items SpriteAtlas exactly as SpriteManager.Get(TechType) resolves it.
+"""Export the game's Items and Pings SpriteAtlases exactly as SpriteManager resolves them.
 
 AssetStudio handles SpriteAtlas render-data lookup, atlas crop, packing rotation and
 Unity's bottom-left texture coordinates. No texture-name guessing is used.
@@ -58,7 +58,7 @@ def atlas_dependencies(catalog, atlas="Items"):
     return sorted(set(result))
 
 
-def sprite_index(folder, dumps=None):
+def sprite_index(folder, dumps=None, atlas="Items"):
     result = {}
     for asset in ET.parse(folder / "assets.xml").getroot().findall("Asset"):
         if asset.findtext("Type") != "Sprite":
@@ -67,24 +67,24 @@ def sprite_index(folder, dumps=None):
         # decoration or encyclopedia Sprite from a different atlas.
         name, path_id = asset.findtext("Name"), asset.findtext("PathID")
         if dumps is None:
-            belongs = (
-                asset.findtext("Container", "").lower().endswith("/items.spriteatlas")
+            belongs = asset.findtext("Container", "").lower().endswith(
+                "/" + atlas.lower() + ".spriteatlas"
             )
         else:
             sprite = json.loads(
                 (dumps / f"{name} @{path_id}.txt").read_text(encoding="utf-8-sig")
             )
-            belongs = sprite.get("m_AtlasTags") == ["Items"]
+            belongs = [str(tag).casefold() for tag in sprite.get("m_AtlasTags") or []] == [atlas.casefold()]
         if not belongs:
             continue
         if not name or not path_id or "/" in name or "\\" in name:
             raise ValueError("Invalid Sprite identity")
         key = name.casefold()
         if key in result:
-            raise ValueError("Ambiguous Items Sprite: " + name)
+            raise ValueError(f"Ambiguous {atlas} Sprite: " + name)
         result[key] = folder / f"{name} @{path_id}.png"
     if not result:
-        raise ValueError("No Items SpriteAtlas sprites exported")
+        raise ValueError(f"No {atlas} SpriteAtlas sprites exported")
     return result
 
 
@@ -100,14 +100,14 @@ def missing_recipe_icons(recipes, index):
         if item["tech_type"].casefold() not in index
     ]
 
-def export_atlas_icons(exported, output, dumps=None):
+def export_atlas_icons(exported, output, dumps=None, atlas="Items", folder_name="crafting-icons", index_name="crafting-icons.json"):
     """Keep every exact Items sprite, including raw food, seeds and cuttings.
 
     Recipe membership is not an icon inventory: most uncooked foods and planting
     materials are never crafted. The same game atlas serves those items too.
     """
-    index = sprite_index(exported, dumps)
-    destination = output / "crafting-icons"
+    index = sprite_index(exported, dumps, atlas)
+    destination = output / folder_name
     ensure_dir(destination, parents=True, exist_ok=True)
     result = {}
     for source in index.values():
@@ -122,11 +122,85 @@ def export_atlas_icons(exported, output, dumps=None):
             name = hashlib.sha256(source.read_bytes()).hexdigest() + ".png"
             pixels.save(destination / name)
         tech = source.stem.rsplit(" @", 1)[0]
-        result[tech.casefold()] = "crafting-icons/" + name
-    (output / "crafting-icons.json").write_text(
+        result[tech.casefold()] = folder_name + "/" + name
+    (output / index_name).write_text(
         json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     return result
+
+
+# PingType enum values are save data; the 11-19 gap is part of the
+# format. SpriteManager looks up the exact enum name in the Pings
+# atlas (case-insensitive dictionary), so no other sprite name is
+# ever substituted. Base, Sunbeam and ControlRoom are included only
+# when the shipped atlas actually contains their sprite:
+# SpriteManager returns null for a missing ping sprite, so those
+# types are optional rather than import failures.
+PING_TYPES = {
+    "Lifepod": 1,
+    "Seamoth": 2,
+    "Cyclops": 3,
+    "Exosuit": 4,
+    "Rocket": 5,
+    "Beacon": 6,
+    "Signal": 7,
+    "MapRoomCamera": 8,
+    "Sunbeam": 9,
+    "Base": 10,
+    "ControlRoom": 20,
+}
+REQUIRED_PING_TYPES = (
+    "Lifepod", "Seamoth", "Cyclops", "Exosuit", "Rocket", "Beacon",
+    "Signal", "MapRoomCamera",
+)
+OPTIONAL_PING_TYPES = ("Sunbeam", "Base", "ControlRoom")
+
+
+def export_ping_icons(exported, output, dumps=None):
+    """Export exact Pings-atlas sprites, full rect and alpha preserved.
+
+    No colour is baked in: the map tints by the saved PDA colour.
+    Missing, ambiguous or fully transparent required sprites fail
+    loudly; optional types are reported in ``missing_optional``.
+    """
+    index = sprite_index(exported, dumps, "Pings")
+    destination = output / "ping-icons"
+    ensure_dir(destination, parents=True, exist_ok=True)
+    icons = {}
+    missing_optional = []
+    for ping_type, value in PING_TYPES.items():
+        source = index.get(ping_type.casefold())
+        if source is None:
+            if ping_type in OPTIONAL_PING_TYPES:
+                missing_optional.append(ping_type)
+                continue
+            raise ValueError("Missing Pings SpriteAtlas sprite: " + ping_type)
+        if not source.is_file():
+            raise ValueError("Sprite PNG missing: " + str(source))
+        with Image.open(source) as image:
+            if image.format != "PNG" or max(image.size) > 2048 or min(image.size) < 1:
+                raise ValueError("Invalid exported ping icon: " + ping_type)
+            pixels = image.convert("RGBA")
+            if pixels.getbbox() is None:
+                raise ValueError("Transparent Pings SpriteAtlas sprite: " + ping_type)
+            buffer = io.BytesIO()
+            pixels.save(buffer, format="PNG")
+            data = buffer.getvalue()
+            width, height = pixels.size
+        name = hashlib.sha256(data).hexdigest() + ".png"
+        (destination / name).write_bytes(data)
+        icons[ping_type] = {
+            "value": value,
+            "file": "ping-icons/" + name,
+            "width": width,
+            "height": height,
+            "sprite": source.stem.rsplit(" @", 1)[0],
+        }
+    document = {"version": 1, "icons": icons, "missing_optional": missing_optional}
+    (output / "ping-icons.json").write_text(
+        json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return document
 
 
 def atlas_names(catalog):
@@ -230,13 +304,16 @@ def export_ui_icons(exported, output, dumps=None):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    for name in ["game", "tool-config", "recipes", "output", "work"]:
+    p.add_argument("--mode", choices=("crafting", "pings"), default="crafting")
+    for name in ["game", "tool-config", "output", "work"]:
         p.add_argument("--" + name, type=Path, required=True)
+    p.add_argument("--recipes", type=Path)
     a = p.parse_args()
     config = json.loads(a.tool_config.read_text(encoding="utf-8-sig"))
     aa = a.game / "StreamingAssets/aa"
     catalog = load_catalog(aa / "catalog.json")
-    names = sorted({bundle for atlas in atlas_names(catalog) for bundle in atlas_dependencies(catalog, atlas)})
+    atlases = ["Pings"] if a.mode == "pings" else atlas_names(catalog)
+    names = sorted({bundle for atlas in atlases for bundle in atlas_dependencies(catalog, atlas)})
     stages = a.work / "bundles"
     exported = a.work / "sprites"
     ensure_dir(stages, parents=True, exist_ok=True)
@@ -251,9 +328,12 @@ def main():
     # UI sprites (PDA, hand cursor and friends) may live outside the
     # Addressables atlases, in the main resources file. Stage it by
     # hard link where possible so no large copy is made.
-    for companion in ("resources.assets", "resources.assets.resS",
-                      "globalgamemanagers.assets", "sharedassets0.assets",
-                      "sharedassets0.assets.resS"):
+    companions = () if a.mode == "pings" else (
+        "resources.assets", "resources.assets.resS",
+        "globalgamemanagers.assets", "sharedassets0.assets",
+        "sharedassets0.assets.resS",
+    )
+    for companion in companions:
         source_file = a.game / companion
         staged = stages / companion
         staged.unlink(missing_ok=True)
@@ -311,6 +391,16 @@ def main():
             "-r",
         ],
     )
+    if a.mode == "pings":
+        document = export_ping_icons(exported, a.output, dumps)
+        print(json.dumps(dict(
+            event="ping-icons",
+            icons=len(document["icons"]),
+            missing_optional=document["missing_optional"],
+        )))
+        return
+    if a.recipes is None:
+        raise ValueError("--recipes is required for crafting icons")
     recipes = json.loads(a.recipes.read_text(encoding="utf-8-sig"))
     all_icons = export_atlas_icons(exported, a.output, dumps)
     missing = missing_recipe_icons(recipes, all_icons)

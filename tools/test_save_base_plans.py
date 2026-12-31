@@ -376,3 +376,40 @@ class SavedBasePlansTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FreePlacementTests(unittest.TestCase):
+    def test_free_placement_relative_to_rotated_base_and_dedupe(self):
+        import math
+
+        obj = fixture(offset=(-2, 0, 3))
+        yaw90 = [0.0, math.sqrt(0.5), 0.0, math.sqrt(0.5)]
+        obj["local"]["rotation"] = yaw90
+        chair = dict(
+            id="chair", parent="base", class_id="chair-class",
+            components={"Constructable": {}},
+            local={"position": [1.0, 0.5, 2.0], "rotation": yaw90,
+                   "scale": [1.0, 1.0, 1.0]},
+        )
+        duplicate = dict(chair, id="chair-copy")
+        unknown = dict(
+            id="mystery", parent="base", class_id="mystery-class",
+            components={"Constructable": {}},
+            local={"position": [0.0, 0.0, 0.0], "rotation": [0, 0, 0, 1],
+                   "scale": [1, 1, 1]},
+        )
+        result = extract_base_plans(
+            [obj, chair, duplicate, unknown],
+            {"chair-class": {"tech": "Chair"}},
+        )[0]
+        free = result["plan"]["free_placements"]
+        self.assertEqual(len(free), 1)
+        self.assertEqual(free[0]["tech"], "Chair")
+        self.assertEqual(free[0]["position"], [1.0, 0.5, 2.0])
+        self.assertAlmostEqual(free[0]["rotation"][1], math.sqrt(0.5))
+        self.assertNotIn("source_id", free[0])
+        self.assertAlmostEqual(result["world_rotation"][1], math.sqrt(0.5))
+        self.assertEqual(result["world_scale"], [1.0, 1.0, 1.0])
+        self.assertEqual(result["unsupported_count"], 1)
+        self.assertTrue(any("could not be identified" in w for w in result["warnings"]))
+        self.assertFalse(any("not reconstructed" in w for w in result["warnings"]))

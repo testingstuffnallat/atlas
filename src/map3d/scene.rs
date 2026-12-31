@@ -110,12 +110,20 @@ impl Scene {
         }
         cells.clear();
         if let Some(save) = &a.save {
-            for &i in a.save_regular_indices.iter().chain(
-                a.selected_loaded_types
-                    .iter()
-                    .filter_map(|k| a.loaded_indices.get(k))
-                    .flatten(),
-            ) {
+            for &i in a
+                .save_object_icons
+                .then_some(&a.save_regular_indices)
+                .into_iter()
+                .flatten()
+                .chain(
+                    a.save_object_icons
+                        .then_some(&a.selected_loaded_types)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|k| a.loaded_indices.get(k))
+                        .flatten(),
+                )
+            {
                 let Some(object) = save["map_objects"].get(i) else {
                     continue;
                 };

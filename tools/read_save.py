@@ -112,37 +112,156 @@ def vector(data, size=3, default=None):
     return [one(values, i + 1, fallback[i]) for i in range(size)]
 
 
+def _finite_vector(values, size):
+    return (
+        isinstance(values, (list, tuple))
+        and len(values) == size
+        and all(isinstance(v, (int, float)) and math.isfinite(v) for v in values)
+    )
+
+
+def _quat_normalize(q):
+    if not _finite_vector(q, 4):
+        return None
+    length = math.sqrt(sum(float(v) * float(v) for v in q))
+    if not math.isfinite(length) or length <= 1e-12:
+        return None
+    return [float(v) / length for v in q]
+
+
+def _quat_multiply(a, b):
+    """Hamilton product a*b: apply b first, then a (Unity parent*child)."""
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    return _quat_normalize(
+        [
+            aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+            aw * bw - ax * bx - ay * by - az * bz,
+        ]
+    )
+
+
+def _quat_rotate(q, point):
+    x, y, z, w = q
+    vx, vy, vz = point
+    tx, ty, tz = 2 * (y * vz - z * vy), 2 * (z * vx - x * vz), 2 * (x * vy - y * vx)
+    return [
+        vx + w * tx + y * tz - z * ty,
+        vy + w * ty + z * tx - x * tz,
+        vz + w * tz + x * ty - y * tx,
+    ]
+
+
+def _ancestor_chain(obj, objects):
+    """[obj, parent, ..., root], or None for cycle/missing/too deep."""
+    chain = []
+    seen = set()
+    while obj is not None:
+        uid = obj.get("id")
+        if not uid or uid in seen or len(chain) >= 256:
+            return None
+        seen.add(uid)
+        chain.append(obj)
+        parent = obj.get("parent")
+        if not parent:
+            return chain
+        obj = objects.get(parent)
+        if obj is None:
+            return None
+    return None
+
+
+def world_transform(obj, objects):
+    """Composed world position/rotation/scale, or None if unresolved.
+
+    Scale is the component-wise product of ancestor scales. That is the
+    exact composed scale only when ancestor rotations do not shear the
+    axes; Unity itself exposes the same approximation as lossyScale.
+    """
+    chain = _ancestor_chain(obj, objects)
+    if chain is None:
+        return None
+    position = [0.0, 0.0, 0.0]
+    rotation = [0.0, 0.0, 0.0, 1.0]
+    scale = [1.0, 1.0, 1.0]
+    # Compose root-first so each local TRS is applied inside its parent.
+    # Position is accumulated by applying the chain to the origin below;
+    # rotation/scale accumulate parent*child.
+    for node in reversed(chain):
+        trs = node.get("local")
+        if not trs:
+            return None
+        local_q = _quat_normalize(trs.get("rotation"))
+        if (
+            local_q is None
+            or not _finite_vector(trs.get("position"), 3)
+            or not _finite_vector(trs.get("scale"), 3)
+        ):
+            return None
+        rotation = _quat_multiply(rotation, local_q)
+        if rotation is None:
+            return None
+        scale = [a * float(b) for a, b in zip(scale, trs["scale"])]
+        if not _finite_vector(scale, 3):
+            return None
+    point = [0.0, 0.0, 0.0]
+    for node in chain:
+        trs = node["local"]
+        local_q = _quat_normalize(trs["rotation"])
+        scaled = [a * float(b) for a, b in zip(point, trs["scale"])]
+        rotated = _quat_rotate(local_q, scaled)
+        point = [a + float(b) for a, b in zip(rotated, trs["position"])]
+        if not all(math.isfinite(v) and abs(v) < 1_000_000 for v in point):
+            return None
+    position = point
+    return {"position": position, "rotation": rotation, "scale": scale}
+
+
 def transform_point(obj, point, objects):
     """Apply every local TRS in order, including ancestor rotations/scales.
 
     An unresolved parent is not a world root. Returning None prevents plotting
     local coordinates as apparently valid world coordinates.
     """
-    trail = set()
-    while obj is not None:
-        if obj["id"] in trail or obj["local"] is None or len(trail) >= 256:
+    if not _finite_vector(point, 3):
+        return None
+    chain = _ancestor_chain(obj, objects)
+    if chain is None:
+        return None
+    result = [float(v) for v in point]
+    for node in chain:
+        trs = node.get("local")
+        if not trs:
             return None
-        trail.add(obj["id"])
-        trs = obj["local"]
-        vx, vy, vz = [a * b for a, b in zip(point, trs["scale"])]
-        x, y, z, w = trs["rotation"]
-        tx, ty, tz = 2 * (y * vz - z * vy), 2 * (z * vx - x * vz), 2 * (x * vy - y * vx)
-        point = [
-            vx + w * tx + y * tz - z * ty,
-            vy + w * ty + z * tx - x * tz,
-            vz + w * tz + x * ty - y * tx,
-        ]
-        point = [a + b for a, b in zip(point, trs["position"])]
-        if not all(math.isfinite(v) and abs(v) < 1_000_000 for v in point):
+        q = _quat_normalize(trs.get("rotation"))
+        if (
+            q is None
+            or not _finite_vector(trs.get("position"), 3)
+            or not _finite_vector(trs.get("scale"), 3)
+        ):
             return None
-        if not obj["parent"]:
-            return point
-        obj = objects.get(obj["parent"])
-    return None
+        scaled = [a * float(b) for a, b in zip(result, trs["scale"])]
+        rotated = _quat_rotate(q, scaled)
+        result = [a + float(b) for a, b in zip(rotated, trs["position"])]
+        if not all(math.isfinite(v) and abs(v) < 1_000_000 for v in result):
+            return None
+    return result
 
 
 def world_position(obj, objects, trail=None):
     return transform_point(obj, [0.0, 0.0, 0.0], objects)
+
+
+def world_rotation(obj, objects):
+    transform = world_transform(obj, objects)
+    return transform["rotation"] if transform else None
+
+
+def world_scale(obj, objects):
+    transform = world_transform(obj, objects)
+    return transform["scale"] if transform else None
 
 
 def _tree_record(data, pos=0, single=False):
@@ -170,14 +289,17 @@ def _tree_record(data, pos=0, single=False):
         obj = fields(raw)
         raw, pos = message(data, pos)
         components = {}
+        component_enabled = {}
         component_count = one(fields(raw), 1, 0)
         if component_count > 10000:
             raise ValueError("Too many saved components")
         for _ in range(component_count):
             raw, pos = message(data, pos)
-            name = text(fields(raw), 1)
+            header = fields(raw)
+            name = text(header, 1)
             raw, pos = message(data, pos)
             components[name] = fields(raw, allow_nonfinite=True)
+            component_enabled[name] = bool(one(header, 2, 0))
         transform = components.get("UnityEngine.Transform", {})
         local = None
         if 1 in transform:
@@ -193,6 +315,11 @@ def _tree_record(data, pos=0, single=False):
                 "class_id": text(obj, 7),
                 "local": local,
                 "components": components,
+                "active": bool(one(obj, 2, 0)),
+                "create_empty": bool(one(obj, 1, 0)),
+                "override_prefab": bool(one(obj, 9, 0)),
+                "merge_object": bool(one(obj, 10, 0)),
+                "component_enabled": component_enabled,
             }
         )
     return objects, pos
@@ -616,6 +743,500 @@ def save_labels(data_dir, result, metadata):
     }
 
 
+PING_TYPES = {
+    0: "None",
+    1: "Lifepod",
+    2: "Seamoth",
+    3: "Cyclops",
+    4: "Exosuit",
+    5: "Rocket",
+    6: "Beacon",
+    7: "Signal",
+    8: "MapRoomCamera",
+    9: "Sunbeam",
+    10: "Base",
+    20: "ControlRoom",
+}
+PING_TYPE_VALUES = {name: value for value, name in PING_TYPES.items()}
+
+
+def _text_field(payload, key):
+    value = one(payload or {}, key, b"")
+    if isinstance(value, bytes):
+        try:
+            return value.decode("utf-8")
+        except UnicodeDecodeError:
+            return ""
+    return value if isinstance(value, str) else ""
+
+
+def _string_dict(payload, key):
+    result = {}
+    for raw in (payload or {}).get(key, []):
+        if not isinstance(raw, bytes):
+            continue
+        try:
+            pair = fields(raw, allow_nonfinite=True)
+        except ValueError:
+            continue
+        name = _text_field(pair, 1)
+        if name:
+            result[name] = _text_field(pair, 2)
+    return result
+
+
+def _component_text(obj, component, key):
+    return _text_field(obj.get("components", {}).get(component, {}), key)
+
+
+def _chain_objects(obj, objects):
+    return _ancestor_chain(obj, objects) or []
+
+
+def _is_active_in_hierarchy(obj, objects):
+    chain = _ancestor_chain(obj, objects)
+    return bool(chain) and all(node.get("active", True) for node in chain)
+
+
+def structure_kind(obj, labels=None):
+    """Seamoth/PrawnSuit/Cyclops/Lifepod from saved components/metadata."""
+    comp = obj.get("components", {})
+    if "EscapePod" in comp:
+        return "Lifepod"
+    if "SeaMoth" in comp or "Seamoth" in comp:
+        return "Seamoth"
+    if "Exosuit" in comp:
+        return "PrawnSuit"
+    meta = (labels or {}).get(obj.get("class_id"), {})
+    tech = str(meta.get("tech") or "")
+    prefab = str(meta.get("prefab") or "")
+    signature = f"{tech} {prefab} {meta.get('name') or ''}".lower()
+    if "Base" in comp:
+        return None
+    cyclops_components = {
+        "CyclopsDestructionEvent",
+        "CyclopsMotorMode",
+        "CyclopsHelmHUDManager",
+        "CyclopsExternalDamageManager",
+        "CyclopsDecoyLoadingTube",
+        "UpgradeConsole",
+    }
+    if comp.keys() & cyclops_components:
+        return "Cyclops"
+    if "SubRoot" in comp and (
+        tech == "Cyclops" or "cyclops" in signature.replace("_", "")
+    ):
+        return "Cyclops"
+    if tech == "Seamoth":
+        return "Seamoth"
+    if tech == "Exosuit":
+        return "PrawnSuit"
+    if tech == "EscapePod":
+        return "Lifepod"
+    return None
+
+
+def _is_owner_node(obj, labels):
+    return bool(
+        structure_kind(obj, labels)
+        or "Base" in obj.get("components", {})
+    )
+
+
+def owner_id(obj, objects, labels):
+    """Nearest strict base/vehicle/lifepod ancestor, or None."""
+    chain = _ancestor_chain(obj, objects)
+    if not chain:
+        return None
+    for node in chain[1:]:
+        if _is_owner_node(node, labels):
+            return node["id"]
+    return None
+
+
+def _attached(obj):
+    payload = obj.get("components", {}).get("Pickupable")
+    return bool(payload is not None and one(payload, 6, 0))
+
+
+def _localised(save_map, key, fallback=""):
+    localisation = (save_map or {}).get("localisation") or {}
+    value = localisation.get(key) if isinstance(localisation, dict) else None
+    return value if isinstance(value, str) and value else fallback
+
+
+def _ping_label(chain, ping_type, save_map, labels):
+    # Owner-specific saved labels first; localisation keys are game keys,
+    # never invented display text. Ping<Type> is the game's generic key.
+    for node in chain:
+        comp = node.get("components", {})
+        if "Beacon" in comp:
+            label = _component_text(node, "Beacon", 2)
+            if label:
+                return label
+        if "SignalPing" in comp:
+            key = _component_text(node, "SignalPing", 2)
+            if key:
+                return _localised(save_map, key, key)
+        if "MapRoomCamera" in comp:
+            number = one(comp["MapRoomCamera"], 2, 0)
+            template = _localised(save_map, "MapRoomCameraInfo", "")
+            if template:
+                return template.replace("{0}", str(number))
+            return f"MapRoomCameraInfo {number}".strip()
+        if "Rocket" in comp:
+            label = _component_text(node, "Rocket", 5)
+            if label:
+                return label
+        if "Vehicle" in comp or "SeaMoth" in comp or "Exosuit" in comp:
+            label = _component_text(node, "Vehicle", 2)
+            if label:
+                return label
+            if "SeaMoth" in comp:
+                return _localised(save_map, "SeamothDefaultName", "Seamoth")
+            if "Exosuit" in comp:
+                return _localised(save_map, "ExosuitDefaultName", "Exosuit")
+        if "SubRoot" in comp:
+            label = _component_text(node, "SubRoot", 2)
+            if label:
+                return label
+    return _localised(save_map, f"Ping{ping_type}", ping_type)
+
+
+def _fallback_ping_type(chain, labels):
+    for node in chain:
+        comp = node.get("components", {})
+        if "SignalPing" in comp or "Signal" in comp:
+            return "Signal"
+        if "Beacon" in comp or "BeaconLabel" in comp:
+            return "Beacon"
+        if "EscapePod" in comp:
+            return "Lifepod"
+        if "SeaMoth" in comp or "Seamoth" in comp:
+            return "Seamoth"
+        if "Exosuit" in comp:
+            return "Exosuit"
+        if "Rocket" in comp:
+            return "Rocket"
+        if "MapRoomCamera" in comp:
+            return "MapRoomCamera"
+        if structure_kind(node, labels) == "Cyclops":
+            return "Cyclops"
+    return None
+
+
+def _ping_metadata(chain, save_map):
+    if not isinstance(save_map, dict):
+        return {}
+    prefabs = save_map.get("ping_prefabs") or {}
+    if isinstance(prefabs, dict):
+        for node in chain:
+            record = prefabs.get(node.get("class_id"))
+            if isinstance(record, dict):
+                return record
+    components = save_map.get("ping_components") or {}
+    if isinstance(components, dict):
+        for node in chain:
+            for name in node.get("components", {}):
+                record = components.get(name)
+                if isinstance(record, dict):
+                    return record
+    return {}
+
+
+def _metadata_ping_type(metadata):
+    name = metadata.get("ping_type")
+    value = metadata.get("ping_type_value")
+    if isinstance(name, str) and name in PING_TYPE_VALUES:
+        return name, PING_TYPE_VALUES[name]
+    if isinstance(value, int) and value in PING_TYPES:
+        return PING_TYPES[value], value
+    return None, None
+
+
+def extract_signals(objects, labels, stored, save_map, coverage, equipment_objects=(), equipment_slots=None):
+    """Save-present PDA signals from canonical PingInstance records.
+
+    Equipped Signal chips and the active Sunbeam countdown are the only
+    synthesized records: the game creates those pings at runtime and does
+    not save a PingInstance for them.
+    """
+    signals = []
+    seen_guids = set()
+    seen_ids = set()
+    unknown = 0
+
+    def add(record):
+        guid = record.get("guid") or ""
+        if guid and guid in seen_guids:
+            return
+        if record["id"] in seen_ids:
+            return
+        if guid:
+            seen_guids.add(guid)
+        seen_ids.add(record["id"])
+        signals.append(record)
+
+    for uid in sorted(objects):
+        obj = objects[uid]
+        payload = obj.get("components", {}).get("PingInstance")
+        if payload is None:
+            continue
+        if not obj.get("component_enabled", {}).get("PingInstance", False):
+            continue
+        if not _is_active_in_hierarchy(obj, objects):
+            continue
+        chain = _chain_objects(obj, objects)
+        # A beacon (or camera/chip) carried in inventory/storage is not a
+        # deployed world ping. Pickupable._attached is the game's state.
+        owner_chain = chain
+        beacon_node = next(
+            (n for n in chain if "Beacon" in n.get("components", {})), None
+        )
+        if beacon_node is not None and (
+            _attached(beacon_node) or beacon_node["id"] in stored
+        ):
+            continue
+        if any(node["id"] in stored or _attached(node) for node in chain):
+            continue
+        metadata = _ping_metadata(chain, save_map)
+        ping_type, ping_value = _metadata_ping_type(metadata)
+        if ping_type is None:
+            ping_type = _fallback_ping_type(chain, labels)
+            ping_value = PING_TYPE_VALUES.get(ping_type)
+        if ping_type is None or ping_value is None or ping_type == "None":
+            unknown += 1
+            continue
+        # Position: SignalPing.pos is authoritative for story signals;
+        # otherwise the imported origin offset in ping-object space, else
+        # the ping object's own world position.
+        position = None
+        signal_ping = next(
+            (n for n in chain if "SignalPing" in n.get("components", {})), None
+        )
+        if signal_ping is not None:
+            raw_pos = one(signal_ping["components"]["SignalPing"], 3, b"")
+            candidate = vector(raw_pos)
+            if _finite_vector(candidate, 3):
+                position = [float(v) for v in candidate]
+        if position is None:
+            origin = metadata.get("origin")
+            if _finite_vector(origin, 3):
+                position = transform_point(obj, [float(v) for v in origin], objects)
+            else:
+                position = world_position(obj, objects)
+        if position is None:
+            unknown += 1
+            continue
+        color = one(payload, 3, metadata.get("default_color_index", 0))
+        if not isinstance(color, int) or not 0 <= color <= 4:
+            color = 0
+        owner = None
+        owner_class = metadata.get("owner_class_id")
+        if owner_class:
+            owner = next(
+                (n["id"] for n in chain if n.get("class_id") == owner_class), None
+            )
+        if owner is None:
+            # Nearest ancestor (or self) carrying an owner component, else
+            # nearest structure/base ancestor, else the ping object itself.
+            owner_components = {
+                "Beacon", "BeaconLabel", "SignalPing", "EscapePod", "SeaMoth",
+                "Seamoth", "Exosuit", "Vehicle", "SubRoot", "Rocket",
+                "MapRoomCamera", "Base",
+            }
+            owner_node = next(
+                (
+                    n
+                    for n in chain
+                    if n.get("components", {}).keys() & owner_components
+                    or structure_kind(n, labels)
+                ),
+                obj,
+            )
+            owner = owner_node["id"]
+        add(
+            {
+                "id": uid,
+                "guid": _text_field(payload, 4),
+                "owner_id": owner,
+                "ping_type": ping_type,
+                "ping_type_value": ping_value,
+                "label": _ping_label(chain, ping_type, save_map, labels),
+                "position": position,
+                "color_index": color,
+                # The precompiled serializer always writes visible; the
+                # component initializer is the fallback for absent data.
+                "visible": bool(one(payload, 2, 1)),
+                "display_in_manager": bool(metadata.get("display_in_manager", True)),
+                "source": obj.get("source") or "scene",
+            }
+        )
+
+    # Equipped signal chips: only Chip1/Chip2 equipment slots count.
+    slots = equipment_slots or {}
+    equipment_by_id = {o.get("id"): o for o in equipment_objects if o.get("id")}
+    for slot in ("Chip1", "Chip2"):
+        chip_id = slots.get(slot)
+        chip = equipment_by_id.get(chip_id)
+        if not chip or "Signal" not in chip.get("components", {}):
+            continue
+        payload = chip["components"]["Signal"]
+        position = vector(one(payload, 1, b""))
+        if not _finite_vector(position, 3):
+            unknown += 1
+            continue
+        position = [float(v) for v in position]
+        # Current game migration for one legacy target (Signal deserialize).
+        if math.dist(position, [-129.0, -521.0, -266.0]) <= 10.0:
+            position = [-368.0, -198.0, -226.0]
+        key = _text_field(payload, 2)
+        metadata = _ping_metadata([chip], save_map)
+        color = metadata.get("default_color_index", 0)
+        if not isinstance(color, int) or not 0 <= color <= 4:
+            color = 0
+        add(
+            {
+                "id": f"signal-chip:{slot}:{chip_id}",
+                "guid": "",
+                "owner_id": chip_id,
+                "ping_type": "Signal",
+                "ping_type_value": PING_TYPE_VALUES["Signal"],
+                "label": _localised(save_map, key, key or "Signal"),
+                "position": position,
+                "color_index": color,
+                "visible": bool(metadata.get("default_visible", True)),
+                "display_in_manager": bool(metadata.get("display_in_manager", True)),
+                "source": "equipment",
+            }
+        )
+
+    # Active Sunbeam countdown: transient rendezvous signal.
+    sunbeam_active = any(
+        bool(one(obj.get("components", {}).get("StoryGoalCustomEventHandler", {}), 1, 0))
+        for obj in objects.values()
+    )
+    if sunbeam_active:
+        sunbeam = (save_map or {}).get("sunbeam") if isinstance(save_map, dict) else None
+        if isinstance(sunbeam, dict) and _finite_vector(sunbeam.get("position"), 3):
+            ping_type = sunbeam.get("ping_type") or "Sunbeam"
+            if ping_type not in PING_TYPE_VALUES:
+                ping_type = "Sunbeam"
+            color = sunbeam.get("default_color_index", 0)
+            if not isinstance(color, int) or not 0 <= color <= 4:
+                color = 0
+            label_key = sunbeam.get("label_key") or "SunbeamRendezvousLocation"
+            add(
+                {
+                    "id": "sunbeam",
+                    "guid": "",
+                    "owner_id": None,
+                    "ping_type": ping_type,
+                    "ping_type_value": PING_TYPE_VALUES[ping_type],
+                    "label": _localised(save_map, label_key, label_key),
+                    "position": [float(v) for v in sunbeam["position"]],
+                    "color_index": color,
+                    "visible": bool(sunbeam.get("default_visible", True)),
+                    "display_in_manager": bool(
+                        sunbeam.get("display_in_manager", False)
+                    ),
+                    "source": "sunbeam",
+                }
+            )
+        else:
+            unknown += 1
+
+    if unknown:
+        coverage["unresolved_signals"] = coverage.get("unresolved_signals", 0) + unknown
+        if len(coverage["warnings"]) < 8:
+            coverage["warnings"].append(
+                f"{unknown} saved PDA signal(s) could not be identified "
+                "from imported ping data and were omitted."
+            )
+    return signals
+
+
+def _module_records(obj, objects, labels):
+    """Equipped modules as {slot, tech, name} records.
+
+    Slot identity is load-bearing: ExosuitArmLeft/Right select which
+    Prawn arm footprint the map draws, including a single arm.
+    """
+    modules = []
+
+    def record(slot, item_id):
+        item = objects.get(item_id)
+        if item is None:
+            return
+        meta = labels.get(item.get("class_id"), {})
+        tech = meta.get("tech") or ""
+        modules.append({
+            "slot": slot,
+            "tech": tech,
+            "name": meta.get("name") or tech or item_id,
+        })
+
+    # Seamoth/Prawn: Vehicle.serializedModuleSlots slot -> item object id.
+    for slot, item_id in sorted(
+        _string_dict(obj.get("components", {}).get("Vehicle", {}), 5).items()
+    ):
+        record(slot, item_id)
+    # Cyclops: UpgradeConsole descendant, field 3 slot -> item object id.
+    for node in objects.values():
+        if "UpgradeConsole" not in node.get("components", {}):
+            continue
+        chain = _ancestor_chain(node, objects) or []
+        if not any(n["id"] == obj["id"] for n in chain):
+            continue
+        for slot, item_id in sorted(
+            _string_dict(node["components"]["UpgradeConsole"], 3).items()
+        ):
+            record(slot, item_id)
+    return modules
+
+
+def extract_structures(objects, labels, contents):
+    structures = []
+    for uid in sorted(objects):
+        obj = objects[uid]
+        kind = structure_kind(obj, labels)
+        if kind is None:
+            continue
+        transform = world_transform(obj, objects)
+        if transform is None:
+            continue
+        meta = labels.get(obj.get("class_id"), {})
+        tech = meta.get("tech") or {
+            "Seamoth": "Seamoth",
+            "PrawnSuit": "Exosuit",
+            "Cyclops": "Cyclops",
+            "Lifepod": "EscapePod",
+        }[kind]
+        custom = ""
+        if kind in ("Seamoth", "PrawnSuit"):
+            custom = _component_text(obj, "Vehicle", 2)
+        elif kind == "Cyclops":
+            custom = _component_text(obj, "SubRoot", 2)
+        name = custom or meta.get("name") or tech
+        structures.append(
+            {
+                "id": uid,
+                "kind": kind,
+                "tech": tech,
+                "name": name,
+                "custom_name": custom,
+                "position": transform["position"],
+                "rotation": transform["rotation"],
+                "scale": transform["scale"],
+                "parent_id": obj.get("parent") or None,
+                "owner_id": owner_id(obj, objects, labels),
+                "inventory": contents.get(uid, []),
+                "modules": _module_records(obj, objects, labels),
+            }
+        )
+    return structures
+
+
 def read_save(folder, data_dir=None):
     """Build the UI snapshot from a slot without changing any file in it.
 
@@ -717,7 +1338,7 @@ def read_save(folder, data_dir=None):
     kinds = {uid: object_kind(obj, labels) for uid, obj in object_index.items()}
     contents, stored = inventory_ownership(object_index, kinds, labels)
     result = {
-        "snapshot_version": 2,
+        "snapshot_version": 3,
         "folder": str(folder),
         "game_info": info,
         "encyclopedia": dictionary(8),
@@ -730,18 +1351,24 @@ def read_save(folder, data_dir=None):
         "locations": [],
         "condition": {},
         "map_objects": [],
+        "structures": [],
+        "signals": [],
         "slots": [],
         "coverage": coverage,
         "inventories": {},
     }
     inventory = components.get("Inventory", {})
     player_items = []
+    equipment_objects = []
+    equipment_slots = _string_dict(inventory, 5)
     for key, label in ((2, "Player"), (4, "Equipment"), (7, "Pending")):
         raw_inventory = one(inventory, key, b"")
         if raw_inventory:
             children = tree(raw_inventory)
             if label == "Player":
                 player_items = children
+            if label == "Equipment":
+                equipment_objects = children
             result["inventories"][label] = [
                 labels.get(obj["class_id"], {}).get(
                     "name", obj["class_id"] or "Unknown item"
@@ -777,6 +1404,19 @@ def read_save(folder, data_dir=None):
             f"{len(incomplete_bases)} saved base(s) could not be fully "
             "reconstructed; see Base Planning import warnings."
         )
+    save_map = _imported_json(data_dir, "save-floorplans.json") or {}
+    if not isinstance(save_map, dict):
+        save_map = {}
+    result["structures"] = extract_structures(object_index, labels, contents)
+    result["signals"] = extract_signals(
+        object_index,
+        labels,
+        stored,
+        save_map,
+        coverage,
+        equipment_objects,
+        equipment_slots,
+    )
     for component, condition_fields in [
         ("LiveMixin", {1: "Health"}),
         ("Survival", {2: "Food", 3: "Water"}),
@@ -872,6 +1512,7 @@ def read_save(folder, data_dir=None):
                 if own_inventory or (has_container and not coverage["skipped_records"])
                 else "unknown"
             )
+            transform = world_transform(obj, object_index) or {}
             result["map_objects"].append(
                 {
                     "id": uid,
@@ -884,6 +1525,16 @@ def read_save(folder, data_dir=None):
                     "position": position,
                     "inventory": own_inventory,
                     "inventory_status": inventory_status,
+                    "parent_id": obj.get("parent") or None,
+                    "tech": meta.get("tech") or "",
+                    "prefab": meta.get("prefab") or "",
+                    "rotation": transform.get("rotation"),
+                    "scale": transform.get("scale"),
+                    "active": _is_active_in_hierarchy(obj, object_index),
+                    "owner_id": owner_id(obj, object_index, labels),
+                    "stored": uid in stored,
+                    "attached": _attached(obj),
+                    "components": sorted(comp),
                 }
             )
     if (

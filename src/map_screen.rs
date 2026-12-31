@@ -59,6 +59,8 @@ pub(crate) enum Pick {
     Site(usize),
     SaveObject(usize),
     SaveSlot(usize),
+    SaveStructure(usize),
+    SaveSignal(usize),
 }
 pub(crate) fn pick_after_pin_removal(pick: Option<Pick>, removed: usize) -> Option<Pick> {
     match pick {
@@ -115,6 +117,12 @@ pub(crate) struct Atlas {
     pub(crate) marker_scale: f32,
     pub(crate) names: identifiers::Names,
     pub(crate) save: Option<std::sync::Arc<serde_json::Value>>,
+    pub(crate) save_object_icons: bool,
+    pub(crate) save_floor_plans: bool,
+    pub(crate) save_show_interior: bool,
+    pub(crate) save_pda_signals: bool,
+    pub(crate) save_map: crate::save_map::Cache,
+    pub(crate) save_icons: crate::icon_cache::Cache,
     pub(crate) save_player: bool,
     pub(crate) save_lifepod: bool,
     pub(crate) save_vehicles: bool,
@@ -678,6 +686,12 @@ impl Atlas {
             picked_site: None,
             names,
             save: None,
+            save_object_icons: true,
+            save_floor_plans: true,
+            save_show_interior: false,
+            save_pda_signals: true,
+            save_map: Default::default(),
+            save_icons: Default::default(),
             loaded_search: String::new(),
             marker_scale: 1.0,
             save_player: true,
@@ -955,6 +969,9 @@ impl Atlas {
         }
         if !same_snapshot {
             self.pick = None;
+            let mut save_map = std::mem::take(&mut self.save_map);
+            save_map.set_snapshot(save.as_deref(), |position| self.saved_layer(position, None));
+            self.save_map = save_map;
         }
         self.save = save;
     }
@@ -993,6 +1010,29 @@ impl Atlas {
             && position[1] <= self.max_y
             && ((self.locators_across_layers && matches!(kind, "Player" | "Vehicle"))
                 || self.in_layer(position, layer, None))
+    }
+    pub(crate) fn save_dim_alpha(
+        &self,
+        position: [f32; 3],
+        y_range: [f32; 2],
+        layer: MapLayer,
+        hidden_in_pda: bool,
+        emphasised: bool,
+    ) -> f32 {
+        let in_depth = y_range[1] >= self.min_y && y_range[0] <= self.max_y;
+        crate::save_map::dim_alpha(
+            in_depth,
+            self.in_layer(position, layer, None),
+            hidden_in_pda,
+            emphasised,
+        )
+    }
+    pub(crate) fn ensure_save_map_imported(&mut self) {
+        if self.save.is_some() && (self.save_floor_plans || self.save_pda_signals) {
+            let root = crate::storage::data_dir();
+            self.save_map
+                .ensure_imported(&root, self.save_floor_plans, self.save_pda_signals);
+        }
     }
     /// Show a main biome layer (1–5; 0 is land, which the surface layer
     /// already includes). `layer` and `biome_step` must stay equal: the
@@ -2100,7 +2140,7 @@ impl Atlas {
                 }
                 let inspected = match self.pick {
                     Some(Pick::SaveObject(i)) => self.save_entity_indices.get(i).copied().flatten(),
-                    Some(Pick::SaveSlot(_)) => None,
+                    Some(Pick::SaveSlot(_) | Pick::SaveStructure(_) | Pick::SaveSignal(_)) => None,
                     _ => self.inspect_entity,
                 };
                 let Some(i) = inspected else {
@@ -2262,6 +2302,92 @@ impl Atlas {
             return;
         }
 
+        if let Some(Pick::SaveStructure(i)) = self.pick {
+            let Some(structure) = self.save_map.structures.get(i) else {
+                self.pick = None;
+                ui.label("Select a marker to inspect it.");
+                return;
+            };
+            crate::ui_polish::heading(ui, &structure.label);
+            crate::ui_polish::badge(
+                ui,
+                match structure.kind.as_str() {
+                    "Base" => "Base",
+                    "Seamoth" => "Seamoth",
+                    "PrawnSuit" => "Prawn Suit",
+                    "Cyclops" => "Cyclops",
+                    "Lifepod" => "Lifepod",
+                    _ => "Saved Structure",
+                },
+                crate::ui_polish::MUTED(),
+            );
+            crate::ui_polish::coordinates(ui, structure.position);
+            ui.label(format!(
+                "Pieces: {}, Interior: {}",
+                structure.piece_count, structure.interior_count
+            ));
+            if structure.unsupported_count > 0 {
+                crate::ui_polish::badge(
+                    ui,
+                    &format!("Unsupported: {}", structure.unsupported_count),
+                    crate::ui_polish::GOLD(),
+                );
+            }
+            if structure.missing_footprint {
+                crate::ui_polish::badge(
+                    ui,
+                    if structure.is_base() {
+                        "Reimport Builder Catalogue"
+                    } else {
+                        "Reimport Vehicle and Lifepod Floor Plans"
+                    },
+                    crate::ui_polish::GOLD(),
+                );
+            }
+            for warning in &structure.warnings {
+                ui.colored_label(crate::ui_polish::GOLD(), warning);
+            }
+            if !structure.modules.is_empty() {
+                ui.strong("Modules");
+                for module in &structure.modules {
+                    ui.label(&module.name);
+                }
+            }
+            if !structure.inventory.is_empty() {
+                ui.strong("Inventory");
+                inventory_rows(
+                    ui,
+                    &structure
+                        .inventory
+                        .iter()
+                        .map(|item| serde_json::Value::String(item.clone()))
+                        .collect::<Vec<_>>(),
+                );
+            }
+            if ui.button("Copy Coordinates").clicked() {
+                let [x, y, z] = structure.position;
+                ui.ctx().copy_text(format!("{x:.1} {y:.1} {z:.1}"));
+            }
+            return;
+        }
+        if let Some(Pick::SaveSignal(i)) = self.pick {
+            let Some(signal) = self.save_map.signals.get(i) else {
+                self.pick = None;
+                ui.label("Select a marker to inspect it.");
+                return;
+            };
+            crate::ui_polish::heading(ui, &signal.label);
+            crate::ui_polish::badge(ui, "PDA Signal", crate::ui_polish::MUTED());
+            if !signal.visible {
+                crate::ui_polish::badge(ui, "Hidden in PDA", crate::ui_polish::GOLD());
+            }
+            crate::ui_polish::coordinates(ui, signal.position);
+            if ui.button("Copy Coordinates").clicked() {
+                let [x, y, z] = signal.position;
+                ui.ctx().copy_text(format!("{x:.1} {y:.1} {z:.1}"));
+            }
+            return;
+        }
         if let Some(Pick::SaveObject(i)) = self.pick
             && let Some(save) = &self.save
             && let Some(object) = save["map_objects"].as_array().and_then(|v| v.get(i))
@@ -2369,7 +2495,12 @@ impl Atlas {
             return;
         };
         let (pos, source, key) = match pick {
-            Pick::Pin(_) | Pick::Site(_) | Pick::SaveObject(_) | Pick::SaveSlot(_) => {
+            Pick::Pin(_)
+            | Pick::Site(_)
+            | Pick::SaveObject(_)
+            | Pick::SaveSlot(_)
+            | Pick::SaveStructure(_)
+            | Pick::SaveSignal(_) => {
                 unreachable!("Saved marker details handled above")
             }
             Pick::Object(i) => {

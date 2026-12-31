@@ -34,7 +34,13 @@ pub const UNFINISHED_KEYS: [&str; 6] = [
     "fragment-models",
 ];
 
-pub const MAP_OBJECTS_KEYS: [&str; 3] = ["world", "item-data", "sites"];
+pub const MAP_OBJECTS_KEYS: [&str; 5] = [
+    "world",
+    "item-data",
+    "sites",
+    "save-floorplans",
+    "pda-signal-icons",
+];
 /// Map Overlays composite. Precursor Arch Links and Brine Pools are
 /// Unfinished, never overlays.
 pub const MAP_OVERLAYS_KEYS: [&str; 5] = [
@@ -1841,7 +1847,14 @@ mod tests {
         );
         assert_eq!(
             section_option_keys(atlas_core::Game::Subnautica, "map-objects"),
-            ["item-data", "map-objects", "sites", "world"]
+            [
+                "item-data",
+                "map-objects",
+                "pda-signal-icons",
+                "save-floorplans",
+                "sites",
+                "world",
+            ]
         );
         assert_eq!(
             section_option_keys(atlas_core::Game::Subnautica, "map-overlays"),

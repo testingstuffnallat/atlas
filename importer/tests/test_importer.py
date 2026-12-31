@@ -754,3 +754,40 @@ class NativeHelperTests(unittest.TestCase):
         self.assertNotIn("clang++", source)
         self.assertIn("ATLAS_SMALL_CAVES_BINARY", source)
         self.assertIn("republish_helpers", source)
+
+    def test_name_small_caves_copies_whole_local_import_closure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            folder = root / "grids"
+            folder.mkdir()
+            (folder / "metadata.json").write_text("{}", encoding="utf-8")
+            importer = self.importer(root)
+            importer.build = Path(__file__).resolve().parents[2]
+            importer.rasterizers = {"build_small_caves": root / "helper"}
+            importer.native_helper = lambda name: importer.rasterizers[name]
+            importer._set_env = lambda name, value: None
+            importer.run = lambda command, label=None, cwd=None: None
+            importer.name_small_caves(folder, root / "stage", "scanner-4m")
+            copied = {
+                path.name
+                for path in (root / "stage/small-caves-scanner-4m/tools").iterdir()
+            }
+            self.assertTrue(
+                {
+                    "build_small_caves.py",
+                    "fs_utils.py",
+                    "game_profile.py",
+                    "game_world.py",
+                }.issubset(copied)
+            )
+
+    def test_child_failure_detail_names_missing_module(self):
+        tail = """Traceback (most recent call last):
+  File "C:\\Atlas\\tools\\build_small_caves.py", line 7, in <module>
+    from fs_utils import run_child
+ModuleNotFoundError: No module named 'fs_utils'
+"""
+        self.assertEqual(
+            module.child_failure_detail(tail),
+            "ModuleNotFoundError: No module named 'fs_utils'",
+        )

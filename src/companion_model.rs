@@ -17,7 +17,12 @@ pub fn validate_base_value(base: &serde_json::Value) -> Result<(), String> {
         return Err("This file contains no readable base design.".into());
     };
     let mut total = 0usize;
-    for key in ["placements", "attachments", "disabled_partitions"] {
+    for key in [
+        "placements",
+        "attachments",
+        "free_placements",
+        "disabled_partitions",
+    ] {
         match object.get(key) {
             None | Some(serde_json::Value::Null) => {}
             Some(serde_json::Value::Array(items)) => {

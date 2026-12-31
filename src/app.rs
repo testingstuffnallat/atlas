@@ -401,7 +401,11 @@ fn terrain_selection_preferences(
 /// Map view state worth restoring next launch: which layer/cave slice,
 /// where the map was centred, and scanner placements. Session-only
 /// before, unlike pins/plans which already persisted.
-#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(crate) struct MapViewState {
     pub(crate) biome_step: usize,
@@ -411,6 +415,30 @@ pub(crate) struct MapViewState {
     pub(crate) center: [f32; 2],
     pub(crate) zoom: f32,
     pub(crate) scanners: serde_json::Value,
+    #[serde(default = "default_true")]
+    pub(crate) save_object_icons: bool,
+    #[serde(default = "default_true")]
+    pub(crate) save_floor_plans: bool,
+    pub(crate) save_show_interior: bool,
+    #[serde(default = "default_true")]
+    pub(crate) save_pda_signals: bool,
+}
+impl Default for MapViewState {
+    fn default() -> Self {
+        Self {
+            biome_step: 0,
+            small_caves: false,
+            cave_step: 0,
+            cave_height: 0.0,
+            center: [0.0; 2],
+            zoom: 0.0,
+            scanners: serde_json::Value::Null,
+            save_object_icons: true,
+            save_floor_plans: true,
+            save_show_interior: false,
+            save_pda_signals: true,
+        }
+    }
 }
 impl MapViewState {
     /// Clamp a restored view to ranges the controls themselves enforce,
@@ -444,6 +472,10 @@ impl MapViewState {
             center: atlas.center,
             zoom: atlas.zoom,
             scanners: atlas.planning.scanners_value(),
+            save_object_icons: atlas.save_object_icons,
+            save_floor_plans: atlas.save_floor_plans,
+            save_show_interior: atlas.save_show_interior,
+            save_pda_signals: atlas.save_pda_signals,
         }
     }
     pub(crate) fn apply(&self, atlas: &mut Atlas) {
@@ -468,6 +500,10 @@ impl MapViewState {
             atlas.biome_step
         };
         atlas.planning.restore_scanners(&view.scanners);
+        atlas.save_object_icons = view.save_object_icons;
+        atlas.save_floor_plans = view.save_floor_plans;
+        atlas.save_show_interior = view.save_show_interior;
+        atlas.save_pda_signals = view.save_pda_signals;
         atlas.dirty = true;
     }
 }
@@ -4169,6 +4205,21 @@ mod game_parity_tests {
         assert_eq!(view.biome_step, 1);
         assert_eq!(view.zoom, 1.0);
         assert_eq!(view.center, [0.0, 0.0]);
+        assert!(view.save_object_icons);
+        assert!(view.save_floor_plans);
+        assert!(!view.save_show_interior);
+        assert!(view.save_pda_signals);
+        let view: MapViewState = serde_json::from_value(serde_json::json!({
+            "save_object_icons": false,
+            "save_floor_plans": false,
+            "save_show_interior": true,
+            "save_pda_signals": false
+        }))
+        .unwrap();
+        assert!(!view.save_object_icons);
+        assert!(!view.save_floor_plans);
+        assert!(view.save_show_interior);
+        assert!(!view.save_pda_signals);
     }
     #[test]
     fn depth_edits_stay_pending_until_refresh() {

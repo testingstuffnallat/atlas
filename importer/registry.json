@@ -556,6 +556,61 @@
       }
     },
     {
+      "id": "extract_save_floorplans",
+      "path": "importer/scripts/extract_save_floorplans.py",
+      "purpose": "Vehicle and Lifepod Floor Plans",
+      "kind": "section",
+      "section": "save-floorplans",
+      "inputs": [
+        "asset-exports",
+        "schema-evidence",
+        "model-cache"
+      ],
+      "fingerprint_files": [
+        "tools/extract_save_floorplans.py",
+        "tools/extract_encyclopedia_prefabs.py",
+        "tools/extract_encyclopedia_details.py",
+        "tools/model_bundle_cache.py",
+        "tools/model_materials.py",
+        "tools/addressables_catalog.py",
+        "tools/game_layout.py",
+        "tools/fs_utils.py",
+        "tools/cache_key.py",
+        "tools/prefab_dump.py",
+        "tools/dump_parse.py",
+        "tools/import_status.py"
+      ],
+      "resource": "assetstudio",
+      "estimate": {
+        "bytes": 2000000,
+        "seconds": 60,
+        "basis": "estimated"
+      }
+    },
+    {
+      "id": "extract_pda_signal_icons",
+      "path": "importer/scripts/extract_pda_signal_icons.py",
+      "purpose": "PDA Signal Icons",
+      "kind": "section",
+      "section": "pda-signal-icons",
+      "inputs": [
+        "asset-exports"
+      ],
+      "fingerprint_files": [
+        "tools/extract_crafting_icons.py",
+        "tools/addressables_catalog.py",
+        "tools/asset_export_cache.py",
+        "tools/fs_utils.py",
+        "tools/cache_key.py"
+      ],
+      "resource": "assetstudio",
+      "estimate": {
+        "bytes": 500000,
+        "seconds": 10,
+        "basis": "estimated"
+      }
+    },
+    {
       "id": "extract_recipes",
       "path": "importer/scripts/extract_recipes.py",
       "purpose": "Recipes",
@@ -586,7 +641,14 @@
         "bytes": 80000000,
         "seconds": 5,
         "basis": "measured"
-      }
+      },
+      "fingerprint_files": [
+        "tools/extract_crafting_icons.py",
+        "tools/addressables_catalog.py",
+        "tools/asset_export_cache.py",
+        "tools/fs_utils.py",
+        "tools/cache_key.py"
+      ]
     },
     {
       "id": "extract_builder_catalogue",
@@ -1364,6 +1426,55 @@
       }
     },
     {
+      "key": "save-floorplans",
+      "group": "Map",
+      "label": "Vehicle and Lifepod Floor Plans",
+      "files": [
+        "save-floorplans.json"
+      ],
+      "games": [
+        "subnautica"
+      ],
+      "script": "extract_save_floorplans",
+      "intermediates": [
+        "asset-exports",
+        "schema-evidence",
+        "model-cache"
+      ],
+      "requires": [],
+      "unfinished": false,
+      "default": true,
+      "estimate": {
+        "bytes": 2000000,
+        "seconds": 60,
+        "basis": "estimated"
+      }
+    },
+    {
+      "key": "pda-signal-icons",
+      "group": "Map",
+      "label": "PDA Signal Icons",
+      "files": [
+        "ping-icons",
+        "ping-icons.json"
+      ],
+      "games": [
+        "subnautica"
+      ],
+      "script": "extract_pda_signal_icons",
+      "intermediates": [
+        "asset-exports"
+      ],
+      "requires": [],
+      "unfinished": false,
+      "default": true,
+      "estimate": {
+        "bytes": 500000,
+        "seconds": 10,
+        "basis": "estimated"
+      }
+    },
+    {
       "key": "recipes",
       "group": "Crafting",
       "label": "Recipes",
@@ -1961,7 +2072,9 @@
       "sections": [
         "world",
         "item-data",
-        "sites"
+        "sites",
+        "save-floorplans",
+        "pda-signal-icons"
       ],
       "artifacts": []
     },
@@ -2068,7 +2181,10 @@
           "aurora-shape",
           "aurora-hazards",
           "sea-treader",
-          "vehicle-bay"
+          "vehicle-bay",
+          "save-floorplans",
+          "pda-signal-icons",
+          "builder-catalogue"
         ],
         "artifacts": [
           {
@@ -2085,7 +2201,8 @@
         "sections": [
           "world",
           "item-data",
-          "sites"
+          "sites",
+          "builder-catalogue"
         ],
         "artifacts": [
           {
@@ -2116,7 +2233,10 @@
         "aurora-shape",
         "aurora-hazards",
         "sea-treader",
-        "vehicle-bay"
+        "vehicle-bay",
+        "save-floorplans",
+        "pda-signal-icons",
+        "builder-catalogue"
       ],
       "artifacts": [
         {
@@ -2146,7 +2266,10 @@
         "aurora-shape",
         "aurora-hazards",
         "sea-treader",
-        "vehicle-bay"
+        "vehicle-bay",
+        "save-floorplans",
+        "pda-signal-icons",
+        "builder-catalogue"
       ],
       "artifacts": [
         {

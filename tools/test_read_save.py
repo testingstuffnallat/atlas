@@ -72,7 +72,7 @@ class PrefabNameTests(unittest.TestCase):
             self.assertEqual(
                 result.returncode, 0, result.stderr.decode(errors="replace")
             )
-            self.assertEqual(json.loads(result.stdout)["snapshot_version"], 2)
+            self.assertEqual(json.loads(result.stdout)["snapshot_version"], 3)
             (unmanaged / "prefabs.db").unlink()
             self.assertEqual(reader.metadata_labels(root), {})
 
@@ -105,14 +105,14 @@ def record(v):
     return var(len(v)) + v
 
 
-def component(name, value):
-    return record(field(1, name)) + record(value)
+def component(name, value, enabled=True):
+    return record(field(1, name) + field(2, 1 if enabled else 0)) + record(value)
 
 
 def fixture(folder):
     player = field(1, 5) + field(8, field(1, "Scanner") + field(2, b""))
     obj = (
-        record(field(6, "player"))
+        record(field(2, 1) + field(6, "player"))
         + record(field(1, 2))
         + component("Player", player)
         + component("UnityEngine.Transform", field(1, b""))
@@ -128,9 +128,14 @@ def fixture(folder):
     )
 
 
-def saved_object(uid, class_id="", parent="", extra=None):
+def saved_object(uid, class_id="", parent="", extra=None, active=True):
     extra = extra or {}
-    descriptor = field(6, uid) + field(7, class_id) + field(8, parent)
+    descriptor = (
+        field(2, 1 if active else 0)
+        + field(6, uid)
+        + field(7, class_id)
+        + field(8, parent)
+    )
     data = record(descriptor) + record(field(1, len(extra) + 1))
     data += component("UnityEngine.Transform", field(1, b""))
     return data + b"".join(component(name, value) for name, value in extra.items())
@@ -511,3 +516,172 @@ class CoverageHonestyTests(unittest.TestCase):
             self.assertNotIn("999", labels["tech_labels"])
             self.assertEqual(labels["entry_labels"]["Fish"], "Peeper")
             self.assertEqual(labels["entry_labels"]["OnPlayRadioA"], "Hello")
+
+
+def _obj(uid, parent="", class_id="", components=None, pos=(0, 0, 0),
+         rotation=(0, 0, 0, 1), scale=(1, 1, 1), active=True, enabled=None):
+    components = components or {}
+    return {
+        "id": uid,
+        "parent": parent,
+        "class_id": class_id,
+        "components": components,
+        "component_enabled": {
+            name: (enabled or {}).get(name, True) for name in components
+        },
+        "active": active,
+        "create_empty": False,
+        "override_prefab": False,
+        "merge_object": False,
+        "local": {
+            "position": list(pos),
+            "rotation": list(rotation),
+            "scale": list(scale),
+        },
+    }
+
+
+def _ping(guid="guid-1", visible=True, color=0):
+    return {
+        1: [2],
+        2: [1 if visible else 0],
+        3: [color],
+        4: [guid.encode()],
+    }
+
+
+class SignalStructureTests(unittest.TestCase):
+    def coverage(self):
+        return {"warnings": []}
+
+    def test_tree_retains_active_and_component_enabled(self):
+        data = (
+            record(field(1, 1))
+            + record(field(1, 1) + field(2, 0) + field(6, "a") + field(9, 1) + field(10, 1))
+            + record(field(1, 1))
+            + component("PingInstance", b"", enabled=False)
+        )
+        obj = reader.tree(data)[0]
+        self.assertFalse(obj["active"])
+        self.assertTrue(obj["create_empty"])
+        self.assertTrue(obj["override_prefab"])
+        self.assertTrue(obj["merge_object"])
+        self.assertFalse(obj["component_enabled"]["PingInstance"])
+
+    def test_world_transform_composes_rotation_scale_and_docked_parent(self):
+        yaw90 = [0, math.sqrt(0.5), 0, math.sqrt(0.5)]
+        cyclops = _obj("cyclops", components={"SubRoot": {}, "CyclopsMotorMode": {}},
+                       pos=(100, -50, 0), rotation=yaw90, scale=(2, 1, 1))
+        seamoth = _obj("seamoth", parent="cyclops",
+                       components={"SeaMoth": {}, "Vehicle": {2: [b"Zippy"]}},
+                       pos=(10, 0, 0))
+        objects = {o["id"]: o for o in (cyclops, seamoth)}
+        transform = reader.world_transform(seamoth, objects)
+        self.assertAlmostEqual(transform["position"][0], 100)
+        self.assertAlmostEqual(transform["position"][2], -20)
+        self.assertAlmostEqual(transform["rotation"][1], math.sqrt(0.5))
+        structures = reader.extract_structures(objects, {}, {})
+        kinds = {s["id"]: s["kind"] for s in structures}
+        self.assertEqual(kinds, {"cyclops": "Cyclops", "seamoth": "Seamoth"})
+        docked = next(s for s in structures if s["id"] == "seamoth")
+        self.assertEqual(docked["owner_id"], "cyclops")
+        self.assertEqual(docked["custom_name"], "Zippy")
+        self.assertIsNone(reader.world_transform(_obj("x", parent="missing"), objects))
+
+    def test_structure_modules_keep_slot_tech_and_name(self):
+        pair = field(1, "ExosuitArmLeft") + field(2, "arm-1")
+        prawn = _obj("prawn", components={
+            "Exosuit": {},
+            "Vehicle": {2: [b"Claws"], 5: [pair]},
+        })
+        arm = _obj("arm-1", class_id="drill-class")
+        objects = {o["id"]: o for o in (prawn, arm)}
+        labels = {"drill-class": {
+            "tech": "ExosuitDrillArmModule", "name": "Prawn Suit Drill Arm",
+        }}
+        structures = reader.extract_structures(objects, labels, {})
+        self.assertEqual(structures[0]["modules"], [{
+            "slot": "ExosuitArmLeft",
+            "tech": "ExosuitDrillArmModule",
+            "name": "Prawn Suit Drill Arm",
+        }])
+
+    def test_beacon_deployed_attached_hidden_custom_and_duplicate_guid(self):
+        def beacon(uid, guid, attached=False, visible=True, color=2):
+            root = _obj(uid, components={
+                "Beacon": {2: [b"Home"]},
+                "Pickupable": {6: [1 if attached else 0]},
+            }, pos=(1, 2, 3))
+            ping = _obj(uid + "-ping", parent=uid,
+                        components={"PingInstance": _ping(guid, visible, color)})
+            return root, ping
+
+        objects = {}
+        for pair in (beacon("b1", "g1", visible=False),
+                     beacon("b2", "g1"),
+                     beacon("b3", "g3", attached=True)):
+            for o in pair:
+                objects[o["id"]] = o
+        signals = reader.extract_signals(objects, {}, set(), {}, self.coverage())
+        self.assertEqual(len(signals), 1)
+        self.assertEqual(signals[0]["label"], "Home")
+        self.assertFalse(signals[0]["visible"])
+        self.assertEqual(signals[0]["color_index"], 2)
+        self.assertEqual(signals[0]["ping_type"], "Beacon")
+
+    def test_story_signal_disabled_inactive_and_unknown(self):
+        story = _obj("story", components={
+            "SignalPing": {2: [b"LifepodSignal"], 3: [b""]},
+            "PingInstance": _ping("story-guid"),
+        })
+        # SignalPing pos vector encoded as nested float fields.
+        pos = b"".join(
+            var(i * 8 + 5) + struct.pack("<f", v)
+            for i, v in enumerate((10.0, -20.0, 30.0), 1)
+        )
+        story["components"]["SignalPing"][3] = [pos]
+        disabled = _obj("disabled", components={"PingInstance": _ping("d")},
+                        enabled={"PingInstance": False})
+        inactive = _obj("inactive", components={"Beacon": {}, "PingInstance": _ping("i")},
+                        active=False)
+        unknown = _obj("unknown", components={"PingInstance": _ping("u")})
+        objects = {o["id"]: o for o in (story, disabled, inactive, unknown)}
+        coverage = self.coverage()
+        signals = reader.extract_signals(
+            objects, {}, set(),
+            {"localisation": {"LifepodSignal": "Lifepod 6 Signal"}},
+            coverage,
+        )
+        self.assertEqual([s["id"] for s in signals], ["story"])
+        self.assertEqual(signals[0]["position"], [10.0, -20.0, 30.0])
+        self.assertEqual(signals[0]["label"], "Lifepod 6 Signal")
+        self.assertEqual(coverage["unresolved_signals"], 1)
+
+    def test_equipped_chip_only_and_sunbeam_active(self):
+        pos = b"".join(
+            var(i * 8 + 5) + struct.pack("<f", v)
+            for i, v in enumerate((1.0, 2.0, 3.0), 1)
+        )
+        chip = _obj("chip", components={"Signal": {1: [pos], 2: [b"TargetKey"]}})
+        spare = _obj("spare", components={"Signal": {1: [pos], 2: [b"SpareKey"]}})
+        handler = _obj("handler", components={
+            "StoryGoalCustomEventHandler": {1: [1]}
+        })
+        save_map = {
+            "localisation": {"TargetKey": "Target", "SunbeamKey": "Rendezvous"},
+            "sunbeam": {"position": [9, 8, 7], "label_key": "SunbeamKey",
+                        "display_in_manager": False},
+        }
+        signals = reader.extract_signals(
+            {"handler": handler}, {}, set(), save_map, self.coverage(),
+            [chip, spare], {"Chip1": "chip"},
+        )
+        self.assertEqual([s["ping_type"] for s in signals], ["Signal", "Sunbeam"])
+        self.assertEqual(signals[0]["label"], "Target")
+        self.assertFalse(signals[1]["display_in_manager"])
+        handler["components"]["StoryGoalCustomEventHandler"][1] = [0]
+        signals = reader.extract_signals(
+            {"handler": handler}, {}, set(), save_map, self.coverage(),
+            [chip, spare], {},
+        )
+        self.assertEqual(signals, [])

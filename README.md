@@ -49,7 +49,7 @@ Atlas contains a map, encyclopedia, crafting calculator, base planner and a few 
   </tr>
 </table>
 
-- **Map** – Biome and depth layers, smaller caves, terrain textures and overlays. Show locations for objects, items and resources, including possible spawn slots, and inspect object details such as inventory or statistics.
+- **Map** – Biome and depth layers, smaller caves, terrain textures and overlays. Show locations for objects, items and resources, including possible spawn slots, and inspect object details such as inventory or statistics. Loaded saves can show object icons, base/vehicle/Lifepod floor plans and PDA signals together or separately.
 - **Encyclopedia** – PDA entries and images. Item, creature and object information and statistics. Unlock requirements
 - **Crafting** – Choose items and quantities, get the raw materials and crafting steps. Can account for what a loaded save already has.
 - **Base Planning** – Create a base in 3D and check materials, structural integrity and power requirements. Bases can be saved, shared and exported as textured `.glb` 3D models. Interior placements may be a little buggy.

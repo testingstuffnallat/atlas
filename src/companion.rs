@@ -1086,7 +1086,8 @@ impl Dashboard {
         let base = &bases[self.base_index];
         let plan = &base["plan"];
         let rooms = plan["placements"].as_array().map(Vec::len);
-        metrics(ui, &saved_base_metrics(base));
+        self.load_floorplan_catalog(root);
+        metrics(ui, &saved_base_metrics(base, &self.floorplan_catalog));
         // Validate counts/structure before hashing or drawing the
         // preview; an invalid saved base cannot be added either.
         let preview_error = crate::companion_model::validate_base_value(plan).err();
@@ -1103,7 +1104,6 @@ impl Dashboard {
             self.saved_floorplan_key = floorplan_key;
             self.saved_floorplan = Default::default();
         }
-        self.load_floorplan_catalog(root);
         sharing::base_floorplan(
             ui,
             &self.floorplan_catalog,
@@ -1182,7 +1182,10 @@ impl Dashboard {
         }
     }
 }
-fn saved_base_metrics(base: &Value) -> [(&'static str, String); 3] {
+fn saved_base_metrics(
+    base: &Value,
+    catalogue: &crate::base_planner_rules::PieceCatalog,
+) -> [(&'static str, String); 4] {
     let plan = &base["plan"];
     let count = |key: &str| {
         plan[key]
@@ -1199,9 +1202,54 @@ fn saved_base_metrics(base: &Value) -> [(&'static str, String); 3] {
     } else {
         "–".into()
     };
+    let free_standing = if !plan.is_object() {
+        "–".into()
+    } else if let Some(free) = plan["free_placements"].as_array() {
+        free.len().to_string()
+    } else if plan.get("free_placements").is_none() {
+        "0".into()
+    } else {
+        "–".into()
+    };
+    // Interiors are catalogue-classified interior attachments and
+    // free placements only: exterior free-standing pieces (solar
+    // panels and the like) and hatches are not interiors, and
+    // unknown tech is not assumed interior.
+    let interiors = if !plan.is_object() {
+        "–".into()
+    } else {
+        let attachments = plan["attachments"].as_array();
+        let free = plan["free_placements"].as_array();
+        if (plan.get("attachments").is_some() && attachments.is_none())
+            || (plan.get("free_placements").is_some() && free.is_none())
+        {
+            "–".into()
+        } else {
+            let items: Vec<&Value> = attachments
+                .into_iter()
+                .flatten()
+                .chain(free.into_iter().flatten())
+                .collect();
+            if catalogue.is_empty() && !items.is_empty() {
+                "–".into()
+            } else {
+                items
+                    .iter()
+                    .filter(|item| {
+                        item["tech"].as_str().is_some_and(|tech| {
+                            crate::base_planner_rules::find_piece(catalogue, tech)
+                                .is_some_and(|piece| piece.is_interior_floorplan_piece())
+                        })
+                    })
+                    .count()
+                    .to_string()
+            }
+        }
+    };
     [
         ("Base Pieces", count("placements")),
-        ("Interiors", count("attachments")),
+        ("Interiors", interiors),
+        ("Free-standing", free_standing),
         ("Depth", depth),
     ]
 }

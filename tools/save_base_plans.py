@@ -351,6 +351,142 @@ def _sb_world_origin(obj, objects):
     return None
 
 
+def _sb_quat(values):
+    if not isinstance(values, (list, tuple)) or len(values) != 4:
+        return None
+    if not all(isinstance(v, (int, float)) and _sb_math.isfinite(v) for v in values):
+        return None
+    length = _sb_math.sqrt(sum(float(v) * float(v) for v in values))
+    if length <= 1e-12:
+        return None
+    return [float(v) / length for v in values]
+
+
+def _sb_quat_multiply(a, b):
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    return _sb_quat(
+        [
+            aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+            aw * bw - ax * bx - ay * by - az * bz,
+        ]
+    )
+
+
+def _sb_chain(obj, objects):
+    chain = []
+    seen = set()
+    while obj is not None:
+        uid = obj.get("id")
+        if not uid or uid in seen or len(chain) >= 256:
+            return None
+        seen.add(uid)
+        chain.append(obj)
+        parent = obj.get("parent")
+        if not parent:
+            return chain
+        obj = objects.get(parent)
+        if obj is None:
+            return None
+    return None
+
+
+def _sb_world_transform(obj, objects):
+    chain = _sb_chain(obj, objects)
+    if chain is None:
+        return None
+    rotation = [0.0, 0.0, 0.0, 1.0]
+    scale = [1.0, 1.0, 1.0]
+    for node in reversed(chain):
+        trs = node.get("local")
+        if not trs:
+            return None
+        q = _sb_quat(trs.get("rotation"))
+        if q is None:
+            return None
+        if not all(
+            isinstance(v, (int, float)) and _sb_math.isfinite(v)
+            for v in trs.get("position", [])
+        ) or len(trs.get("position", [])) != 3:
+            return None
+        if not all(
+            isinstance(v, (int, float)) and _sb_math.isfinite(v)
+            for v in trs.get("scale", [])
+        ) or len(trs.get("scale", [])) != 3:
+            return None
+        rotation = _sb_quat_multiply(rotation, q)
+        if rotation is None:
+            return None
+        scale = [a * float(b) for a, b in zip(scale, trs["scale"])]
+    origin = _sb_world_origin(obj, objects)
+    if origin is None:
+        return None
+    return {"position": origin, "rotation": rotation, "scale": scale}
+
+
+def _sb_relative_transform(candidate, base, objects):
+    """Candidate transform in Base-local (plan) coordinates.
+
+    Plan placements are (cell + cellOffset) * cellSize, which is exactly
+    Base.GridToLocal(cell): plan metres are Base-local metres. Composing
+    the candidate's local TRS chain up to (but excluding) the Base node
+    therefore gives its position/rotation in plan axes directly, with no
+    world-space detour and no assumption about the base's world heading.
+    """
+    chain = []
+    seen = set()
+    node = candidate
+    while node is not None and node.get("id") != base.get("id"):
+        uid = node.get("id")
+        if not uid or uid in seen or len(chain) >= 256:
+            return None
+        seen.add(uid)
+        chain.append(node)
+        parent = node.get("parent")
+        if not parent:
+            return None
+        node = objects.get(parent)
+        if node is None:
+            return None
+    if node is None:
+        return None
+    rotation = [0.0, 0.0, 0.0, 1.0]
+    for item in reversed(chain):
+        trs = item.get("local")
+        if not trs:
+            return None
+        q = _sb_quat(trs.get("rotation"))
+        if q is None:
+            return None
+        rotation = _sb_quat_multiply(rotation, q)
+        if rotation is None:
+            return None
+    point = [0.0, 0.0, 0.0]
+    for item in chain:
+        trs = item["local"]
+        q = _sb_quat(trs.get("rotation"))
+        if q is None or len(trs.get("position", [])) != 3 or len(trs.get("scale", [])) != 3:
+            return None
+        if not all(
+            isinstance(v, (int, float)) and _sb_math.isfinite(v)
+            for v in list(trs["position"]) + list(trs["scale"])
+        ):
+            return None
+        vx, vy, vz = [a * float(b) for a, b in zip(point, trs["scale"])]
+        x, y, z, w = q
+        tx, ty, tz = 2 * (y * vz - z * vy), 2 * (z * vx - x * vz), 2 * (x * vy - y * vx)
+        point = [
+            vx + w * tx + y * tz - z * ty + float(trs["position"][0]),
+            vy + w * ty + z * tx - x * tz + float(trs["position"][1]),
+            vz + w * tz + x * ty - y * tx + float(trs["position"][2]),
+        ]
+        if not all(_sb_math.isfinite(v) and abs(v) < 1e6 for v in point):
+            return None
+    return {"position": point, "rotation": rotation}
+
+
 def _sb_wall_slot(tech, local, direction):
     if tech in _SB_WALLS:
         try:
@@ -712,42 +848,74 @@ def extract_base_plans(objects, labels):
                     )
                     next_id += 1
                     covered_until = slot + 2
-            # Free constructables are retained only when the current planner can
-            # represent their exact mounting. Omit rather than stack them at a
-            # fabricated default position; show the omission count in the preview.
-            for candidate in objects.values():
-                if candidate is obj or "Constructable" not in candidate.get(
-                    "components", {}
+            # Independent Constructable descendants are arbitrary
+            # placements. Face/grid modules are spawned by Base from the
+            # face arrays and carry no UniqueIdentifier, so they do not
+            # appear as saved objects; a saved Constructable descendant
+            # is therefore not a duplicate of a grid/face attachment.
+            # ConstructableBase (the structural wrapper) is excluded.
+            free_placements = []
+            free_keys = set()
+            constructable_components = {
+                "Constructable",
+                "BasePowerDistributor",
+                "BaseSpotLight",
+                "BasePipeConnector",
+            }
+            for candidate in sorted(objects.values(), key=lambda o: o.get("id", "")):
+                if candidate is obj:
+                    continue
+                if not (
+                    candidate.get("components", {}).keys()
+                    & constructable_components
                 ):
                     continue
-                current = candidate.get("parent")
-                visited = set()
-                belongs = False
-                while (
-                    current
-                    and current in objects
-                    and current not in visited
-                    and len(visited) < 256
-                ):
-                    if current == obj["id"]:
-                        belongs = True
-                        break
-                    visited.add(current)
-                    current = objects[current].get("parent")
-                if belongs:
+                relative = _sb_relative_transform(candidate, obj, objects)
+                if relative is None:
+                    # Only warn when it actually belongs to this base.
+                    chain = _sb_chain(candidate, objects) or []
+                    if any(node.get("id") == obj["id"] for node in chain):
+                        unsupported += 1
+                        warnings.append(
+                            "A free-standing component could not be placed "
+                            "because its saved transform was unresolved."
+                        )
+                    continue
+                meta = labels.get(candidate.get("class_id"), {}) if labels else {}
+                tech = meta.get("tech") or ""
+                if not tech:
                     unsupported += 1
                     warnings.append(
-                        "Free-standing or freely mounted furniture is not reconstructed by the current planner."
+                        "A free-standing component could not be identified "
+                        "from imported data and was omitted."
                     )
-            world = _sb_world_origin(obj, objects)
-            rotation = (obj.get("local") or {}).get("rotation", [0.0, 0.0, 0.0, 1.0])
-            if any(abs(rotation[i]) > 1e-4 for i in (0, 1, 2)):
-                warnings.append(
-                    "The base is aligned to its own building grid; its world heading is not retained."
+                    continue
+                key = (
+                    tech,
+                    tuple(round(v, 3) for v in relative["position"]),
+                    tuple(round(v, 4) for v in relative["rotation"]),
                 )
+                if key in free_keys:
+                    continue
+                free_keys.add(key)
+                free_placements.append(
+                    dict(
+                        id=next_id,
+                        base_id=1,
+                        tech=tech,
+                        position=relative["position"],
+                        rotation=relative["rotation"],
+                        charging=True,
+                        temperature=25.0,
+                    )
+                )
+                next_id += 1
+            world_transform = _sb_world_transform(obj, objects)
+            world = world_transform["position"] if world_transform else None
             plan = dict(
                 placements=placed,
                 attachments=attachments,
+                free_placements=free_placements,
                 disabled_partitions=[],
                 depth=max(0.0, -world[1]) if world else 0.0,
                 daylight=1.0,
@@ -766,6 +934,8 @@ def extract_base_plans(objects, labels):
                     name="Base " + str(len(result) + 1),
                     plan=plan,
                     world_origin=world,
+                    world_rotation=world_transform["rotation"] if world_transform else None,
+                    world_scale=world_transform["scale"] if world_transform else None,
                     warnings=list(dict.fromkeys(warnings)),
                     unsupported_count=unsupported,
                 )
@@ -778,6 +948,8 @@ def extract_base_plans(objects, labels):
                     name="Base " + str(len(result) + 1),
                     plan=None,
                     world_origin=None,
+                    world_rotation=None,
+                    world_scale=None,
                     warnings=[
                         "Atlas could not read this saved base: "
                         f"{detail}. It cannot be added to the planner, and "

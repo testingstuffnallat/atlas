@@ -372,6 +372,105 @@ pub struct Attachment {
     pub charging: bool,
     pub temperature: f32,
 }
+fn identity_rotation() -> [f32; 4] {
+    [0.0, 0.0, 0.0, 1.0]
+}
+
+/// A builder component whose saved transform is not represented by the
+/// structural grid or a face/module slot. Position and rotation are in
+/// local plan space; rotation is a quaternion in `[x, y, z, w]` order.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FreePlacement {
+    pub id: u64,
+    pub base_id: u64,
+    pub tech: String,
+    pub position: [f32; 3],
+    #[serde(default = "identity_rotation")]
+    pub rotation: [f32; 4],
+    pub charging: bool,
+    pub temperature: f32,
+}
+impl Default for FreePlacement {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            base_id: 0,
+            tech: String::new(),
+            position: [0.0; 3],
+            rotation: identity_rotation(),
+            charging: false,
+            temperature: 0.0,
+        }
+    }
+}
+impl FreePlacement {
+    pub fn normalized_rotation(&self) -> Option<[f32; 4]> {
+        normalize_quaternion(self.rotation)
+    }
+}
+
+pub fn normalize_quaternion(rotation: [f32; 4]) -> Option<[f32; 4]> {
+    if rotation.iter().any(|value| !value.is_finite()) {
+        return None;
+    }
+    let length = rotation
+        .iter()
+        .map(|value| value * value)
+        .sum::<f32>()
+        .sqrt();
+    (length > 1e-6).then(|| rotation.map(|value| value / length))
+}
+
+/// Rotate a local point by a quaternion in `[x, y, z, w]` order.
+/// Invalid rotations return the point unchanged; plan validation rejects
+/// them before persisted plans reach rendering.
+pub fn rotate_quaternion(point: [f32; 3], rotation: [f32; 4]) -> [f32; 3] {
+    let Some([x, y, z, w]) = normalize_quaternion(rotation) else {
+        return point;
+    };
+    // v' = v + 2w(q × v) + 2(q × (q × v))
+    let cross = [
+        y * point[2] - z * point[1],
+        z * point[0] - x * point[2],
+        x * point[1] - y * point[0],
+    ];
+    let cross2 = [
+        y * cross[2] - z * cross[1],
+        z * cross[0] - x * cross[2],
+        x * cross[1] - y * cross[0],
+    ];
+    std::array::from_fn(|axis| point[axis] + 2.0 * (w * cross[axis] + cross2[axis]))
+}
+
+pub fn multiply_quaternions(left: [f32; 4], right: [f32; 4]) -> [f32; 4] {
+    let [lx, ly, lz, lw] = normalize_quaternion(left).unwrap_or_else(identity_rotation);
+    let [rx, ry, rz, rw] = normalize_quaternion(right).unwrap_or_else(identity_rotation);
+    normalize_quaternion([
+        lw * rx + lx * rw + ly * rz - lz * ry,
+        lw * ry - lx * rz + ly * rw + lz * rx,
+        lw * rz + lx * ry - ly * rx + lz * rw,
+        lw * rw - lx * rx - ly * ry - lz * rz,
+    ])
+    .unwrap_or_else(identity_rotation)
+}
+
+pub fn axis_angle_quaternion(axis: [f32; 3], degrees: f32) -> [f32; 4] {
+    let length = axis.iter().map(|value| value * value).sum::<f32>().sqrt();
+    if !degrees.is_finite() || length <= 1e-6 {
+        return identity_rotation();
+    }
+    let half = degrees.to_radians() / 2.0;
+    let scale = half.sin() / length;
+    normalize_quaternion([
+        axis[0] * scale,
+        axis[1] * scale,
+        axis[2] * scale,
+        half.cos(),
+    ])
+    .unwrap_or_else(identity_rotation)
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Candidate {
     pub position: [f32; 3],
