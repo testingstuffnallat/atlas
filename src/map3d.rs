@@ -1561,8 +1561,12 @@ impl Viewer {
                     Some(terrain) => terrain,
                     None => detail_status.to_owned(),
                 };
-                ui.add(egui::Label::new(egui::RichText::new(&status_line).weak()).truncate())
-                    .hover_text_once(status_line);
+                ui.add(
+                    egui::Label::new(egui::RichText::new(&status_line).weak())
+                        .truncate()
+                        .show_tooltip_when_elided(false),
+                )
+                .hover_text_once(status_line);
                 let (response, painter) = ui.allocate_painter(
                     egui::vec2(
                         panel_rect.width(),

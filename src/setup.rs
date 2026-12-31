@@ -2272,6 +2272,7 @@ impl Setup {
                     ui.add(
                         egui::Label::new(egui::RichText::new(&eta).weak())
                             .truncate()
+                            .show_tooltip_when_elided(false)
                             .halign(egui::Align::Max),
                     )
                     .hover_text_once(eta);
@@ -2343,8 +2344,12 @@ impl Setup {
                 .map(|(label, _, _, _)| label.as_str())
                 .collect();
             let next = format!("Next: {}", names.join(", "));
-            ui.add(egui::Label::new(egui::RichText::new(&next).weak()).truncate())
-                .hover_text_once(next);
+            ui.add(
+                egui::Label::new(egui::RichText::new(&next).weak())
+                    .truncate()
+                    .show_tooltip_when_elided(false),
+            )
+            .hover_text_once(next);
         }
     }
     /// Spinner with its own reserved square so it can never paint over text.
@@ -2395,7 +2400,10 @@ impl Setup {
                 self.log_lines_total
             ));
         }
-        let height = ui.available_height().max(80.);
+        // Bounded pane: the whole progress screen scrolls
+        // vertically, so the log must not claim unbounded height
+        // inside that scroll area (nor push steps off-screen).
+        let height = ui.available_height().clamp(80., 480.);
         crate::ui_polish::vertical_scroll_area()
             .id_salt("import_log")
             .max_height(height)
@@ -2552,8 +2560,12 @@ impl Setup {
                 crate::ui_polish::BAR_HEIGHT,
             );
             if let Some(message) = self.logs.back() {
-                ui.add(egui::Label::new(message.as_str()).truncate())
-                    .hover_text_once(message.as_str());
+                ui.add(
+                    egui::Label::new(message.as_str())
+                        .truncate()
+                        .show_tooltip_when_elided(false),
+                )
+                .hover_text_once(message.as_str());
             }
             let cancel = ui.add_enabled(!self.cancelling, egui::Button::new("Cancel import"));
             if self.cancelling {
@@ -2671,11 +2683,13 @@ impl Setup {
                 && (self.running || !self.logs.is_empty() || self.error.is_some())
             {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    if ui.button("Back to Basic Setup").clicked() {
-                        self.basic_show_log = false;
-                    }
-                    ui.separator();
-                    self.progress_view(ui, ctx);
+                    crate::ui_polish::dashboard_scroll(ui, "import-progress-scroll", |ui| {
+                        if ui.button("Back to Basic Setup").clicked() {
+                            self.basic_show_log = false;
+                        }
+                        ui.separator();
+                        self.progress_view(ui, ctx);
+                    });
                 });
             } else {
                 self.basic_show_log = false;
@@ -2688,16 +2702,18 @@ impl Setup {
         // must not silently fall back to the options form.
         if self.running || ((!self.logs.is_empty() || self.error.is_some()) && !self.show_options) {
             egui::CentralPanel::default().show(ctx, |ui| {
-                if ui.button("Back").clicked() {
-                    if self.basic_available && matches!(self.mode, ImportMode::Full) {
-                        self.return_to_basic();
-                        self.show_options = false;
-                    } else {
-                        self.back_requested = true;
+                crate::ui_polish::dashboard_scroll(ui, "import-progress-scroll", |ui| {
+                    if ui.button("Back").clicked() {
+                        if self.basic_available && matches!(self.mode, ImportMode::Full) {
+                            self.return_to_basic();
+                            self.show_options = false;
+                        } else {
+                            self.back_requested = true;
+                        }
                     }
-                }
-                ui.separator();
-                self.progress_view(ui, ctx);
+                    ui.separator();
+                    self.progress_view(ui, ctx);
+                });
             });
             return;
         }
@@ -4134,6 +4150,21 @@ mod tests {
         ));
         std::fs::create_dir_all(&root).unwrap();
         let game = crate::game_profile::Game::Subnautica;
+        assert_eq!(dataset_readiness(&root, game), DatasetReadiness::Missing);
+        // Fresh-install state/cache files and v2 folders are not
+        // legacy flat data, so no Reimport Required badge.
+        for name in [
+            "game-icon.png",
+            "import-failures.json",
+            "setup-selection.json",
+            "appearance.json",
+        ] {
+            std::fs::write(root.join(name), "{}").unwrap();
+        }
+        std::fs::create_dir_all(root.join("sections/recipes")).unwrap();
+        std::fs::write(root.join("sections/recipes/section.json"), "{}").unwrap();
+        std::fs::create_dir_all(root.join("map-artifacts")).unwrap();
+        std::fs::write(root.join("map-artifacts/x.bin"), b"x").unwrap();
         assert_eq!(dataset_readiness(&root, game), DatasetReadiness::Missing);
         std::fs::write(root.join("manifest.json"), "{corrupt").unwrap();
         assert!(matches!(

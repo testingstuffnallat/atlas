@@ -131,10 +131,33 @@ def gate(root: Path, game_id: str) -> str:
         # treated as missing and composed over.
         # Empty skeleton folders (e.g. map-artifacts/) hold no
         # data to protect and do not make a fresh dataset legacy.
-        if root.is_dir() and any(
-            entry.is_file() and not _is_os_metadata(entry)
-            for entry in root.rglob("*")
-        ):
+        # Atlas-owned state/cache files and the v2 section/artifact
+        # folders are not legacy flat data: a fresh install (or a
+        # fresh import that failed before its root manifest landed)
+        # can hold them with no old import to protect, and must not
+        # be gated Legacy / shown Reimport Required.
+        owned = {
+            "game-icon.png", "import-failures.json",
+            ".import-failures.lock", "setup-selection.json",
+            "import-path.json", "appearance.json",
+            "preferences.json", "storage.json",
+            "storage-below-zero.json",
+        }
+        v2_dirs = {"sections", "map-artifacts", "map-imports"}
+        def legacy_file(entry: Path) -> bool:
+            if not entry.is_file() or _is_os_metadata(entry):
+                return False
+            relative = entry.relative_to(root)
+            if relative.parts and relative.parts[0] in v2_dirs:
+                return False
+            if len(relative.parts) == 1 and (
+                relative.name in owned
+                or relative.name.startswith(".atlas-write-check-")
+                or relative.name.startswith(".compose-backup-")
+            ):
+                return False
+            return True
+        if root.is_dir() and any(legacy_file(e) for e in root.rglob("*")):
             return "legacy"
         return "missing"
     version = manifest.get("format_version")

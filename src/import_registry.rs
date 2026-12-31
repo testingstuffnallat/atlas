@@ -1115,7 +1115,12 @@ pub fn dataset_gate(root: &Path, game: atlas_core::Game) -> DatasetGate {
         // treated as missing and composed over.
         // Empty skeleton folders (e.g. map-artifacts/) hold no
         // data to protect and do not make a fresh dataset legacy.
-        fn has_data_file(dir: &Path) -> bool {
+        // Atlas-owned state/cache files and the v2 section/artifact
+        // folders are not legacy flat data: a fresh install (or a
+        // fresh import that failed before its root manifest landed)
+        // can hold them with no old import to protect, and must not
+        // be gated Legacy / shown Reimport Required.
+        fn has_data_file(root: &Path, dir: &Path) -> bool {
             let Ok(entries) = std::fs::read_dir(dir) else {
                 return false;
             };
@@ -1123,20 +1128,49 @@ pub fn dataset_gate(root: &Path, game: atlas_core::Game) -> DatasetGate {
                 let name = entry.file_name().to_string_lossy().to_lowercase();
                 if matches!(
                     name.as_str(),
-                    ".ds_store" | ".localized" | "thumbs.db" | "ehthumbs.db" | "desktop.ini"
+                    ".ds_store"
+                        | ".localized"
+                        | "icon\r"
+                        | ".fseventsd"
+                        | ".spotlight-v100"
+                        | ".trashes"
+                        | ".temporaryitems"
+                        | "thumbs.db"
+                        | "ehthumbs.db"
+                        | "desktop.ini"
+                        | "$recycle.bin"
+                        | "system volume information"
                 ) || name.starts_with("._")
                 {
                     return false;
                 }
                 let path = entry.path();
-                if path.is_dir() {
-                    has_data_file(&path)
-                } else {
-                    true
+                let top_level = dir == root;
+                if top_level
+                    && matches!(name.as_str(), "sections" | "map-artifacts" | "map-imports")
+                {
+                    return false;
                 }
+                if path.is_dir() {
+                    return has_data_file(root, &path);
+                }
+                !(top_level
+                    && (matches!(
+                        name.as_str(),
+                        "game-icon.png"
+                            | "import-failures.json"
+                            | ".import-failures.lock"
+                            | "setup-selection.json"
+                            | "import-path.json"
+                            | "appearance.json"
+                            | "preferences.json"
+                            | "storage.json"
+                            | "storage-below-zero.json"
+                    ) || name.starts_with(".atlas-write-check-")
+                        || name.starts_with(".compose-backup-")))
             })
         }
-        let has_flat = has_data_file(root);
+        let has_flat = has_data_file(root, root);
         return if has_flat {
             DatasetGate::Legacy
         } else {

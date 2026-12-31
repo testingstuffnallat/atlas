@@ -2305,7 +2305,6 @@ fn floorplan_geometry(
 struct ControlLayout {
     height: f32,
     checkbox_row: usize,
-    badge_row: Option<usize>,
     omitted_row: Option<usize>,
 }
 
@@ -2323,16 +2322,10 @@ fn measured_text(ui: &egui::Ui, text: &str, style: egui::TextStyle, strong: bool
 
 /// Reserve the actual wrapped control rows before allocating the
 /// plan. `height` in `show` is therefore the total height, including
-/// Level, its slider, Show Interior and the optional exterior badge.
+/// Level, its slider, Show Interior and the optional omitted badge.
 /// The slider is measured at its preferred compact rail width: in a
 /// wrapped row it does not shrink merely to pull the checkbox up.
-fn control_layout(
-    ui: &egui::Ui,
-    width: f32,
-    level_count: usize,
-    has_badge: bool,
-    omitted: usize,
-) -> ControlLayout {
+fn control_layout(ui: &egui::Ui, width: f32, level_count: usize, omitted: usize) -> ControlLayout {
     let spacing = ui.spacing().item_spacing;
     let width = width.max(1.0);
     let level_label = measured_text(ui, "Level", egui::TextStyle::Small, false);
@@ -2345,10 +2338,6 @@ fn control_layout(
     let level_group = level_label.x + spacing.x + slider_preferred;
     let checkbox_text = measured_text(ui, "Show Interior", egui::TextStyle::Body, false);
     let checkbox_width = ui.spacing().icon_width + ui.spacing().icon_spacing + checkbox_text.x;
-    let badge_width = has_badge.then(|| {
-        measured_text(ui, "Exterior Components", egui::TextStyle::Small, true).x
-            + crate::ui_polish::BADGE_HORIZONTAL_PADDING
-    });
     let omitted_width = (omitted > 0).then(|| {
         measured_text(
             ui,
@@ -2360,7 +2349,6 @@ fn control_layout(
     });
 
     let mut rows: Vec<Vec<f32>> = Vec::new();
-    let mut badge_row = None;
     let mut omitted_row = None;
     let place = |rows: &mut Vec<Vec<f32>>, item_width: f32| -> usize {
         if let Some(row) = rows.last_mut() {
@@ -2375,9 +2363,6 @@ fn control_layout(
     };
     place(&mut rows, level_group);
     let checkbox_row = place(&mut rows, checkbox_width);
-    if let Some(badge_width) = badge_width {
-        badge_row = Some(place(&mut rows, badge_width));
-    }
     if let Some(omitted_width) = omitted_width {
         omitted_row = Some(place(&mut rows, omitted_width));
     }
@@ -2407,17 +2392,16 @@ fn control_layout(
     ControlLayout {
         height: row_height * row_count as f32 + spacing.y * row_count.saturating_sub(1) as f32,
         checkbox_row,
-        badge_row,
         omitted_row,
     }
 }
 
 /// Total height for a desired plan height at the current width,
-/// reserving the widest control arrangement (including the badge).
+/// reserving the widest control arrangement (including the omitted badge).
 pub fn total_height(ui: &egui::Ui, plan_height: f32) -> f32 {
     plan_height
         + ui.spacing().item_spacing.y
-        + control_layout(ui, ui.available_width(), 99, true, 9999).height
+        + control_layout(ui, ui.available_width(), 99, 9999).height
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2427,7 +2411,6 @@ struct ShowLayout {
     plan: Rect,
     controls: Rect,
     checkbox: Rect,
-    badge: Option<Rect>,
 }
 impl Default for ShowLayout {
     fn default() -> Self {
@@ -2436,7 +2419,6 @@ impl Default for ShowLayout {
             plan: Rect::NOTHING,
             controls: Rect::NOTHING,
             checkbox: Rect::NOTHING,
-            badge: None,
         }
     }
 }
@@ -2502,14 +2484,9 @@ fn show_with_layout(
         state.selected_level = None;
     }
     let selected_level = state.selected_level;
-    let has_badge = composed.entries.iter().any(|entry| {
-        entry.exterior()
-            && !entry.polygons.is_empty()
-            && selected_level.is_none_or(|level| entry.levels.contains(&level))
-    });
     let width = ui.available_width().max(1.0);
     let omitted = composed.omitted + extra_omitted;
-    let controls = control_layout(ui, width, composed.levels.len(), has_badge, omitted);
+    let controls = control_layout(ui, width, composed.levels.len(), omitted);
     let gap = ui.spacing().item_spacing.y;
     let total_height = height.max(controls.height + gap + 1.0);
     let plan_height = (total_height - controls.height - gap).max(1.0);
@@ -2588,7 +2565,6 @@ fn show_with_layout(
     }
 
     let mut checkbox_rect = Rect::NOTHING;
-    let mut badge_rect = None;
     ui.scope_builder(egui::UiBuilder::new().max_rect(controls_rect), |ui| {
         ui.set_clip_rect(controls_rect);
         let mut row = 0usize;
@@ -2630,15 +2606,6 @@ fn show_with_layout(
                 .and_then(|index| composed.levels.get(index).copied());
             start_row(ui, controls.checkbox_row);
             checkbox_rect = ui.checkbox(&mut state.show_interior, "Show Interior").rect;
-            if has_badge {
-                if let Some(badge_row) = controls.badge_row {
-                    start_row(ui, badge_row);
-                }
-                badge_rect = Some(
-                    crate::ui_polish::badge(ui, "Exterior Components", crate::ui_polish::GOLD())
-                        .rect,
-                );
-            }
             if omitted > 0 {
                 if let Some(omitted_row) = controls.omitted_row {
                     start_row(ui, omitted_row);
@@ -2657,7 +2624,6 @@ fn show_with_layout(
         plan: rect,
         controls: controls_rect,
         checkbox: checkbox_rect,
-        badge: badge_rect,
     }
 }
 
@@ -3579,15 +3545,14 @@ mod tests {
                 layout.total.width() <= width + 0.5 && layout.total.height() <= height + 0.5,
                 "{width}x{height} text {text_size}: {layout:?}"
             );
-            for rect in [Some(layout.checkbox), layout.badge].into_iter().flatten() {
-                assert!(
-                    rect.left() >= layout.total.left() - 0.5
-                        && rect.right() <= layout.total.right() + 0.5
-                        && rect.top() >= layout.controls.top() - 0.5
-                        && rect.bottom() <= layout.total.bottom() + 0.5,
-                    "{width}x{height} text {text_size}: {rect:?} outside {layout:?}"
-                );
-            }
+            let rect = layout.checkbox;
+            assert!(
+                rect.left() >= layout.total.left() - 0.5
+                    && rect.right() <= layout.total.right() + 0.5
+                    && rect.top() >= layout.controls.top() - 0.5
+                    && rect.bottom() <= layout.total.bottom() + 0.5,
+                "{width}x{height} text {text_size}: {rect:?} outside {layout:?}"
+            );
             assert!(layout.plan.bottom() <= layout.controls.top());
             assert!(layout.controls.bottom() <= layout.total.bottom() + 0.5);
         }
@@ -4277,7 +4242,7 @@ mod tests {
     }
 
     #[test]
-    fn interior_only_plan_still_shows_controls_and_hatch_badge() {
+    fn interior_only_plan_still_shows_controls() {
         let mut radio = piece("Radio", "InteriorModules", "module");
         radio.occupancy = "free".into();
         let ctx = egui::Context::default();
@@ -4311,7 +4276,6 @@ mod tests {
             },
         );
         assert!(layout.checkbox.width() > 0.0, "{layout:?}");
-        assert!(layout.badge.is_none());
     }
 
     fn floor_plan_test() -> (Vec<Placement>, Vec<Attachment>) {

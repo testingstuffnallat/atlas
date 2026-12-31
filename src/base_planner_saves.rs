@@ -19,11 +19,22 @@ struct ExamplePlan {
     file_name: &'static str,
     contents: &'static str,
 }
-const EXAMPLE_PLANS: &[ExamplePlan] = &[ExamplePlan {
-    id: "performance-benchmark",
-    file_name: "Performance Benchmark - 972 components.json",
-    contents: include_str!("../assets/base-plan-benchmark.json"),
-}];
+const EXAMPLE_PLANS: &[ExamplePlan] = &[
+    ExamplePlan {
+        id: "performance-benchmark",
+        file_name: "Performance Benchmark - 972 components.json",
+        contents: include_str!("../assets/base-plan-benchmark.json"),
+    },
+    // Same stable id as the original seeding: anyone who already
+    // had (or deleted) Floor Plan Test keeps their marker, so it
+    // is never overwritten or resurrected; fresh libraries get
+    // the game-legal fixture as a loadable plan.
+    ExamplePlan {
+        id: "floor-plan-test",
+        file_name: "Floor Plan Test.json",
+        contents: include_str!("../tests/fixtures/base-plan-floor-plan-test.json"),
+    },
+];
 
 /// Seed each example plan once. A user's own plan with the same
 /// filename is never overwritten, and deleting a seeded example
@@ -1508,8 +1519,7 @@ mod tests {
 
     #[test]
     fn example_plans_seed_once_without_overwriting_user_plans() {
-        // Fresh library: the example seeds, then deletions stick.
-        // Floor Plan Test is no longer seeded.
+        // Fresh library: both examples seed, then deletions stick.
         let dir = seed_dir("fresh");
         seed_example_plans(&dir, true).unwrap();
         for example in EXAMPLE_PLANS {
@@ -1521,9 +1531,13 @@ mod tests {
                 example.id
             );
         }
+        let (name, _) = Library::read_plan(&dir.join("Floor Plan Test.json")).unwrap();
+        assert_eq!(name, "Floor Plan Test");
+        std::fs::remove_file(dir.join("Floor Plan Test.json")).unwrap();
+        seed_example_plans(&dir, true).unwrap();
         assert!(
             !dir.join("Floor Plan Test.json").exists(),
-            "Floor Plan Test must not be seeded"
+            "deleted Floor Plan Test must not be seeded again"
         );
         std::fs::remove_file(dir.join("Performance Benchmark - 972 components.json")).unwrap();
         seed_example_plans(&dir, true).unwrap();
@@ -1865,5 +1879,150 @@ mod tests {
                 "{tech} on a diagonal multipurpose-room wall"
             );
         }
+    }
+
+    #[test]
+    fn floor_plan_test_fixture_is_legal_in_final_state() {
+        // Plan-order legality alone cannot see a hatch sealed by a
+        // later cell, a dome stacked over, a wall accessory claimed
+        // by a later connection, or an attachment that only conflicts
+        // with one listed after it. Revalidate every placement and
+        // attachment against the finished plan, under the synthetic
+        // catalogue's game cell sizes, wall slots and face types.
+        let document: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/base-plan-floor-plan-test.json"
+        ))
+        .unwrap();
+        let placements: Vec<Placement> =
+            serde_json::from_value(document["plan"]["placements"].clone()).unwrap();
+        let attachments: Vec<Attachment> =
+            serde_json::from_value(document["plan"]["attachments"].clone()).unwrap();
+        assert_eq!((placements.len(), attachments.len()), (70, 138));
+        let pieces = rules::floor_plan_test_catalogue();
+
+        // Ladders span the vertical connection they serve and their
+        // slot is a ladder-mask index, not a wall slot, so they are
+        // validated by `interior_allowed` below rather than as a
+        // fitting on the connecting face.
+        let fittings: Vec<Attachment> = attachments
+            .iter()
+            .filter(|item| item.tech != "BaseLadder")
+            .cloned()
+            .collect();
+        for placement in &placements {
+            let piece = rules::find_piece(&pieces, &placement.tech)
+                .unwrap_or_else(|| panic!("unknown placement tech {}", placement.tech));
+            let others: Vec<Placement> = placements
+                .iter()
+                .filter(|other| other.id != placement.id)
+                .cloned()
+                .collect();
+            rules::validate_with_attachments(
+                piece,
+                &pieces,
+                &others,
+                &fittings,
+                &rules::Candidate {
+                    position: placement.position,
+                    yaw: placement.yaw,
+                    ..Default::default()
+                },
+            )
+            .unwrap_or_else(|error| {
+                panic!(
+                    "placement {} {} at {:?} in final state: {error}",
+                    placement.id, placement.tech, placement.position
+                )
+            });
+        }
+        for item in &attachments {
+            let piece = rules::find_piece(&pieces, &item.tech)
+                .unwrap_or_else(|| panic!("unknown attachment tech {}", item.tech));
+            let others: Vec<Attachment> = attachments
+                .iter()
+                .filter(|other| other.id != item.id)
+                .cloned()
+                .collect();
+            rules::interior_allowed(
+                &pieces,
+                &placements,
+                &others,
+                item.parent_id,
+                piece,
+                item.wall_slot,
+            )
+            .unwrap_or_else(|error| {
+                panic!(
+                    "attachment {} {} on {} slot {:?} in final state: {error}",
+                    item.id, item.tech, item.parent_id, item.wall_slot
+                )
+            });
+        }
+
+        // One ladder is one face pair between stacked rooms: the
+        // same shaft cell claimed from the room above and the room
+        // below is a duplicate, which same-parent checks cannot see.
+        // A mid-stack ladder may serve either neighbouring pair, so
+        // assert an assignment of distinct shafts exists.
+        let mut ladder_shafts: Vec<Vec<([i32; 2], i32)>> = Vec::new();
+        for item in attachments.iter().filter(|item| item.tech == "BaseLadder") {
+            let parent = placements
+                .iter()
+                .find(|placement| placement.id == item.parent_id)
+                .unwrap();
+            if !matches!(parent.tech.as_str(), "BaseRoom" | "BaseLargeRoom") {
+                continue;
+            }
+            let owner = rules::find_piece(&pieces, &parent.tech).unwrap();
+            let component = rules::find_piece(&pieces, &item.tech).unwrap();
+            let cell = rules::component_cells(owner, component, item.wall_slot.unwrap_or(0))[0];
+            let rotated = rules::rotate(cell.map(|value| value as f32), parent.yaw);
+            let world = [
+                (parent.position[0] / rules::CELL_SIZE[0]).round() as i32 + rotated[0] as i32,
+                (parent.position[2] / rules::CELL_SIZE[2]).round() as i32 + rotated[2] as i32,
+            ];
+            let level = (parent.position[1] / rules::CELL_SIZE[1]).round() as i32;
+            let stacked = |other_level: i32| {
+                placements.iter().any(|other| {
+                    other.tech == parent.tech
+                        && other.position[0] == parent.position[0]
+                        && other.position[2] == parent.position[2]
+                        && (other.position[1] / rules::CELL_SIZE[1]).round() as i32 == other_level
+                })
+            };
+            let mut options = Vec::new();
+            if stacked(level - 1) {
+                options.push((world, level - 1));
+            }
+            if stacked(level + 1) {
+                options.push((world, level));
+            }
+            assert!(
+                !options.is_empty(),
+                "ladder {} reaches no stacked room",
+                item.id
+            );
+            ladder_shafts.push(options);
+        }
+        fn assign_shafts(
+            shafts: &[Vec<([i32; 2], i32)>],
+            index: usize,
+            used: &mut BTreeSet<([i32; 2], i32)>,
+        ) -> bool {
+            if index == shafts.len() {
+                return true;
+            }
+            shafts[index].iter().any(|shaft| {
+                used.insert(*shaft)
+                    && (assign_shafts(shafts, index + 1, used) || {
+                        used.remove(shaft);
+                        false
+                    })
+            })
+        }
+        assert!(
+            assign_shafts(&ladder_shafts, 0, &mut BTreeSet::new()),
+            "duplicate ladder shaft between stacked rooms"
+        );
     }
 }

@@ -216,6 +216,38 @@ def decode_tree(b, source):
     return objects
 
 
+def cache_tree_bytes(folder, b):
+    """Raw authored-tree payloads in one cache file.
+
+    BatchObjectsCache files are a single tree. CellsCache files are a
+    versioned container (header field 1 = version, field 2 = cell
+    count) whose per-cell fields 3/4/5 length-prefix embedded trees;
+    feeding a whole CellsCache file to decode_tree fails its header
+    check. Returns (tree payloads, stats dict).
+    """
+    if folder == "BatchObjectsCache":
+        return [b], {}
+    m, p = msg(b, 0)
+    h = fields(m)
+    if one(h, 1) < 9:
+        raise ValueError(f"Unsupported CellsCache version {one(h, 1)}")
+    stats = {}
+    if one(h, 1) > 10:
+        stats[f"cells_cache_version_{one(h, 1)}"] = 1
+    trees = []
+    for _ in range(one(h, 2)):
+        m, p = msg(b, p)
+        f = fields(m)
+        for k in [3, 4, 5]:
+            n = one(f, k)
+            if n:
+                trees.append(b[p : p + n])
+            p += n
+    if p != len(b):
+        stats["cells_cache_trailing_bytes"] = len(b) - p
+    return trees, stats
+
+
 
 def enum(path):
     return {
@@ -451,25 +483,11 @@ def _process_file(job):
     )
     try:
         b = Path(path).read_bytes()
-        if folder == "BatchObjectsCache":
-            _ingest_tree(b, src, origin, result)
-        else:
-            m, p = msg(b, 0)
-            h = fields(m)
-            if one(h, 1) < 9:
-                raise ValueError(f"Unsupported CellsCache version {one(h, 1)}")
-            if one(h, 1) > 10:
-                result["stats"][f"cells_cache_version_{one(h, 1)}"] += 1
-            for _ in range(one(h, 2)):
-                m, p = msg(b, p)
-                f = fields(m)
-                for k in [3, 4, 5]:
-                    n = one(f, k)
-                    if n:
-                        _ingest_tree(b[p : p + n], src, origin, result)
-                    p += n
-            if p != len(b):
-                result["stats"]["cells_cache_trailing_bytes"] += len(b) - p
+        trees, cache_stats = cache_tree_bytes(folder, b)
+        for key, value in cache_stats.items():
+            result["stats"][key] += value
+        for tree in trees:
+            _ingest_tree(tree, src, origin, result)
         result["stats"][folder + "_ok"] += 1
     except Exception as e:  # noqa: BLE001 - fatal in run(), see above
         result["error"] = [

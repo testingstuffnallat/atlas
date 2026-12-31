@@ -56,8 +56,13 @@ pub fn row(
                         egui::vec2(status_width, height),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
-                            ui.add(egui::Label::new(status).truncate().halign(egui::Align::Min))
-                                .hover_text_once(status);
+                            ui.add(
+                                egui::Label::new(status)
+                                    .truncate()
+                                    .show_tooltip_when_elided(false)
+                                    .halign(egui::Align::Min),
+                            )
+                            .hover_text_once(status);
                         },
                     );
                     let status_text = if progress.is_finite() {

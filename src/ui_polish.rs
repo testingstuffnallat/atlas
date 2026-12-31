@@ -2761,6 +2761,7 @@ pub fn map_bottom_bar(
             label_rect,
             egui::Label::new(RichText::new(counter).small().color(MUTED()))
                 .truncate()
+                .show_tooltip_when_elided(false)
                 .halign(egui::Align::Center),
         )
         .hover_text_once(counter_hover);

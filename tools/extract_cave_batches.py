@@ -75,22 +75,26 @@ def main():
     roots = []
     for folder in ("BatchObjectsCache", "CellsCache"):
         for p in sorted((e.BUILD / folder).glob("*.bin")):
-            objs = e.decode_tree(p.read_bytes(), p.name)
-            trees.append(objs)
+            # CellsCache files are containers of embedded trees, not
+            # trees themselves; decode each embedded payload.
+            payloads, _stats = e.cache_tree_bytes(folder, p.read_bytes())
+            decoded = [e.decode_tree(payload, p.name) for payload in payloads]
+            trees.extend(decoded)
             if folder != "BatchObjectsCache":
                 continue
-            for o in objs.values():
-                if "LargeWorldBatchRoot" in o["components"]:
-                    f = o["components"]["LargeWorldBatchRoot"]
-                    a = e.text(f, 12)
-                    roots.append(
-                        dict(
-                            batch=[int(x) for x in p.stem.split("-")[-3:]],
-                            biome=e.text(f, 2),
-                            atmosphere=a,
-                            prefab=names.get(a, ""),
+            for objs in decoded:
+                for o in objs.values():
+                    if "LargeWorldBatchRoot" in o["components"]:
+                        f = o["components"]["LargeWorldBatchRoot"]
+                        a = e.text(f, 12)
+                        roots.append(
+                            dict(
+                                batch=[int(x) for x in p.stem.split("-")[-3:]],
+                                biome=e.text(f, 2),
+                                atmosphere=a,
+                                prefab=names.get(a, ""),
+                            )
                         )
-                    )
     profile = profile_for_game_root(e.GAME)
 
     def layer_for(biome, prefab):

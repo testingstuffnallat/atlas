@@ -2088,6 +2088,16 @@ fn guardrail_09_no_raw_tooltips_outside_shared_helper() {
                 failures.push(format!("{file}: raw {banned}, use hover_text_once"));
             }
         }
+        // egui truncated labels show their own elided tooltip,
+        // duplicating hover_text_once; every .truncate() label must
+        // disable it (Button::truncate in tests is exempt by file).
+        let truncates = source.matches(".truncate()").count();
+        let disabled = source.matches("show_tooltip_when_elided(false)").count();
+        if truncates > disabled {
+            failures.push(format!(
+                "{file}: {truncates} truncated labels, {disabled} elided tooltips disabled"
+            ));
+        }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

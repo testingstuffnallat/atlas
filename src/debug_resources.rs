@@ -312,7 +312,8 @@ fn sample_ui(ui: &mut egui::Ui, sample: &ResourceSample) {
                 .small()
                 .weak(),
         )
-        .truncate(),
+        .truncate()
+        .show_tooltip_when_elided(false),
     )
     .hover_text_once(sample.disk_path.display().to_string());
     ui.separator();

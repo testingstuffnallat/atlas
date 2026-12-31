@@ -2843,9 +2843,13 @@ fn is_partition_door(piece: &Piece) -> bool {
 }
 
 /// Synthetic catalogue mirroring the extractor's authored geometry
-/// (cell footprints, wall slots and connection sockets in
-/// `tools/extract_base_planner.py`) for the Floor Plan Test
-/// fixture plan. Shapes are plain rectangles: tests using this fixture prove
+/// (cell footprints, wall slots, connection sockets and game
+/// `FaceType` tables in `tools/extract_base_planner.py`) for the
+/// Floor Plan Test fixture plan. Corridor walls include the solid
+/// side/top/bottom slots after the connection caps, each tagged
+/// with the face types that shape accepts there, so a reinforcement
+/// or planter on a corridor cap is rejected exactly as in game.
+/// Shapes are plain rectangles: tests using this fixture prove
 /// placement, attachment and join logic, never imported silhouettes.
 #[cfg(test)]
 pub(crate) fn floor_plan_test_catalogue() -> Vec<Piece> {
@@ -2921,6 +2925,7 @@ pub(crate) fn floor_plan_test_catalogue() -> Vec<Piece> {
         dims: [i32; 3],
         spec: &[([i32; 3], [i32; 3])],
         cardinal_sockets_only: bool,
+        face_types: &[&str],
     ) -> Piece {
         let walls: Vec<Connector> = spec
             .iter()
@@ -2934,6 +2939,7 @@ pub(crate) fn floor_plan_test_catalogue() -> Vec<Piece> {
                 if cardinal_sockets_only && index % 2 == 1 {
                     wall.rotation += 45.0;
                 }
+                wall.face_types = face_types.iter().map(|face| face.to_string()).collect();
                 wall
             })
             .collect();
@@ -2957,29 +2963,96 @@ pub(crate) fn floor_plan_test_catalogue() -> Vec<Piece> {
         tech: &str,
         cell_type: &str,
         normals: &[[i32; 3]],
-        vertical_sockets: bool,
+        face_types: &[&str],
     ) -> Piece {
         let walls: Vec<Connector> = normals
             .iter()
             .map(|normal| {
-                connector(
+                let mut wall = connector(
                     std::array::from_fn(|axis| normal[axis] as f32 * CELL_SIZE[axis] * 0.5),
                     *normal,
                     None,
-                )
+                );
+                wall.face_types = face_types.iter().map(|face| face.to_string()).collect();
+                wall
+            })
+            .collect();
+        let connectors = walls.clone();
+        cell_piece(tech, cell_type, [1, 1, 1], walls, connectors)
+    }
+    // Corridor walls in extractor order: connection caps first
+    // (North/East/South/West subset), then solid side/top/bottom
+    // slots. Face types are the game's per-shape corridor inserts:
+    // caps take window/hatch/bulkhead, solid sides also take
+    // reinforcement/planter, tops take window/hatch and bottoms
+    // hatch only. Glass shapes have no solid side/top inserts.
+    // Vertical sockets follow `Base.CanConnectToCell`: I/T/X join
+    // above and below, glass I below only, L shapes neither.
+    fn corridor_piece(tech: &str) -> Piece {
+        const CAP: &[&str] = &["Window", "Hatch", "BulkheadClosed", "BulkheadOpened"];
+        const SIDE: &[&str] = &["Window", "Reinforcement", "Hatch", "Planter"];
+        const TOP: &[&str] = &["Window", "Hatch"];
+        const BOTTOM: &[&str] = &["Hatch"];
+        type CorridorSpec = (
+            &'static [[i32; 3]],
+            &'static [([i32; 3], &'static [&'static str])],
+            &'static [i32],
+        );
+        let (caps, solids, vertical): CorridorSpec = match tech {
+            "BaseCorridorI" => (
+                &[[0, 0, 1], [0, 0, -1]],
+                &[
+                    ([1, 0, 0], SIDE),
+                    ([-1, 0, 0], SIDE),
+                    ([0, 1, 0], TOP),
+                    ([0, -1, 0], BOTTOM),
+                ],
+                &[-1, 1],
+            ),
+            "BaseCorridorGlassI" => (&[[0, 0, 1], [0, 0, -1]], &[([0, -1, 0], BOTTOM)], &[-1]),
+            "BaseCorridorL" | "BaseCorridorGlassL" => (&[[0, 0, 1], [1, 0, 0]], &[], &[]),
+            "BaseCorridorT" => (
+                &[[0, 0, 1], [1, 0, 0], [-1, 0, 0]],
+                &[([0, 1, 0], TOP), ([0, -1, 0], BOTTOM), ([0, 0, -1], SIDE)],
+                &[-1, 1],
+            ),
+            _ => (
+                &[[0, 0, 1], [1, 0, 0], [0, 0, -1], [-1, 0, 0]],
+                &[([0, 1, 0], TOP), ([0, -1, 0], BOTTOM)],
+                &[-1, 1],
+            ),
+        };
+        let mut walls: Vec<Connector> = caps
+            .iter()
+            .map(|normal| {
+                let mut wall = connector(
+                    std::array::from_fn(|axis| normal[axis] as f32 * CELL_SIZE[axis] * 0.5),
+                    *normal,
+                    None,
+                );
+                wall.face_types = CAP.iter().map(|face| face.to_string()).collect();
+                wall
             })
             .collect();
         let mut connectors = walls.clone();
-        if vertical_sockets {
-            for sign in [-1, 1] {
-                connectors.push(connector(
-                    [0.0, sign as f32 * CELL_SIZE[1] * 0.5, 0.0],
-                    [0, sign, 0],
-                    None,
-                ));
-            }
+        for (normal, face_types) in solids {
+            let mut wall = connector(
+                std::array::from_fn(|axis| normal[axis] as f32 * CELL_SIZE[axis] * 0.5),
+                *normal,
+                None,
+            );
+            wall.kind = "wall".into();
+            wall.face_types = face_types.iter().map(|face| face.to_string()).collect();
+            walls.push(wall);
         }
-        cell_piece(tech, cell_type, [1, 1, 1], walls, connectors)
+        for sign in vertical {
+            connectors.push(connector(
+                [0.0, *sign as f32 * CELL_SIZE[1] * 0.5, 0.0],
+                [0, *sign, 0],
+                None,
+            ));
+        }
+        cell_piece(tech, "Corridor", [1, 1, 1], walls, connectors)
     }
     let mut pieces = vec![
         room_piece(
@@ -2997,6 +3070,15 @@ pub(crate) fn floor_plan_test_catalogue() -> Vec<Piece> {
                 ([2, 0, 2], [1, 0, 0]),
             ],
             true,
+            &[
+                "Window",
+                "Hatch",
+                "Reinforcement",
+                "Planter",
+                "FiltrationMachine",
+                "BulkheadClosed",
+                "BulkheadOpened",
+            ],
         ),
         room_piece(
             "BaseLargeRoom",
@@ -3015,6 +3097,15 @@ pub(crate) fn floor_plan_test_catalogue() -> Vec<Piece> {
                 ([4, 0, 2], [0, 0, 1]),
             ],
             false,
+            &[
+                "Window",
+                "Hatch",
+                "Reinforcement",
+                "Planter",
+                "FiltrationMachine",
+                "BulkheadClosed",
+                "BulkheadOpened",
+            ],
         ),
         room_piece(
             "BaseMoonpool",
@@ -3029,6 +3120,15 @@ pub(crate) fn floor_plan_test_catalogue() -> Vec<Piece> {
                 ([0, 0, 1], [-1, 0, 0]),
             ],
             false,
+            &[
+                "Window",
+                "Hatch",
+                "Reinforcement",
+                "Planter",
+                "BulkheadClosed",
+                "BulkheadOpened",
+                "UpgradeConsole",
+            ],
         ),
         room_piece(
             "BaseMapRoom",
@@ -3036,19 +3136,15 @@ pub(crate) fn floor_plan_test_catalogue() -> Vec<Piece> {
             [3, 1, 3],
             &[([0, 0, 1], [-1, 0, 0]), ([2, 0, 1], [1, 0, 0])],
             false,
+            &["Window", "Hatch"],
         ),
         opening_piece(
             "BaseObservatory",
             "Observatory",
             &[[0, 0, 1], [1, 0, 0], [0, 0, -1], [-1, 0, 0]],
-            false,
+            &["Hatch"],
         ),
-        opening_piece(
-            "BaseConnector",
-            "Connector",
-            &[[0, 1, 0], [0, -1, 0]],
-            false,
-        ),
+        opening_piece("BaseConnector", "Connector", &[[0, 1, 0], [0, -1, 0]], &[]),
         cell_piece(
             "BaseFoundation",
             "Foundation",
@@ -3057,64 +3153,120 @@ pub(crate) fn floor_plan_test_catalogue() -> Vec<Piece> {
             Vec::new(),
         ),
     ];
-    for (tech, normals, vertical) in [
-        ("BaseCorridorI", &[[0, 0, 1], [0, 0, -1]][..], true),
-        ("BaseCorridorGlassI", &[[0, 0, 1], [0, 0, -1]][..], false),
-        ("BaseCorridorL", &[[0, 0, 1], [1, 0, 0]][..], false),
-        ("BaseCorridorGlassL", &[[0, 0, 1], [1, 0, 0]][..], false),
-        (
-            "BaseCorridorT",
-            &[[0, 0, 1], [1, 0, 0], [-1, 0, 0]][..],
-            true,
-        ),
-        (
-            "BaseCorridorX",
-            &[[0, 0, 1], [1, 0, 0], [0, 0, -1], [-1, 0, 0]][..],
-            true,
-        ),
+    for tech in [
+        "BaseCorridorI",
+        "BaseCorridorGlassI",
+        "BaseCorridorL",
+        "BaseCorridorGlassL",
+        "BaseCorridorT",
+        "BaseCorridorX",
     ] {
-        pieces.push(opening_piece(tech, "Corridor", normals, vertical));
+        pieces.push(corridor_piece(tech));
     }
-    let wall_owners = ["Room", "LargeRoom", "Moonpool", "Corridor", "MapRoom"];
-    for (tech, kind, occupancy, allowed_on) in [
-        ("BaseHatch", "face", "wall", &wall_owners[..]),
-        ("BaseWindow", "face", "wall", &wall_owners[..]),
-        ("BaseReinforcement", "face", "wall", &wall_owners[..]),
-        ("BasePlanter", "module", "wall", &wall_owners[..]),
+    // Owner lists and face types follow `Base.CanSetFace` /
+    // `CanSetModule`: scanner rooms take window/hatch only,
+    // observatories hatch only, and corridor reinforcement/planter
+    // fit solid sides rather than connection caps (enforced by the
+    // corridor wall face types above).
+    for (tech, kind, occupancy, allowed_on, face_type) in [
+        (
+            "BaseHatch",
+            "face",
+            "wall",
+            &[
+                "Room",
+                "LargeRoom",
+                "Moonpool",
+                "Corridor",
+                "MapRoom",
+                "Observatory",
+            ][..],
+            "Hatch",
+        ),
+        (
+            "BaseWindow",
+            "face",
+            "wall",
+            &["Room", "LargeRoom", "Moonpool", "Corridor", "MapRoom"][..],
+            "Window",
+        ),
+        (
+            "BaseReinforcement",
+            "face",
+            "wall",
+            &["Room", "LargeRoom", "Moonpool", "Corridor"][..],
+            "Reinforcement",
+        ),
+        (
+            "BasePlanter",
+            "module",
+            "wall",
+            &["Room", "LargeRoom", "Moonpool", "Corridor"][..],
+            "Planter",
+        ),
         (
             "BaseFiltrationMachine",
             "module",
             "wall",
             &["Room", "LargeRoom"][..],
+            "FiltrationMachine",
         ),
-        ("BaseUpgradeConsole", "module", "console", &["Moonpool"][..]),
-        ("BaseBulkhead", "face", "bulkhead", &[][..]),
+        (
+            "BaseUpgradeConsole",
+            "module",
+            "console",
+            &["Moonpool"][..],
+            "UpgradeConsole",
+        ),
+        (
+            "BaseBulkhead",
+            "face",
+            "bulkhead",
+            &[][..],
+            "BulkheadClosed",
+        ),
         (
             "BaseLadder",
             "face",
             "ladder",
             &["Room", "LargeRoom", "Corridor"][..],
+            "Ladder",
         ),
         (
             "BaseWaterPark",
             "module",
             "center",
             &["Room", "LargeRoom"][..],
+            "WaterPark",
         ),
         (
             "BaseBioReactor",
             "module",
             "center",
             &["Room", "LargeRoom"][..],
+            "BioReactor",
         ),
         (
             "BaseNuclearReactor",
             "module",
             "center",
             &["Room", "LargeRoom"][..],
+            "NuclearReactor",
         ),
-        ("BaseGlassDome", "face", "ceiling", &["Room"][..]),
-        ("BaseLargeGlassDome", "face", "ceiling", &["LargeRoom"][..]),
+        (
+            "BaseGlassDome",
+            "face",
+            "ceiling",
+            &["Room"][..],
+            "GlassDome",
+        ),
+        (
+            "BaseLargeGlassDome",
+            "face",
+            "ceiling",
+            &["LargeRoom"][..],
+            "LargeGlassDome",
+        ),
     ] {
         let mut piece = Piece {
             tech: tech.into(),
@@ -3126,12 +3278,9 @@ pub(crate) fn floor_plan_test_catalogue() -> Vec<Piece> {
             floorplan: rectangle([-1.0, 1.0], [-1.0, 1.0]),
             ..Default::default()
         };
-        if tech == "BaseHatch" {
-            piece.allowed_on.push("Observatory".into());
-            piece
-                .extra
-                .insert("face_type".into(), serde_json::json!("Hatch"));
-        }
+        piece
+            .extra
+            .insert("face_type".into(), serde_json::json!(face_type));
         pieces.push(piece);
     }
     for tech in ["SolarPanel", "ThermalPlant"] {

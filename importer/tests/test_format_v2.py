@@ -411,6 +411,16 @@ class DatasetTests(unittest.TestCase):
 
     def test_gate_states(self):
         self.assertEqual(dataset.gate(self.root, "subnautica"), "missing")
+        # Fresh-install state/cache files and v2 folders are not
+        # legacy flat data.
+        for name in ("game-icon.png", "import-failures.json",
+                     "setup-selection.json", "appearance.json"):
+            (self.root / name).write_text("{}")
+        (self.root / "sections/recipes").mkdir(parents=True)
+        (self.root / "sections/recipes/section.json").write_text("{}")
+        (self.root / "map-artifacts").mkdir()
+        (self.root / "map-artifacts/x.bin").write_bytes(b"x")
+        self.assertEqual(dataset.gate(self.root, "subnautica"), "missing")
         (self.root / "recipes.json").write_text("[]")
         self.assertEqual(dataset.gate(self.root, "subnautica"), "legacy")
         (self.root / "manifest.json").write_text(

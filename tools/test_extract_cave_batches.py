@@ -63,5 +63,31 @@ class CaveBatchTests(unittest.TestCase):
         )
 
 
+    def test_cells_cache_container_yields_embedded_trees(self):
+        # CellsCache is a versioned container; feeding the whole file
+        # to decode_tree fails its header check (the Caves import
+        # failure). cache_tree_bytes must unwrap embedded payloads.
+        def varint(n):
+            out = b""
+            while True:
+                c = n & 0x7F
+                n >>= 7
+                out += bytes([c | (0x80 if n else 0)])
+                if not n:
+                    return out
+        def field(num, value):
+            return varint((num << 3) | 0) + varint(value)
+        def message(payload):
+            return varint(len(payload)) + payload
+        tree = b"tree-payload"
+        cell = field(3, len(tree)) + field(4, 0) + field(5, 0)
+        container = message(field(1, 10) + field(2, 1)) + message(cell) + tree
+        payloads, stats = cave.e.cache_tree_bytes("CellsCache", container)
+        self.assertEqual(payloads, [tree])
+        self.assertEqual(stats, {})
+        payloads, _ = cave.e.cache_tree_bytes("BatchObjectsCache", tree)
+        self.assertEqual(payloads, [tree])
+
+
 if __name__ == "__main__":
     unittest.main()

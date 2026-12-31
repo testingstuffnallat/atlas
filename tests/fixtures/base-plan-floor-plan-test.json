@@ -1193,7 +1193,7 @@
         "id": 105,
         "parent_id": 19,
         "tech": "BaseHatch",
-        "wall_slot": 7,
+        "wall_slot": 3,
         "charging": false,
         "temperature": 75.0
       },
@@ -1217,7 +1217,7 @@
         "id": 108,
         "parent_id": 19,
         "tech": "BasePlanter",
-        "wall_slot": 3,
+        "wall_slot": 7,
         "charging": false,
         "temperature": 75.0
       },
@@ -1289,7 +1289,7 @@
         "id": 117,
         "parent_id": 48,
         "tech": "BaseHatch",
-        "wall_slot": 3,
+        "wall_slot": 1,
         "charging": false,
         "temperature": 75.0
       },
@@ -1297,7 +1297,7 @@
         "id": 118,
         "parent_id": 48,
         "tech": "BaseWindow",
-        "wall_slot": 1,
+        "wall_slot": 3,
         "charging": false,
         "temperature": 75.0
       },
@@ -1337,7 +1337,7 @@
         "id": 123,
         "parent_id": 43,
         "tech": "BaseHatch",
-        "wall_slot": 7,
+        "wall_slot": 5,
         "charging": false,
         "temperature": 75.0
       },
@@ -1745,7 +1745,7 @@
         "id": 174,
         "parent_id": 39,
         "tech": "BaseLadder",
-        "wall_slot": 13,
+        "wall_slot": 12,
         "charging": false,
         "temperature": 75.0
       },
@@ -1793,7 +1793,7 @@
         "id": 180,
         "parent_id": 24,
         "tech": "BaseHatch",
-        "wall_slot": 1,
+        "wall_slot": 2,
         "charging": false,
         "temperature": 75.0
       },
@@ -1953,7 +1953,7 @@
         "id": 200,
         "parent_id": 44,
         "tech": "BaseHatch",
-        "wall_slot": 1,
+        "wall_slot": 3,
         "charging": false,
         "temperature": 75.0
       },
@@ -1977,7 +1977,7 @@
         "id": 203,
         "parent_id": 53,
         "tech": "BaseReinforcement",
-        "wall_slot": 0,
+        "wall_slot": 2,
         "charging": false,
         "temperature": 75.0
       },
@@ -1985,7 +1985,7 @@
         "id": 204,
         "parent_id": 52,
         "tech": "BasePlanter",
-        "wall_slot": 1,
+        "wall_slot": 2,
         "charging": false,
         "temperature": 75.0
       },
