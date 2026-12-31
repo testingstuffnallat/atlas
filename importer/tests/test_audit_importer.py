@@ -160,5 +160,113 @@ class DatasetAuditTests(unittest.TestCase):
             self.assertEqual(statuses["recipes"]["reason"], "script-updated")
 
 
+class PublishStatusE2ETests(unittest.TestCase):
+    """Synthetic fixture: publish, status, tamper, concurrency."""
+
+    def _publish(self, root, registry, key, content):
+        section = registry.sections[key]
+        staging = root / f"staging-{key}"
+        staging.mkdir(exist_ok=True)
+        for name in section["files"]:
+            target = staging / name
+            if "." not in name:
+                target.mkdir(exist_ok=True)
+                (target / "data.bin").write_bytes(content)
+            else:
+                target.write_bytes(content)
+        script = registry.scripts[section["script"]]
+        dataset.publish_section(
+            root, section, staging, game_id="subnautica",
+            source_fingerprint="fp", script_id=section["script"],
+            fingerprint="x", code_fingerprint=script["code_fingerprint"],
+        )
+
+    def test_publish_status_tamper_cycle(self):
+        registry = Registry()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dataset.ensure_root_manifest(root, "subnautica", "fp")
+            self._publish(root, registry, "recipes", b"[1]")
+            statuses = dataset.all_statuses(root, registry, "subnautica")
+            self.assertEqual(statuses["recipes"]["status"], "imported")
+            (dataset.section_dir(root, "recipes") / "recipes.json").write_bytes(b"[2]")
+            statuses = dataset.all_statuses(root, registry, "subnautica")
+            self.assertEqual(statuses["recipes"]["status"], "stale")
+
+    def test_concurrent_publish_distinct_sections(self):
+        import threading
+
+        registry = Registry()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dataset.ensure_root_manifest(root, "subnautica", "fp")
+            keys = ["recipes", "command-rules", "event-entries"]
+            threads = [
+                threading.Thread(
+                    target=self._publish, args=(root, registry, key, b"{}")
+                )
+                for key in keys
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            statuses = dataset.all_statuses(root, registry, "subnautica")
+            for key in keys:
+                self.assertEqual(statuses[key]["status"], "imported", key)
+
+    def test_seed_only_current_generation(self):
+        from lib.context import ImportContext
+
+        registry = Registry()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = root / "data"
+            output.mkdir()
+            dataset.ensure_root_manifest(output, "subnautica", "fp")
+            self._publish(output, registry, "recipes", b"[1]")
+            # Stale-generation section must not seed context.
+            section = registry.sections["command-rules"]
+            staging = root / "staging-stale"
+            staging.mkdir()
+            for name in section["files"]:
+                (staging / name).write_bytes(b"{}")
+            dataset.publish_section(
+                output, section, staging, game_id="subnautica",
+                source_fingerprint="old-fp", script_id=section["script"],
+                fingerprint="x", code_fingerprint="b" * 64,
+            )
+            context = ImportContext(
+                {
+                    "game_id": "subnautica",
+                    "output": str(output),
+                    "scratch": str(root / "scratch"),
+                    "source_fingerprint": "fp",
+                }
+            )
+            from types import SimpleNamespace
+
+            context._importer = SimpleNamespace(build=root / "scratch/build")
+            context.seed_build_data()
+            build_data = root / "scratch/build/data"
+            seeded = {path.name for path in build_data.iterdir()}
+            self.assertIn("recipes.json", seeded)
+            for name in section["files"]:
+                self.assertNotIn(name, seeded)
+
+
+class ConciseFailureTests(unittest.TestCase):
+    def test_golden_cases(self):
+        import fs_ops
+
+        cases = [
+            ("exit -1073741502", "Import failed: Windows helper startup failed (DLL initialisation)"),
+            ("Also Required data failed to import: boom", "Required data failed to import"),
+            ("", "Import failed"),
+        ]
+        for message, expected in cases:
+            self.assertEqual(fs_ops.concise_failure_message(message), expected)
+
+
 if __name__ == "__main__":
     unittest.main()
