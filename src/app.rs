@@ -3266,30 +3266,36 @@ impl eframe::App for DistributionApp {
             }
             AppScreen::Settings => self.settings(ctx),
             AppScreen::Map3d => {
-                let import = if self.map_load_job.is_some() {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(ui.available_height() * 0.4);
-                            ui.spinner();
-                            ui.label("Loading map data…");
-                        });
-                    });
-                    false
-                } else if let Some(atlas) = &mut self.atlas {
-                    atlas.marker_scale = self.marker_scale;
-                    atlas.interface_shared(ctx, Some((&mut self.map3d, frame)))
+                if let Some(import) = failed_section_gate(ctx, "map3d", "3D Map") {
+                    if import {
+                        self.open_setup_screen(setup::Setup::section_import("map".into()));
+                    }
                 } else {
-                    self.map3d.ui(ctx, frame, None)
-                };
-                if import {
-                    self.open_setup_screen(setup::Setup::profile_import(
-                        crate::map_imports::Request::new(
-                            "import",
-                            vec![crate::map_artifacts::ArtifactRef::mesh(
-                                crate::map_artifacts::DEFAULT_MESH_ID,
-                            )],
-                        ),
-                    ));
+                    let import = if self.map_load_job.is_some() {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(ui.available_height() * 0.4);
+                                ui.spinner();
+                                ui.label("Loading map data…");
+                            });
+                        });
+                        false
+                    } else if let Some(atlas) = &mut self.atlas {
+                        atlas.marker_scale = self.marker_scale;
+                        atlas.interface_shared(ctx, Some((&mut self.map3d, frame)))
+                    } else {
+                        self.map3d.ui(ctx, frame, None)
+                    };
+                    if import {
+                        self.open_setup_screen(setup::Setup::profile_import(
+                            crate::map_imports::Request::new(
+                                "import",
+                                vec![crate::map_artifacts::ArtifactRef::mesh(
+                                    crate::map_artifacts::DEFAULT_MESH_ID,
+                                )],
+                            ),
+                        ));
+                    }
                 }
             }
             AppScreen::Saves => {
@@ -3332,10 +3338,9 @@ impl eframe::App for DistributionApp {
             }
 
             AppScreen::Map => {
-                if self.selected_terrain_grids.is_none()
-                    && self.selected_terrain_mesh.is_none()
-                    && let Some(import) = failed_section_gate(ctx, "map", "Map")
-                {
+                // A terrain selection does not make a failed map
+                // section available: gate regardless of selection.
+                if let Some(import) = failed_section_gate(ctx, "map", "Map") {
                     if import {
                         self.open_setup_screen(setup::Setup::section_import("map".into()));
                     }
@@ -3404,6 +3409,16 @@ impl eframe::App for DistributionApp {
                         .map(|import| (import, "fuel-power-rules")),
                     companion::View::Commands => failed_section_gate(ctx, "commands", "Commands")
                         .map(|import| (import, "command-rules")),
+                    companion::View::Sites => failed_section_gate(ctx, "sites", "Base Locations")
+                        .map(|import| (import, "sites")),
+                    companion::View::Timeline => {
+                        failed_section_gate(ctx, "progression", "Progression")
+                            .map(|import| (import, "event-entries"))
+                    }
+                    // Completion gates per group inside its screen
+                    // (split sources); Saved Bases and Base Sharing
+                    // are save-derived, with no import section of
+                    // their own to fail.
                     _ => None,
                 };
                 if let Some((import, key)) = gate {

@@ -38,6 +38,7 @@ impl Dashboard {
     pub(super) fn completion_ui(
         &mut self,
         ui: &mut egui::Ui,
+        root: &Path,
         data: &Knowledge,
         rules: &crate::planning::Data,
         save: Option<&Value>,
@@ -53,6 +54,23 @@ impl Dashboard {
             ui.weak("Load a save for recorded progress, or mark items manually.");
         }
         let group = self.completion_group.clone();
+        // Each group gates on its own import section only, so a
+        // failed source never presents as empty-but-available and
+        // never closes the sibling groups.
+        let gate_key = match group.as_str() {
+            "PDA Entries" => "encyclopedia-entries",
+            "Blueprints" => "blueprint-rules",
+            "Events" => "event-entries",
+            _ => "sites",
+        };
+        if crate::import_failures::failed_for_data(root, gate_key) {
+            crate::ui_polish::heading(ui, format!("{group} – Failed Import"));
+            ui.label("Failed Import – import again to use this section.");
+            if ui.button("Import").clicked() {
+                *action = Some(Action::Import(gate_key));
+            }
+            return;
+        }
         // Save membership sets built once, instead of a linear scan
         // of the save arrays for every row on every frame.
         let save_set = |key: &str| -> std::collections::HashSet<String> {
@@ -277,12 +295,7 @@ impl Dashboard {
             Self::import_hint(
                 ui,
                 "Import this reference data to start tracking.",
-                match group.as_str() {
-                    "PDA Entries" => "encyclopedia-entries",
-                    "Blueprints" => "blueprint-rules",
-                    "Events" => "event-entries",
-                    _ => "sites",
-                },
+                gate_key,
                 action,
             );
             return;

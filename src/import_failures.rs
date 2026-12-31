@@ -579,6 +579,15 @@ pub fn gate_keys(feature: &str) -> &'static [&'static str] {
         "base-models" => &["base-models"],
         "object-models" => &["object-models"],
         "fragment-models" => &["fragment-models"],
+        "sites" => &["sites", "world", "item-data"],
+        "progression" => &["event-entries"],
+        "map3d" => &[
+            "world",
+            "item-data",
+            "map-artifact:mesh:full-1m",
+            "map-artifact:palette",
+            "map-artifact:mapping:full-1m",
+        ],
         "map" => &[
             "world",
             "item-data",
@@ -820,6 +829,9 @@ mod tests {
             "base-models",
             "object-models",
             "map",
+            "map3d",
+            "sites",
+            "progression",
             "map-textures",
             "map-artifacts",
         ] {

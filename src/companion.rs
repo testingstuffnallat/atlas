@@ -578,7 +578,9 @@ impl Dashboard {
                     self.food_mode = u8::from(self.view == View::Garden);
                     self.food_ui(ui, &data, save, root, &mut action);
                 }
-                View::Completion => self.completion_ui(ui, &data, &rules, save, atlas, &mut action),
+                View::Completion => {
+                    self.completion_ui(ui, root, &data, &rules, save, atlas, &mut action)
+                }
                 View::Sites => self.sites_ui(
                     ui,
                     ctx,
