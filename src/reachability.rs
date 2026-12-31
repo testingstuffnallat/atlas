@@ -2070,17 +2070,15 @@ mod tests {
                 }
             }));
         }
-        let mut next_id = 100;
-        for tech in crafted.iter().map(|(_, tech, _)| *tech).chain([
+        for (next_id, tech) in (100..).zip(crafted.iter().map(|(_, tech, _)| *tech).chain([
             "ReefbackShell",
             "ReefbackAdvancedStructure",
             "HullReinforcementModule2",
             "HullReinforcementModule3",
             "TransfuserFragment",
-        ]) {
+        ])) {
             values[4]["tech_ids"][tech] = serde_json::json!(next_id);
             values[4]["names"][tech] = serde_json::json!(tech);
-            next_id += 1;
         }
         values[4]["blueprints"]["Transfuser"] = serde_json::json!([
             {"kind": "scan", "tech": "TransfuserFragment",

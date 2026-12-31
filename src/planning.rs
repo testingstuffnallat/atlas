@@ -758,10 +758,7 @@ impl Data {
     /// A blueprint row is unused when its only construction recipe is
     /// legacy, or when planning data recovered no route that actually
     /// unlocks it. A locked reveal alone is not an unlock route.
-    pub fn blueprint_is_unused(&self, tech: &str) -> bool {
-        self.blueprint_is_unused_with(tech, &crate::reachability::Evidence::default())
-    }
-    /// As `blueprint_is_unused`, but with reachability evidence:
+    /// With reachability evidence:
     /// when that evidence is complete, a route record alone is not
     /// enough, because cut content keeps its fragment scan record
     /// after the fragment stops being placed. The route must be
@@ -5767,11 +5764,12 @@ mod tests {
         data.categories
             .insert("LegacyThing".into(), "Legacy Recipes".into());
         data.build_indexes();
-        assert!(!data.blueprint_is_unused("DefaultThing"));
-        assert!(!data.blueprint_is_unused("ScannedThing"));
-        assert!(!data.blueprint_is_unused("GrantedThing"));
-        assert!(data.blueprint_is_unused("ListedThing"));
-        assert!(data.blueprint_is_unused("LegacyThing"));
+        let incomplete = crate::reachability::Evidence::default();
+        assert!(!data.blueprint_is_unused_with("DefaultThing", &incomplete));
+        assert!(!data.blueprint_is_unused_with("ScannedThing", &incomplete));
+        assert!(!data.blueprint_is_unused_with("GrantedThing", &incomplete));
+        assert!(data.blueprint_is_unused_with("ListedThing", &incomplete));
+        assert!(data.blueprint_is_unused_with("LegacyThing", &incomplete));
         // With complete reachability evidence a route record is
         // not enough: ScannedThing's fragment is placed nowhere,
         // so its blueprint is unused, while reachable default and
@@ -5788,7 +5786,6 @@ mod tests {
         assert!(!data.blueprint_is_unused_with("GrantedThing", &evidence));
         assert!(data.blueprint_is_unused_with("ListedThing", &evidence));
         assert!(data.blueprint_is_unused_with("LegacyThing", &evidence));
-        let incomplete = crate::reachability::Evidence::default();
         // Universe: neither toggle shows used rows plus a
         // cross-linked unused selection; Show Unused adds every
         // unused row; Show Only Unused lists unused rows only,
