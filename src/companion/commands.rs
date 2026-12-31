@@ -565,36 +565,105 @@ impl Dashboard {
         crate::ui_polish::resizable_split_panel(ui, "tools-commands", auto_fit, |ui, side| {
             match side {
                 crate::ui_polish::SplitSide::Left => {
-                    crate::ui_polish::bounded_list_scroll(ui, "commands-list", None, |ui| {
-                        for (group, members) in grouped_command_rows(&self.commands, &rows) {
-                            let mut header = crate::ui_polish::collapsing_header(
-                                ui,
-                                &format!("{group} ({})", members.len()),
-                            )
-                            .id_salt(("commands-group", group))
-                            .default_open(true);
-                            if !query.is_empty() {
-                                // Search matches stay visible even
-                                // in a group the user collapsed.
-                                header = header.open(Some(true));
-                            }
-                            header.show(ui, |ui| {
-                                for index in &members {
-                                    let command = &self.commands[*index];
-                                    if crate::ui_polish::selectable_row(
-                                        ui,
-                                        self.selected == command.name,
-                                        command.name.clone(),
-                                        &command.usage,
-                                    )
-                                    .clicked()
-                                    {
-                                        self.selected = command.name.clone();
-                                    }
-                                }
-                            });
+                    // Virtualised grouped list: only visible
+                    // headers/rows are laid out (Events pattern).
+                    enum Row {
+                        Header(&'static str, usize, bool),
+                        Command(usize),
+                    }
+                    let searching = !query.is_empty();
+                    let mut flat: Vec<Row> = Vec::new();
+                    for (group, members) in grouped_command_rows(&self.commands, &rows) {
+                        let open = searching || !self.commands_closed_groups.contains(group);
+                        flat.push(Row::Header(group, members.len(), open));
+                        if open {
+                            flat.extend(members.into_iter().map(Row::Command));
                         }
+                    }
+                    let content_width =
+                        (ui.available_width() - crate::ui_polish::SCROLLBAR_INSET).max(24.0);
+                    let identity: Vec<(u8, String, usize, bool)> = flat
+                        .iter()
+                        .map(|row| match row {
+                            Row::Header(group, count, open) => {
+                                (0, group.to_string(), *count, *open)
+                            }
+                            Row::Command(index) => {
+                                (1, self.commands[*index].name.clone(), *index, false)
+                            }
+                        })
+                        .collect();
+                    let commands = &self.commands;
+                    let heights = self.commands_heights.get(ui, content_width, identity, || {
+                        flat.iter()
+                            .map(|row| match row {
+                                Row::Header(group, count, _) => {
+                                    crate::ui_polish::group_header_height(
+                                        ui,
+                                        group,
+                                        *count,
+                                        content_width,
+                                    )
+                                }
+                                Row::Command(index) => crate::ui_polish::text_list_row_height(
+                                    ui,
+                                    commands[*index].name.clone(),
+                                    (content_width - crate::ui_polish::COLLAPSING_INDENT).max(24.0),
+                                    None,
+                                ),
+                            })
+                            .collect()
                     });
+                    crate::ui_polish::bounded_variable_virtual_list_scroll(
+                        ui,
+                        "commands-list",
+                        &heights,
+                        |ui, range| {
+                            for row_index in range {
+                                let height = heights[row_index];
+                                crate::ui_polish::exact_height_row(
+                                    ui,
+                                    ("command-row", row_index),
+                                    height,
+                                    |ui| match &flat[row_index] {
+                                        Row::Header(group, count, open) => {
+                                            if crate::ui_polish::group_header_row(
+                                                ui,
+                                                ("commands-group", group),
+                                                group,
+                                                *count,
+                                                *open,
+                                            ) && !searching
+                                            {
+                                                if *open {
+                                                    self.commands_closed_groups
+                                                        .insert(group.to_string());
+                                                } else {
+                                                    self.commands_closed_groups.remove(*group);
+                                                }
+                                            }
+                                        }
+                                        Row::Command(index) => {
+                                            let command = &self.commands[*index];
+                                            ui.horizontal_top(|ui| {
+                                                ui.add_space(crate::ui_polish::COLLAPSING_INDENT);
+                                                if crate::ui_polish::selectable_row(
+                                                    ui,
+                                                    self.selected == command.name,
+                                                    command.name.clone(),
+                                                    &command.usage,
+                                                )
+                                                .clicked()
+                                                {
+                                                    self.selected = command.name.clone();
+                                                }
+                                            });
+                                        }
+                                    },
+                                );
+                            }
+                        },
+                    );
                 }
                 crate::ui_polish::SplitSide::Right => {
                     crate::ui_polish::central_scroll(ui, "commands-detail", |ui| {

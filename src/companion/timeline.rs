@@ -1068,28 +1068,61 @@ impl Dashboard {
         crate::ui_polish::resizable_split_panel(ui, "tools-progression", auto_fit, |ui, side| {
             match side {
                 crate::ui_polish::SplitSide::Left => {
-                    crate::ui_polish::bounded_list_scroll(ui, "timeline-list", None, |ui| {
-                        for i in rows.iter() {
-                            let event = &data.events[*i];
-                            let id = label(event, "id");
-                            let color = if goals.event_complete(&id, &index.categories[*i]) {
-                                GREEN()
-                            } else {
-                                ui.visuals().text_color()
-                            };
-                            let display = index.title(&id);
-                            if crate::ui_polish::selectable_row(
-                                ui,
-                                self.selected == id,
-                                RichText::new(&display).color(color),
-                                &display,
-                            )
-                            .clicked()
-                            {
-                                self.selected = id;
+                    let displays: Vec<String> = rows
+                        .iter()
+                        .map(|i| index.title(&label(&data.events[*i], "id")))
+                        .collect();
+                    let content_width =
+                        (ui.available_width() - crate::ui_polish::SCROLLBAR_INSET).max(24.0);
+                    let heights =
+                        self.timeline_heights
+                            .get(ui, content_width, displays.clone(), || {
+                                displays
+                                    .iter()
+                                    .map(|display| {
+                                        crate::ui_polish::text_list_row_height(
+                                            ui,
+                                            display.clone(),
+                                            content_width,
+                                            None,
+                                        )
+                                    })
+                                    .collect()
+                            });
+                    crate::ui_polish::bounded_variable_virtual_list_scroll(
+                        ui,
+                        "timeline-list",
+                        &heights,
+                        |ui, range| {
+                            for row_index in range {
+                                let i = rows[row_index];
+                                let id = label(&data.events[i], "id");
+                                let color = if goals.event_complete(&id, &index.categories[i]) {
+                                    GREEN()
+                                } else {
+                                    ui.visuals().text_color()
+                                };
+                                let display = &displays[row_index];
+                                crate::ui_polish::exact_height_row(
+                                    ui,
+                                    ("timeline-row", row_index),
+                                    heights[row_index],
+                                    |ui| {
+                                        if crate::ui_polish::selectable_row(
+                                            ui,
+                                            self.selected == id,
+                                            RichText::new(display).color(color),
+                                            display,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.selected = id.clone();
+                                        }
+                                    },
+                                );
                             }
-                        }
-                    });
+                        },
+                    );
                 }
                 crate::ui_polish::SplitSide::Right => {
                     crate::ui_polish::central_scroll(ui, "timeline-detail", |ui| {

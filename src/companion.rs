@@ -201,6 +201,9 @@ pub struct Dashboard {
     /// Search text per command parameter value list, keyed by
     /// command and parameter index.
     commands_value_search: std::collections::BTreeMap<String, String>,
+    commands_closed_groups: std::collections::BTreeSet<String>,
+    commands_heights: crate::ui_polish::HeightCache,
+    timeline_heights: crate::ui_polish::HeightCache,
     /// Commands tool filter: include commands the game never
     /// registers (or registers with no handler). Hidden by default.
     floorplan_catalog: crate::base_planner_rules::PieceCatalog,
@@ -296,6 +299,9 @@ impl Default for Dashboard {
             commands_error: None,
             commands_failures: 0,
             commands_value_search: Default::default(),
+            commands_closed_groups: Default::default(),
+            commands_heights: Default::default(),
+            timeline_heights: Default::default(),
             floorplan_catalog: Default::default(),
             floorplan_version: 0,
             floorplan_stamp: None,

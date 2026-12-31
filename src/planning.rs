@@ -1206,6 +1206,8 @@ pub struct Tools {
     available_first: bool,
     group: String,
     closed_groups: BTreeSet<String>,
+    blueprint_heights: crate::ui_polish::HeightCache,
+    fuel_heights: crate::ui_polish::HeightCache,
     selected: String,
     /// A cross-link just selected a blueprint: open its group so
     /// the selection is visible in the list.
@@ -1947,75 +1949,154 @@ impl Tools {
                         }
                     }
                     let searching = !query.is_empty();
-                    crate::ui_polish::bounded_list_scroll(ui, "blueprint-catalog", None, |ui| {
-                        for (group, techs) in &groups {
-                            let key = format!("{}|{group}", self.group);
-                            let open = searching || !self.closed_groups.contains(&key);
-                            let mut show_rows = |ui: &mut egui::Ui| {
-                                for tech in techs {
-                                    let known = known(tech);
-                                    let display = data.blueprint_label(tech);
-                                    let label = RichText::new(&display).color(if known {
-                                        ACCENT()
-                                    } else {
-                                        ui.visuals().text_color()
-                                    });
-                                    let unused = data.blueprint_is_unused(tech);
-                                    let clicked = if unused {
-                                        crate::ui_polish::selectable_icon_row_tagged(
-                                            ui,
-                                            self.selected == *tech,
-                                            label,
-                                            &display,
-                                            ui.available_width(),
-                                            &[],
-                                            0.,
-                                            known.then_some(("Unlocked", ACCENT())),
-                                            Some("Unused"),
-                                        )
-                                        .clicked()
-                                    } else {
-                                        crate::ui_polish::selectable_icon_row(
-                                            ui,
-                                            self.selected == *tech,
-                                            label,
-                                            &display,
-                                            ui.available_width(),
-                                            &[],
-                                            0.,
-                                            if known {
-                                                Some(("Unlocked", ACCENT()))
-                                            } else {
-                                                None
-                                            },
-                                        )
-                                        .clicked()
-                                    };
-                                    if clicked {
-                                        self.selected = tech.clone();
-                                    }
-                                }
-                            };
-                            if self.group == "none" {
-                                show_rows(ui);
-                            } else {
-                                let header = crate::ui_polish::collapsing_header(
-                                    ui,
-                                    &format!("{group} ({})", techs.len()),
-                                )
-                                .id_salt(("blueprint-group", &self.group, group))
-                                .open(Some(open))
-                                .show(ui, show_rows);
-                                if header.header_response.clicked() && !searching {
-                                    if open {
-                                        self.closed_groups.insert(key);
-                                    } else {
-                                        self.closed_groups.remove(&key);
-                                    }
-                                }
-                            }
+                    enum Row {
+                        Header(String, usize, bool),
+                        Tech(String),
+                    }
+                    let grouped = self.group != "none";
+                    let mut flat: Vec<Row> = Vec::new();
+                    for (group, techs) in &groups {
+                        let key = format!("{}|{group}", self.group);
+                        let open = searching || !self.closed_groups.contains(&key);
+                        if grouped {
+                            flat.push(Row::Header(group.clone(), techs.len(), open));
                         }
+                        if open || !grouped {
+                            flat.extend(techs.iter().cloned().map(Row::Tech));
+                        }
+                    }
+                    let content_width =
+                        (ui.available_width() - crate::ui_polish::SCROLLBAR_INSET).max(24.0);
+                    let row_width = if grouped {
+                        (content_width - crate::ui_polish::COLLAPSING_INDENT).max(24.0)
+                    } else {
+                        content_width
+                    };
+                    let identity: Vec<(u8, String, String, bool, bool)> = flat
+                        .iter()
+                        .map(|row| match row {
+                            Row::Header(group, count, open) => {
+                                (0, group.clone(), count.to_string(), *open, grouped)
+                            }
+                            Row::Tech(tech) => (
+                                1,
+                                tech.clone(),
+                                data.blueprint_label(tech),
+                                known(tech),
+                                data.blueprint_is_unused(tech),
+                            ),
+                        })
+                        .collect();
+                    let heights = self.blueprint_heights.get(ui, content_width, identity, || {
+                        flat.iter()
+                            .map(|row| match row {
+                                Row::Header(group, count, _) => {
+                                    crate::ui_polish::group_header_height(
+                                        ui,
+                                        group,
+                                        *count,
+                                        content_width,
+                                    )
+                                }
+                                Row::Tech(tech) => {
+                                    let display = data.blueprint_label(tech);
+                                    crate::ui_polish::selectable_icon_row_height(
+                                        ui,
+                                        &display,
+                                        row_width,
+                                        0,
+                                        0.,
+                                        known(tech).then_some("Unlocked"),
+                                        data.blueprint_is_unused(tech).then_some("Unused"),
+                                    )
+                                }
+                            })
+                            .collect()
                     });
+                    crate::ui_polish::bounded_variable_virtual_list_scroll(
+                        ui,
+                        "blueprint-catalog",
+                        &heights,
+                        |ui, range| {
+                            for row_index in range {
+                                crate::ui_polish::exact_height_row(
+                                    ui,
+                                    ("blueprint-row", row_index),
+                                    heights[row_index],
+                                    |ui| match &flat[row_index] {
+                                        Row::Header(group, count, open) => {
+                                            if crate::ui_polish::group_header_row(
+                                                ui,
+                                                ("blueprint-group", &self.group, group),
+                                                group,
+                                                *count,
+                                                *open,
+                                            ) && !searching
+                                            {
+                                                let key = format!("{}|{group}", self.group);
+                                                if *open {
+                                                    self.closed_groups.insert(key);
+                                                } else {
+                                                    self.closed_groups.remove(&key);
+                                                }
+                                            }
+                                        }
+                                        Row::Tech(tech) => {
+                                            let known = known(tech);
+                                            let display = data.blueprint_label(tech);
+                                            let label = RichText::new(&display).color(if known {
+                                                crate::ui_polish::ACCENT_TEXT()
+                                            } else {
+                                                ui.visuals().text_color()
+                                            });
+                                            let unused = data.blueprint_is_unused(tech);
+                                            let mut clicked = false;
+                                            ui.horizontal_top(|ui| {
+                                                if grouped {
+                                                    ui.add_space(
+                                                        crate::ui_polish::COLLAPSING_INDENT,
+                                                    );
+                                                }
+                                                clicked = if unused {
+                                                    crate::ui_polish::selectable_icon_row_tagged(
+                                                        ui,
+                                                        self.selected == *tech,
+                                                        label,
+                                                        &display,
+                                                        ui.available_width(),
+                                                        &[],
+                                                        0.,
+                                                        known.then_some(("Unlocked", ACCENT())),
+                                                        Some("Unused"),
+                                                    )
+                                                    .clicked()
+                                                } else {
+                                                    crate::ui_polish::selectable_icon_row(
+                                                        ui,
+                                                        self.selected == *tech,
+                                                        label,
+                                                        &display,
+                                                        ui.available_width(),
+                                                        &[],
+                                                        0.,
+                                                        if known {
+                                                            Some(("Unlocked", ACCENT()))
+                                                        } else {
+                                                            None
+                                                        },
+                                                    )
+                                                    .clicked()
+                                                };
+                                            });
+                                            if clicked {
+                                                self.selected = tech.clone();
+                                            }
+                                        }
+                                    },
+                                );
+                            }
+                        },
+                    );
                 }
                 crate::ui_polish::SplitSide::Right => {
                     if self.selected.is_empty() {
@@ -2033,7 +2114,11 @@ impl Tools {
                         ui.weak(source_labels.join(" \u{2013} "));
                     }
                     ui.colored_label(
-                        if known { ACCENT() } else { GOLD() },
+                        if known {
+                            crate::ui_polish::ACCENT_TEXT()
+                        } else {
+                            GOLD()
+                        },
                         if known { "Unlocked" } else { "Unlock Plan" },
                     );
                     if !known {
@@ -2448,60 +2533,109 @@ impl Tools {
                     if self.fuel_per_slot && !per_slot_possible {
                         ui.weak("Per Item, Sizes Unknown");
                     }
-                    crate::ui_polish::bounded_list_scroll(ui, "fuel-catalog", None, |ui| {
-                        for entry in &items {
-                            let tech = &entry.tech;
-                            let energy = entry.energy;
-                            let icon_size =
-                                crate::ui_polish::ICON_SLOT * crate::ui_polish::list_entry_scale();
-                            let icon_path = data.item_icon(tech);
-                            let texture = icon_path.and_then(|path| {
-                                self.icons.get(ui.ctx(), root, path, data.icons_revision)
-                            });
-                            let hover = if icon_path.is_none() {
-                                format!("{}\nNo imported icon", data.display_name(tech))
+                    if items.is_empty() {
+                        ui.weak("No fuel matches.");
+                    }
+                    let icon_size =
+                        crate::ui_polish::ICON_SLOT * crate::ui_polish::list_entry_scale();
+                    let rights: Vec<String> = items
+                        .iter()
+                        .map(|entry| {
+                            if per_slot {
+                                format!("{:.0}", entry.energy / slots(&entry.tech).unwrap_or(1.))
                             } else {
-                                data.display_name(tech)
-                            };
-                            let right = if per_slot {
-                                format!("{:.0}", energy / slots(tech).unwrap_or(1.))
-                            } else {
-                                format!("{energy:.0}")
-                            };
-                            let clicked = if entry.unused {
-                                crate::ui_polish::selectable_icon_row_tagged(
-                                    ui,
-                                    self.fuel == *tech,
-                                    RichText::new(data.display_name(tech)),
-                                    &hover,
-                                    ui.available_width(),
-                                    &[texture],
-                                    icon_size,
-                                    Some((&right, GOLD())),
-                                    Some("Unused"),
-                                )
-                                .clicked()
-                            } else {
-                                crate::ui_polish::selectable_icon_row(
-                                    ui,
-                                    self.fuel == *tech,
-                                    RichText::new(data.display_name(tech)),
-                                    &hover,
-                                    ui.available_width(),
-                                    &[texture],
-                                    icon_size,
-                                    Some((&right, GOLD())),
-                                )
-                                .clicked()
-                            };
-                            if clicked {
-                                self.fuel = tech.clone();
+                                format!("{:.0}", entry.energy)
                             }
-                        }
-                        if items.is_empty() {
-                            ui.weak("No fuel matches.");
-                        }
+                        })
+                        .collect();
+                    let content_width =
+                        (ui.available_width() - crate::ui_polish::SCROLLBAR_INSET).max(24.0);
+                    let identity: Vec<(String, String, String, bool)> = items
+                        .iter()
+                        .zip(&rights)
+                        .map(|(entry, right)| {
+                            (
+                                entry.tech.clone(),
+                                data.display_name(&entry.tech),
+                                right.clone(),
+                                entry.unused,
+                            )
+                        })
+                        .collect();
+                    let heights = self.fuel_heights.get(ui, content_width, identity, || {
+                        items
+                            .iter()
+                            .zip(&rights)
+                            .map(|(entry, right)| {
+                                crate::ui_polish::selectable_icon_row_height(
+                                    ui,
+                                    &data.display_name(&entry.tech),
+                                    content_width,
+                                    1,
+                                    icon_size,
+                                    Some(right),
+                                    entry.unused.then_some("Unused"),
+                                )
+                            })
+                            .collect()
                     });
+                    crate::ui_polish::bounded_variable_virtual_list_scroll(
+                        ui,
+                        "fuel-catalog",
+                        &heights,
+                        |ui, range| {
+                            for row_index in range {
+                                let entry = &items[row_index];
+                                let tech = &entry.tech;
+                                let icon_path = data.item_icon(tech);
+                                let texture = icon_path.and_then(|path| {
+                                    self.icons.get(ui.ctx(), root, path, data.icons_revision)
+                                });
+                                let hover = if icon_path.is_none() {
+                                    format!("{}\nNo imported icon", data.display_name(tech))
+                                } else {
+                                    data.display_name(tech)
+                                };
+                                let right = &rights[row_index];
+                                crate::ui_polish::exact_height_row(
+                                    ui,
+                                    ("fuel-row", row_index),
+                                    heights[row_index],
+                                    |ui| {
+                                        let clicked = if entry.unused {
+                                            crate::ui_polish::selectable_icon_row_tagged(
+                                                ui,
+                                                self.fuel == *tech,
+                                                RichText::new(data.display_name(tech)),
+                                                &hover,
+                                                ui.available_width(),
+                                                &[texture],
+                                                icon_size,
+                                                Some((right, GOLD())),
+                                                Some("Unused"),
+                                            )
+                                            .clicked()
+                                        } else {
+                                            crate::ui_polish::selectable_icon_row(
+                                                ui,
+                                                self.fuel == *tech,
+                                                RichText::new(data.display_name(tech)),
+                                                &hover,
+                                                ui.available_width(),
+                                                &[texture],
+                                                icon_size,
+                                                Some((right, GOLD())),
+                                            )
+                                            .clicked()
+                                        };
+                                        if clicked {
+                                            self.fuel = tech.clone();
+                                        }
+                                    },
+                                );
+                            }
+                        },
+                    );
                 }
                 crate::ui_polish::SplitSide::Right => {
                     ui.horizontal_wrapped(|ui| {

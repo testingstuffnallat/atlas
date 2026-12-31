@@ -1978,32 +1978,63 @@ pub fn selectable_icon_row_tagged(
     )
 }
 
+struct IconRowLayout {
+    height: f32,
+    name_galley: std::sync::Arc<egui::Galley>,
+    text_height: f32,
+    value_below: bool,
+    right_width: f32,
+    value_width: f32,
+    inner: f32,
+    line_height: f32,
+}
+
+/// Exact height `selectable_icon_row` allocates for these inputs,
+/// so virtualised lists can declare it up front.
 #[allow(clippy::too_many_arguments)]
-fn selectable_icon_row_inner(
-    ui: &mut egui::Ui,
-    selected: bool,
-    text: RichText,
-    full_text: &str,
+pub fn selectable_icon_row_height(
+    ui: &egui::Ui,
+    text: &str,
     width: f32,
-    icons: &[Option<egui::TextureHandle>],
+    icon_count: usize,
     icon_size: f32,
-    right_text: Option<(&str, Color32)>,
+    right_text: Option<&str>,
     tag: Option<&str>,
-) -> egui::Response {
+) -> f32 {
+    selectable_icon_row_layout(
+        ui,
+        RichText::new(text),
+        width,
+        icon_count,
+        icon_size,
+        right_text,
+        tag,
+    )
+    .height
+}
+
+#[allow(clippy::too_many_arguments)]
+fn selectable_icon_row_layout(
+    ui: &egui::Ui,
+    text: RichText,
+    width: f32,
+    icon_count: usize,
+    icon_size: f32,
+    right_text: Option<&str>,
+    tag: Option<&str>,
+) -> IconRowLayout {
     let padding = ui.spacing().button_padding;
     let gap = ui.spacing().item_spacing.x;
-    let icons_width = if icons.is_empty() {
+    let icons_width = if icon_count == 0 {
         0.0
     } else {
-        icon_size * icons.len() as f32 + gap * icons.len() as f32
+        icon_size * icon_count as f32 + gap * icon_count as f32
     };
     let inner = (width - padding.x * 2.0 - icons_width).max(24.0);
     // A long status truncates inside the row instead of painting
     // back over the name and icons: it may take at most the inner
     // width left after a minimum name slot and the gap.
-    let value_width = right_text
-        .map(|(text, _)| text_width(ui, text))
-        .unwrap_or(0.0);
+    let value_width = right_text.map(|text| text_width(ui, text)).unwrap_or(0.0);
     let tag_width = tag.map(|tag| value_box_width(ui, tag)).unwrap_or(0.0);
     let right_width = (value_width
         + tag_width
@@ -2029,7 +2060,7 @@ fn selectable_icon_row_inner(
     // and the name truncates beside it instead.
     let value_below = right_text.is_some()
         && right_width > 0.0
-        && !icons.is_empty()
+        && icon_count > 0
         && list_entry_wrap()
         && name_measured > name_width
         && name_measured <= inner;
@@ -2040,7 +2071,7 @@ fn selectable_icon_row_inner(
         effective_name_width,
         egui::TextStyle::Button,
     );
-    if icons.is_empty() && right_width > 0.0 && name_measured <= inner {
+    if icon_count == 0 && right_width > 0.0 && name_measured <= inner {
         // One-line name squeezed only by the status: keep it one
         // line (truncated) rather than wrapping it taller.
         name_job.wrap.max_width = name_width;
@@ -2053,6 +2084,49 @@ fn selectable_icon_row_inner(
     let height = row_height(ui)
         .max(icon_size + padding.y * 2.0)
         .max(text_height + padding.y * 2.0 + 2.0);
+    IconRowLayout {
+        height,
+        name_galley,
+        text_height,
+        value_below,
+        right_width,
+        value_width,
+        inner,
+        line_height,
+    }
+}
+#[allow(clippy::too_many_arguments)]
+fn selectable_icon_row_inner(
+    ui: &mut egui::Ui,
+    selected: bool,
+    text: RichText,
+    full_text: &str,
+    width: f32,
+    icons: &[Option<egui::TextureHandle>],
+    icon_size: f32,
+    right_text: Option<(&str, Color32)>,
+    tag: Option<&str>,
+) -> egui::Response {
+    let padding = ui.spacing().button_padding;
+    let gap = ui.spacing().item_spacing.x;
+    let IconRowLayout {
+        height,
+        name_galley,
+        text_height,
+        value_below,
+        right_width,
+        value_width,
+        inner,
+        line_height,
+    } = selectable_icon_row_layout(
+        ui,
+        text,
+        width,
+        icons.len(),
+        icon_size,
+        right_text.map(|(text, _)| text),
+        tag,
+    );
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(width.max(0.0), height), egui::Sense::click());
     let visuals = ui.style().interact_selectable(&response, selected);
@@ -4041,6 +4115,42 @@ fn variable_visible_range(
 /// Virtualised list with a measured height per row, for wrapped
 /// names in long card lists. Only visible rows are laid out; the
 /// spacers preserve the exact scroll extent from `row_heights`.
+/// Measured row heights for a virtualised list, recomputed only
+/// when the row identity, width or text metrics change.
+#[derive(Default)]
+pub struct HeightCache {
+    key: Option<u64>,
+    heights: Vec<f32>,
+}
+impl HeightCache {
+    pub fn get(
+        &mut self,
+        ui: &egui::Ui,
+        width: f32,
+        identity: impl std::hash::Hash,
+        compute: impl FnOnce() -> Vec<f32>,
+    ) -> Vec<f32> {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        identity.hash(&mut hasher);
+        width.to_bits().hash(&mut hasher);
+        row_height(ui).to_bits().hash(&mut hasher);
+        egui::TextStyle::Button
+            .resolve(ui.style())
+            .size
+            .to_bits()
+            .hash(&mut hasher);
+        list_entry_wrap().hash(&mut hasher);
+        list_entry_scale().to_bits().hash(&mut hasher);
+        let key = hasher.finish();
+        if self.key != Some(key) {
+            self.heights = compute();
+            self.key = Some(key);
+        }
+        self.heights.clone()
+    }
+}
+
 pub fn bounded_variable_virtual_list_scroll<R>(
     ui: &mut egui::Ui,
     id: impl std::hash::Hash,
