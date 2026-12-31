@@ -223,7 +223,7 @@ pub(crate) struct Atlas {
     pub(crate) save_player: bool,
     pub(crate) save_lifepod: bool,
     pub(crate) save_vehicles: bool,
-    pub(crate) save_bases: bool,
+    pub(crate) save_freestanding: bool,
     pub(crate) save_storage: bool,
     pub(crate) selected_loaded_types: BTreeSet<String>,
     pub(crate) loaded_groups: BTreeMap<String, BTreeMap<String, (String, usize)>>,
@@ -798,7 +798,7 @@ impl Atlas {
             picked_site: None,
             names,
             save: None,
-            save_object_icons: true,
+            save_object_icons: false,
             save_floor_plans: true,
             save_show_interior: true,
             save_pda_signals: true,
@@ -810,7 +810,7 @@ impl Atlas {
             save_player: true,
             save_lifepod: true,
             save_vehicles: true,
-            save_bases: true,
+            save_freestanding: true,
             save_storage: true,
             selected_loaded_types: BTreeSet::new(),
             loaded_groups: BTreeMap::new(),
@@ -1206,18 +1206,36 @@ impl Atlas {
     /// Floor Plans alone used to paint every structure, so vehicle,
     /// Lifepod and constructable name tags stayed on the map with
     /// Vehicles, Lifepod, PDA Signals and Object Icons all off.
-    /// A base plan's own toggle is Floor Plans; standalone
-    /// constructables are Base Parts.
-    pub(crate) fn structure_kind_enabled(&self, kind: &str) -> bool {
-        structure_kind_enabled(kind, self.save_vehicles, self.save_lifepod, self.save_bases)
+    /// A base plan's own toggle is Floor Plans; a standalone
+    /// constructable follows Freestanding Pieces, unless it is
+    /// storage-classified, when it follows Storage.
+    pub(crate) fn structure_enabled(&self, structure: &crate::save_map::Structure) -> bool {
+        if structure.kind == "Constructable" && structure.storage {
+            return self.save_storage;
+        }
+        structure_kind_enabled(
+            &structure.kind,
+            self.save_vehicles,
+            self.save_lifepod,
+            self.save_freestanding,
+        )
     }
-    pub(crate) fn saved_kind_enabled(&self, kind: &str) -> bool {
+    /// Category gate for one saved object marker. Only a
+    /// freestanding piece follows Freestanding Pieces: interior
+    /// modules and structural pieces of a base follow Floor
+    /// Plans and Show Interior for their shapes and Object
+    /// Icons alone for their dots. Storage-classified objects
+    /// follow Storage wherever they stand.
+    pub(crate) fn saved_object_enabled(&self, kind: &str, index: Option<usize>) -> bool {
         match kind {
             "Player" => self.save_player,
             "Lifepod" => self.save_lifepod,
             "Vehicle" => self.save_vehicles,
-            "Base / constructed" => self.save_bases,
             "Storage" => self.save_storage,
+            "Base / constructed" => {
+                !index.is_some_and(|index| self.save_map.freestanding_objects.contains(&index))
+                    || self.save_freestanding
+            }
             _ => true,
         }
     }
@@ -2668,12 +2686,12 @@ pub(crate) fn structure_kind_enabled(
     kind: &str,
     vehicles: bool,
     lifepod: bool,
-    base_parts: bool,
+    freestanding: bool,
 ) -> bool {
     match kind {
         "Seamoth" | "PrawnSuit" | "Cyclops" => vehicles,
         "Lifepod" => lifepod,
-        "Constructable" => base_parts,
+        "Constructable" => freestanding,
         _ => true,
     }
 }

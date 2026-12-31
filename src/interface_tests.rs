@@ -652,7 +652,7 @@ fn saved_markers_follow_depth_controls_and_refresh_names_without_a_new_save() {
     atlas.separate_layers = true;
     assert!(!atlas.saved_position_visible([0.0, -20.0, 0.0], MapLayer::Surface, "Player"));
     atlas.save_storage = false;
-    assert!(!atlas.saved_kind_enabled("Storage"));
+    assert!(!atlas.saved_object_enabled("Storage", None));
     let entity = &atlas.meta.types[0];
     let snapshot = std::sync::Arc::new(
         serde_json::json!({"map_objects":[{"category":"Loaded Slots","class_id":entity.id,"position":[0,-20,0]}]}),

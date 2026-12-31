@@ -415,7 +415,9 @@ pub(crate) struct MapViewState {
     pub(crate) center: [f32; 2],
     pub(crate) zoom: f32,
     pub(crate) scanners: serde_json::Value,
-    #[serde(default = "default_true")]
+    /// Off by default: Player, Vehicle and Lifepod markers show
+    /// without it, and the full saved-object cloud is opt-in. A
+    /// saved preference from an earlier build still wins.
     pub(crate) save_object_icons: bool,
     #[serde(default = "default_true")]
     pub(crate) save_floor_plans: bool,
@@ -440,7 +442,7 @@ impl Default for MapViewState {
             center: [0.0; 2],
             zoom: 0.0,
             scanners: serde_json::Value::Null,
-            save_object_icons: true,
+            save_object_icons: false,
             save_floor_plans: true,
             save_show_interior: true,
             save_pda_signals: true,
@@ -1977,9 +1979,11 @@ impl DistributionApp {
         // Terrain Grid or Terrain Mesh), no terrain at all
         // (Manage as recovery), or a sole ready pair that is not
         // fully selected. After a single ordinary import the sole
-        // pair is auto-selected and the toolbar hides; save
-        // snapshot, placing-site cancel, loading and genuine
-        // errors still show on their own when relevant. While
+        // pair is auto-selected and the toolbar hides; the save
+        // snapshot controls (only with Show Map Toolbar on, so a
+        // loaded save alone never leaves an empty bar),
+        // placing-site cancel, loading and genuine errors still
+        // show on their own when relevant. While
         // choices load nothing import-related renders, so the
         // toolbar never flashes in and out.
         self.poll_map_choices();
@@ -1999,7 +2003,7 @@ impl DistributionApp {
         let relevant = import_controls
             || self.pending_terrain_pair.is_some()
             || self.map_error.is_some()
-            || self.saves.snapshot_for_active().is_some()
+            || (self.saves.snapshot_for_active().is_some() && self.saves.show_map_toolbar(ctx))
             || self.atlas.as_ref().is_some_and(|atlas| atlas.placing_site);
         if !relevant {
             return;
@@ -4341,7 +4345,9 @@ mod game_parity_tests {
         assert_eq!(view.biome_step, 1);
         assert_eq!(view.zoom, 1.0);
         assert_eq!(view.center, [0.0, 0.0]);
-        assert!(view.save_object_icons);
+        // Object Icons defaults off; the other save overlays
+        // still default on when the field is absent.
+        assert!(!view.save_object_icons);
         assert!(view.save_floor_plans);
         assert!(view.save_show_interior);
         assert!(view.save_pda_signals);

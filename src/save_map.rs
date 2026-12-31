@@ -394,6 +394,10 @@ pub(crate) struct Cache {
     /// object twice while Floor Plans is also enabled.
     pub(crate) represented_objects: HashSet<usize>,
     pub(crate) represented_interior_objects: HashSet<usize>,
+    /// Map-object indexes classified as freestanding pieces for
+    /// the Freestanding Pieces toggle; see
+    /// `is_freestanding_piece`.
+    pub(crate) freestanding_objects: HashSet<usize>,
     catalogue: Option<PreparedCatalogue>,
     footprints: Option<Value>,
     ping_icons: BTreeMap<String, PingIcon>,
@@ -422,6 +426,7 @@ impl Cache {
         self.objects.clear();
         self.represented_objects.clear();
         self.represented_interior_objects.clear();
+        self.freestanding_objects.clear();
         self.geometry_stamp = None;
         let Some(snapshot) = snapshot else {
             return;
@@ -592,6 +597,8 @@ impl Cache {
                 missing_footprint: false,
             });
         }
+
+        self.freestanding_objects = freestanding_object_indexes(&self.objects, &self.structures);
 
         for signal in snapshot["signals"].as_array().into_iter().flatten() {
             let Some(position) = vec3(&signal["position"]) else {
@@ -984,17 +991,20 @@ impl Cache {
             update_structure_bounds(structure);
         }
 
-        // Standalone constructables (thermal plants, transmitters,
-        // floodlights, exterior growbeds and the like) belong to no
-        // base or vehicle, so no structure above represents them.
-        // Draw each catalogue footprint under Floor Plans, with the
-        // exact-position marker fallback when no shape is imported.
+        // Freestanding pieces (thermal plants, transmitters,
+        // floodlights, exterior growbeds and the like) and
+        // standalone storage belong to no base or vehicle, so no
+        // structure above represents them. Draw each catalogue
+        // footprint under Floor Plans, gated by Freestanding
+        // Pieces or Storage respectively, with the exact-position
+        // marker fallback when no shape is imported.
         if let Some(pieces) = catalogue {
             let mut standalone = Vec::new();
             for object in &objects {
                 if !object.active
                     || object.stored
                     || object.attached
+                    || object.owner_id.is_some()
                     || self.represented_objects.contains(&object.index)
                     || structure_ids.contains(object.id.as_str())
                     || owner_structure(object).is_some()
@@ -1119,6 +1129,69 @@ fn update_structure_bounds(structure: &mut Structure) {
     }
     structure.bounds_xz = bounds;
     structure.y_range = y_range;
+}
+
+/// A freestanding piece: a player-built constructable standing
+/// on its own in the world, defined from the save structure
+/// rather than a piece list. The save reader records
+/// `owner_id` as the nearest strict base, vehicle or Lifepod
+/// ancestor, so a piece with no owner and no parent chain into
+/// a known structure is freestanding (a thermal plant, solar
+/// panel, floodlight, exterior growbed or power transmitter
+/// placed away from a base). Interior modules and structural
+/// pieces of a base, and fittings inside a vehicle or Lifepod,
+/// all carry that owner and are excluded. Storage-classified
+/// pieces are excluded here even when they stand alone (a
+/// standalone locker, filtration machine or alien
+/// containment): they follow the Storage toggle instead.
+pub(crate) fn is_freestanding_piece(
+    object: &SaveObject,
+    structure_ids: &HashSet<String>,
+    parent_of: &HashMap<&str, Option<&str>>,
+) -> bool {
+    if !object.active
+        || object.stored
+        || object.attached
+        || object.is_storage()
+        || !is_player_built_object(object)
+        || object.owner_id.is_some()
+        || structure_ids.contains(object.id.as_str())
+    {
+        return false;
+    }
+    // Belt and braces for a snapshot whose owner link is
+    // missing: a parent chain into a base plan, vehicle or
+    // Lifepod structure is not freestanding either.
+    let mut current = object.parent_id.as_deref();
+    let mut seen = HashSet::new();
+    while let Some(id) = current {
+        if structure_ids.contains(id) {
+            return false;
+        }
+        if !seen.insert(id) {
+            break;
+        }
+        current = parent_of.get(id).copied().flatten();
+    }
+    true
+}
+
+fn freestanding_object_indexes(objects: &[SaveObject], structures: &[Structure]) -> HashSet<usize> {
+    let structure_ids: HashSet<String> = structures
+        .iter()
+        .map(|structure| structure.id.clone())
+        .filter(|id| !id.is_empty())
+        .collect();
+    let parent_of: HashMap<&str, Option<&str>> = objects
+        .iter()
+        .filter(|object| !object.id.is_empty())
+        .map(|object| (object.id.as_str(), object.parent_id.as_deref()))
+        .collect();
+    objects
+        .iter()
+        .filter(|object| is_freestanding_piece(object, &structure_ids, &parent_of))
+        .map(|object| object.index)
+        .collect()
 }
 
 fn is_player_built_object(object: &SaveObject) -> bool {
@@ -2168,6 +2241,52 @@ mod tests {
         assert_eq!(cache.signals[0].color_index, 4);
         assert!(!cache.signals[0].visible);
         assert_eq!(cache.objects[0].owner_id.as_deref(), Some("base-1"));
+    }
+
+    #[test]
+    fn freestanding_pieces_are_ownerless_constructables_except_storage() {
+        // Guardrail for the Freestanding Pieces definition: only
+        // a player-built constructable with no base, vehicle or
+        // Lifepod owner counts. Base interior/structural pieces
+        // and vehicle fittings carry that owner; standalone
+        // storage follows Storage instead.
+        let object = |id: &str, tech: &str, kind: &str, owner: Option<&str>| {
+            json!({
+                "id": id, "parent_id": owner, "owner_id": owner,
+                "tech": tech, "name": tech, "category": kind,
+                "object_kind": kind, "position": [0,0,0],
+                "rotation": [0,0,0,1], "scale": [1,1,1],
+                "active": true, "stored": false, "attached": false,
+                "components": ["Constructable"]
+            })
+        };
+        let snapshot = json!({
+            "base_plans": [{
+                "id": "base-1", "name": "Home",
+                "plan": {"placements": [], "attachments": [], "free_placements": []},
+                "world_origin": [0,0,0], "world_rotation": [0,0,0,1],
+                "world_scale": [1,1,1], "warnings": [], "unsupported_count": 0
+            }],
+            "structures": [{
+                "id": "cyclops-1", "kind": "Cyclops", "tech": "Cyclops",
+                "name": "Cyclops", "position": [0,0,0],
+                "rotation": [0,0,0,1], "scale": [1,1,1]
+            }],
+            "map_objects": [
+                object("thermal", "ThermalPlant", "Base / constructed", None),
+                object("growbed", "FarmingTray", "Base / constructed", None),
+                object("fabricator", "Fabricator", "Base / constructed", Some("base-1")),
+                object("room", "BaseRoom", "Base / constructed", Some("base-1")),
+                object("cyclops-fabricator", "Fabricator", "Base / constructed", Some("cyclops-1")),
+                object("locker", "Locker", "Storage", None),
+                object("filtration", "BaseFiltrationMachine", "Storage", None),
+                object("base-locker", "Locker", "Storage", Some("base-1"))
+            ],
+            "signals": []
+        });
+        let mut cache = Cache::default();
+        cache.set_snapshot(Some(&snapshot), |_| MapLayer::Surface);
+        assert_eq!(cache.freestanding_objects, HashSet::from([0, 1]));
     }
 
     #[test]

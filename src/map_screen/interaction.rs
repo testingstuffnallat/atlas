@@ -982,7 +982,11 @@ impl Atlas {
                                                 "Show Interior",
                                             );
                                         });
-                                        crate::ui_polish::checkbox_top(ui, &mut self.save_bases, "Base Parts");
+                                        crate::ui_polish::checkbox_top(
+                                            ui,
+                                            &mut self.save_freestanding,
+                                            "Freestanding Pieces",
+                                        );
                                         crate::ui_polish::checkbox_top(ui, &mut self.save_storage, "Storage");
                                         if self.save_floor_plans
                                             && self.save_map.builder_catalogue_missing
@@ -1642,23 +1646,28 @@ impl Atlas {
                 }
                 if let Some(save) = &self.save {
                     let objects = save["map_objects"].as_array();
-                    for &i in self
-                        .save_object_icons
-                        .then_some(&self.save_regular_indices)
-                        .into_iter()
-                        .flatten()
-                        .chain(
-                            self.save_object_icons
-                                .then_some(&self.selected_loaded_types)
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|key| self.loaded_indices.get(key))
-                                .flatten(),
-                        )
-                    {
+                    // Player, Vehicle and Lifepod markers are
+                    // exempt from Object Icons: they follow their
+                    // own toggles, so the regular indices always
+                    // iterate and the gate below skips the rest.
+                    for &i in self.save_regular_indices.iter().chain(
+                        self.save_object_icons
+                            .then_some(&self.selected_loaded_types)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|key| self.loaded_indices.get(key))
+                            .flatten(),
+                    ) {
                         let Some(object) = objects.and_then(|objects| objects.get(i)) else {
                             continue;
                         };
+                        let category = object["category"].as_str().unwrap_or("Other");
+                        let semantic_kind = object["object_kind"].as_str().unwrap_or(category);
+                        if !self.save_object_icons
+                            && !matches!(semantic_kind, "Player" | "Vehicle" | "Lifepod")
+                        {
+                            continue;
+                        }
                         if self.save_floor_plans
                             && self.save_map.represented_objects.contains(&i)
                             && (self.save_show_interior
@@ -1666,9 +1675,7 @@ impl Atlas {
                         {
                             continue;
                         }
-                        let category = object["category"].as_str().unwrap_or("Other");
-                        let semantic_kind = object["object_kind"].as_str().unwrap_or(category);
-                        if !self.saved_kind_enabled(semantic_kind)
+                        if !self.saved_object_enabled(semantic_kind, Some(i))
                             || !self.saved_position_visible(
                                 saved_position(object),
                                 self.save_object_layers[i],
@@ -2527,7 +2534,7 @@ impl Atlas {
             return (None, label_obstacles, std::collections::HashSet::new());
         }
         for structure in &self.save_map.structures {
-            if !self.structure_kind_enabled(&structure.kind) {
+            if !self.structure_enabled(structure) {
                 continue;
             }
             let point = screen(structure.position[0], structure.position[2]);
@@ -2584,7 +2591,7 @@ impl Atlas {
             let structure = &self.save_map.structures[index];
             // Category toggles hide the whole structure: floor
             // plan, marker, name tag and hover candidate.
-            if !self.structure_kind_enabled(&structure.kind) {
+            if !self.structure_enabled(structure) {
                 continue;
             }
             // Signs get no circle marker at all.

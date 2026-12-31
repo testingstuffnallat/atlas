@@ -80,7 +80,7 @@ pub(crate) enum ToggleId {
     SaveRadiation,
     SaveFloorPlans,
     SaveShowInterior,
-    SaveBaseParts,
+    SaveFreestandingPieces,
     SaveStorage,
     SaveLifepod,
     SaveVehicles,
@@ -358,7 +358,7 @@ pub(crate) fn toggle_state(app: &DistributionApp, id: &ToggleId) -> Option<bool>
         SaveRadiation => map(&|a| a.save_radiation)?,
         SaveFloorPlans => map(&|a| a.save_floor_plans)?,
         SaveShowInterior => map(&|a| a.save_show_interior)?,
-        SaveBaseParts => map(&|a| a.save_bases)?,
+        SaveFreestandingPieces => map(&|a| a.save_freestanding)?,
         SaveStorage => map(&|a| a.save_storage)?,
         SaveLifepod => map(&|a| a.save_lifepod)?,
         SaveVehicles => map(&|a| a.save_vehicles)?,
@@ -618,7 +618,9 @@ fn flip_toggle(app: &mut DistributionApp, ctx: &egui::Context, id: &ToggleId) {
         SaveShowInterior => map_flip!(|a: &mut crate::map_screen::Atlas| {
             a.save_show_interior = !a.save_show_interior
         }),
-        SaveBaseParts => map_flip!(|a: &mut crate::map_screen::Atlas| a.save_bases = !a.save_bases),
+        SaveFreestandingPieces => {
+            map_flip!(|a: &mut crate::map_screen::Atlas| a.save_freestanding = !a.save_freestanding)
+        }
         SaveStorage => {
             map_flip!(|a: &mut crate::map_screen::Atlas| a.save_storage = !a.save_storage)
         }
@@ -1684,7 +1686,7 @@ pub(crate) fn action_entries(app: &mut DistributionApp, ctx: &egui::Context) -> 
                 (T::SaveRadiation, "Current Radiation Radius"),
                 (T::SaveFloorPlans, "Floor Plans"),
                 (T::SaveShowInterior, "Show Interior"),
-                (T::SaveBaseParts, "Base Parts"),
+                (T::SaveFreestandingPieces, "Freestanding Pieces"),
                 (T::SaveStorage, "Storage"),
                 (T::SaveLifepod, "Lifepod"),
                 (T::SaveVehicles, "Vehicles"),

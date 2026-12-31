@@ -110,20 +110,16 @@ impl Scene {
         }
         cells.clear();
         if let Some(save) = &a.save {
-            for &i in a
-                .save_object_icons
-                .then_some(&a.save_regular_indices)
-                .into_iter()
-                .flatten()
-                .chain(
-                    a.save_object_icons
-                        .then_some(&a.selected_loaded_types)
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|k| a.loaded_indices.get(k))
-                        .flatten(),
-                )
-            {
+            // Player, Vehicle and Lifepod markers are exempt
+            // from Object Icons, as on the 2D map.
+            for &i in a.save_regular_indices.iter().chain(
+                a.save_object_icons
+                    .then_some(&a.selected_loaded_types)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|k| a.loaded_indices.get(k))
+                    .flatten(),
+            ) {
                 let Some(object) = save["map_objects"].get(i) else {
                     continue;
                 };
@@ -131,8 +127,11 @@ impl Scene {
                     .as_str()
                     .or(object["category"].as_str())
                     .unwrap_or("Other");
+                if !a.save_object_icons && !matches!(k, "Player" | "Vehicle" | "Lifepod") {
+                    continue;
+                }
                 let p = saved_position(object);
-                if !a.saved_kind_enabled(k)
+                if !a.saved_object_enabled(k, Some(i))
                     || !a.saved_position_visible(p, a.save_object_layers[i], k)
                 {
                     continue;
