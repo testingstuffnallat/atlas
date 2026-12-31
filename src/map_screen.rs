@@ -2528,33 +2528,38 @@ impl Atlas {
                 .and_then(|v| v.get(i))
         {
             crate::ui_polish::heading(ui, "Loaded Spawn Slot");
+            let biome = slot["biome"].as_u64();
+            ui.label(match biome.and_then(|biome| {
+                self.meta.slot_biomes.get(&biome.to_string())
+            }) {
+                Some(name) => identifiers::preferred_label(
+                    name,
+                    biome.map(|biome| biome.to_string()).as_deref(),
+                    None,
+                ),
+                None if identifiers::prefer_ids() => {
+                    biome.map_or_else(|| "Unknown Biome".into(), |biome| biome.to_string())
+                }
+                None => "Unknown Biome".into(),
+            });
             let allowed: Vec<&str> = slot["allowed_types"]
                 .as_array()
-                .map(|values| values.iter().filter_map(|v| v.as_str()).collect())
-                .unwrap_or_default();
-            let biome = slot["biome"]
-                .as_u64()
-                .and_then(|id| self.meta.slot_biomes.get(&id.to_string()))
-                .map(|name| {
-                    identifiers::preferred_label(
-                        name,
-                        slot["biome"].as_u64().map(|id| id.to_string()).as_deref(),
-                        None,
-                    )
-                })
-                .unwrap_or_else(|| "Unknown".into());
+                .into_iter()
+                .flatten()
+                .filter_map(|value| value.as_str())
+                .collect();
             ui.label(format!(
-                "Allowed {}, Biome {}",
+                "Allowed Types: {}",
                 if allowed.is_empty() {
-                    "Unknown".into()
+                    "Unknown".to_owned()
                 } else {
                     allowed.join(", ")
-                },
-                biome
+                }
             ));
             if let Some(density) = slot["density"].as_f64() {
-                ui.label(format!("Density {density}"));
+                ui.label(format!("Density {density:.3}"));
             }
+            crate::ui_polish::coordinates(ui, saved_position(slot));
             return;
         }
         let Some(pick) = self.pick else {

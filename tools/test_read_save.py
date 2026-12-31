@@ -271,6 +271,40 @@ class ReaderTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Invalid compressed"):
             reader.unpack_cell(data[:-2])
 
+    def test_entity_slot_fields_are_not_swapped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            fixture(folder)
+            # EntitySlotData: 2=biome, 3=allowed flags, 4=density,
+            # 5=local position. EntitySlot: 2=allowed list,
+            # 4=biome, 7=density.
+            slot_data = (
+                field(2, 42) + field(3, 1 | 16) + float_field(4, 0.5)
+                + field(5, float_field(1, 1.0) + float_field(2, -2.0)
+                        + float_field(3, 3.0))
+            )
+            placeholder = record(field(1, 1)) + saved_object(
+                "placeholder", "placeholder-class",
+                extra={"EntitySlotsPlaceholder": field(2, slot_data)},
+            )
+            direct = record(field(1, 1)) + saved_object(
+                "direct", "direct-class",
+                extra={"EntitySlot": field(2, 0) + field(2, 4)
+                       + field(4, 7) + float_field(7, 0.25)},
+            )
+            write_cells(folder, placeholder + direct, waiter=True)
+            slots = {slot["id"]: slot
+                     for slot in reader.read_save(folder)["slots"]}
+            self.assertEqual(slots["placeholder:0"]["biome"], 42)
+            self.assertEqual(slots["placeholder:0"]["allowed_types"],
+                             ["Small", "Creature"])
+            self.assertEqual(slots["placeholder:0"]["density"], 0.5)
+            self.assertEqual(slots["placeholder:0"]["position"], [1.0, -2.0, 3.0])
+            self.assertEqual(slots["direct"]["biome"], 7)
+            self.assertEqual(slots["direct"]["allowed_types"],
+                             ["Small", "Creature"])
+            self.assertEqual(slots["direct"]["density"], 0.25)
+
     def test_partial_cache_read_is_reported(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)

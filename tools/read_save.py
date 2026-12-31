@@ -747,6 +747,8 @@ def save_labels(data_dir, result, metadata):
     }
 
 
+SLOT_TYPE_NAMES = ("Small", "Medium", "Large", "Tall", "Creature")
+
 PING_TYPES = {
     0: "None",
     1: "Lifepod",
@@ -1539,7 +1541,7 @@ def read_save(folder, data_dir=None):
                     "position": position,
                     "allowed_types": [
                         SLOT_TYPE_NAMES[value]
-                        for value in slot.get(2, [])
+                        for value in numbers(slot.get(2, []))
                         if isinstance(value, int) and 0 <= value < len(SLOT_TYPE_NAMES)
                     ],
                     "biome": one(slot, 4, 0),
