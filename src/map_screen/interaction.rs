@@ -29,8 +29,14 @@ fn piece_pick(
     structure: &crate::save_map::Structure,
     structure_index: usize,
     entry_index: usize,
+    entry: &crate::save_map::GeometryEntry,
 ) -> Pick {
-    if structure.is_base() || structure.kind == "Cyclops" {
+    if (structure.is_base() || structure.kind == "Cyclops")
+        && !matches!(
+            entry.class,
+            crate::save_map::EntryClass::Join | crate::save_map::EntryClass::Deck
+        )
+    {
         Pick::BasePiece {
             structure: structure_index,
             entry: entry_index,
@@ -1891,7 +1897,14 @@ impl Atlas {
                 // already carries its permanent label on the map.
                 let hover_labelled = match &hover_candidate {
                     Some((_, _, Pick::SaveStructure(index), _))
-                    | Some((_, _, Pick::BasePiece { structure: index, .. }, _)) => self
+                    | Some((
+                        _,
+                        _,
+                        Pick::BasePiece {
+                            structure: index, ..
+                        },
+                        _,
+                    )) => self
                         .save_map
                         .structures
                         .get(*index)
@@ -1954,8 +1967,8 @@ impl Atlas {
                         self.placing_pin = false;
                     }
                 } else if response.clicked() {
-                    let target = hover_candidate
-                        .map(|(_, _, pick, _)| self.resolve_candidate(pick));
+                    let target =
+                        hover_candidate.map(|(_, _, pick, _)| self.resolve_candidate(pick));
                     self.navigate_pick(target);
                     if let Some(mouse) = mouse {
                         let pos = unproject([(mouse - mid).x, (mouse - mid).y], self.center, scale);
@@ -2597,7 +2610,7 @@ impl Atlas {
                                     (
                                         4,
                                         distance,
-                                        piece_pick(structure, index, entry_index),
+                                        piece_pick(structure, index, entry_index, entry),
                                         entry.name.clone(),
                                     ),
                                 );
@@ -2679,7 +2692,7 @@ impl Atlas {
                             (
                                 3,
                                 entry.area(),
-                                piece_pick(structure, index, entry_index),
+                                piece_pick(structure, index, entry_index, entry),
                                 entry.name.clone(),
                             ),
                         );

@@ -1388,17 +1388,12 @@ impl Viewer {
                             color: crate::map_screen::default_pin_color(),
                         });
                         a.show_markers = true;
-                        a.pick = Some(Pick::Pin(a.pins.len() - 1));
-                        a.inspect_entity = None;
+                        a.navigate_pick(Some(Pick::Pin(a.pins.len() - 1)));
                         a.placing_pin = false;
                     }
                 } else {
-                    a.pick = result.pick;
-                    a.inspect_entity = match result.pick {
-                        Some(Pick::Object(i)) => Some(a.objects[i].entity),
-                        Some(Pick::SaveObject(i)) => a.save_entity_indices[i],
-                        _ => None,
-                    };
+                    let target = result.pick.map(|pick| a.resolve_candidate(pick));
+                    a.navigate_pick(target);
                     if let Some(p) = result.position {
                         let region = a
                             .grids_available

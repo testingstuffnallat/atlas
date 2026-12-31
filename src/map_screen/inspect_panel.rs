@@ -7,6 +7,9 @@ use super::*;
 use crate::inspect::{CodeContainer, GridItem, inventory_grid, item_size, resolve_container_size};
 use serde_json::Value;
 
+type LayerGroups = Vec<(Option<i32>, Vec<(usize, String)>)>;
+type StorageSections = Vec<(String, String, Vec<ItemRef>, Option<[u32; 2]>)>;
+
 /// TechTypes the player deploys rather than builds into a base.
 const DEPLOYABLE_TECH: &[&str] = &[
     "Beacon",
@@ -56,18 +59,20 @@ fn item_ref(item: &Value) -> ItemRef {
 }
 
 impl Atlas {
-    fn snapshot_items(&self) -> Vec<Value> {
+    /// Borrowed snapshot slices: cloning thousands of item
+    /// records per frame would stall the panel on a large save.
+    fn snapshot_items(&self) -> &[Value] {
         self.save
             .as_ref()
-            .and_then(|save| save["inspect_items"].as_array().cloned())
-            .unwrap_or_default()
+            .and_then(|save| save["inspect_items"].as_array())
+            .map_or(&[], Vec::as_slice)
     }
 
-    fn snapshot_containers(&self) -> Vec<Value> {
+    fn snapshot_containers(&self) -> &[Value] {
         self.save
             .as_ref()
-            .and_then(|save| save["containers"].as_array().cloned())
-            .unwrap_or_default()
+            .and_then(|save| save["containers"].as_array())
+            .map_or(&[], Vec::as_slice)
     }
 
     fn header(&self, ui: &mut egui::Ui, title: &str, subheading: &str, position: Option<[f32; 3]>) {
@@ -185,77 +190,87 @@ impl Atlas {
         if host_id.is_empty() {
             return;
         }
-        let containers: Vec<Value> = self
-            .snapshot_containers()
-            .into_iter()
-            .filter(|container| {
-                text(container, "host_id") == host_id
-                    || (owner_match && text(container, "owner_id") == host_id)
-            })
-            .collect();
-        let all_items = self.snapshot_items();
-        let by_id: BTreeMap<String, ItemRef> = all_items
-            .iter()
-            .map(|item| (text(item, "id"), item_ref(item)))
-            .collect();
-        let mut clicked = None;
-        for container in &containers {
-            let items: Vec<ItemRef> = container["item_ids"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|id| id.as_str())
-                .filter_map(|id| by_id.get(id).cloned())
-                .collect();
-            let tech = text(container, "tech");
-            let component = text(container, "component");
-            let code = size_override.or_else(|| code_container(&tech, &component));
-            let size = resolve_container_size(&self.tech_info, &tech, code);
-            let name = text(container, "name");
-            let title = if name.is_empty() {
-                "Storage".to_owned()
-            } else {
-                name
-            };
-            if let Some(id) = self.container_section(
-                ui,
-                &title,
-                &items,
-                size,
-                &text(container, "id"),
-                expandable,
-            ) {
-                clicked = Some(id);
-            }
-        }
-        // Code-built containers (bioreactor, planter) have no
-        // container record; their items group by host id.
-        if containers.is_empty() {
-            let direct: Vec<ItemRef> = all_items
+        // Owned section data first; rendering navigates.
+        let sections: StorageSections = {
+            let containers: Vec<&Value> = self
+                .snapshot_containers()
                 .iter()
-                .filter(|item| text(item, "container_id") == host_id)
-                .filter(|item| {
-                    !all_items
-                        .iter()
-                        .any(|other| text(other, "id") == text(item, "parent_id"))
+                .filter(|container| {
+                    text(container, "host_id") == host_id
+                        || (owner_match && text(container, "owner_id") == host_id)
                 })
-                .map(item_ref)
                 .collect();
-            if !direct.is_empty() {
-                let tech = self
-                    .save_map
-                    .objects
+            let all_items = self.snapshot_items();
+            if containers.is_empty() {
+                // Code-built containers (bioreactor, planter)
+                // have no container record; items group by host.
+                let item_ids: BTreeSet<String> =
+                    all_items.iter().map(|item| text(item, "id")).collect();
+                let direct: Vec<ItemRef> = all_items
                     .iter()
-                    .find(|object| object.id == host_id)
-                    .map(|object| object.tech.clone())
-                    .unwrap_or_default();
-                let code = size_override.or_else(|| code_container(&tech, ""));
-                let size = resolve_container_size(&self.tech_info, &tech, code);
-                if let Some(id) =
-                    self.container_section(ui, "Storage", &direct, size, host_id, expandable)
-                {
-                    clicked = Some(id);
+                    .filter(|item| text(item, "container_id") == host_id)
+                    .filter(|item| !item_ids.contains(&text(item, "parent_id")))
+                    .map(item_ref)
+                    .collect();
+                if direct.is_empty() {
+                    Vec::new()
+                } else {
+                    let tech = self
+                        .save_map
+                        .objects
+                        .iter()
+                        .find(|object| object.id == host_id)
+                        .map(|object| object.tech.clone())
+                        .unwrap_or_default();
+                    let code = size_override.or_else(|| code_container(&tech, ""));
+                    let size = resolve_container_size(&self.tech_info, &tech, code);
+                    vec![("Storage".to_owned(), host_id.to_owned(), direct, size)]
                 }
+            } else {
+                let wanted: BTreeSet<&str> = containers
+                    .iter()
+                    .flat_map(|container| {
+                        container["item_ids"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|id| id.as_str())
+                    })
+                    .collect();
+                let by_id: BTreeMap<String, ItemRef> = all_items
+                    .iter()
+                    .filter(|item| wanted.contains(text(item, "id").as_str()))
+                    .map(|item| (text(item, "id"), item_ref(item)))
+                    .collect();
+                containers
+                    .iter()
+                    .map(|container| {
+                        let items: Vec<ItemRef> = container["item_ids"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|id| id.as_str())
+                            .filter_map(|id| by_id.get(id).cloned())
+                            .collect();
+                        let tech = text(container, "tech");
+                        let component = text(container, "component");
+                        let code = size_override.or_else(|| code_container(&tech, &component));
+                        let size = resolve_container_size(&self.tech_info, &tech, code);
+                        let name = text(container, "name");
+                        let title = if name.is_empty() {
+                            "Storage".to_owned()
+                        } else {
+                            name
+                        };
+                        (title, text(container, "id"), items, size)
+                    })
+                    .collect()
+            }
+        };
+        let mut clicked = None;
+        for (title, salt, items, size) in &sections {
+            if let Some(id) = self.container_section(ui, title, items, *size, salt, expandable) {
+                clicked = Some(id);
             }
         }
         if let Some(id) = clicked {
@@ -264,31 +279,7 @@ impl Atlas {
     }
 
     fn state_rows(&self, ui: &mut egui::Ui, state: &Value) {
-        let Some(fields) = state.as_object() else {
-            return;
-        };
-        let rows: Vec<(String, String)> = fields
-            .iter()
-            .filter_map(|(key, value)| {
-                let label = match key.as_str() {
-                    "health" => "Health",
-                    "energy" => "Energy",
-                    "max_energy" => "Max Energy",
-                    "charge" => "Charge",
-                    "capacity" => "Capacity",
-                    "oxygen" => "Oxygen",
-                    "decay_start" => return None,
-                    "label_text" | "sign_text" => "Text",
-                    _ => return None,
-                };
-                let text = match value {
-                    Value::Number(number) => fmt_number(number.as_f64()?),
-                    Value::String(text) if !text.is_empty() => text.clone(),
-                    _ => return None,
-                };
-                Some((label.to_owned(), text))
-            })
-            .collect();
+        let rows = item_state_rows(state);
         if rows.is_empty() {
             return;
         }
@@ -317,7 +308,9 @@ impl Atlas {
             Some(Pick::SaveSlot(index)) => self.save_slot_data(ui, index),
             Some(Pick::SaveSignal(index)) => self.signal_data(ui, index),
             Some(Pick::SaveStructure(index)) => self.structure_data(ui, index),
-            Some(Pick::BasePiece { structure, entry }) => self.base_piece_data(ui, structure, entry),
+            Some(Pick::BasePiece { structure, entry }) => {
+                self.base_piece_data(ui, structure, entry)
+            }
             Some(Pick::SaveObject(index)) => self.save_object_data(ui, index),
             None => {
                 ui.label("Select a marker to inspect it.");
@@ -448,9 +441,7 @@ impl Atlas {
         if let Some(candidates) = self.meta.candidates.get(&slot.biome.to_string()) {
             let probabilities = atlas_core::spawn_probabilities(candidates, &slot);
             let total: f64 = probabilities.iter().map(|(_, p)| *p).sum();
-            for (candidate, probability) in
-                probabilities.into_iter().filter(|(c, _)| c.count > 0)
-            {
+            for (candidate, probability) in probabilities.into_iter().filter(|(c, _)| c.count > 0) {
                 if ui
                     .selectable_label(
                         self.inspect_entity == Some(candidate.entity),
@@ -476,11 +467,12 @@ impl Atlas {
     }
 
     fn save_slot_data(&mut self, ui: &mut egui::Ui, index: usize) {
-        let Some(slot) = self
-            .save
-            .as_ref()
-            .and_then(|save| save["slots"].as_array().and_then(|slots| slots.get(index)).cloned())
-        else {
+        let Some(slot) = self.save.as_ref().and_then(|save| {
+            save["slots"]
+                .as_array()
+                .and_then(|slots| slots.get(index))
+                .cloned()
+        }) else {
             self.pick = None;
             return;
         };
@@ -543,28 +535,29 @@ impl Atlas {
         }
         // Owner link for signals that resolved to no structure
         // or object at click time (history, app navigation).
-        if let Some(owner) = &signal.owner_id {
-            if let Some(structure) = self
-                .save_map
+        let owner_target = signal.owner_id.as_ref().and_then(|owner| {
+            self.save_map
                 .structures
                 .iter()
                 .position(|structure| &structure.id == owner)
-            {
-                let label = self.save_map.structures[structure].label.clone();
-                if ui.button(label).clicked() {
-                    self.navigate_pick(Some(Pick::SaveStructure(structure)));
-                }
-            } else if let Some(object) = self
-                .save_map
-                .objects
-                .iter()
-                .find(|object| &object.id == owner)
-                .map(|object| (object.index, object.name.clone()))
-            {
-                if ui.button(object.1).clicked() {
-                    self.navigate_pick(Some(Pick::SaveObject(object.0)));
-                }
-            }
+                .map(|index| {
+                    (
+                        Pick::SaveStructure(index),
+                        self.save_map.structures[index].label.clone(),
+                    )
+                })
+                .or_else(|| {
+                    self.save_map
+                        .objects
+                        .iter()
+                        .find(|object| &object.id == owner)
+                        .map(|object| (Pick::SaveObject(object.index), object.name.clone()))
+                })
+        });
+        if let Some((pick, label)) = owner_target
+            && ui.button(label).clicked()
+        {
+            self.navigate_pick(Some(pick));
         }
     }
 
@@ -587,7 +580,7 @@ impl Atlas {
         let unsupported = structure.unsupported_count;
         let missing = structure.missing_footprint;
         let warnings = structure.warnings.clone();
-        let modules: Vec<(String, String, String, Value)> = structure
+        let modules: Vec<(String, String, String, String, Value)> = structure
             .modules
             .iter()
             .map(|module| {
@@ -595,6 +588,7 @@ impl Atlas {
                     module.slot.clone(),
                     module.id.clone(),
                     module.name.clone(),
+                    module.tech.clone(),
                     module.state.clone(),
                 )
             })
@@ -678,7 +672,9 @@ impl Atlas {
                 self.docked_row(ui, parent.as_deref(), &id);
                 let storage_modules = modules
                     .iter()
-                    .filter(|(_, _, name, _)| name.contains("Storage"))
+                    .filter(|(_, _, name, tech, _)| {
+                        name.contains("Storage") || tech.contains("Storage")
+                    })
                     .count() as u32;
                 let code = if kind == "PrawnSuit" {
                     Some(CodeContainer::Prawn { storage_modules })
@@ -713,7 +709,11 @@ impl Atlas {
         }
     }
 
-    fn module_rows(&mut self, ui: &mut egui::Ui, modules: &[(String, String, String, Value)]) {
+    fn module_rows(
+        &mut self,
+        ui: &mut egui::Ui,
+        modules: &[(String, String, String, String, Value)],
+    ) {
         if modules.is_empty() {
             return;
         }
@@ -724,7 +724,7 @@ impl Atlas {
             .map(|item| text(item, "id"))
             .collect();
         let mut clicked = None;
-        for (slot, id, name, state) in modules {
+        for (slot, id, name, _, state) in modules {
             let label = if slot.is_empty() {
                 name.clone()
             } else {
@@ -745,8 +745,7 @@ impl Atlas {
     }
 
     fn docked_row(&mut self, ui: &mut egui::Ui, parent: Option<&str>, own_id: &str) {
-        let Some(parent) = parent.filter(|parent| *parent != own_id && !parent.is_empty())
-        else {
+        let Some(parent) = parent.filter(|parent| *parent != own_id && !parent.is_empty()) else {
             return;
         };
         if let Some(index) = self
@@ -837,7 +836,7 @@ impl Atlas {
         });
         self.base_reconstruction(ui, index);
         // Piece dropdown grouped by layer.
-        let groups: Vec<(Option<i32>, Vec<(usize, String)>)> = {
+        let groups: LayerGroups = {
             let mut groups: BTreeMap<Option<i32>, Vec<(usize, String)>> = BTreeMap::new();
             if let Some(structure) = self.save_map.structures.get(index) {
                 for (entry_index, entry) in structure.entries.iter().enumerate() {
@@ -889,7 +888,7 @@ impl Atlas {
             .unwrap_or(0);
         let cached = matches!(
             &self.inspect_base_summary,
-            Some((structure, snapshot, _, _)) if *structure == index && *snapshot == snapshot_id
+            Some((structure, snapshot, _)) if *structure == index && *snapshot == snapshot_id
         );
         if !cached {
             let planning = crate::planning::load(&crate::storage::data_dir(), ui.ctx());
@@ -918,10 +917,9 @@ impl Atlas {
                 );
                 Some((night, daylight))
             })();
-            self.inspect_base_summary =
-                computed.map(|(night, daylight)| (index, snapshot_id, night, daylight));
+            self.inspect_base_summary = Some((index, snapshot_id, computed));
         }
-        let Some((_, _, night, daylight)) = &self.inspect_base_summary else {
+        let Some((_, _, Some((night, daylight)))) = &self.inspect_base_summary else {
             return;
         };
         let (integrity, known, production, consumption, capacity, unknown) = (
@@ -1050,10 +1048,9 @@ impl Atlas {
         // container owned by the structure.
         let host = source_id.or_else(|| {
             self.snapshot_containers()
-                .into_iter()
+                .iter()
                 .filter(|container| {
-                    text(container, "tech") == tech
-                        && text(container, "owner_id") == structure_id
+                    text(container, "tech") == tech && text(container, "owner_id") == structure_id
                 })
                 .filter_map(|container| {
                     let at = position_of(&container["position"])?;
@@ -1061,7 +1058,7 @@ impl Atlas {
                         + (at[1] - position[1]).powi(2)
                         + (at[2] - position[2]).powi(2))
                     .sqrt();
-                    (distance < 3.0).then(|| (distance, text(&container, "host_id")))
+                    (distance < 3.0).then(|| (distance, text(container, "host_id")))
                 })
                 .min_by(|a, b| a.0.total_cmp(&b.0))
                 .map(|(_, host)| host)
@@ -1072,16 +1069,12 @@ impl Atlas {
     }
 
     fn save_object_data(&mut self, ui: &mut egui::Ui, index: usize) {
-        let Some(object) = self
-            .save
-            .as_ref()
-            .and_then(|save| {
-                save["map_objects"]
-                    .as_array()
-                    .and_then(|objects| objects.get(index))
-                    .cloned()
-            })
-        else {
+        let Some(object) = self.save.as_ref().and_then(|save| {
+            save["map_objects"]
+                .as_array()
+                .and_then(|objects| objects.get(index))
+                .cloned()
+        }) else {
             self.pick = None;
             return;
         };
@@ -1099,22 +1092,25 @@ impl Atlas {
             .flatten()
             .map(|entity| &self.meta.types[entity]);
         let raw_name = text(&object, "name");
-        let title = entity.map(|entity| self.names.label(entity)).unwrap_or_else(|| {
-            if raw_name.is_empty() || raw_name == text(&object, "class_id") {
-                "Unidentified Saved Object".to_owned()
+        let title = entity
+            .map(|entity| self.names.label(entity))
+            .unwrap_or_else(|| {
+                if raw_name.is_empty() || raw_name == text(&object, "class_id") {
+                    "Unidentified Saved Object".to_owned()
+                } else {
+                    raw_name.clone()
+                }
+            });
+        let subheading =
+            if kind == "Vehicle" || matches!(tech.as_str(), "Seamoth" | "Exosuit" | "Cyclops") {
+                "Vehicle"
+            } else if kind == "Lifepod" || category == "Lifepod" {
+                "Lifepod"
+            } else if DEPLOYABLE_TECH.contains(&tech.as_str()) {
+                "Deployable"
             } else {
-                raw_name.clone()
-            }
-        });
-        let subheading = if kind == "Vehicle" || matches!(tech.as_str(), "Seamoth" | "Exosuit" | "Cyclops") {
-            "Vehicle"
-        } else if kind == "Lifepod" || category == "Lifepod" {
-            "Lifepod"
-        } else if DEPLOYABLE_TECH.contains(&tech.as_str()) {
-            "Deployable"
-        } else {
-            "Object"
-        };
+                "Object"
+            };
         self.header(ui, &title, subheading, position_of(&object["position"]));
         if object["active"].as_bool() == Some(false) {
             crate::ui_polish::badge(ui, "Inactive", crate::ui_polish::GOLD());
@@ -1205,18 +1201,14 @@ impl Atlas {
             ui.strong("Equipment");
             let mut clicked = None;
             for item in &equipment {
-                let label = format!(
-                    "{} – {}",
-                    text(item, "slot"),
-                    {
-                        let name = text(item, "name");
-                        if name.is_empty() {
-                            text(item, "tech")
-                        } else {
-                            name
-                        }
+                let label = format!("{} – {}", text(item, "slot"), {
+                    let name = text(item, "name");
+                    if name.is_empty() {
+                        text(item, "tech")
+                    } else {
+                        name
                     }
-                );
+                });
                 if ui.selectable_label(false, label).clicked() {
                     clicked = Some(text(item, "id"));
                 }
@@ -1226,18 +1218,20 @@ impl Atlas {
                 return;
             }
         }
-        let all_items = self.snapshot_items();
-        let item_ids: BTreeSet<String> =
-            all_items.iter().map(|item| text(item, "id")).collect();
-        let direct = |scope: &str| -> Vec<ItemRef> {
-            all_items
-                .iter()
-                .filter(|item| text(item, "scope") == scope)
-                .filter(|item| !item_ids.contains(&text(item, "parent_id")))
-                .map(item_ref)
-                .collect()
+        let (inventory, pending) = {
+            let all_items = self.snapshot_items();
+            let item_ids: BTreeSet<String> =
+                all_items.iter().map(|item| text(item, "id")).collect();
+            let direct = |scope: &str| -> Vec<ItemRef> {
+                all_items
+                    .iter()
+                    .filter(|item| text(item, "scope") == scope)
+                    .filter(|item| !item_ids.contains(&text(item, "parent_id")))
+                    .map(item_ref)
+                    .collect()
+            };
+            (direct("player"), direct("pending"))
         };
-        let inventory = direct("player");
         if let Some(id) = self.container_section(
             ui,
             "Inventory",
@@ -1249,7 +1243,6 @@ impl Atlas {
             self.navigate_item(id);
             return;
         }
-        let pending = direct("pending");
         if !pending.is_empty()
             && let Some(id) =
                 self.container_section(ui, "Pending Items", &pending, None, "player-pending", false)
@@ -1259,13 +1252,25 @@ impl Atlas {
     }
 
     fn item_data(&mut self, ui: &mut egui::Ui, item_id: &str) -> bool {
-        let all_items = self.snapshot_items();
-        let Some(item) = all_items
-            .iter()
-            .find(|item| text(item, "id") == item_id)
-            .cloned()
-        else {
-            return false;
+        let (item, parent, nested) = {
+            let all_items = self.snapshot_items();
+            let Some(item) = all_items
+                .iter()
+                .find(|item| text(item, "id") == item_id)
+                .cloned()
+            else {
+                return false;
+            };
+            let parent = all_items
+                .iter()
+                .find(|other| text(other, "id") == text(&item, "parent_id"))
+                .map(item_ref);
+            let nested: Vec<ItemRef> = all_items
+                .iter()
+                .filter(|other| text(other, "parent_id") == item_id)
+                .map(item_ref)
+                .collect();
+            (item, parent, nested)
         };
         let tech = text(&item, "tech");
         let name = text(&item, "name");
@@ -1299,6 +1304,16 @@ impl Atlas {
                 ui.label(value);
                 ui.end_row();
             }
+            for (label, value) in item_nutrition_rows(&self.tech_info, &tech, &item["state"]) {
+                ui.label(label);
+                ui.label(value);
+                ui.end_row();
+            }
+            if let Some(age) = freshness_age(&item["state"], self.save.as_deref()) {
+                ui.label("Age");
+                ui.label(age);
+                ui.end_row();
+            }
         });
         // Equipment slot, when worn.
         if let Some(slot) = self
@@ -1314,12 +1329,7 @@ impl Atlas {
             ui.label(format!("Equipment Slot: {slot}"));
         }
         // Parent item link (a battery in a tool).
-        let parent_id = text(&item, "parent_id");
-        if let Some(parent) = all_items
-            .iter()
-            .find(|other| text(other, "id") == parent_id)
-            .map(item_ref)
-        {
+        if let Some(parent) = &parent {
             ui.horizontal(|ui| {
                 ui.label("Inside");
                 if ui.button(&parent.2).clicked() {
@@ -1329,11 +1339,6 @@ impl Atlas {
             return true;
         }
         // Nested items, clickable.
-        let nested: Vec<ItemRef> = all_items
-            .iter()
-            .filter(|other| text(other, "parent_id") == item_id)
-            .map(item_ref)
-            .collect();
         if !nested.is_empty() {
             ui.strong("Nested Items");
             let mut clicked = None;
@@ -1447,6 +1452,60 @@ fn item_tech_rows(tech_info: &Value, tech: &str) -> Vec<(String, String)> {
     rows
 }
 
+/// Food, water and power values from imported tech-info, plus
+/// health against its imported maximum when both are known.
+fn item_nutrition_rows(tech_info: &Value, tech: &str, state: &Value) -> Vec<(String, String)> {
+    let entry = &tech_info["by_tech"][tech];
+    let mut rows = Vec::new();
+    for (key, label) in [
+        ("Food value", "Food"),
+        ("Water value", "Water"),
+        ("Tool energy cost", "Tool Energy Cost"),
+        ("Bioreactor energy", "Bioreactor Energy"),
+        ("Oxygen capacity", "Oxygen Capacity"),
+        ("Maximum charge", "Maximum Charge"),
+    ] {
+        if let Some(value) = entry[key].as_f64().filter(|value| value.is_finite()) {
+            rows.push((label.to_owned(), fmt_number(value)));
+        }
+    }
+    if entry["Food decomposes"].as_bool() == Some(true) {
+        rows.push(("Decomposes".to_owned(), "Yes".to_owned()));
+    }
+    if let (Some(health), Some(max)) = (
+        state["health"].as_f64().filter(|value| value.is_finite()),
+        entry["Health"].as_f64().filter(|value| value.is_finite()),
+    ) && max > 0.0
+    {
+        // Replace the plain health row's meaning with a
+        // fraction; the plain row is still emitted by
+        // item_state_rows, so only add the maximum here.
+        let _ = health;
+        rows.push(("Max Health".to_owned(), fmt_number(max)));
+    }
+    rows
+}
+
+/// Age since decay started, from saved decay_start and the
+/// snapshot world time. Freshness percentage needs the decay
+/// curve, which tech-info does not carry, so age is the honest
+/// field.
+fn freshness_age(state: &Value, save: Option<&Value>) -> Option<String> {
+    let start = state["decay_start"].as_f64().filter(|v| v.is_finite())?;
+    let now = save?["world_time"].as_f64().filter(|v| v.is_finite())?;
+    let age = now - start;
+    if age < 0.0 {
+        return None;
+    }
+    Some(if age < 120.0 {
+        format!("{} s", fmt_number(age))
+    } else if age < 7200.0 {
+        format!("{} min", fmt_number(age / 60.0))
+    } else {
+        format!("{} h", fmt_number(age / 3600.0))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1486,6 +1545,34 @@ mod tests {
                 ("Health".into(), "80".into()),
             ]
         );
+    }
+
+    #[test]
+    fn nutrition_and_freshness_rows_come_from_imported_data() {
+        let tech_info = serde_json::json!({"by_tech": {"Peeper": {
+            "Food value": 12, "Water value": 5, "Food decomposes": true,
+            "Health": 50
+        }}});
+        let rows = item_nutrition_rows(&tech_info, "Peeper", &serde_json::json!({"health": 40.0}));
+        assert_eq!(
+            rows,
+            [
+                ("Food".into(), "12".into()),
+                ("Water".into(), "5".into()),
+                ("Decomposes".into(), "Yes".into()),
+                ("Max Health".into(), "50".into()),
+            ]
+        );
+        let save = serde_json::json!({"world_time": 1000.0});
+        assert_eq!(
+            freshness_age(&serde_json::json!({"decay_start": 400.0}), Some(&save)),
+            Some("10 min".into())
+        );
+        assert_eq!(
+            freshness_age(&serde_json::json!({"decay_start": 2000.0}), Some(&save)),
+            None
+        );
+        assert_eq!(freshness_age(&serde_json::json!({}), Some(&save)), None);
     }
 
     #[test]

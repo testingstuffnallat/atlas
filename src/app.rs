@@ -3090,11 +3090,12 @@ impl eframe::App for DistributionApp {
                         if let Some(atlas) = &mut self.atlas
                             && atlas.pick.is_none()
                         {
-                            atlas.pick = atlas
+                            let target = atlas
                                 .objects
                                 .iter()
                                 .position(|o| atlas.meta.types[o.entity].tech == id)
                                 .map(Pick::Object);
+                            atlas.navigate_pick(target);
                         }
                     }
                     _ => {
@@ -3515,22 +3516,22 @@ impl eframe::App for DistributionApp {
                             }
                             planning::Action::Map(tech) => {
                                 if let Some(atlas) = &mut self.atlas {
-                                    let prefab = tech
-                                        .strip_prefix("site:")
-                                        .and_then(|id| {
-                                            atlas
-                                                .overlays
-                                                .sites
-                                                .iter()
-                                                .enumerate()
-                                                .find(|(_, site)| site.id == id)
-                                        })
-                                        .map(|(index, site)| {
-                                            atlas.center =
-                                                [site.position_xyz[0], site.position_xyz[2]];
-                                            atlas.pick = Some(Pick::Site(index));
-                                            site.prefab.clone()
-                                        });
+                                    let site = tech.strip_prefix("site:").and_then(|id| {
+                                        atlas
+                                            .overlays
+                                            .sites
+                                            .iter()
+                                            .enumerate()
+                                            .find(|(_, site)| site.id == id)
+                                            .map(|(index, site)| {
+                                                (index, site.position_xyz, site.prefab.clone())
+                                            })
+                                    });
+                                    let prefab = site.map(|(index, position, prefab)| {
+                                        atlas.center = [position[0], position[2]];
+                                        atlas.navigate_pick(Some(Pick::Site(index)));
+                                        prefab
+                                    });
                                     atlas.selected = atlas
                                         .meta
                                         .types

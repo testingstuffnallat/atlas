@@ -96,9 +96,8 @@ pub(crate) fn pack(items: &[GridItem], width: u32, height: u32) -> Packed {
         if w >= 1 && h >= 1 && w <= width && h <= height {
             'scan: for y in 0..=height - h {
                 for x in 0..=width - w {
-                    let free = (0..h).all(|dy| {
-                        (0..w).all(|dx| !occupied[((y + dy) * width + x + dx) as usize])
-                    });
+                    let free = (0..h)
+                        .all(|dy| (0..w).all(|dx| !occupied[((y + dy) * width + x + dx) as usize]));
                     if free {
                         placed = Some((x, y));
                         break 'scan;
@@ -113,16 +112,27 @@ pub(crate) fn pack(items: &[GridItem], width: u32, height: u32) -> Packed {
                         occupied[((y + dy) * width + x + dx) as usize] = true;
                     }
                 }
-                packed.placements.push(Placement {
-                    item: index,
-                    x,
-                    y,
-                });
+                packed.placements.push(Placement { item: index, x, y });
             }
             None => packed.overflow.push(index),
         }
     }
     packed
+}
+
+/// tech-info keys Inspect formats itself (slot size, container
+/// size, equipment/slot type). They must never appear as raw
+/// property names in Technical Details.
+pub(crate) const RAW_INSPECT_KEYS: &[&str] = &[
+    "item_size",
+    "container_size",
+    "container_sizes",
+    "equipment_type",
+    "slot_type",
+];
+
+pub(crate) fn is_raw_inspect_key(key: &str) -> bool {
+    RAW_INSPECT_KEYS.contains(&key)
 }
 
 fn parse_size(value: &Value) -> Option<[u32; 2]> {
@@ -185,7 +195,9 @@ pub(crate) enum CodeContainer {
     SeamothStorage,
     /// Prawn storage: width 6, height 4 plus one row per
     /// storage module.
-    Prawn { storage_modules: u32 },
+    Prawn {
+        storage_modules: u32,
+    },
 }
 
 impl CodeContainer {
@@ -227,7 +239,7 @@ pub(crate) fn inventory_grid(
     }
     let packed = pack(items, width, height);
     let available = ui.available_width().max(1.0);
-    let cell = (available / width as f32).clamp(24.0, 56.0);
+    let cell = (available / width as f32).clamp(1.0, 56.0);
     let grid_size = egui::vec2(cell * width as f32, cell * height as f32);
     let (rect, _) = ui.allocate_exact_size(grid_size, egui::Sense::hover());
     let painter = ui.painter_at(rect);
@@ -259,11 +271,7 @@ pub(crate) fn inventory_grid(
         painter.rect_filled(
             inset,
             3.0,
-            crate::ui_polish::ACCENT().gamma_multiply(if response.hovered() {
-                0.32
-            } else {
-                0.16
-            }),
+            crate::ui_polish::ACCENT().gamma_multiply(if response.hovered() { 0.32 } else { 0.16 }),
         );
         if let Some(texture) = icon(item) {
             crate::ui_polish::paint_icon_aspect(ui, &texture, inset.shrink(2.0));
@@ -279,17 +287,11 @@ pub(crate) fn inventory_grid(
         painter.rect_stroke(
             inset,
             3.0,
-            egui::Stroke::new(
-                1.0_f32,
-                crate::ui_polish::ACCENT().gamma_multiply(0.65),
-            ),
+            egui::Stroke::new(1.0_f32, crate::ui_polish::ACCENT().gamma_multiply(0.65)),
             egui::StrokeKind::Inside,
         );
         if response
-            .on_hover_text(format!(
-                "{} – {}x{}",
-                item.name, item.size[0], item.size[1]
-            ))
+            .on_hover_text(format!("{} – {}x{}", item.name, item.size[0], item.size[1]))
             .clicked()
         {
             clicked = Some(item.id.clone());
@@ -298,7 +300,10 @@ pub(crate) fn inventory_grid(
     for index in &packed.overflow {
         let item = &items[*index];
         if ui
-            .selectable_label(false, format!("{} – {}x{}", item.name, item.size[0], item.size[1]))
+            .selectable_label(
+                false,
+                format!("{} – {}x{}", item.name, item.size[0], item.size[1]),
+            )
             .clicked()
         {
             clicked = Some(item.id.clone());
@@ -406,9 +411,6 @@ mod tests {
         assert_eq!(CodeContainer::Player.size(), [6, 8]);
         assert_eq!(CodeContainer::TimeCapsule.size(), [2, 3]);
         assert_eq!(CodeContainer::SeamothStorage.size(), [4, 4]);
-        assert_eq!(
-            CodeContainer::Prawn { storage_modules: 2 }.size(),
-            [6, 6]
-        );
+        assert_eq!(CodeContainer::Prawn { storage_modules: 2 }.size(), [6, 6]);
     }
 }

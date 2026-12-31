@@ -64,7 +64,10 @@ pub(crate) enum Pick {
     SaveSignal(usize),
     /// One floor-plan entry of a base or Cyclops: indexes into
     /// `save_map.structures[structure].entries[entry]`.
-    BasePiece { structure: usize, entry: usize },
+    BasePiece {
+        structure: usize,
+        entry: usize,
+    },
 }
 
 /// One Inspect navigation state: map pick, technical-details
@@ -75,6 +78,17 @@ pub(crate) struct NavState {
     pub(crate) inspect_entity: Option<usize>,
     pub(crate) inspect_item: Option<String>,
 }
+
+/// (structure index, snapshot identity, night/daylight
+/// reconstruction when derivable).
+pub(crate) type BaseSummaryCache = (
+    usize,
+    usize,
+    Option<(
+        crate::base_planner_energy::Summary,
+        crate::base_planner_energy::Summary,
+    )>,
+);
 
 /// Browser-style back/forward history for Inspect. A new
 /// navigation clears the forward stack.
@@ -295,14 +309,8 @@ pub(crate) struct Atlas {
     /// Item/piece icons, separate from the PDA ping cache so
     /// their revisions never clear each other.
     pub(crate) inspect_icons: crate::icon_cache::Cache,
-    /// Cached base integrity/power reconstruction:
-    /// (structure index, snapshot identity, night, daylight).
-    pub(crate) inspect_base_summary: Option<(
-        usize,
-        usize,
-        crate::base_planner_energy::Summary,
-        crate::base_planner_energy::Summary,
-    )>,
+    /// Cached base integrity/power reconstruction.
+    pub(crate) inspect_base_summary: Option<BaseSummaryCache>,
     pub(crate) tech_info: serde_json::Value,
     pub(crate) highlight: Option<egui::TextureHandle>,
     pub(crate) object_layers: Vec<MapLayer>,
@@ -2334,120 +2342,268 @@ impl Atlas {
     }
     pub(crate) fn tech_panel(&mut self, ui: &mut egui::Ui) {
         // Player-placed markers have no technical details.
-        if matches!(self.pick, Some(Pick::Pin(_))) {
+        if matches!(self.pick, Some(Pick::Pin(_))) && self.inspect_item.is_none() {
             return;
         }
-        crate::ui_polish::collapsing_header(ui, "Technical Details").id_salt("map-pick-technical-details").id_salt("map-save-object-technical-details").id_salt("map-site-technical-details")
-            .id_salt("map-technical-details")
-            .default_open(false)
-            .show(ui, |ui| {
-                if self.inspect_entity.is_none()
-                    && let Some(Pick::Site(i)) = self.pick
-                {
-                    let site = &self.overlays.sites[i];
-                    ui.strong(self.site_name(site));
-                    for (key, value) in &site.properties {
-                        ui.label(format!("{}: {value}", key.replace(" \u{00b7} ", ", ")));
+        // Resolve the subject: inspected item first, then the
+        // pick's entity/tech. Technical Details only appears
+        // when it carries provenance beyond the main panel.
+        let item_subject: Option<(String, String, String)> =
+            self.inspect_item.as_ref().and_then(|id| {
+                self.save.as_ref().and_then(|save| {
+                    save["inspect_items"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|item| item["id"].as_str() == Some(id.as_str()))
+                        .map(|item| {
+                            (
+                                item["name"].as_str().unwrap_or_default().to_owned(),
+                                item["tech"].as_str().unwrap_or_default().to_owned(),
+                                item["class_id"].as_str().unwrap_or_default().to_owned(),
+                            )
+                        })
+                })
+            });
+        let site_index = match self.pick {
+            Some(Pick::Site(i)) if self.inspect_entity.is_none() && item_subject.is_none() => {
+                Some(i)
+            }
+            _ => None,
+        };
+        let inspected = if item_subject.is_some() {
+            None
+        } else {
+            match self.pick {
+                Some(Pick::SaveObject(i)) => self.save_entity_indices.get(i).copied().flatten(),
+                Some(
+                    Pick::SaveSlot(_)
+                    | Pick::SaveStructure(_)
+                    | Pick::SaveSignal(_)
+                    | Pick::BasePiece { .. },
+                ) => None,
+                _ => self.inspect_entity,
+            }
+        };
+        let subject_tech: String = if let Some((_, tech, _)) = &item_subject {
+            tech.clone()
+        } else if let Some(i) = inspected {
+            let entity = &self.meta.types[i];
+            self.names
+                .tech_name(entity)
+                .unwrap_or(&entity.tech)
+                .to_owned()
+        } else {
+            match self.pick {
+                Some(Pick::SaveStructure(i)) => self
+                    .save_map
+                    .structures
+                    .get(i)
+                    .map(|structure| structure.tech.clone())
+                    .unwrap_or_default(),
+                Some(Pick::BasePiece { structure, entry }) => self
+                    .save_map
+                    .structures
+                    .get(structure)
+                    .and_then(|structure| structure.entries.get(entry))
+                    .map(|entry| entry.tech.clone())
+                    .unwrap_or_default(),
+                Some(Pick::SaveObject(i)) => self
+                    .save
+                    .as_ref()
+                    .and_then(|save| save["map_objects"][i]["tech"].as_str())
+                    .unwrap_or_default()
+                    .to_owned(),
+                _ => String::new(),
+            }
+        };
+        let display = identifiers::DisplayOptions {
+            tech_name: self.names.show_techtype,
+            tech_id: self.names.show_techtype_id,
+            prefab_info: self.names.show_prefab,
+            file_paths: self.names.show_paths,
+            prefer_ids: identifiers::prefer_ids(),
+        };
+        let mut properties: BTreeMap<String, String> = BTreeMap::new();
+        let mut sources: Vec<&serde_json::Value> = Vec::new();
+        if !subject_tech.is_empty()
+            && let Some(value) = self.tech_info["by_tech"].get(&subject_tech)
+        {
+            sources.push(value);
+        }
+        if let Some(i) = inspected
+            && let Some(value) = self.tech_info["by_entity"].get(&self.meta.types[i].id)
+        {
+            sources.push(value);
+        }
+        for source in sources {
+            if let Some(values) = source.as_object() {
+                for (key, value) in values {
+                    if crate::inspect::is_raw_inspect_key(key) {
+                        continue;
                     }
-                    if self.names.show_paths {crate::ui_polish::collapsing_header(ui, "Object Identifiers").id_salt("map-entity-identifiers").id_salt("map-site-identifiers").show(ui, |ui| {
-                        ui.label(egui::RichText::new(&site.prefab).small().weak());
-                    });}
-                    return;
+                    let text = match value {
+                        serde_json::Value::String(text) if !text.trim().is_empty() => text.clone(),
+                        serde_json::Value::Number(number) => number.to_string(),
+                        serde_json::Value::Bool(flag) => {
+                            if *flag { "Yes" } else { "No" }.to_owned()
+                        }
+                        _ => continue,
+                    };
+                    if !display.allows_field(key, &text) {
+                        continue;
+                    }
+                    properties.insert(key.clone(), text);
                 }
-                let inspected = match self.pick {
-                    Some(Pick::SaveObject(i)) => self.save_entity_indices.get(i).copied().flatten(),
-                    Some(
-                        Pick::SaveSlot(_)
-                        | Pick::SaveStructure(_)
-                        | Pick::SaveSignal(_)
-                        | Pick::BasePiece { .. },
-                    ) => None,
-                    _ => self.inspect_entity,
-                };
-                let Some(i) = inspected else {
-                    ui.weak("Select an object.");
-                    return;
-                };
-                let variants: Vec<_> = self
-                    .groups
+            }
+        }
+        let variants: Vec<usize> = inspected
+            .and_then(|i| {
+                self.groups
                     .iter()
                     .find(|(_, _, ids, _, _)| ids.contains(&i))
                     .map(|(_, _, ids, _, _)| ids.clone())
-                    .unwrap_or_else(|| vec![i]);
-                let mut chosen = i;
-                if variants.len() > 1 {
-                    crate::ui_polish::combo_box(ui, "prefab_variant", "Object Variant", |ui| {
-                            for (number,id) in variants.iter().enumerate() {
+            })
+            .unwrap_or_default();
+        let site_properties: BTreeMap<String, String> = site_index
+            .and_then(|i| self.overlays.sites.get(i))
+            .map(|site| site.properties.clone())
+            .unwrap_or_default();
+        let identifiers_shown = (self.names.show_prefab || self.names.show_paths)
+            && (inspected.is_some() || site_index.is_some() || item_subject.is_some());
+        if properties.is_empty()
+            && site_properties.is_empty()
+            && variants.len() <= 1
+            && !identifiers_shown
+            && inspected.is_none()
+        {
+            return;
+        }
+        crate::ui_polish::collapsing_header(ui, "Technical Details")
+            .id_salt("map-technical-details")
+            .default_open(false)
+            .show(ui, |ui| {
+                if let Some(i) = site_index
+                    && let Some(site) = self.overlays.sites.get(i)
+                {
+                    ui.strong(self.site_name(site));
+                    for (key, value) in &site_properties {
+                        ui.label(format!("{}: {value}", key.replace(" \u{00b7} ", ", ")));
+                    }
+                    if self.names.show_paths {
+                        crate::ui_polish::collapsing_header(ui, "Object Identifiers")
+                            .id_salt("map-site-identifiers")
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new(&site.prefab).small().weak());
+                            });
+                    }
+                    return;
+                }
+                if let Some(i) = inspected {
+                    let mut chosen = i;
+                    if variants.len() > 1 {
+                        crate::ui_polish::combo_box(ui, "prefab_variant", "Object Variant", |ui| {
+                            for (number, id) in variants.iter().enumerate() {
                                 ui.selectable_value(
                                     &mut chosen,
                                     *id,
-                                    if identifiers::prefer_ids() {self.names.label(&self.meta.types[*id])} else if self.names.show_prefab {self.meta.types[*id].prefab.rsplit('/').next().unwrap_or(&self.meta.types[*id].prefab).to_owned()} else {format!("Variant {}",number+1)},
+                                    if identifiers::prefer_ids() {
+                                        self.names.label(&self.meta.types[*id])
+                                    } else if self.names.show_prefab {
+                                        self.meta.types[*id]
+                                            .prefab
+                                            .rsplit('/')
+                                            .next()
+                                            .unwrap_or(&self.meta.types[*id].prefab)
+                                            .to_owned()
+                                    } else {
+                                        format!("Variant {}", number + 1)
+                                    },
                                 );
                             }
                         });
-                    self.inspect_entity = Some(chosen);
+                        self.inspect_entity = Some(chosen);
+                    }
+                    let entity = &self.meta.types[chosen];
+                    ui.strong(self.names.label(entity));
+                    ui.label(format!("Pickupable: {}", self.filters.pickupable(entity)))
+                        .hover_text_once("The game's default for this object. Scripts, containment and inventory room can change whether pickup succeeds.");
+                    if !subject_tech.is_empty()
+                        && (self.names.show_techtype || self.names.show_techtype_id)
+                    {
+                        ui.label(format!("Internal Name: {}", self.names.label(entity)));
+                    }
+                } else if let Some((name, _, _)) = &item_subject {
+                    ui.strong(name);
                 }
-                let e = &self.meta.types[chosen];
-                ui.strong(self.names.label(e));
-                ui.label(format!("Pickupable: {}", self.filters.pickupable(e))).hover_text_once("The game's default for this object. Scripts, containment and inventory room can change whether pickup succeeds.");
-                let tech = self.names.tech_name(e).unwrap_or(&e.tech);
-                if !tech.is_empty() && (self.names.show_techtype || self.names.show_techtype_id) { ui.label(format!("Internal Name: {}", self.names.label(e))); }
-                let mut properties = BTreeMap::new();
-                for key in [
-                    self.tech_info["by_tech"].get(tech),
-                    self.tech_info["by_entity"].get(&e.id),
-                ]
-                .into_iter()
-                .flatten()
+                if !properties.is_empty() {
+                    crate::ui_polish::stat_grid_capped(
+                        ui,
+                        "tech_properties",
+                        ui.available_width() * 0.47,
+                        |ui| {
+                            for (key, value) in &properties {
+                                let label = if key.contains("WaterParkCreatureData \u{00b7} ") {
+                                    key.split(" \u{00b7} ").last().unwrap_or(key).to_string()
+                                } else {
+                                    key.replace("FleeOnDamage \u{00b7} ", "Escape, ").replace(
+                                        "DropTool \u{00b7} Bleeder damage",
+                                        "Damage to attached bleeders",
+                                    )
+                                };
+                                ui.label(label.replace(" \u{00b7} ", ", "))
+                                    .hover_text_once(key.replace(" \u{00b7} ", ", "));
+                                ui.label(value);
+                                ui.end_row();
+                            }
+                        },
+                    );
+                }
+                if let Some(i) = inspected
+                    && let Some(site) = self
+                        .overlays
+                        .sites
+                        .iter()
+                        .find(|site| site.prefab == self.meta.types[i].prefab)
                 {
-                    if let Some(values) = key.as_object() {
-                        for (key, value) in values {
-                            let display=identifiers::DisplayOptions {tech_name:self.names.show_techtype,tech_id:self.names.show_techtype_id,prefab_info:self.names.show_prefab,file_paths:self.names.show_paths,prefer_ids:identifiers::prefer_ids()};
-                            if !display.allows_field(key,value.as_str().unwrap_or("")) {continue;}
-                            if value.as_str().is_none_or(|value|!value.trim().is_empty()) { properties.insert(key, value); }
-                        }
+                    for (key, value) in &site.properties {
+                        ui.label(format!("{}: {value}", key.replace(" \u{00b7} ", ", ")));
                     }
                 }
-                if properties.is_empty() {
-                    crate::ui_polish::empty_state(ui, "No additional properties.");
-                }
-                crate::ui_polish::stat_grid_capped(
-                    ui,
-                    "tech_properties",
-                    ui.available_width() * 0.47,
-                    |ui| {
-                        for (key, value) in properties {
-                            // Property keys are imported data and
-                            // separate their parts with middle dots;
-                            // match on those, display with commas.
-                            let label = if key.contains("WaterParkCreatureData · ") {
-                                key.split(" · ").last().unwrap_or(key).to_string()
-                            } else {
-                                key.replace("FleeOnDamage · ", "Escape, ").replace(
-                                    "DropTool · Bleeder damage",
-                                    "Damage to attached bleeders",
-                                )
-                            };
-                            ui.label(label.replace(" · ", ", "))
-                                .hover_text_once(key.replace(" · ", ", "));
-                            if let Some(text) = value.as_str() {
-                                ui.label(text);
-                            } else {
-                                ui.label(value.to_string());
+                if identifiers_shown {
+                    crate::ui_polish::collapsing_header(ui, "Object Identifiers")
+                        .id_salt("map-entity-identifiers")
+                        .show(ui, |ui| {
+                            if let Some(i) = inspected {
+                                let entity = &self.meta.types[i];
+                                if self.names.show_paths {
+                                    ui.label(egui::RichText::new(&entity.prefab).small().weak());
+                                }
+                                if self.names.show_prefab {
+                                    ui.label(egui::RichText::new(&entity.id).small().weak());
+                                }
                             }
-                            ui.end_row();
-                        }
-                    });
-                if let Some(site) = self.overlays.sites.iter().find(|site| site.prefab == e.prefab) {
-                    for (key, value) in &site.properties { ui.label(format!("{}: {value}", key.replace(" \u{00b7} ", ", "))); }
+                            if let Some((_, _, class_id)) = &item_subject
+                                && self.names.show_prefab
+                                && !class_id.is_empty()
+                            {
+                                ui.label(egui::RichText::new(class_id).small().weak());
+                            }
+                            if let Some(Pick::SaveObject(i)) = self.pick
+                                && self.names.show_prefab
+                                && let Some(save) = &self.save
+                            {
+                                if let Some(id) = save["map_objects"][i]["id"].as_str() {
+                                    ui.label(format!("Object ID: {id}"));
+                                }
+                                if let Some(id) = save["map_objects"][i]["class_id"].as_str() {
+                                    ui.label(format!("Prefab ID: {id}"));
+                                }
+                            }
+                        });
                 }
-                if self.names.show_prefab || self.names.show_paths {crate::ui_polish::collapsing_header(ui, "Object Identifiers").show(ui, |ui| {
-                    if self.names.show_paths {ui.label(egui::RichText::new(&e.prefab).small().weak());}
-                    if self.names.show_prefab {ui.label(egui::RichText::new(&e.id).small().weak());}
-                });}
             });
     }
-
     // Dispatch by the picked source so inventories and properties stay with their actual owner.
     pub(crate) fn details(&mut self, ui: &mut egui::Ui) {
         self.inspect_details(ui);
@@ -2542,10 +2698,7 @@ mod search_index_tests {
             Pick::SaveStructure(2)
         );
         // Same structure selected: the piece itself.
-        assert_eq!(
-            click_target(Some(Pick::SaveStructure(2)), piece),
-            piece
-        );
+        assert_eq!(click_target(Some(Pick::SaveStructure(2)), piece), piece);
         assert_eq!(
             click_target(
                 Some(Pick::BasePiece {
@@ -2557,10 +2710,7 @@ mod search_index_tests {
             piece
         );
         // Non-piece candidates pass through.
-        assert_eq!(
-            click_target(None, Pick::SaveSignal(3)),
-            Pick::SaveSignal(3)
-        );
+        assert_eq!(click_target(None, Pick::SaveSignal(3)), Pick::SaveSignal(3));
     }
     #[test]
     fn history_back_forward_and_forward_clears_on_navigate() {
