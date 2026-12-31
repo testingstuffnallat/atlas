@@ -54,6 +54,22 @@ impl BrowseIndex {
                         .map(|id| format!("{id} [{id}]"))
                         .unwrap_or_default(),
                     item.category.to_lowercase(),
+                    item.group.clone().unwrap_or_default().to_lowercase(),
+                    item.menu_node_ids.join(" ").to_lowercase(),
+                    if item.blacklisted { "blacklisted" } else { "" }.into(),
+                    if item.grouped { "grouped" } else { "" }.into(),
+                    if item.station_craftable {
+                        "station craftable"
+                    } else {
+                        ""
+                    }
+                    .into(),
+                    if item.menu_paths_approximate {
+                        "approximate menu"
+                    } else {
+                        ""
+                    }
+                    .into(),
                     category_path(item, legacy_group).join(" ").to_lowercase(),
                 ],
             );
@@ -61,7 +77,16 @@ impl BrowseIndex {
             index.by_id.insert(item.id.clone(), item.clone());
             index.ordered.push(item);
         }
-        index.ordered.sort_by(|a, b| a.name.cmp(&b.name));
+        // Authored CraftData/menu order is the game's
+        // presentation order; alphabetical only breaks ties and
+        // covers older imports without authored indices.
+        index.ordered.sort_by(|a, b| {
+            let key = |item: &Item| item.authored_index.or(item.menu_index).unwrap_or(u64::MAX);
+            key(a)
+                .cmp(&key(b))
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.id.cmp(&b.id))
+        });
         index
     }
     pub(super) fn is_legacy_group(&self, id: &str) -> bool {

@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub struct Item {
     pub id: String,
     pub name: String,
@@ -24,6 +24,40 @@ pub struct Item {
     pub linked_item_ids: Vec<String>,
     #[serde(default)]
     pub legacy: bool,
+    /// CraftTree menus this recipe is station-craftable in.
+    #[serde(default)]
+    pub menus: Vec<String>,
+    /// Authored CraftData group, when grouped.
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Authored presentation order within CraftData groups.
+    #[serde(default)]
+    pub authored_index: Option<u64>,
+    /// Authored order of first appearance in a CraftTree menu.
+    #[serde(default)]
+    pub menu_index: Option<u64>,
+    /// CraftTree node ids, which can differ from the TechType.
+    #[serde(default)]
+    pub menu_node_ids: Vec<String>,
+    /// Raw TechData craftTime, when authored.
+    #[serde(default)]
+    pub craft_time: Option<f64>,
+    #[serde(default)]
+    pub blacklisted: bool,
+    #[serde(default)]
+    pub grouped: bool,
+    #[serde(default)]
+    pub station_craftable: bool,
+    /// Why this recipe cannot be expanded as authored:
+    /// "cyclic", "unknown-ingredient" or "invalid-output".
+    /// Flagged recipes stay in the catalogue and plan as raw
+    /// demand instead of vanishing or aborting the import.
+    #[serde(default)]
+    pub recipe_issue: Option<String>,
+    /// Menu paths came from the section-scan fallback, not an
+    /// instantiated CraftTree scheme.
+    #[serde(default)]
+    pub menu_paths_approximate: bool,
 }
 fn one() -> u64 {
     1
@@ -115,6 +149,17 @@ pub fn construction_label_with_paths(
         linked_items: vec![],
         linked_item_ids: vec![],
         legacy,
+        menus: vec![],
+        group: None,
+        authored_index: None,
+        menu_index: None,
+        menu_node_ids: vec![],
+        craft_time: None,
+        blacklisted: false,
+        grouped: false,
+        station_craftable: false,
+        recipe_issue: None,
+        menu_paths_approximate: false,
     };
     let path = item_category_path(&item, false);
     if path.first() == Some(&"Other") {
@@ -133,6 +178,13 @@ pub struct Node {
     pub quantity: u64,
     pub batches: u64,
     pub children: Vec<Node>,
+}
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct PlanTotals {
+    pub station_energy: f64,
+    pub station_batches: u64,
+    pub craft_seconds: f64,
+    pub unknown_batches: u64,
 }
 #[derive(Default, Serialize, Deserialize)]
 pub struct Plan {
@@ -242,7 +294,13 @@ impl Catalog {
     pub fn parse(json: &str) -> Result<Self, String> {
         let list: Vec<Item> = serde_json::from_str(json).map_err(|e| e.to_string())?;
         let mut items = BTreeMap::new();
-        for item in list {
+        for mut item in list {
+            // An authored craftAmount below 1 is flagged by the
+            // importer; plan it as one unit of raw demand rather
+            // than rejecting the whole catalogue.
+            if item.output == 0 && item.recipe_issue.is_some() {
+                item.output = 1;
+            }
             if let Some(icon) = &item.icon
                 && !valid_icon_path(icon)
             {
@@ -292,14 +350,26 @@ impl Catalog {
         }
         // Recipes produce whole batches, so surplus output still requires a full set of ingredients.
         let batches = quantity.div_ceil(item.output);
+        if item.recipe_issue.is_some() {
+            path.remove(id);
+            return Ok(Node {
+                id: id.into(),
+                quantity,
+                batches,
+                children: vec![],
+            });
+        }
         let mut children = Vec::new();
         for ingredient in &item.ingredients {
+            // The game cache drops ingredient rows with amount
+            // at or below zero; do the same instead of rejecting
+            // the catalogue.
+            if ingredient.quantity == 0 {
+                continue;
+            }
             let count = batches
                 .checked_mul(ingredient.quantity)
                 .ok_or("Quantity overflow")?;
-            if ingredient.quantity == 0 {
-                return Err("Ingredient quantity must be positive".into());
-            }
             children.push(self.walk(&ingredient.item, count, path)?);
         }
         path.remove(id);
@@ -374,8 +444,20 @@ impl Catalog {
                 .get(id)
                 .ok_or_else(|| format!("Unknown ingredient {id}"))?;
             let batches = quantity.div_ceil(item.output);
+            if item.recipe_issue.is_some() {
+                path.remove(id);
+                return Ok(Some(Node {
+                    id: id.into(),
+                    quantity,
+                    batches,
+                    children: vec![],
+                }));
+            }
             let mut children = vec![];
             for ingredient in &item.ingredients {
+                if ingredient.quantity == 0 {
+                    continue;
+                }
                 let count = batches
                     .checked_mul(ingredient.quantity)
                     .ok_or("Quantity overflow")?;
@@ -428,7 +510,48 @@ impl Catalog {
         let mut stock = stock.clone();
         let mut spare_stock = BTreeMap::new();
         let mut result = vec![];
-        for (id, count) in &plan.selected {
+        // Craft in dependency order, not id order: an item whose
+        // spare or linked output feeds another selected item is
+        // allocated first, so that output can offset the other
+        // item's ingredients as it would for a player crafting
+        // in that order. Delivery still assumes the output fits
+        // in the inventory; the game stops pickup when full.
+        let closure = |root: &str| {
+            let mut seen = BTreeSet::new();
+            let mut stack = vec![root.to_owned()];
+            while let Some(current) = stack.pop() {
+                if seen.insert(current.clone())
+                    && let Some(item) = self.items.get(&current)
+                {
+                    stack.extend(item.ingredients.iter().map(|i| i.item.clone()));
+                }
+            }
+            seen
+        };
+        let closures: BTreeMap<&String, BTreeSet<String>> =
+            plan.selected.keys().map(|id| (id, closure(id))).collect();
+        let mut selected: Vec<(&String, &u64)> = plan.selected.iter().collect();
+        selected.sort_by(|(a, _), (b, _)| {
+            let feeds = |id: &String| {
+                let outputs: Vec<&str> = self
+                    .items
+                    .get(id)
+                    .map(|item| {
+                        std::iter::once(id.as_str())
+                            .chain(item.linked_item_ids.iter().map(String::as_str))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                closures
+                    .iter()
+                    .filter(|(other, set)| {
+                        other.as_str() != id.as_str() && outputs.iter().any(|output| set.contains(*output))
+                    })
+                    .count()
+            };
+            feeds(b).cmp(&feeds(a)).then_with(|| a.cmp(b))
+        });
+        for (id, count) in selected {
             if let Some(node) = walk(
                 self,
                 id,
@@ -442,6 +565,80 @@ impl Catalog {
         }
         spare_stock.retain(|_, count| *count > 0);
         Ok((result, spare_stock))
+    }
+    /// Station energy and craft time for a calculated plan.
+    /// Station crafting charges a flat 5 energy per batch and
+    /// takes max(2.7s, craftTime) + 0.1s (GhostCrafter /
+    /// CrafterLogic); Builder pieces take 1s per ingredient unit
+    /// (0.2s with none); Constructor builds use their hardcoded
+    /// durations. Recipes with no station or Builder evidence
+    /// count as unknown batches and add neither energy nor time.
+    pub fn plan_totals(&self, nodes: &[Node]) -> PlanTotals {
+        fn visit(catalog: &Catalog, node: &Node, totals: &mut PlanTotals) {
+            if let Some(item) = catalog.items.get(&node.id)
+                && !item.ingredients.is_empty()
+                && item.recipe_issue.is_none()
+            {
+                let batches = node.batches as f64;
+                let constructor = item.menus.iter().any(|m| m == "Constructor")
+                    || item.group.as_deref() == Some("Constructor");
+                let builder = matches!(
+                    item.group.as_deref(),
+                    Some(
+                        "Base Pieces"
+                            | "Exterior Modules"
+                            | "Interior Pieces"
+                            | "Interior Modules"
+                            | "Miscellaneous"
+                    )
+                ) || (!item.menus.is_empty()
+                    && item.menus.iter().all(|m| m == "Builder"))
+                    || (item.group.is_none()
+                        && item.menus.is_empty()
+                        && category_path(&item.category, &item.id, false).first()
+                            == Some(&"Builder Tool"));
+                if constructor {
+                    totals.craft_seconds += batches
+                        * match item.tech_type.as_str() {
+                            "RocketBase" => 25.0,
+                            "Cyclops" => 20.0,
+                            "Seamoth" | "Exosuit" => 10.0,
+                            tech if tech.starts_with("RocketStage") => 5.0,
+                            _ => 3.0,
+                        };
+                } else if !item.menus.is_empty()
+                    || (item.group.is_none()
+                        && matches!(
+                            category_path(&item.category, &item.id, false).first(),
+                            Some(
+                                &"Fabricator"
+                                    | &"Modification Station"
+                                    | &"Vehicle Upgrade Console"
+                                    | &"Scanner Room"
+                                    | &"Cyclops Fabricator"
+                            )
+                        ))
+                {
+                    totals.station_energy += 5.0 * batches;
+                    totals.station_batches += node.batches;
+                    totals.craft_seconds +=
+                        batches * (item.craft_time.unwrap_or(0.0).max(2.7) + 0.1);
+                } else if builder {
+                    let units: u64 = item.ingredients.iter().map(|i| i.quantity).sum();
+                    totals.craft_seconds += batches * if units == 0 { 0.2 } else { units as f64 };
+                } else {
+                    totals.unknown_batches += node.batches;
+                }
+            }
+            for child in &node.children {
+                visit(catalog, child, totals);
+            }
+        }
+        let mut totals = PlanTotals::default();
+        for node in nodes {
+            visit(self, node, &mut totals);
+        }
+        totals
     }
     /// Reference implementation for tests; production uses inventory-aware levels.
     #[cfg(test)]
@@ -964,5 +1161,63 @@ mod tests {
         assert!(Catalog::parse(r#"[{"id":"x","name":"X","category":"x","ingredients":[{"item":"absent","quantity":1}]}]"#).is_err());
         assert!(Catalog::parse(r#"[{"id":"x","name":"X","category":"x","output":0}]"#).is_err());
         assert!(catalog().expand("part", u64::MAX).is_err());
+    }
+
+    #[test]
+    fn flagged_recipes_plan_as_raw_demand_and_totals_use_station_rules() {
+        let catalog = Catalog::parse(
+            r#"[
+            {"id":"raw","name":"Raw","category":"Raw materials"},
+            {"id":"part","name":"Part","category":"Basic Materials","menus":["Fabricator"],
+             "ingredients":[{"item":"raw","quantity":2}]},
+            {"id":"room","name":"Room","category":"Base Piece","group":"Base Pieces",
+             "ingredients":[{"item":"raw","quantity":3}]},
+            {"id":"cyclic","name":"Cyclic","category":"Workbench","output":0,
+             "recipe_issue":"cyclic","ingredients":[{"item":"cyclic","quantity":1}]}
+            ]"#,
+        )
+        .unwrap();
+        let plan = Plan {
+            selected: BTreeMap::from([
+                ("part".into(), 2),
+                ("room".into(), 1),
+                ("cyclic".into(), 1),
+            ]),
+            gathered: BTreeSet::new(),
+        };
+        let nodes = catalog.with_inventory(&plan, &BTreeMap::new()).unwrap();
+        let totals = catalog.plan_totals(&nodes);
+        // Two fabricator batches: flat 5 energy each, animation
+        // floor 2.7s + 0.1s each. One Builder piece: 1s per
+        // ingredient unit. The flagged recipe adds neither.
+        assert_eq!(totals.station_energy, 10.0);
+        assert_eq!(totals.station_batches, 2);
+        assert!((totals.craft_seconds - (2.0 * 2.8 + 3.0)).abs() < 1e-9);
+        assert_eq!(totals.unknown_batches, 0);
+    }
+    #[test]
+    fn linked_output_offsets_later_selected_item_regardless_of_id_order() {
+        // "aaa" needs the linked output of "zzz"; id order would
+        // allocate aaa first and miss the offset.
+        let catalog = Catalog::parse(
+            r#"[
+            {"id":"raw","name":"Raw","category":"Raw materials"},
+            {"id":"byproduct","name":"Byproduct","category":"Raw materials"},
+            {"id":"zzz","name":"Zzz","category":"Basic Materials",
+             "ingredients":[{"item":"raw","quantity":1}],
+             "linked_item_ids":["byproduct"]},
+            {"id":"aaa","name":"Aaa","category":"Basic Materials",
+             "ingredients":[{"item":"byproduct","quantity":1}]}
+            ]"#,
+        )
+        .unwrap();
+        let plan = Plan {
+            selected: BTreeMap::from([("aaa".into(), 1), ("zzz".into(), 1)]),
+            gathered: BTreeSet::new(),
+        };
+        let nodes = catalog.with_inventory(&plan, &BTreeMap::new()).unwrap();
+        let totals = Catalog::totals(&nodes);
+        assert_eq!(totals.get("raw"), Some(&1));
+        assert_eq!(totals.get("byproduct"), None);
     }
 }

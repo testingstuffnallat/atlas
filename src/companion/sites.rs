@@ -1538,6 +1538,11 @@ impl Dashboard {
                         None,
                         &section_filter,
                         |ui| {
+                            // Breakable rolls go through the
+                            // game's pity-timer entropy, so these
+                            // are independent-roll expectations,
+                            // not long-run guarantees.
+                            ui.weak("Independent-Roll Expectation");
                             let mut shown = 0;
                             for (tech, name, count) in &result.materials {
                                 if wanted_only && !wanted.is_empty() && !wanted.contains(tech) {

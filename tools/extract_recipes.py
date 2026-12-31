@@ -72,21 +72,28 @@ def extract(tech_data, enum_path, craft_data, language, craft_tree=None):
                 categories[name] = category
     if not categories:
         raise ValueError("CraftData category metadata missing")
+    # Authored group/category/order: CraftData's groups dictionary
+    # is ordered group -> category -> tech list, and that order is
+    # the game's presentation order. Scan the token stream in
+    # source order; the first group/category a tech appears under
+    # wins, so later dictionaries (categories, blacklist) cannot
+    # reassign it.
     groups = {}
-    for tech, group in re.findall(
-        r"TechType\.(\w+)\s*(?:,|\]\s*=|=)\s*TechGroup\.(\w+)", category_source
+    authored_index = {}
+    current_group = None
+    current_category = None
+    for kind, name in re.findall(
+        r"Tech(Group|Category|Type)\.(\w+)", category_source
     ):
-        groups[tech] = pretty_category(group)
-    for group, tech in re.findall(
-        r"TechGroup\.(\w+)\s*,\s*TechType\.(\w+)", category_source
-    ):
-        groups.setdefault(tech, pretty_category(group))
-    category_order = {name: index for index, name in enumerate(categories)}
-    entry_order = {
-        enum[e["techType"]]: index
-        for index, e in enumerate(entries)
-        if e["techType"] in enum
-    }
+        if kind == "Group":
+            current_group = pretty_category(name)
+            current_category = None
+        elif kind == "Category":
+            current_category = pretty_category(name)
+        elif current_group and name not in groups:
+            groups[name] = current_group
+            authored_index[name] = len(authored_index)
+            categories.setdefault(name, current_category or categories.get(name, "Crafted items"))
     # Crafting-menu membership is separate evidence from the category
     # map: cut recipes keep their category after they are removed from
     # every crafting menu, while current station upgrades (which often
@@ -114,7 +121,7 @@ def extract(tech_data, enum_path, craft_data, language, craft_tree=None):
     menus = {}
     menu_paths = {}
     menu_node_ids = {}
-    menu_evidence = "craft-nodes"
+    menu_index = {}
 
     def add_menu(tech, menu):
         if tech and tech != menu:
@@ -210,26 +217,28 @@ def extract(tech_data, enum_path, craft_data, language, craft_tree=None):
 
     def record_menu_path(menu, root):
         menu_label = display_label(menu)
-        def walk(node, ancestors, raw_ancestors):
+        def walk(node, ancestors):
             label = display_label(node["label"])
             if node["action"] == "Craft" and node["tech"]:
                 path = [menu_label] + ancestors
                 paths = menu_paths.setdefault(node["tech"], [])
                 if path not in paths:
                     paths.append(path)
-                ids = menu_node_ids.setdefault(node["tech"], [])
-                raw_path = [menu] + raw_ancestors
-                if raw_path not in ids:
-                    ids.append(raw_path)
+                # Node ids are the stable menu identity and can
+                # differ from the TechType name; keep them, with
+                # the authored menu order of first appearance.
+                if node["label"]:
+                    ids = menu_node_ids.setdefault(node["tech"], [])
+                    if node["label"] not in ids:
+                        ids.append(node["label"])
+                menu_index.setdefault(node["tech"], len(menu_index))
             child_ancestors = ancestors
-            child_raw = raw_ancestors
             if node["action"] == "Expand" and label and label != "Root":
                 child_ancestors = ancestors + [label]
-                child_raw = raw_ancestors + [node["label"]]
             for child in node["children"]:
-                walk(child, child_ancestors, child_raw)
+                walk(child, child_ancestors)
         if root:
-            walk(root, [], [])
+            walk(root, [])
 
     # Blank comments so brackets inside them cannot unbalance a scan.
     # Strings stay: the instantiated tree's id is a string literal.
@@ -259,7 +268,6 @@ def extract(tech_data, enum_path, craft_data, language, craft_tree=None):
             root, _ = parse_craft_node(body, root_match.start(1))
             record_menu_path(menu, root)
     if not menus:
-        menu_evidence = "section"
         # Blank strings too: a section scan must not be unbalanced
         # by brackets inside a literal.
         code_source = re.sub(r'"(?:\\.|[^"\\])*"', '""', source + "\n" + tree_source)
@@ -297,6 +305,7 @@ def extract(tech_data, enum_path, craft_data, language, craft_tree=None):
             craft_techs = re.findall(r"TreeAction\.Craft\s*,\s*TechType\.(\w+)", section)
             for tech in craft_techs or re.findall(r"TechType\.(\w+)", section):
                 add_menu(tech, mention[1])
+    menu_paths_approximate = bool(menus) and not menu_paths
     menus = {tech: sorted(names) for tech, names in menus.items() if names}
     if menus and not menu_paths:
         menu_paths = {
@@ -304,7 +313,7 @@ def extract(tech_data, enum_path, craft_data, language, craft_tree=None):
             for tech, names in menus.items()
         }
         menu_node_ids = {
-            tech: [[menu] for menu in names] for tech, names in menus.items()
+            tech: list(names) for tech, names in menus.items()
         }
     recipes = {}
     for entry in entries:
@@ -313,20 +322,24 @@ def extract(tech_data, enum_path, craft_data, language, craft_tree=None):
             for i in entry.get("ingredients", [])
             if i.get("techType", 0) and i.get("amount", 0) > 0
         ]
-        # TechData can outlive a TechType: an entry or ingredient
-        # naming a numeric type the enum no longer has can never be
-        # fulfilled in game, so the recipe is dropped rather than
-        # crashing the import or understating its ingredients. A
-        # linked item in that state is simply never spawned.
+        # TechData can outlive a TechType. A recipe naming a type
+        # the enum no longer has cannot be catalogued at all, but a
+        # known recipe with an unknown ingredient, or an authored
+        # craftAmount below 1, is kept and flagged with the reason
+        # instead of vanishing or aborting the whole import: the
+        # game returns those values verbatim. A linked item naming
+        # an unknown type is simply never spawned.
         if ingredients and entry["techType"] in enum:
             name = enum[entry["techType"]]
+            issue = None
             unknown = [i["techType"] for i in ingredients if i["techType"] not in enum]
             if unknown:
+                issue = "unknown-ingredient"
                 print(f"WARNING recipe {name} has unknown ingredients {unknown}")
+            elif entry.get("craftAmount", 1) < 1:
+                issue = "invalid-output"
             recipes[name] = dict(
-                output=max(1, entry.get("craftAmount", 1) or 1),
-                craft_amount=entry.get("craftAmount", 1),
-                unknown_ingredients=unknown,
+                output=entry.get("craftAmount", 1),
                 ingredients=[
                     (enum[i["techType"]], i["amount"])
                     for i in ingredients
@@ -337,6 +350,8 @@ def extract(tech_data, enum_path, craft_data, language, craft_tree=None):
                     for i in entry.get("linkedItems", [])
                     if i in enum and enum[i] != "None"
                 ],
+                craft_time=entry.get("craftTime"),
+                issue=issue,
             )
         elif ingredients:
             print(f"WARNING recipe for unknown TechType {entry['techType']} skipped")
@@ -397,17 +412,18 @@ def extract(tech_data, enum_path, craft_data, language, craft_tree=None):
             if parent not in cyclic:
                 cyclic.add(parent)
                 stack.append(parent)
-    # Cyclic recipes stay in the catalogue, flagged, with their
-    # ingredients preserved separately so expansion never loops
-    # and the data is not silently deleted.
+    # Cyclic recipes stay in the catalogue, flagged: absence would
+    # read as "no recipe exists". The crafting model treats a
+    # flagged recipe as unexpandable rather than recursing.
     for name in cyclic:
-        recipes[name]["cyclic"] = True
-        recipes[name]["cyclic_ingredients"] = recipes[name]["ingredients"]
-        recipes[name]["ingredients"] = []
+        recipes[name]["issue"] = recipes[name].get("issue") or "cyclic"
     needed = set(recipes)
     for recipe in recipes.values():
         needed.update(name for name, _ in recipe["ingredients"])
-        needed.update(name for name, _ in recipe.get("cyclic_ingredients") or [])
+        # Linked outputs are catalogue items too: a linked item
+        # with no recipe and no other use must still exist for
+        # spare/linked reuse to credit.
+        needed.update(recipe["linked"])
     aliases = {
         "Copper": "copper_ore",
         "Silicone": "silicone_rubber",
@@ -422,7 +438,13 @@ def extract(tech_data, enum_path, craft_data, language, craft_tree=None):
         return aliases.get(name, re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name).lower())
 
     result = []
-    for name in sorted(needed):
+    for name in sorted(
+        needed,
+        key=lambda n: (
+            authored_index.get(n, menu_index.get(n, len(authored_index) + len(menu_index))),
+            n.casefold(),
+        ),
+    ):
         recipe = recipes.get(name)
         result.append(
             dict(
@@ -445,31 +467,52 @@ def extract(tech_data, enum_path, craft_data, language, craft_tree=None):
                 linked_item_ids=[ident(child) for child in recipe["linked"]]
                 if recipe
                 else [],
-                legacy=bool(recipe and (name not in categories or name in blacklist)),
-                legacy_reason=(
-                    "blacklist"
-                    if recipe and name in blacklist
-                    else "ungrouped"
-                    if recipe and name not in categories
-                    else None
+                # Grouped, blacklisted and station-craftable are
+                # independent in game data: most grouped techs are
+                # Builder pieces, not legacy. Legacy means
+                # blacklisted outside the editor with no station
+                # menu keeping it current.
+                legacy=bool(
+                    recipe and name in blacklist and name not in menus
                 ),
-                group=groups.get(name),
-                order=entry_order.get(name, category_order.get(name)),
-                cyclic=bool(recipe and recipe.get("cyclic")),
-                cyclic_ingredients=[
-                    dict(item=ident(child), quantity=amount)
-                    for child, amount in (recipe.get("cyclic_ingredients") or [])
-                ]
-                if recipe
-                else [],
-                unknown_ingredients=recipe.get("unknown_ingredients", []) if recipe else [],
-                craft_amount=recipe.get("craft_amount", 1) if recipe else 1,
+                blacklisted=name in blacklist,
+                grouped=name in groups,
+                station_craftable=name in menus,
+                **({"group": groups[name]} if name in groups else {}),
+                **(
+                    {"authored_index": authored_index[name]}
+                    if name in authored_index
+                    else {}
+                ),
+                **(
+                    {"menu_index": menu_index[name]}
+                    if name in menu_index
+                    else {}
+                ),
+                **(
+                    {"menu_node_ids": menu_node_ids[name]}
+                    if name in menu_node_ids
+                    else {}
+                ),
+                **(
+                    {"craft_time": recipe["craft_time"]}
+                    if recipe and recipe.get("craft_time") is not None
+                    else {}
+                ),
+                **(
+                    {"recipe_issue": recipe["issue"]}
+                    if recipe and recipe.get("issue")
+                    else {}
+                ),
                 **(
                     {
                         "menus": menus.get(name, []),
                         "menu_paths": menu_paths.get(name, []),
-                        "menu_node_ids": menu_node_ids.get(name, []),
-                        "menu_evidence": menu_evidence,
+                        **(
+                            {"menu_paths_approximate": True}
+                            if menu_paths_approximate
+                            else {}
+                        ),
                     }
                     if menus
                     else {}
@@ -490,6 +533,8 @@ def extract(tech_data, enum_path, craft_data, language, craft_tree=None):
         seen_ids[item["id"]] = item["tech_type"]
     if len(seen_ids) != len(result):
         raise ValueError("Colliding recipe IDs")
+    # Output below 1 is flagged per recipe (recipe_issue), not a
+    # whole-import failure.
     return result
 
 

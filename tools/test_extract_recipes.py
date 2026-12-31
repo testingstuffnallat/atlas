@@ -128,7 +128,7 @@ if __name__ == "__main__":
 
 
 class UnknownTechTypeTests(unittest.TestCase):
-    def test_unknown_ingredients_are_flagged_not_deleted(self):
+    def test_unknown_tech_types_flag_recipe_not_import(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root / "tech.json").write_text(json.dumps({"entries": [
@@ -150,12 +150,16 @@ class UnknownTechTypeTests(unittest.TestCase):
                 )
             }
             self.assertEqual(items["Upgrade"]["linked_item_ids"], ["part"])
-            self.assertEqual(items["CutUpgrade"]["unknown_ingredients"], [99])
+            # Kept and flagged, not dropped: absence would read as
+            # "no recipe exists".
+            self.assertEqual(
+                items["CutUpgrade"]["recipe_issue"], "unknown-ingredient"
+            )
             self.assertEqual(items["CutUpgrade"]["ingredients"], [])
 
 
 class CyclicRecipeTests(unittest.TestCase):
-    def test_cycle_dependents_are_flagged_not_deleted(self):
+    def test_cycle_dependents_flagged_but_shared_ingredients_stay(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             # CutUpgrade -> Other -> CutUpgrade is a cycle, and
@@ -178,6 +182,6 @@ class CyclicRecipeTests(unittest.TestCase):
                 root / "craft.cs", root / "lang.json",
             )
             by_tech = {item["tech_type"]: item for item in items}
-            self.assertTrue(by_tech["CutUpgrade"]["cyclic"])
-            self.assertTrue(by_tech["Upgrade"]["cyclic"])
-            self.assertIn("Part", by_tech)
+            for tech in ("Upgrade", "CutUpgrade", "Other"):
+                self.assertEqual(by_tech[tech]["recipe_issue"], "cyclic")
+            self.assertNotIn("recipe_issue", by_tech["Part"])

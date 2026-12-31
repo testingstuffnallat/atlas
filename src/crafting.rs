@@ -330,6 +330,17 @@ impl Crafting {
             if legacy {
                 crate::ui_polish::classification_badge(ui, "Legacy");
             }
+            if let Some(issue) = &item.recipe_issue {
+                crate::ui_polish::classification_badge(
+                    ui,
+                    match issue.as_str() {
+                        "cyclic" => "Cyclic Recipe",
+                        "unknown-ingredient" => "Unknown Ingredient",
+                        "invalid-output" => "Invalid Output",
+                        _ => "Recipe Issue",
+                    },
+                );
+            }
         });
     }
     /// Height of the item name at `width`, so the icon slot can
@@ -341,7 +352,7 @@ impl Crafting {
             RichText::new(item_label(item)).strong().into(),
             width.max(24.0),
             egui::TextStyle::Body,
-        ) + if legacy {
+        ) + if legacy || item.recipe_issue.is_some() {
             // Badge pill plus the vertical item spacing above it.
             egui::TextStyle::Small.resolve(ui.style()).size * 1.3
                 + 6.0
@@ -1243,6 +1254,27 @@ impl Crafting {
                 )
             };
             ui.label(RichText::new(summary).color(MUTED()));
+            if !nodes.is_empty() {
+                let totals = self.catalog.plan_totals(nodes);
+                let mut parts = vec![format!(
+                    "Station Energy: {:.0}",
+                    totals.station_energy
+                )];
+                parts.push(format!(
+                    "Craft Time: {}",
+                    crate::format::duration_seconds(totals.craft_seconds)
+                ));
+                if totals.unknown_batches > 0 {
+                    parts.push(format!(
+                        "{} Batches Without Station Evidence",
+                        totals.unknown_batches
+                    ));
+                }
+                ui.label(RichText::new(parts.join(" \u{2013} ")).color(MUTED()))
+                    .hover_text_once(
+                        "Station energy is 5 per station batch. Linked and spare items count only if they fit in your inventory.",
+                    );
+            }
             let previous_mode = self.view_mode;
             crate::ui_polish::button_group(ui, |ui| {
                 ui.selectable_value(&mut self.view_mode, ViewMode::Hierarchy, "Hierarchy");
@@ -1916,6 +1948,7 @@ mod tests {
             linked_items: vec![],
             linked_item_ids: vec![],
             legacy: false,
+            ..Default::default()
         };
         assert_eq!(
             category_path(&item("Exterior Light", "light"), false),
