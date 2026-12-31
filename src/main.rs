@@ -42,6 +42,7 @@ mod grids;
 mod icon_cache;
 mod identifiers;
 mod import_failures;
+mod inspect;
 mod import_registry;
 mod map3d;
 mod map_imports;
