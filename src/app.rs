@@ -3404,7 +3404,7 @@ impl eframe::App for DistributionApp {
                     companion::View::Commands => failed_section_gate(ctx, "commands", "Commands")
                         .map(|import| (import, "command-rules")),
                     companion::View::Sites => failed_section_gate(ctx, "sites", "Base Locations")
-                        .map(|import| (import, "sites")),
+                        .map(|import| (import, "map-objects")),
                     companion::View::Timeline => {
                         failed_section_gate(ctx, "progression", "Progression")
                             .map(|import| (import, "event-entries"))
