@@ -2626,8 +2626,7 @@ impl DistributionApp {
                     |ui| {
                         crate::ui_polish::card(ui, |ui| {
                             ui.strong(format!("Atlas {}", env!("CARGO_PKG_VERSION")));
-                            ui.label("MIT Licence. Third-party software retains its own licences; see LICENSE and THIRD-PARTY in the application resources.");
-                            ui.label("Unofficial software, not affiliated with Unknown Worlds Entertainment. No game content is bundled.");
+                            ui.label("MIT Licence");
                         });
                     },
                 );
@@ -3273,11 +3272,7 @@ impl eframe::App for DistributionApp {
                 } else {
                     let import = if self.map_load_job.is_some() {
                         egui::CentralPanel::default().show(ctx, |ui| {
-                            ui.vertical_centered(|ui| {
-                                ui.add_space(ui.available_height() * 0.4);
-                                ui.spinner();
-                                ui.label("Loading map data…");
-                            });
+                            crate::ui_polish::loading_row(ui, "Loading map data…");
                         });
                         false
                     } else if let Some(atlas) = &mut self.atlas {
@@ -3350,11 +3345,7 @@ impl eframe::App for DistributionApp {
                 } else {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         if self.map_load_job.is_some() {
-                            ui.vertical_centered(|ui| {
-                                ui.add_space(ui.available_height() * 0.4);
-                                ui.spinner();
-                                ui.label("Loading map data…");
-                            });
+                            crate::ui_polish::loading_row(ui, "Loading map data…");
                         } else if self.map_restart && self.map_error.is_none() {
                             crate::ui_polish::heading(ui, "Map data imported");
                             ui.label("Restart Atlas to open the updated map.");
@@ -3364,7 +3355,7 @@ impl eframe::App for DistributionApp {
                         } else {
                             crate::ui_polish::heading(ui, "Map data is unavailable");
                             if let Some(error) = &self.map_error {
-                                ui.label(error);
+                                crate::ui_polish::error_label(ui, error);
                             }
                             if ui.button("Open Import Data").clicked() {
                                 self.screen = AppScreen::ImportData;

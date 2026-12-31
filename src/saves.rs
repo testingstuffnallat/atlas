@@ -401,7 +401,6 @@ fn merge_detected_saves(scans: Vec<Vec<DetectedSave>>) -> Vec<DetectedSave> {
         })
         .collect();
     sort_detected_saves(&mut saves);
-    saves.truncate(200);
     saves
 }
 
@@ -494,7 +493,6 @@ fn scan_detected_saves(
         })
         .collect();
     sort_detected_saves(&mut saves);
-    saves.truncate(200);
     saves
 }
 /// Largest rect with `size`'s aspect ratio centred in `rect`.

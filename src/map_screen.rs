@@ -2144,7 +2144,8 @@ impl Atlas {
         if matches!(self.pick, Some(Pick::Pin(_))) {
             return;
         }
-        crate::ui_polish::collapsing_header(ui, "Technical Details")
+        crate::ui_polish::collapsing_header(ui, "Technical Details").id_salt("map-pick-technical-details").id_salt("map-save-object-technical-details").id_salt("map-site-technical-details")
+            .id_salt("map-technical-details")
             .default_open(false)
             .show(ui, |ui| {
                 if self.inspect_entity.is_none()
@@ -2155,7 +2156,7 @@ impl Atlas {
                     for (key, value) in &site.properties {
                         ui.label(format!("{}: {value}", key.replace(" \u{00b7} ", ", ")));
                     }
-                    if self.names.show_paths {crate::ui_polish::collapsing_header(ui, "Object Identifiers").show(ui, |ui| {
+                    if self.names.show_paths {crate::ui_polish::collapsing_header(ui, "Object Identifiers").id_salt("map-entity-identifiers").id_salt("map-site-identifiers").show(ui, |ui| {
                         ui.label(egui::RichText::new(&site.prefab).small().weak());
                     });}
                     return;

@@ -617,7 +617,7 @@ impl Atlas {
                                     if self.meta.capabilities().floating_island { ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut self.render_floating_island, "Render Floating Island")); }
                                     if ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut self.only_current_layer, "Only Show Objects in Current Layer")).changed() { self.reset_map_selection(); }
                                 });
-                                crate::ui_polish::collapsing_header(ui, "Overlays").show(ui, |ui| {
+                                crate::ui_polish::collapsing_header(ui, "Overlays").id_salt("map-overlays").show(ui, |ui| {
                                     let mut biome_highlights = self.biome_highlights;
                                     if ui
                                         .add_enabled(
@@ -942,6 +942,7 @@ impl Atlas {
                                     }
                                 });
                                 crate::ui_polish::collapsing_header(ui, "Overlays")
+                                    .id_salt("save-overlays")
                                     .default_open(true)
                                     .show(ui, |ui| {
                                         crate::ui_polish::checkbox_top(ui, &mut self.save_object_icons, "Object Icons");

@@ -667,6 +667,12 @@ impl Dashboard {
             crate::persistence::load_state(&self.sites_path, PersistedSites::default());
         // A site picked before the first Tools render wins over the
         // stored list; wanted materials still load either way.
+        if stored.sites.len() > 4 || stored.wanted.len() > 1000 {
+            crate::persistence::notice(
+                "Base Locations stored data exceeded the comparison limits; extra entries were not loaded."
+                    .into(),
+            );
+        }
         if self.sites.is_empty() {
             self.sites = stored
                 .sites

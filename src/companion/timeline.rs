@@ -1143,6 +1143,7 @@ impl Dashboard {
                             });
                         }
                         crate::ui_polish::collapsing_header(ui, "Technical Details")
+                            .id_salt("progression-technical-details")
                             .default_open(false)
                             .show(ui, |ui| {
                                 ui.label(format!("Record ID: {}", self.selected));

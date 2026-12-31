@@ -356,7 +356,7 @@ impl Encyclopedia {
         if let Some(error) = &self.error {
             egui::CentralPanel::default().show(ctx, |ui| {
                 crate::ui_polish::page_header(ui, "Encyclopedia");
-                ui.label(error);
+                crate::ui_polish::error_label(ui, error);
                 ui.label(format!(
                     "Encyclopedia – not imported ({})",
                     crate::game_profile::active().label()
@@ -641,6 +641,7 @@ impl Encyclopedia {
                                 && !entry.details.techtypes.is_empty()
                             {
                                 crate::ui_polish::collapsing_header(ui, "Technical Details")
+                                    .id_salt("encyclopedia-technical-details")
                                     .default_open(false)
                                     .show(ui, |ui| {
                                         ui.label(entry.details.techtypes.join(", "));

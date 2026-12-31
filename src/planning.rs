@@ -1702,9 +1702,11 @@ impl Tools {
                 },
             );
             if let Some(error) = &reference.error {
-                crate::ui_polish::collapsing_header(ui, "Data Refresh Failed").show(ui, |ui| {
-                    ui.label(error);
-                });
+                crate::ui_polish::collapsing_header(ui, "Data Refresh Failed")
+                    .id_salt("planning-data-refresh-failed")
+                    .show(ui, |ui| {
+                        crate::ui_polish::error_label(ui, error);
+                    });
             }
             if !reference.ready {
                 crate::ui_polish::loading_row(ui, "Loading tools data…");
@@ -4520,7 +4522,7 @@ impl MapTools {
                 return;
             }
             ui.checkbox(&mut self.enabled, "Show Scanner Coverage");
-            if ui.button("Place scanner on map").clicked() {
+            if ui.button("Place Scanner on Map").clicked() {
                 self.placing = true;
             }
             if self.placing {
@@ -4678,9 +4680,12 @@ impl MapTools {
         let data = load(&crate::storage::data_dir(), ui.ctx());
         if !data.temperature_available {
             self.temperature = false;
-            crate::ui_polish::collapsing_header(ui, "Temperature").show(ui, |ui| {
-                ui.weak("Import Temperature in Import Data.");
-            });
+            crate::ui_polish::collapsing_header(ui, "Temperature")
+                .id_salt("temperature-controls")
+                .id_salt("temperature-unavailable")
+                .show(ui, |ui| {
+                    ui.weak("Import Temperature in Import Data.");
+                });
             return;
         }
         crate::ui_polish::collapsing_header(ui, "Temperature").show(ui,|ui|{

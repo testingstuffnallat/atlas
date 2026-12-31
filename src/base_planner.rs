@@ -4378,7 +4378,7 @@ mod tests {
             "Manage Data {manage:?} overlaps Base Plans {plans:?}"
         );
         // Base plans still starts closed, as before the split.
-        assert!(text_pos(&output, "Save whole plan…").is_none());
+        assert!(text_pos(&output, "Save Whole Plan…").is_none());
         let lines = dividers(&output);
         assert!(lines.len() >= 3, "section dividers: {lines:?}");
         // Opening Base plans auto-fits around its short list instead
@@ -4410,7 +4410,7 @@ mod tests {
         let output = draw(&mut app, &ctx, vec![]);
         let plans_open = text_pos(&output, "Base Plans").unwrap();
         let catalogue_open = text_pos(&output, "Catalogue").unwrap();
-        assert!(text_pos(&output, "Save whole plan…").is_some());
+        assert!(text_pos(&output, "Save Whole Plan…").is_some());
         assert!(
             catalogue_open.y - plans_open.y < 240.,
             "Base plans section height {}",

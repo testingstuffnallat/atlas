@@ -630,7 +630,7 @@ impl Planner {
             None,
             |ui| {
                 crate::ui_polish::button_group(ui, |ui| {
-                    if ui.button("Save whole plan…").clicked() {
+                    if ui.button("Save Whole Plan…").clicked() {
                         self.library
                             .begin_save("My Base Plan".into(), self.snapshot(None));
                     }

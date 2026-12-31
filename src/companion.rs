@@ -557,15 +557,17 @@ impl Dashboard {
                 });
             }
             if let Some(error) = &self.cache.error {
-                crate::ui_polish::collapsing_header(ui, "Data Refresh Failed").show(ui, |ui| {
-                    ui.label(error);
-                });
+                crate::ui_polish::collapsing_header(ui, "Data Refresh Failed")
+                    .id_salt("tools-data-refresh-failed")
+                    .show(ui, |ui| {
+                        crate::ui_polish::error_label(ui, error);
+                    });
             }
             if let Some(error) = &rules_reference.error {
                 crate::ui_polish::collapsing_header(ui, "Planning Data Refresh Failed").show(
                     ui,
                     |ui| {
-                        ui.label(error);
+                        crate::ui_polish::error_label(ui, error);
                     },
                 );
             }
@@ -1117,6 +1119,7 @@ impl Dashboard {
             && !warnings.is_empty()
         {
             crate::ui_polish::collapsing_header(ui, &format!("Warnings ({})", warnings.len()))
+                .id_salt("saved-base-warnings")
                 .show(ui, |ui| {
                     for warning in warnings {
                         if let Some(s) = warning.as_str() {

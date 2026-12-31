@@ -380,7 +380,7 @@ impl Events {
             egui::CentralPanel::default().show(ctx, |ui| {
                 crate::ui_polish::page_header(ui, "Events");
                 if let Some(error) = &self.error {
-                    ui.label(error);
+                    crate::ui_polish::error_label(ui, error);
                 }
                 ui.label("Not Imported");
                 import = ui.button("Import Events").clicked();

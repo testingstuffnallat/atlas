@@ -3580,6 +3580,7 @@ impl Setup {
                         let index = row_start + offset;
                         let (label, description) = cards[index];
                         let selected = self.basic_cards[index];
+                        let mut checkbox_toggled = false;
                         let response = egui::Frame::new()
                             .fill(crate::ui_polish::CARD_FILL())
                             .stroke(egui::Stroke::new(
@@ -3595,8 +3596,14 @@ impl Setup {
                             .show(col, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal_wrapped(|ui| {
+                                    // The checkbox owns its toggle
+                                    // (keyboard included); the frame
+                                    // click below is suppressed for
+                                    // checkbox clicks so it toggles once.
                                     let mut checked = selected;
-                                    ui.checkbox(&mut checked, label);
+                                    if ui.checkbox(&mut checked, label).changed() {
+                                        checkbox_toggled = true;
+                                    }
                                     if let Some(state) = imported[index] {
                                         crate::ui_polish::badge(
                                             ui,
@@ -3625,7 +3632,7 @@ impl Setup {
                             })
                             .response
                             .interact(egui::Sense::click());
-                        if response.clicked() {
+                        if checkbox_toggled || response.clicked() {
                             toggled = Some(index);
                         }
                     }

@@ -6,6 +6,11 @@ use std::{
 };
 static ERRORS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static NOTICES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Poison-tolerant lock: reporting an error must never crash
+/// because an earlier panic poisoned the queue.
+fn lock(queue: &Mutex<Vec<String>>) -> std::sync::MutexGuard<'_, Vec<String>> {
+    queue.lock().unwrap_or_else(|e| e.into_inner())
+}
 /// Bound retained notices/errors: a repeated failure (for example a
 /// corrupt state file read every frame) must not grow memory or spam
 /// stderr without limit. Exact duplicates are dropped; once the cap
@@ -30,7 +35,7 @@ fn push_capped(queue: &mut Vec<String>, message: String) -> bool {
     true
 }
 pub fn notice(message: String) {
-    let mut notices = NOTICES.lock().unwrap();
+    let mut notices = lock(&NOTICES);
     if push_capped(&mut notices, message.clone()) {
         eprintln!("{message}");
     }
@@ -39,7 +44,7 @@ pub fn notice(message: String) {
 /// corrupt file backed up at startup), so the app can show them in-window
 /// instead of only in the exit dialog.
 pub fn take_notices() -> Vec<String> {
-    std::mem::take(&mut *NOTICES.lock().unwrap())
+    std::mem::take(&mut *lock(&NOTICES))
 }
 /// Move a state file that could not be loaded aside, untouched, so the
 /// defaults that replace it in memory can never overwrite the only copy.
@@ -112,10 +117,7 @@ fn report_unreadable(path: &Path, error: &str) {
 }
 pub fn save(path: &Path, value: &impl serde::Serialize) {
     if let Err(error) = write_json(path, value) {
-        push_capped(
-            &mut ERRORS.lock().unwrap(),
-            format!("{}: {error}", path.display()),
-        );
+        push_capped(&mut lock(&ERRORS), format!("{}: {error}", path.display()));
     }
 }
 /// Serialize before touching the destination; replace it only after a complete flush.
@@ -181,7 +183,7 @@ fn replace(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 pub fn report_errors() {
-    let errors = std::mem::take(&mut *ERRORS.lock().unwrap());
+    let errors = std::mem::take(&mut *lock(&ERRORS));
     // Notices the app did not already show in-window (for example a
     // corrupt state file backed up during a later profile switch).
     let notices = take_notices();
