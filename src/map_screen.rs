@@ -1001,6 +1001,15 @@ impl Atlas {
             layer
         }
     }
+    /// Whether a floor-plan structure's category toggle is on.
+    /// Floor Plans alone used to paint every structure, so vehicle,
+    /// Lifepod and constructable name tags stayed on the map with
+    /// Vehicles, Lifepod, PDA Signals and Object Icons all off.
+    /// A base plan's own toggle is Floor Plans; standalone
+    /// constructables are Base Parts.
+    pub(crate) fn structure_kind_enabled(&self, kind: &str) -> bool {
+        structure_kind_enabled(kind, self.save_vehicles, self.save_lifepod, self.save_bases)
+    }
     pub(crate) fn saved_kind_enabled(&self, kind: &str) -> bool {
         match kind {
             "Player" => self.save_player,
@@ -2731,11 +2740,28 @@ impl eframe::App for Atlas {
     }
 }
 
+/// Category gate for one floor-plan structure kind. Unknown
+/// kinds stay visible: hiding an unrecognised structure would
+/// silently drop it from the map.
+pub(crate) fn structure_kind_enabled(
+    kind: &str,
+    vehicles: bool,
+    lifepod: bool,
+    base_parts: bool,
+) -> bool {
+    match kind {
+        "Seamoth" | "PrawnSuit" | "Cyclops" => vehicles,
+        "Lifepod" => lifepod,
+        "Constructable" => base_parts,
+        _ => true,
+    }
+}
+
 #[cfg(test)]
 mod search_index_tests {
     use super::{
         MapLayer, Pick, group_haystack, kind_color, parallel_map, pick_after_pin_removal,
-        resolve_biome_layer,
+        resolve_biome_layer, structure_kind_enabled,
     };
     #[test]
     fn biome_layers_resolve_to_themselves() {
@@ -2808,5 +2834,21 @@ mod search_index_tests {
             parallel_map(&items, |x| x * 2),
             items.iter().map(|x| x * 2).collect::<Vec<_>>()
         );
+    }
+    #[test]
+    fn structure_labels_follow_their_category_toggles() {
+        // Screenshot state: Vehicles and Lifepod off, so no
+        // vehicle or Lifepod floor-plan label may paint.
+        for kind in ["Seamoth", "PrawnSuit", "Cyclops"] {
+            assert!(!structure_kind_enabled(kind, false, true, true), "{kind}");
+            assert!(structure_kind_enabled(kind, true, false, false), "{kind}");
+        }
+        assert!(!structure_kind_enabled("Lifepod", true, false, true));
+        assert!(structure_kind_enabled("Lifepod", false, true, false));
+        assert!(!structure_kind_enabled("Constructable", true, true, false));
+        assert!(structure_kind_enabled("Constructable", false, false, true));
+        // A base plan is governed by the Floor Plans toggle
+        // itself, checked by the caller.
+        assert!(structure_kind_enabled("Base", false, false, false));
     }
 }

@@ -2297,6 +2297,9 @@ impl Atlas {
             return (None, label_obstacles, std::collections::HashSet::new());
         }
         for structure in &self.save_map.structures {
+            if !self.structure_kind_enabled(&structure.kind) {
+                continue;
+            }
             let point = screen(structure.position[0], structure.position[2]);
             if rect.expand(18.0).contains(point) {
                 label_obstacles.push(egui::Rect::from_center_size(
@@ -2349,6 +2352,11 @@ impl Atlas {
 
         for index in order {
             let structure = &self.save_map.structures[index];
+            // Category toggles hide the whole structure: floor
+            // plan, marker, name tag and hover candidate.
+            if !self.structure_kind_enabled(&structure.kind) {
+                continue;
+            }
             let min = screen(structure.bounds_xz[0], structure.bounds_xz[3]);
             let max = screen(structure.bounds_xz[2], structure.bounds_xz[1]);
             let bounds = egui::Rect::from_min_max(
