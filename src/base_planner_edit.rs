@@ -178,9 +178,12 @@ impl Planner {
                 ctx.copy_text(text.clone());
                 self.history.clipboard = Some(text);
                 if cut {
-                    self.remove_selected();
+                    if self.remove_selected() {
+                        self.message.clear();
+                    }
+                } else {
+                    self.message.clear();
                 }
-                self.message.clear();
             }
             Err(error) => self.message.set(format!("Cannot copy components: {error}")),
         }

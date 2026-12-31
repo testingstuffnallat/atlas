@@ -861,7 +861,16 @@ impl Planner {
             self.select_components(ids, extend, context);
         }
     }
-    fn remove_components(&mut self, ids: &BTreeSet<u64>) {
+    fn remove_components(&mut self, ids: &BTreeSet<u64>) -> bool {
+        if let Some(blocker) = rules::deconstruction_blocker(
+            &self.data.pieces,
+            &self.plan.placements,
+            &self.plan.attachments,
+            ids,
+        ) {
+            self.message.set(blocker);
+            return false;
+        }
         // Removing every structural placement of a base removes its
         // free placements too; removing one room does not.
         let removed_bases: BTreeSet<u64> =
@@ -891,12 +900,13 @@ impl Planner {
             self.selected = None;
         }
         self.dirty = true;
+        true
     }
     fn remove(&mut self, id: u64) {
-        self.remove_components(&self.descendants(id));
+        self.remove_components(&std::iter::once(id).collect());
     }
-    fn remove_selected(&mut self) {
-        self.remove_components(&self.selected_ids.clone());
+    fn remove_selected(&mut self) -> bool {
+        self.remove_components(&self.selected_ids.clone())
     }
     /// Derived geometry and totals depend on plan content, never on camera pose.
     /// Collection versions detect edits from every panel without scanning plan records.
@@ -1546,7 +1556,7 @@ impl Planner {
                                 ui.spacing_mut().item_spacing = crate::ui_polish::ITEM_SPACING;
                                 ui.set_width(ui.available_width().max(0.0));
                                 if self.planned_piece_row(ui, id, &name, &ids) {
-                                    remove.extend(ids.clone());
+                                    remove.insert(id);
                                 }
                             });
                         });
@@ -1559,7 +1569,7 @@ impl Planner {
                     );
                     piece_header.show_header(ui, |ui| {
                         if self.planned_piece_row(ui, id, &name, &ids) {
-                            remove.extend(ids.clone());
+                            remove.insert(id);
                         }
                         false
                     });

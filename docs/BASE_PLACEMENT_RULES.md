@@ -55,3 +55,7 @@ Fog/flood/water-mask passes are omitted from planner geometry. Underwater `BaseS
 ## Interior placement corrections
 
 Construction-ghost `allowedInBase` flags do not govern base-generated containment/modules. Interior placement offers explicit wall, central-cell and partition-face choices; automatic mouse placement uses the room floor plane and partition rotation selects its face direction. Bulkheads are centered on the actual shared socket plane and cannot be duplicated from the opposite side. Hull totals count one bulkhead joint (+3), each unique partition face (+0.2), and no extra strength for the partition door, using the imported face-strength table. Legacy attachments without a placement slot are reported rather than assigned invented positions or hull contributions.
+
+## Deconstruction
+
+Removal follows game deconstruction legality for the modelled cases: a cell with attached faces or modules, a bulkhead joining it from the other side, a ladder spanning into it, or a cell above a foundation blocks removal until the blocker is removed or included in the same removal set. Whole-base and Remove All removal therefore still work in one action. Storage contents and obstacles have no planner data and are not modelled.

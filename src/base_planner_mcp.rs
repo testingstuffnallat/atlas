@@ -391,6 +391,16 @@ impl Planner {
                     if !exists {
                         return Err(format!("Unknown component #{id}"));
                     }
+                    if let Ok(plan) = serde_json::from_value::<super::Plan>(value.clone())
+                        && let Some(blocker) = rules::deconstruction_blocker(
+                            &self.data.pieces,
+                            &plan.placements,
+                            &plan.attachments,
+                            &std::iter::once(id).collect(),
+                        )
+                    {
+                        return Err(blocker);
+                    }
                     value["placements"]
                         .as_array_mut()
                         .unwrap()

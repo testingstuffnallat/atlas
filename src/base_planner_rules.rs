@@ -836,6 +836,105 @@ fn local_cell(c: [i32; 3], yaw: u8) -> [i32; 3] {
     let p = rotate(c.map(|v| v as f32), yaw);
     p.map(|v| v as i32)
 }
+/// Game deconstruction legality for a removal set, as a short
+/// blocker label. BaseDeconstructable refuses a cell while faces or
+/// modules are attached to it, while a bulkhead joins it from the
+/// other side, while a ladder spans into it, or while a cell sits
+/// above a foundation. Blockers inside the removal set itself do
+/// not block: some deconstruction order removes them first, so
+/// whole-base and multi-select removal stay possible. Storage
+/// contents and obstacles have no planner data and are not modelled.
+pub fn deconstruction_blocker(
+    pieces: &(impl PieceLookup + ?Sized),
+    placements: &[Placement],
+    attachments: &[Attachment],
+    ids: &std::collections::BTreeSet<u64>,
+) -> Option<String> {
+    let removed: Vec<&Placement> = placements.iter().filter(|p| ids.contains(&p.id)).collect();
+    if removed.is_empty() {
+        return None;
+    }
+    let name_of = |tech: &str| {
+        find_piece(pieces, tech)
+            .map(|piece| piece.display_label())
+            .unwrap_or_else(|| tech.to_owned())
+    };
+    for attachment in attachments.iter().filter(|a| !ids.contains(&a.id)) {
+        if ids.contains(&attachment.parent_id) {
+            return Some(format!("Remove {} first", name_of(&attachment.tech)));
+        }
+        let Some(parent) = placements.iter().find(|p| p.id == attachment.parent_id) else {
+            continue;
+        };
+        let Some(owner) = find_piece(pieces, &parent.tech) else {
+            continue;
+        };
+        if attachment.tech == "BaseBulkhead"
+            && let Some(slot) = attachment.wall_slot
+            && let Some(socket) = owner.walls.get(slot)
+            && let Some(cell) = socket.cell
+        {
+            let root = grid(parent.position);
+            let cell = local_cell(cell, parent.yaw);
+            let normal = local_cell(socket.normal, parent.yaw);
+            let front: [i32; 3] = std::array::from_fn(|i| root[i] + cell[i] + normal[i]);
+            if removed.iter().any(|placement| {
+                find_piece(pieces, &placement.tech)
+                    .is_some_and(|piece| occupied_cells(piece, placement).contains(&front))
+            }) {
+                return Some(format!("Remove {} first", name_of(&attachment.tech)));
+            }
+        }
+        if attachment.tech == "BaseLadder"
+            && let Some(slot) = attachment.wall_slot
+            && let Some(component) = find_piece(pieces, &attachment.tech)
+        {
+            let root = grid(parent.position);
+            let cells: Vec<[i32; 3]> = component_cells(owner, component, slot)
+                .into_iter()
+                .map(|cell| {
+                    let rotated = local_cell(cell, parent.yaw);
+                    std::array::from_fn(|i| root[i] + rotated[i])
+                })
+                .collect();
+            if removed.iter().any(|placement| {
+                find_piece(pieces, &placement.tech).is_some_and(|piece| {
+                    let occupied = occupied_cells(piece, placement);
+                    cells.iter().any(|cell| {
+                        occupied.contains(&[cell[0], cell[1] + 1, cell[2]])
+                            || occupied.contains(&[cell[0], cell[1] - 1, cell[2]])
+                    })
+                })
+            }) {
+                return Some(format!("Remove {} first", name_of(&attachment.tech)));
+            }
+        }
+    }
+    for placement in &removed {
+        let Some(piece) = find_piece(pieces, &placement.tech) else {
+            continue;
+        };
+        if piece.cell_type != "Foundation" && !piece.cell_type.starts_with("WallFoundation") {
+            continue;
+        }
+        let cells = occupied_cells(piece, placement);
+        let blocked = placements
+            .iter()
+            .filter(|other| !ids.contains(&other.id))
+            .any(|other| {
+                find_piece(pieces, &other.tech).is_some_and(|other_piece| {
+                    occupied_cells(other_piece, other)
+                        .iter()
+                        .any(|cell| cells.contains(&[cell[0], cell[1] - 1, cell[2]]))
+                })
+            });
+        if blocked {
+            return Some("Remove the piece above this foundation first".into());
+        }
+    }
+    None
+}
+
 pub fn occupied_cells(piece: &Piece, placement: &Placement) -> BTreeSet<[i32; 3]> {
     let origin = grid(placement.position);
     piece
@@ -3262,6 +3361,42 @@ mod tests {
             wall_slot: Some(slot),
             ..Default::default()
         }
+    }
+    #[test]
+    fn deconstruction_blockers_follow_removal_set() {
+        let mut foundation = cell_piece("BaseFoundation", "Foundation", [2, 1, 2]);
+        foundation.cell_type = "Foundation".into();
+        let pieces = vec![
+            room(),
+            foundation,
+            component("BaseHatch", "wall"),
+            component("BaseBulkhead", "wall"),
+        ];
+        let placed = vec![
+            at(1, "BaseRoom", [0.; 3]),
+            at(2, "BaseRoom", [15., 0., 0.]),
+            at(3, "BaseFoundation", [0., -3.5, 0.]),
+        ];
+        let hatch = attached(10, "BaseHatch", 0);
+        // Attached hatch blocks its room, unless removed with it.
+        assert!(
+            deconstruction_blocker(&pieces, &placed, &[hatch.clone()], &[1].into())
+                .is_some_and(|blocker| blocker.contains("BaseHatch"))
+        );
+        assert!(deconstruction_blocker(&pieces, &placed, &[hatch], &[1, 10].into()).is_none());
+        // Bulkhead on room 1 east wall (slot 0, front cell x=3)
+        // blocks removing the room on the other side.
+        let bulkhead = attached(11, "BaseBulkhead", 0);
+        assert!(
+            deconstruction_blocker(&pieces, &placed, &[bulkhead], &[2].into())
+                .is_some_and(|blocker| blocker.contains("BaseBulkhead"))
+        );
+        // Foundation under room 1 blocks until the room goes too.
+        assert!(
+            deconstruction_blocker(&pieces, &placed, &[], &[3].into())
+                .is_some_and(|blocker| blocker.contains("above this foundation"))
+        );
+        assert!(deconstruction_blocker(&pieces, &placed, &[], &[1, 3].into()).is_none());
     }
     #[test]
     fn corridor_face_types_gate_side_top_and_bottom() {
