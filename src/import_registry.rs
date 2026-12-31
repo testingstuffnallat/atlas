@@ -169,6 +169,7 @@ pub struct Registry {
 
 /// Current extractor code fingerprint for a section, for
 /// fixtures that publish a section manifest.
+#[cfg(test)]
 pub fn section_code_fingerprint(key: &str) -> Option<&'static str> {
     let registry = registry();
     let part = registry.sections.iter().find(|part| part.key == key)?;
@@ -1521,6 +1522,7 @@ fn owned_file_digest(path: &Path) -> Option<(u64, u64, String)> {
 
 /// SHA-256 digest recorded for one owned section file, for
 /// fixtures that publish a section manifest.
+#[cfg(test)]
 pub fn owned_file_sha256(path: &Path) -> Option<String> {
     owned_file_digest(path).map(|(_, _, digest)| digest)
 }
