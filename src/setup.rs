@@ -2170,7 +2170,7 @@ impl Setup {
                 .map(|p| p.label.clone())
                 .unwrap_or_else(|| match key.as_str() {
                     "all" => "All Default Sections".to_owned(),
-                    "map" => "Map".to_owned(),
+                    "map" => "Map Features".to_owned(),
                     "unfinished" => "Unfinished".to_owned(),
                     _ => "Import Data".to_owned(),
                 }),
@@ -3757,7 +3757,7 @@ impl Setup {
         };
         let info = self.combined_info(&map_keys, &map_artifacts, statuses, artifact_statuses);
         crate::ui_polish::card_compact(ui, |ui| {
-            let (open, _) = self.group_header(ui, "map", "Map", true, &info, None);
+            let (open, _) = self.group_header(ui, "map", "Map Features", true, &info, None);
             if !open {
                 return;
             }
@@ -3921,7 +3921,8 @@ impl Setup {
             .collect();
         let terrain_info = self.combined_info(&[], &terrain_artifacts, statuses, artifact_statuses);
         crate::ui_polish::card_compact(ui, |ui| {
-            let (open, _) = self.group_header(ui, "terrain", "Terrain", true, &terrain_info, None);
+            let (open, _) =
+                self.group_header(ui, "terrain", "Map Terrain", true, &terrain_info, None);
             if !open {
                 return;
             }
@@ -4441,7 +4442,7 @@ mod tests {
         // Events expanded below; Crafting, Base Planning and
         // Unfinished collapsed, so their component rows hide.
         for label in [
-            "Map",
+            "Map Features",
             "Map Objects",
             "Map Overlays",
             "Texture Palette",
@@ -4450,7 +4451,7 @@ mod tests {
             "Terrain Mesh",
             "Texture Mapping",
             "Disabled",
-            "Terrain",
+            "Map Terrain",
             "Crafting",
             "Base Planning",
             "Tools",
@@ -4845,7 +4846,7 @@ mod tests {
         assert!(!labels.iter().any(|(s, _)| s == "Terrain Source"
             || s == "Terrain Detail"
             || s == "Show Map Imports"));
-        assert!(labels.iter().any(|(s, _)| s == "Map"));
+        assert!(labels.iter().any(|(s, _)| s == "Map Features"));
         assert!(labels.iter().any(|(s, _)| s == "Map Objects"));
         assert!(labels.iter().any(|(s, _)| s == "Map Overlays"));
         assert!(labels.iter().any(|(s, _)| s == "Texture Palette"));

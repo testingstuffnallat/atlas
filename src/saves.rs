@@ -11,6 +11,13 @@ use std::{
     time::SystemTime,
 };
 
+/// Snapshot stdout cap. Snapshot v3 (structures, signals,
+/// free placements) pushed a large real save past the old
+/// 64 MiB cap, truncating the JSON mid-value; the reader is
+/// Atlas's own embedded script over a local save, so the cap
+/// is a runaway guard, not a data limit.
+const MAX_SNAPSHOT_BYTES: usize = 512 * 1024 * 1024;
+
 /// State for the Saves tab. A failed refresh deliberately preserves `snapshot`.
 #[derive(Default)]
 pub struct Saves {
@@ -59,13 +66,21 @@ impl Saves {
                     &mut command,
                     Some(script.into_bytes()),
                     std::time::Duration::from_secs(120),
-                    64 * 1024 * 1024,
+                    MAX_SNAPSHOT_BYTES,
                     1024 * 1024,
                 )
                 .map_err(|e| format!("Cannot run the save reader: {e}"))?;
                 if output.status.success() {
-                    let mut value: Value = serde_json::from_slice(&output.stdout)
-                        .map_err(|e| format!("Invalid snapshot: {e}"))?;
+                    let mut value: Value = serde_json::from_slice(&output.stdout).map_err(|e| {
+                        if output.stdout.len() >= MAX_SNAPSHOT_BYTES {
+                            format!(
+                                "Save snapshot exceeds {} MiB; the save is too large for Atlas to load",
+                                MAX_SNAPSHOT_BYTES / (1024 * 1024)
+                            )
+                        } else {
+                            format!("Invalid snapshot: {e}")
+                        }
+                    })?;
                     let object = value
                         .as_object_mut()
                         .ok_or_else(|| "Invalid snapshot: not an object".to_owned())?;

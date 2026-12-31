@@ -431,9 +431,16 @@ impl Snapshot {
                     }
                 }
             }
-            if matches!(key.as_str(), "all" | "map") {
+            if key == "all" {
                 total.0 += artifacts.0;
                 total.1 += artifacts.1;
+            }
+            if key == "map" {
+                // Map Features owns Texture Palette only; terrain
+                // artifacts belong to the Map Terrain card.
+                let palette = size(&artifacts_root.join("palette"));
+                total.0 += palette.0;
+                total.1 += palette.1;
             }
             if key == "unfinished" {
                 total.0 += mesh_depth.0;
@@ -741,13 +748,16 @@ fn delete_artifacts(root: &Path, key: &str) -> Vec<crate::import_registry::Artif
         }
     };
     match key {
-        "all" | "map" => {
+        "all" => {
             add_dir("grids", "grids", &mut artifacts);
             add_dir("mesh", "meshes", &mut artifacts);
             add_dir("mapping", "mappings", &mut artifacts);
             if base.join("palette").exists() {
                 artifacts.push(ArtifactSelection::new("palette", "palette"));
             }
+        }
+        "map" if base.join("palette").exists() => {
+            artifacts.push(ArtifactSelection::new("palette", "palette"));
         }
         "unfinished" => add_mesh_depth(&base, &mut artifacts),
         _ => {}
@@ -782,7 +792,8 @@ fn delete_failure_keys(
     for failure_key in existing {
         let in_scope = failure_key.starts_with("map-artifact:")
             && match key {
-                "all" | "map" => !failure_key.starts_with("map-artifact:mesh-depth:"),
+                "all" => !failure_key.starts_with("map-artifact:mesh-depth:"),
+                "map" => failure_key.starts_with("map-artifact:palette:"),
                 "unfinished" => failure_key.starts_with("map-artifact:mesh-depth:"),
                 _ => false,
             };
@@ -1028,7 +1039,8 @@ impl Manager {
                     // All Default Sections status covers the
                     // default set only: a Mesh Depth failure
                     // belongs to the Unfinished row.
-                    "all" | "map" => !failure_key.starts_with("map-artifact:mesh-depth:"),
+                    "all" => !failure_key.starts_with("map-artifact:mesh-depth:"),
+                    "map" => failure_key.starts_with("map-artifact:palette:"),
                     "unfinished" => failure_key.starts_with("map-artifact:mesh-depth:"),
                     _ => false,
                 }
@@ -1339,7 +1351,7 @@ impl Manager {
                     game,
                     root,
                     "map",
-                    "Map",
+                    "Map Features",
                     true,
                     &failures,
                     |manager, ui| {
@@ -1392,7 +1404,7 @@ impl Manager {
                     let header = ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
                         toggle = triangle_toggle(ui, terrain_open);
-                        ui.strong("Terrain");
+                        ui.strong("Map Terrain");
                         if terrain_bytes > 0 {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Min),

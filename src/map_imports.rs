@@ -76,7 +76,13 @@ pub fn section_artifacts(
         .all()
         .into_iter()
         .filter(|status| status.present)
-        .filter(|status| key == "all" || status.artifact.kind != ArtifactKind::MeshDepth)
+        .filter(|status| match key {
+            "all" => true,
+            // Map Features owns Texture Palette only; terrain
+            // artifacts are imported from Map Terrain.
+            "map" => status.artifact.kind == ArtifactKind::Palette,
+            _ => status.artifact.kind != ArtifactKind::MeshDepth,
+        })
         .map(|status| status.artifact.clone())
         .collect();
     if !present.is_empty() {
@@ -84,6 +90,9 @@ pub fn section_artifacts(
     }
     if key == "all" {
         return map_artifacts::fresh_default_artifacts(game);
+    }
+    if key == "map" {
+        return vec![ArtifactRef::palette()];
     }
     let detail = match resolution {
         1024 => "4m",
