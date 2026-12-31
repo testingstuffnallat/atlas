@@ -37,6 +37,26 @@ pub(crate) struct ConnectionShape {
     pub(crate) polygons: Polygons,
 }
 
+/// Catalogue identity threaded to Inspect: category path, icon
+/// path, integrity contribution and the raw imported power
+/// record. Empty/zero/null when the catalogue has no piece.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PieceIdentity {
+    pub(crate) category: Vec<String>,
+    pub(crate) icon: String,
+    pub(crate) integrity: f32,
+    pub(crate) power: serde_json::Value,
+}
+
+fn identity_of(piece: Option<&Piece>) -> PieceIdentity {
+    piece.map_or_else(PieceIdentity::default, |piece| PieceIdentity {
+        category: piece.category.clone(),
+        icon: piece.icon.clone(),
+        integrity: piece.integrity,
+        power: piece.power.clone(),
+    })
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Entry {
     pub(crate) name: String,
@@ -48,6 +68,10 @@ pub(crate) struct Entry {
     pub(crate) unknown: bool,
     pub(crate) missing_shape: bool,
     pub(crate) placement_id: Option<u64>,
+    /// Attachment id for face/module pieces; merged partition
+    /// assemblies carry none (several attachments, one entry).
+    pub(crate) attachment_id: Option<u64>,
+    pub(crate) identity: PieceIdentity,
     pub(crate) base_id: u64,
     pub(crate) position: [f32; 3],
     pub(crate) levels: BTreeSet<i32>,
@@ -1016,6 +1040,8 @@ pub(crate) fn compose(
             unknown: piece.is_none(),
             missing_shape,
             placement_id: Some(placement.id),
+            attachment_id: None,
+            identity: identity_of(piece),
             base_id: placement.base_id,
             position: placement.position,
             levels: entry_levels(piece, placement),
@@ -1489,6 +1515,8 @@ pub(crate) fn compose(
                     unknown: false,
                     missing_shape,
                     placement_id: None,
+                    attachment_id: None,
+                    identity: identity_of(Some(piece)),
                     base_id: parent.base_id,
                     position: visual.position,
                     levels: levels.clone(),
@@ -1519,6 +1547,8 @@ pub(crate) fn compose(
                     unknown: false,
                     missing_shape,
                     placement_id: None,
+                    attachment_id: None,
+                    identity: identity_of(Some(piece)),
                     base_id: parent.base_id,
                     position: visual.door_position,
                     levels,
@@ -1554,6 +1584,8 @@ pub(crate) fn compose(
                     unknown: true,
                     missing_shape: false,
                     placement_id: None,
+                    attachment_id: Some(attachment.id),
+                    identity: PieceIdentity::default(),
                     base_id: parent.base_id,
                     position: parent.position,
                     levels: parent_levels,
@@ -1616,6 +1648,8 @@ pub(crate) fn compose(
             unknown: false,
             missing_shape,
             placement_id: None,
+            attachment_id: Some(attachment.id),
+            identity: identity_of(Some(piece)),
             base_id: parent.base_id,
             position,
             levels: levels.clone(),
@@ -1663,6 +1697,8 @@ pub(crate) fn compose(
             unknown: polygons.is_empty(),
             missing_shape,
             placement_id: Some(free.id),
+            attachment_id: None,
+            identity: identity_of(piece),
             base_id: free.base_id,
             position: free.position,
             levels: free_placement_levels(piece, free),

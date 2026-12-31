@@ -119,6 +119,18 @@ pub(crate) struct GeometryEntry {
     pub(crate) level: Option<i32>,
     pub(crate) deck: Option<String>,
     pub(crate) source_object_index: Option<usize>,
+    /// Saved object id this piece came from, when the plan or a
+    /// nearest same-TechType match identifies it. Storage hosts
+    /// resolve through this id.
+    pub(crate) source_object_id: Option<String>,
+    /// Base-plan placement/attachment identity, when composed
+    /// from a base plan.
+    pub(crate) placement_id: Option<u64>,
+    pub(crate) attachment_id: Option<u64>,
+    pub(crate) category: Vec<String>,
+    pub(crate) icon: String,
+    pub(crate) integrity: f32,
+    pub(crate) power: Value,
     pub(crate) missing_shape: bool,
     /// Saved object carries a storage container (filtration
     /// machine, alien containment, locker, ...). Its fallback
@@ -154,11 +166,13 @@ pub(crate) struct BasePlan {
     pub(crate) free_placements: Vec<FreePlacement>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Module {
     pub(crate) slot: String,
+    pub(crate) id: String,
     pub(crate) tech: String,
     pub(crate) name: String,
+    pub(crate) state: Value,
 }
 
 #[derive(Clone, Debug)]
@@ -169,6 +183,11 @@ pub(crate) struct Structure {
     pub(crate) tech: String,
     pub(crate) label: String,
     pub(crate) custom_name: Option<String>,
+    pub(crate) class_id: String,
+    pub(crate) health: Option<f64>,
+    /// (energy, max_energy) from the structure's own saved
+    /// EnergyMixin; absence is unknown, not zero.
+    pub(crate) energy: Option<(f64, Option<f64>)>,
     pub(crate) position: [f32; 3],
     pub(crate) rotation: [f32; 4],
     pub(crate) scale: [f32; 3],
@@ -214,6 +233,8 @@ pub(crate) struct Signal {
     pub(crate) visible: bool,
     pub(crate) display_in_manager: bool,
     pub(crate) source: String,
+    pub(crate) parent_id: Option<String>,
+    pub(crate) custom_name: Option<String>,
     pub(crate) layer: MapLayer,
 }
 
@@ -225,6 +246,9 @@ pub(crate) struct SaveObject {
     pub(crate) owner_id: Option<String>,
     pub(crate) tech: String,
     pub(crate) name: String,
+    pub(crate) class_id: String,
+    pub(crate) custom_name: Option<String>,
+    pub(crate) state: Value,
     pub(crate) category: String,
     pub(crate) kind: String,
     pub(crate) position: [f32; 3],
@@ -265,6 +289,61 @@ fn mark_storage_entries(entries: &mut [GeometryEntry], objects: &[SaveObject]) {
             claimed[index] = true;
             entries[index].storage = true;
         }
+    }
+}
+
+/// Link plan/footprint entries to their saved object: nearest
+/// unclaimed entry of the same TechType, one object per entry.
+/// Plan entries carry no object id of their own, so this is the
+/// same matching storage flagging already relied on; Inspect
+/// storage hosts resolve through the linked id.
+fn link_source_objects(entries: &mut [GeometryEntry], objects: &[SaveObject]) {
+    for object in objects {
+        if object.id.is_empty()
+            || entries
+                .iter()
+                .any(|entry| entry.source_object_id.as_deref() == Some(object.id.as_str()))
+        {
+            continue;
+        }
+        let nearest = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                entry.source_object_id.is_none()
+                    && !entry.tech.is_empty()
+                    && entry.tech == object.tech
+            })
+            .min_by(|(_, a), (_, b)| {
+                distance(a.position, object.position)
+                    .total_cmp(&distance(b.position, object.position))
+            })
+            .map(|(index, _)| index);
+        if let Some(index) = nearest {
+            entries[index].source_object_id = Some(object.id.clone());
+            entries[index].source_object_index = Some(object.index);
+        }
+    }
+}
+
+/// XZ area of one polygon (exterior minus holes), for
+/// smallest-polygon-wins piece picking.
+pub(crate) fn polygon_area(polygon: &Polygon) -> f32 {
+    fn ring_area(ring: &[[f32; 3]]) -> f32 {
+        let mut area = 0.0f32;
+        for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+            area += a[0] * b[2] - b[0] * a[2];
+        }
+        (area * 0.5).abs()
+    }
+    let holes: f32 = polygon.holes.iter().map(|hole| ring_area(hole)).sum();
+    (ring_area(&polygon.exterior) - holes).max(0.0)
+}
+
+impl GeometryEntry {
+    /// Total XZ footprint area across its polygons.
+    pub(crate) fn area(&self) -> f32 {
+        self.polygons.iter().map(polygon_area).sum()
     }
 }
 
@@ -364,6 +443,13 @@ impl Cache {
                 owner_id: id_string(&object["owner_id"]),
                 tech: string_field(object, &["tech", "tech_type", "prefab"]),
                 name: string_field(object, &["name"]),
+                class_id: string_field(object, &["class_id"]),
+                custom_name: object["custom_name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned),
+                state: object["state"].clone(),
                 category: string_field(object, &["category"]),
                 kind: string_field(object, &["object_kind", "kind", "category"]),
                 position,
@@ -403,6 +489,9 @@ impl Cache {
                     name
                 },
                 custom_name: None,
+                class_id: String::new(),
+                health: None,
+                energy: None,
                 position,
                 rotation: rotation(&base["world_rotation"]),
                 scale: scale(&base["world_scale"]),
@@ -455,6 +544,19 @@ impl Cache {
                 tech: string_field(structure, &["tech"]),
                 label,
                 custom_name,
+                class_id: string_field(structure, &["class_id"]),
+                health: structure["health"].as_f64().filter(|v| v.is_finite()),
+                energy: structure["energy"]["energy"]
+                    .as_f64()
+                    .filter(|v| v.is_finite())
+                    .map(|energy| {
+                        (
+                            energy,
+                            structure["energy"]["max_energy"]
+                                .as_f64()
+                                .filter(|v| v.is_finite()),
+                        )
+                    }),
                 position,
                 rotation: rotation(&structure["rotation"]),
                 scale: scale(&structure["scale"]),
@@ -506,6 +608,12 @@ impl Cache {
                 visible: signal["visible"].as_bool().unwrap_or(true),
                 display_in_manager: signal["display_in_manager"].as_bool().unwrap_or(true),
                 source: string_field(signal, &["source"]),
+                parent_id: id_string(&signal["parent_id"]),
+                custom_name: signal["custom_name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned),
                 layer: layer_for(position),
             });
         }
@@ -825,6 +933,13 @@ impl Cache {
                         level: None,
                         deck: None,
                         source_object_index: Some(object.index),
+                        source_object_id: (!object.id.is_empty()).then(|| object.id.clone()),
+                        placement_id: None,
+                        attachment_id: None,
+                        category: piece.map_or_else(Vec::new, |piece| piece.category.clone()),
+                        icon: piece.map_or_else(String::new, |piece| piece.icon.clone()),
+                        integrity: piece.map_or(0.0, |piece| piece.integrity),
+                        power: piece.map_or(Value::Null, |piece| piece.power.clone()),
                         missing_shape,
                         storage: object.is_storage(),
                     };
@@ -839,6 +954,7 @@ impl Cache {
 
             if let Some(owned) = objects_by_owner.get(&structure.id) {
                 mark_storage_entries(&mut structure.entries, owned);
+                link_source_objects(&mut structure.entries, owned);
             }
             structure
                 .entries
@@ -896,6 +1012,13 @@ impl Cache {
                     level: None,
                     deck: None,
                     source_object_index: Some(object.index),
+                    source_object_id: (!object.id.is_empty()).then(|| object.id.clone()),
+                    placement_id: None,
+                    attachment_id: None,
+                    category: piece.category.clone(),
+                    icon: piece.icon.clone(),
+                    integrity: piece.integrity,
+                    power: piece.power.clone(),
                     missing_shape,
                     storage: object.is_storage(),
                 };
@@ -906,7 +1029,20 @@ impl Cache {
                     kind: "Constructable".to_owned(),
                     tech: object.tech.clone(),
                     label: piece.display_label(),
-                    custom_name: None,
+                    custom_name: object.custom_name.clone(),
+                    class_id: object.class_id.clone(),
+                    health: object.state["health"].as_f64().filter(|v| v.is_finite()),
+                    energy: object.state["energy"]
+                        .as_f64()
+                        .filter(|v| v.is_finite())
+                        .map(|energy| {
+                            (
+                                energy,
+                                object.state["max_energy"]
+                                    .as_f64()
+                                    .filter(|v| v.is_finite()),
+                            )
+                        }),
                     position: object.position,
                     rotation: object.rotation,
                     scale: object.scale,
@@ -1019,6 +1155,7 @@ fn compose_base_entries(
             entry.position,
             &entry.levels,
             missing_shape,
+            Some(entry),
         ));
     }
     for join in &composed.joins {
@@ -1093,6 +1230,7 @@ fn compose_base_entries(
             join.position,
             &join.levels,
             false,
+            None,
         ));
     }
     entries
@@ -1142,6 +1280,7 @@ fn world_entry(
     local_position: [f32; 3],
     levels: &BTreeSet<i32>,
     missing_shape: bool,
+    piece: Option<&base_floorplan::Entry>,
 ) -> GeometryEntry {
     let position = world_point(structure, local_position);
     let y_range = if levels.is_empty() {
@@ -1178,6 +1317,13 @@ fn world_entry(
         level: levels.iter().next().copied(),
         deck: None,
         source_object_index: None,
+        source_object_id: None,
+        placement_id: piece.and_then(|piece| piece.placement_id),
+        attachment_id: piece.and_then(|piece| piece.attachment_id),
+        category: piece.map_or_else(Vec::new, |piece| piece.identity.category.clone()),
+        icon: piece.map_or_else(String::new, |piece| piece.identity.icon.clone()),
+        integrity: piece.map_or(0.0, |piece| piece.identity.integrity),
+        power: piece.map_or(Value::Null, |piece| piece.identity.power.clone()),
         missing_shape,
         storage: false,
     };
@@ -1339,6 +1485,13 @@ fn imported_entry(
         level,
         deck,
         source_object_index: None,
+        source_object_id: None,
+        placement_id: None,
+        attachment_id: None,
+        category: Vec::new(),
+        icon: String::new(),
+        integrity: 0.0,
+        power: Value::Null,
         missing_shape,
         storage: false,
     };
@@ -1791,6 +1944,8 @@ fn module_list(value: &Value) -> Vec<Module> {
                 }
                 Some(Module {
                     slot: string_field(item, &["slot"]),
+                    id: string_field(item, &["id"]),
+                    state: item["state"].clone(),
                     tech: if tech.is_empty() { name.clone() } else { tech },
                     name: if name.is_empty() {
                         string_field(item, &["tech"])
@@ -1802,6 +1957,8 @@ fn module_list(value: &Value) -> Vec<Module> {
             // Legacy snapshots stored display strings only.
             Value::String(text) if !text.is_empty() => Some(Module {
                 slot: String::new(),
+                id: String::new(),
+                state: Value::Null,
                 tech: text.clone(),
                 name: text.clone(),
             }),
@@ -1988,6 +2145,8 @@ mod tests {
             cache.structures[1].modules,
             vec![Module {
                 slot: "SeamothModule1".into(),
+                id: String::new(),
+                state: Value::Null,
                 tech: "SeamothSolarCharge".into(),
                 name: "Seamoth Solar Charger".into(),
             }]
@@ -2042,6 +2201,13 @@ mod tests {
             level: None,
             deck: None,
             source_object_index: None,
+            source_object_id: None,
+            placement_id: None,
+            attachment_id: None,
+            category: Vec::new(),
+            icon: String::new(),
+            integrity: 0.0,
+            power: Value::Null,
             missing_shape: true,
             storage: false,
         };
@@ -2052,6 +2218,9 @@ mod tests {
             owner_id: None,
             tech: tech.into(),
             name: String::new(),
+            class_id: String::new(),
+            custom_name: None,
+            state: Value::Null,
             category: kind.into(),
             kind: kind.into(),
             position: [x, 0.0, 0.0],
@@ -2114,6 +2283,9 @@ mod tests {
             tech: String::new(),
             label: "Home".into(),
             custom_name: None,
+            class_id: String::new(),
+            health: None,
+            energy: None,
             position: [100.0, -20.0, 30.0],
             rotation: identity(),
             scale: [1.0; 3],
@@ -2148,6 +2320,8 @@ mod tests {
         let mut structure = test_structure("PrawnSuit");
         structure.modules = vec![Module {
             slot: "ExosuitArmRight".into(),
+            id: String::new(),
+            state: Value::Null,
             tech: "ExosuitDrillArmModule".into(),
             name: "Prawn Suit Drill Arm".into(),
         }];
@@ -2347,6 +2521,9 @@ mod tests {
             tech: "EscapePod".into(),
             label: "Lifepod".into(),
             custom_name: None,
+            class_id: String::new(),
+            health: None,
+            energy: None,
             position: [10.0, 0.0, 20.0],
             rotation: identity(),
             scale: [1.0; 3],

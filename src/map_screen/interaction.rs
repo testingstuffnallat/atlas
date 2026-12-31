@@ -23,6 +23,23 @@ pub(crate) fn derive_map_layer(
 /// of reserving two permanently blank lines under it.
 type SaveCandidate = (u8, f32, Pick, String);
 
+/// Floor-plan entry pick: base and Cyclops pieces are
+/// individually inspectable; other structures select whole.
+fn piece_pick(
+    structure: &crate::save_map::Structure,
+    structure_index: usize,
+    entry_index: usize,
+) -> Pick {
+    if structure.is_base() || structure.kind == "Cyclops" {
+        Pick::BasePiece {
+            structure: structure_index,
+            entry: entry_index,
+        }
+    } else {
+        Pick::SaveStructure(structure_index)
+    }
+}
+
 fn better_candidate(current: &mut Option<SaveCandidate>, candidate: SaveCandidate) {
     if current
         .as_ref()
@@ -217,6 +234,7 @@ impl Atlas {
                             crate::ui_polish::checkbox_top(ui, &mut self.show_markers, "Show Markers");
                             if ui.toggle_value(&mut self.placing_pin, "Place Marker").changed() && self.placing_pin { self.show_markers = true; }
                             let mut remove = None;
+                            let mut pin_nav = None;
                             for (index, pin) in self.pins.iter_mut().enumerate() {
                                 let selected = selected_pin == Some(index);
                                 let frame = if selected {
@@ -262,9 +280,7 @@ impl Atlas {
                                     )
                                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                                 if row_response.clicked() {
-                                    self.pick = Some(Pick::Pin(index));
-                                    self.revealed_pin = Some(index);
-                                    self.inspect_entity = None;
+                                    pin_nav = Some(index);
                                 }
                                 let response = frame.show(ui, |ui| {
                                     // Same full-width box as every
@@ -303,9 +319,7 @@ impl Atlas {
                                             )
                                             .clicked()
                                             {
-                                                self.pick = Some(Pick::Pin(index));
-                                                self.revealed_pin = Some(index);
-                                                self.inspect_entity = None;
+                                                pin_nav = Some(index);
                                             }
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -380,6 +394,10 @@ impl Atlas {
                                     response.scroll_to_me(Some(egui::Align::Center));
                                     self.revealed_pin = Some(index);
                                 }
+                            }
+                            if let Some(index) = pin_nav {
+                                self.navigate_pick(Some(Pick::Pin(index)));
+                                self.revealed_pin = Some(index);
                             }
                             if let Some(index) = remove {
                                 self.remove_pin(index);
@@ -853,8 +871,7 @@ impl Atlas {
                                     self.selected.clear();
                                     self.selected_biome = None;
                                     self.highlight = None;
-                                    self.pick = None;
-                                    self.inspect_entity = None;
+                                    self.navigate_pick(None);
                                     self.dirty = true;
                                 }
                                 crate::ui_polish::search_field(ui, &mut self.search, "Search objects…");
@@ -1873,7 +1890,8 @@ impl Atlas {
                 // Suppress the hover caption when the hovered entity
                 // already carries its permanent label on the map.
                 let hover_labelled = match &hover_candidate {
-                    Some((_, _, Pick::SaveStructure(index), _)) => self
+                    Some((_, _, Pick::SaveStructure(index), _))
+                    | Some((_, _, Pick::BasePiece { structure: index, .. }, _)) => self
                         .save_map
                         .structures
                         .get(*index)
@@ -1932,22 +1950,13 @@ impl Atlas {
                             height: None,
                             color: crate::map_screen::default_pin_color(),
                         });
-                        self.pick = Some(Pick::Pin(self.pins.len() - 1));
-                        self.inspect_entity = None;
+                        self.navigate_pick(Some(Pick::Pin(self.pins.len() - 1)));
                         self.placing_pin = false;
                     }
                 } else if response.clicked() {
-                    self.pick = hover_candidate.map(|(_, _, pick, _)| pick);
-                    match self.pick {
-                        Some(Pick::Object(i)) => self.inspect_entity = Some(self.objects[i].entity),
-                        Some(
-                            Pick::Pin(_)
-                            | Pick::Site(_)
-                            | Pick::SaveStructure(_)
-                            | Pick::SaveSignal(_),
-                        ) => self.inspect_entity = None,
-                        _ => {}
-                    }
+                    let target = hover_candidate
+                        .map(|(_, _, pick, _)| self.resolve_candidate(pick));
+                    self.navigate_pick(target);
                     if let Some(mouse) = mouse {
                         let pos = unproject([(mouse - mid).x, (mouse - mid).y], self.center, scale);
                         let region = self.biome_at(pos);
@@ -2051,6 +2060,13 @@ impl Atlas {
                             .signals
                             .get(i)
                             .map(|signal| signal.position)
+                            .unwrap_or([0.0; 3]),
+                        Pick::BasePiece { structure, entry } => self
+                            .save_map
+                            .structures
+                            .get(structure)
+                            .and_then(|structure| structure.entries.get(entry))
+                            .map(|entry| entry.position)
                             .unwrap_or([0.0; 3]),
                     };
                     let point = screen(p[0], p[2]);
@@ -2389,7 +2405,11 @@ impl Atlas {
             if !rect.intersects(bounds) {
                 continue;
             }
-            let selected = self.pick == Some(Pick::SaveStructure(index));
+            let selected = self.pick == Some(Pick::SaveStructure(index))
+                || matches!(
+                    self.pick,
+                    Some(Pick::BasePiece { structure, .. }) if structure == index
+                );
             let structure_alpha = self.save_dim_alpha(
                 structure.position,
                 structure.y_range,
@@ -2575,9 +2595,9 @@ impl Atlas {
                                 better_candidate(
                                     &mut candidate,
                                     (
-                                        if entry.class.interior() { 3 } else { 4 },
+                                        4,
                                         distance,
-                                        Pick::SaveStructure(index),
+                                        piece_pick(structure, index, entry_index),
                                         entry.name.clone(),
                                     ),
                                 );
@@ -2651,13 +2671,15 @@ impl Atlas {
                         .iter()
                         .any(|polygon| crate::save_map::point_in_polygon(world, polygon))
                     {
-                        let point = screen(entry.position[0], entry.position[2]);
+                        // Smallest containing polygon wins, so a
+                        // locker inside a room picks the locker,
+                        // not whichever centre is nearer.
                         better_candidate(
                             &mut candidate,
                             (
-                                if entry.class.interior() { 3 } else { 4 },
-                                mouse.distance_sq(point),
-                                Pick::SaveStructure(index),
+                                3,
+                                entry.area(),
+                                piece_pick(structure, index, entry_index),
                                 entry.name.clone(),
                             ),
                         );

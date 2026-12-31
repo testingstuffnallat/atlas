@@ -61,6 +61,74 @@ pub(crate) enum Pick {
     SaveSlot(usize),
     SaveStructure(usize),
     SaveSignal(usize),
+    /// One floor-plan entry of a base or Cyclops: indexes into
+    /// `save_map.structures[structure].entries[entry]`.
+    BasePiece { structure: usize, entry: usize },
+}
+
+/// One Inspect navigation state: map pick, technical-details
+/// entity and inspected item id.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NavState {
+    pub(crate) pick: Option<Pick>,
+    pub(crate) inspect_entity: Option<usize>,
+    pub(crate) inspect_item: Option<String>,
+}
+
+/// Browser-style back/forward history for Inspect. A new
+/// navigation clears the forward stack.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct InspectHistory {
+    back: Vec<NavState>,
+    forward: Vec<NavState>,
+}
+
+impl InspectHistory {
+    pub(crate) fn can_back(&self) -> bool {
+        !self.back.is_empty()
+    }
+    pub(crate) fn can_forward(&self) -> bool {
+        !self.forward.is_empty()
+    }
+    /// Record leaving `current` for a new navigation.
+    pub(crate) fn navigate(&mut self, current: NavState) {
+        self.back.push(current);
+        self.forward.clear();
+    }
+    pub(crate) fn go_back(&mut self, current: NavState) -> Option<NavState> {
+        let previous = self.back.pop()?;
+        self.forward.push(current);
+        Some(previous)
+    }
+    pub(crate) fn go_forward(&mut self, current: NavState) -> Option<NavState> {
+        let next = self.forward.pop()?;
+        self.back.push(current);
+        Some(next)
+    }
+    pub(crate) fn clear(&mut self) {
+        self.back.clear();
+        self.forward.clear();
+    }
+}
+
+/// First click on a base/Cyclops selects the structure (Base or
+/// Vehicle Data); clicking a piece of the already-selected
+/// structure selects that piece. A different structure always
+/// starts at its structure data.
+pub(crate) fn click_target(current: Option<Pick>, candidate: Pick) -> Pick {
+    if let Pick::BasePiece { structure, .. } = candidate {
+        let already = matches!(
+            current,
+            Some(Pick::SaveStructure(index)) if index == structure
+        ) || matches!(
+            current,
+            Some(Pick::BasePiece { structure: index, .. }) if index == structure
+        );
+        if !already {
+            return Pick::SaveStructure(structure);
+        }
+    }
+    candidate
 }
 pub(crate) fn pick_after_pin_removal(pick: Option<Pick>, removed: usize) -> Option<Pick> {
     match pick {
@@ -219,6 +287,10 @@ pub(crate) struct Atlas {
     pub(crate) hover_highlight: Option<egui::TextureHandle>,
     pub(crate) group_markers: bool,
     pub(crate) inspect_entity: Option<usize>,
+    /// Inspected saved item id (inspect_items), when Item Data
+    /// is showing over the current pick.
+    pub(crate) inspect_item: Option<String>,
+    pub(crate) inspect_history: InspectHistory,
     pub(crate) tech_info: serde_json::Value,
     pub(crate) highlight: Option<egui::TextureHandle>,
     pub(crate) object_layers: Vec<MapLayer>,
@@ -790,6 +862,8 @@ impl Atlas {
             hover_highlight: None,
             group_markers: false,
             inspect_entity: None,
+            inspect_item: None,
+            inspect_history: InspectHistory::default(),
             tech_info: serde_json::from_str(assets::text("tech-info.json"))
                 .expect("Game TechType information"),
             highlight: None,
@@ -875,6 +949,96 @@ impl Atlas {
         }
         self.pins.remove(index);
         self.pick = pick_after_pin_removal(self.pick, index);
+    }
+    pub(crate) fn nav_state(&self) -> NavState {
+        NavState {
+            pick: self.pick,
+            inspect_entity: self.inspect_entity,
+            inspect_item: self.inspect_item.clone(),
+        }
+    }
+    fn apply_nav(&mut self, state: NavState) {
+        self.pick = state.pick;
+        self.inspect_entity = state.inspect_entity;
+        self.inspect_item = state.inspect_item;
+    }
+    /// Navigate Inspect to a new state, recording history.
+    /// Navigating to the current state is a no-op.
+    pub(crate) fn navigate_to(&mut self, next: NavState) {
+        let current = self.nav_state();
+        if current == next {
+            return;
+        }
+        self.inspect_history.navigate(current);
+        self.apply_nav(next);
+    }
+    pub(crate) fn navigate_pick(&mut self, pick: Option<Pick>) {
+        let inspect_entity = match pick {
+            Some(Pick::Object(i)) => self.objects.get(i).map(|object| object.entity),
+            _ => None,
+        };
+        self.navigate_to(NavState {
+            pick,
+            inspect_entity,
+            inspect_item: None,
+        });
+    }
+    pub(crate) fn navigate_item(&mut self, item_id: String) {
+        let mut next = self.nav_state();
+        next.inspect_item = Some(item_id);
+        self.navigate_to(next);
+    }
+    pub(crate) fn history_back(&mut self) {
+        if let Some(previous) = self.inspect_history.go_back(self.nav_state()) {
+            self.apply_nav(previous);
+        }
+    }
+    pub(crate) fn history_forward(&mut self) {
+        if let Some(next) = self.inspect_history.go_forward(self.nav_state()) {
+            self.apply_nav(next);
+        }
+    }
+    /// Resolve a raw map candidate to the unified selection for
+    /// its entity: a signal or saved-object icon belonging to a
+    /// floor-plan structure selects that structure, and a base
+    /// piece candidate follows first-click structure selection.
+    pub(crate) fn resolve_candidate(&self, candidate: Pick) -> Pick {
+        let resolved = match candidate {
+            Pick::SaveSignal(index) => self
+                .save_map
+                .signals
+                .get(index)
+                .and_then(|signal| signal.owner_id.as_deref())
+                .and_then(|owner| {
+                    self.save_map
+                        .structures
+                        .iter()
+                        .position(|structure| structure.id == owner)
+                        .map(Pick::SaveStructure)
+                        .or_else(|| {
+                            self.save_map
+                                .objects
+                                .iter()
+                                .find(|object| object.id == owner)
+                                .map(|object| Pick::SaveObject(object.index))
+                        })
+                })
+                .unwrap_or(candidate),
+            Pick::SaveObject(index) => self
+                .save
+                .as_ref()
+                .and_then(|save| save["map_objects"][index]["id"].as_str())
+                .and_then(|id| {
+                    self.save_map
+                        .structures
+                        .iter()
+                        .position(|structure| structure.id == id)
+                        .map(Pick::SaveStructure)
+                })
+                .unwrap_or(candidate),
+            other => other,
+        };
+        click_target(self.pick, resolved)
     }
     /// Rebuild the loaded-object index only when a new immutable snapshot arrives.
     // Rebuild save-derived indexes only when the snapshot or naming mode changes.
@@ -989,6 +1153,8 @@ impl Atlas {
         }
         if !same_snapshot {
             self.pick = None;
+            self.inspect_item = None;
+            self.inspect_history.clear();
             let mut save_map = std::mem::take(&mut self.save_map);
             save_map.set_snapshot(save.as_deref(), |position| self.saved_layer(position, None));
             self.save_map = save_map;
@@ -2191,7 +2357,12 @@ impl Atlas {
                 }
                 let inspected = match self.pick {
                     Some(Pick::SaveObject(i)) => self.save_entity_indices.get(i).copied().flatten(),
-                    Some(Pick::SaveSlot(_) | Pick::SaveStructure(_) | Pick::SaveSignal(_)) => None,
+                    Some(
+                        Pick::SaveSlot(_)
+                        | Pick::SaveStructure(_)
+                        | Pick::SaveSignal(_)
+                        | Pick::BasePiece { .. },
+                    ) => None,
                     _ => self.inspect_entity,
                 };
                 let Some(i) = inspected else {
@@ -2353,7 +2524,7 @@ impl Atlas {
             return;
         }
 
-        if let Some(Pick::SaveStructure(i)) = self.pick {
+        if let Some(Pick::SaveStructure(i) | Pick::BasePiece { structure: i, .. }) = self.pick {
             let Some(structure) = self.save_map.structures.get(i) else {
                 self.pick = None;
                 ui.label("Select a marker to inspect it.");
@@ -2629,7 +2800,8 @@ impl Atlas {
             | Pick::SaveObject(_)
             | Pick::SaveSlot(_)
             | Pick::SaveStructure(_)
-            | Pick::SaveSignal(_) => {
+            | Pick::SaveSignal(_)
+            | Pick::BasePiece { .. } => {
                 unreachable!("Saved marker details handled above")
             }
             Pick::Object(i) => {
@@ -2767,8 +2939,8 @@ pub(crate) fn structure_kind_enabled(
 #[cfg(test)]
 mod search_index_tests {
     use super::{
-        MapLayer, Pick, group_haystack, kind_color, parallel_map, pick_after_pin_removal,
-        resolve_biome_layer, structure_kind_enabled,
+        InspectHistory, MapLayer, NavState, Pick, click_target, group_haystack, kind_color,
+        parallel_map, pick_after_pin_removal, resolve_biome_layer, structure_kind_enabled,
     };
     #[test]
     fn biome_layers_resolve_to_themselves() {
@@ -2800,6 +2972,77 @@ mod search_index_tests {
             pick_after_pin_removal(Some(Pick::Object(3)), 0),
             Some(Pick::Object(3))
         );
+    }
+    #[test]
+    fn first_click_selects_structure_then_piece() {
+        let piece = Pick::BasePiece {
+            structure: 2,
+            entry: 5,
+        };
+        // Unselected or a different base: structure data first.
+        assert_eq!(click_target(None, piece), Pick::SaveStructure(2));
+        assert_eq!(
+            click_target(Some(Pick::SaveStructure(1)), piece),
+            Pick::SaveStructure(2)
+        );
+        assert_eq!(
+            click_target(
+                Some(Pick::BasePiece {
+                    structure: 1,
+                    entry: 0
+                }),
+                piece
+            ),
+            Pick::SaveStructure(2)
+        );
+        // Same structure selected: the piece itself.
+        assert_eq!(
+            click_target(Some(Pick::SaveStructure(2)), piece),
+            piece
+        );
+        assert_eq!(
+            click_target(
+                Some(Pick::BasePiece {
+                    structure: 2,
+                    entry: 1
+                }),
+                piece
+            ),
+            piece
+        );
+        // Non-piece candidates pass through.
+        assert_eq!(
+            click_target(None, Pick::SaveSignal(3)),
+            Pick::SaveSignal(3)
+        );
+    }
+    #[test]
+    fn history_back_forward_and_forward_clears_on_navigate() {
+        let state = |pick| NavState {
+            pick: Some(pick),
+            inspect_entity: None,
+            inspect_item: None,
+        };
+        let a = state(Pick::Pin(0));
+        let b = state(Pick::SaveStructure(1));
+        let c = NavState {
+            pick: Some(Pick::SaveStructure(1)),
+            inspect_entity: None,
+            inspect_item: Some("item-1".into()),
+        };
+        let mut history = InspectHistory::default();
+        assert!(!history.can_back() && !history.can_forward());
+        history.navigate(a.clone());
+        history.navigate(b.clone());
+        assert!(history.can_back() && !history.can_forward());
+        assert_eq!(history.go_back(c.clone()), Some(b.clone()));
+        assert!(history.can_forward());
+        assert_eq!(history.go_forward(b.clone()), Some(c.clone()));
+        assert_eq!(history.go_back(c.clone()), Some(b));
+        // A fresh navigation from here clears forward.
+        history.navigate(state(Pick::Pin(0)));
+        assert!(!history.can_forward());
+        assert_eq!(history.go_forward(a.clone()), None);
     }
     #[test]
     fn category_palette_is_muted_and_distinguishable() {
