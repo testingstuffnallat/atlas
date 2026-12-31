@@ -1920,7 +1920,7 @@ impl DistributionApp {
             if let Some(error) = &self.map_error {
                 crate::ui_polish::error_label(ui, error);
             }
-            if self.saves.snapshot_for_active().is_some() {
+            if self.saves.snapshot_for_active().is_some() && self.saves.show_map_toolbar(ui.ctx()) {
                 ui.separator();
                 *manage_save = self.saves.map_toolbar_contents(ui);
             }

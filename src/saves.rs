@@ -52,6 +52,10 @@ pub struct Saves {
     /// consumes it to turn Floor Plans and Show Interior on,
     /// overriding a persisted off. Held until the map exists.
     load_finished_pending: bool,
+    /// Show the save snapshot controls in the Map toolbar.
+    /// Default off, persisted in egui state.
+    show_map_toolbar: bool,
+    show_map_toolbar_loaded: bool,
 }
 
 /// One save folder found under the game install's
@@ -887,8 +891,23 @@ impl Saves {
             self.read(ctx);
         }
     }
+    /// Load the persisted Show Map Toolbar toggle once. The map
+    /// toolbar can render before the Saves tab ever opens, so
+    /// both entry points load it.
+    pub fn show_map_toolbar(&mut self, ctx: &egui::Context) -> bool {
+        if !self.show_map_toolbar_loaded {
+            self.show_map_toolbar_loaded = true;
+            self.show_map_toolbar = ctx
+                .data_mut(|data| data.get_persisted::<bool>(egui::Id::new("show-map-toolbar")))
+                .unwrap_or(false);
+        }
+        self.show_map_toolbar
+    }
     /// Save snapshot controls for the shared map toolbar row.
     pub fn map_toolbar_contents(&mut self, ui: &mut egui::Ui) -> bool {
+        if !self.show_map_toolbar(ui.ctx()) {
+            return false;
+        }
         let Some(save) = &self.snapshot else {
             return false;
         };
@@ -973,6 +992,17 @@ impl Saves {
             ui.label("Read-Only Saves").hover_text_once(
                 "Choose your save folder. Saves are read-only; refresh after saving in-game.",
             );
+            self.show_map_toolbar(ctx);
+            if ui
+                .checkbox(&mut self.show_map_toolbar, "Show Map Toolbar")
+                .hover_text_once("Show the loaded save, Refresh Save and Save Details in the Map toolbar.")
+                .changed()
+            {
+                let value = self.show_map_toolbar;
+                ctx.data_mut(|data| {
+                    data.insert_persisted(egui::Id::new("show-map-toolbar"), value)
+                });
+            }
             ui.add_enabled_ui(self.receiver.is_none() && self.picker.is_none(), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let reserved = crate::ui_polish::button_width(ui, "Choose Save…")
