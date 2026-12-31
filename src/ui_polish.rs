@@ -2621,6 +2621,21 @@ pub fn group_header_height(ui: &egui::Ui, title: &str, count: usize, width: f32)
 /// animation survives rows shifting as groups open and close.
 /// Returns true when clicked; the caller owns the open state and
 /// indents the rows below by `COLLAPSING_INDENT`.
+
+/// Animated openness for a virtualised group, sharing the
+/// header triangle's animation identity so triangle rotation
+/// and body shrink stay in step.
+pub fn group_openness(ui: &egui::Ui, id_salt: impl std::hash::Hash, open: bool) -> f32 {
+    ui.ctx()
+        .animate_bool_responsive(ui.make_persistent_id(("group-header", id_salt)), open)
+}
+
+/// Row height while its group animates: the row and the spacing
+/// after it shrink together, reaching exactly -spacing when
+/// closed so the virtual list extent cancels the spacing too.
+pub fn animated_group_row_height(base: f32, openness: f32, spacing_y: f32) -> f32 {
+    (base + spacing_y) * openness.clamp(0.0, 1.0) - spacing_y
+}
 pub fn group_header_row(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash,
@@ -2634,9 +2649,7 @@ pub fn group_header_row(
     // remaining panel height in a plain layout.
     let height = group_header_height(ui, title, count, width).min(ui.available_height().max(0.0));
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
-    let openness = ui
-        .ctx()
-        .animate_bool_responsive(ui.make_persistent_id(("group-header", id_salt)), open);
+    let openness = group_openness(ui, id_salt, open);
     if ui.is_rect_visible(rect) {
         let text_color = ui.style().interact(&response).text_color();
         paint_collapsing_triangle(ui, rect, openness, text_color);
@@ -2649,9 +2662,14 @@ pub fn group_header_row(
         );
         ui.painter().galley(pos, galley, text_color);
     }
-    response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response.clicked() {
+        // Match CollapsingHeader: no focus outline after a click.
+        response.surrender_focus();
+        true
+    } else {
+        false
+    }
 }
 
 /// A row of buttons or selectable mode labels that stacks whole
@@ -2697,7 +2715,10 @@ pub fn base_icon_button(ui: &mut egui::Ui, icon: BaseIcon, tooltip: &str) -> egu
 /// icons) reuse the same drawing.
 pub fn paint_base_icon(ui: &egui::Ui, rect: egui::Rect, icon: BaseIcon, color: Color32) {
     let c = rect.center();
-    let unit = rect.width().min(rect.height()) * 0.32;
+    // Glyphs span roughly 1.5-1.76 units, so half the rect
+    // fills the slot like the imported destination icons
+    // instead of sitting at half their size.
+    let unit = rect.width().min(rect.height()) * 0.5;
     let stroke = egui::Stroke::new(1.4_f32, color);
     let p = |x: f32, y: f32| c + egui::vec2(x * unit, y * unit);
     let line = |a: (f32, f32), b: (f32, f32)| {
@@ -4472,7 +4493,7 @@ pub fn exact_height_row<R>(
     height: f32,
     content: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
-    let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), height));
+    let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), height.max(0.0)));
     // Not `scope_builder`: it advances the parent cursor to the
     // child's used rect, undoing the exact reservation above. The
     // stable id keeps widget ids inside the row from shifting as a
@@ -4483,6 +4504,8 @@ pub fn exact_height_row<R>(
             .max_rect(rect)
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
+    // A group row mid-shrink must not paint over the rows below.
+    child.set_clip_rect(rect.intersect(ui.clip_rect()));
     content(&mut child)
 }
 

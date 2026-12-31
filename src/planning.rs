@@ -2011,7 +2011,7 @@ impl Tools {
                     let searching = !query.is_empty();
                     enum Row {
                         Header(String, usize, bool),
-                        Tech(String),
+                        Tech(String, String, bool),
                     }
                     let grouped = self.group != "none";
                     let mut flat: Vec<Row> = Vec::new();
@@ -2021,9 +2021,14 @@ impl Tools {
                         if grouped {
                             flat.push(Row::Header(group.clone(), techs.len(), open));
                         }
-                        if open || !grouped {
-                            flat.extend(techs.iter().cloned().map(Row::Tech));
-                        }
+                        // Closed groups keep rows for shrink animation;
+                        // ungrouped rows are always open.
+                        flat.extend(
+                            techs
+                                .iter()
+                                .cloned()
+                                .map(|tech| Row::Tech(tech, group.clone(), open || !grouped)),
+                        );
                     }
                     let content_width =
                         (ui.available_width() - crate::ui_polish::SCROLLBAR_INSET).max(24.0);
@@ -2038,7 +2043,7 @@ impl Tools {
                             Row::Header(group, count, open) => {
                                 (0, group.clone(), count.to_string(), *open, grouped)
                             }
-                            Row::Tech(tech) => (
+                            Row::Tech(tech, ..) => (
                                 1,
                                 tech.clone(),
                                 data.blueprint_label(tech),
@@ -2058,7 +2063,7 @@ impl Tools {
                                         content_width,
                                     )
                                 }
-                                Row::Tech(tech) => {
+                                Row::Tech(tech, ..) => {
                                     let display = data.blueprint_label(tech);
                                     crate::ui_polish::selectable_icon_row_height(
                                         ui,
@@ -2074,6 +2079,25 @@ impl Tools {
                             })
                             .collect()
                     });
+                    let spacing_y = ui.spacing().item_spacing.y;
+                    let heights: Vec<f32> = flat
+                        .iter()
+                        .zip(heights.iter())
+                        .map(|(row, base)| match row {
+                            Row::Tech(_, group, open) if grouped => {
+                                crate::ui_polish::animated_group_row_height(
+                                    *base,
+                                    crate::ui_polish::group_openness(
+                                        ui,
+                                        ("blueprint-group", &self.group, group),
+                                        *open,
+                                    ),
+                                    spacing_y,
+                                )
+                            }
+                            _ => *base,
+                        })
+                        .collect();
                     crate::ui_polish::bounded_variable_virtual_list_scroll(
                         ui,
                         "blueprint-catalog",
@@ -2102,7 +2126,7 @@ impl Tools {
                                                 }
                                             }
                                         }
-                                        Row::Tech(tech) => {
+                                        Row::Tech(tech, ..) => {
                                             let known = known(tech);
                                             let display = data.blueprint_label(tech);
                                             let label = RichText::new(&display).color(if known {

@@ -158,7 +158,7 @@ impl Dashboard {
         };
         enum Row<'a> {
             Header(&'static str, usize, bool),
-            Item(&'static str, &'a crate::companion_data::Food),
+            Item(&'static str, bool, &'a crate::companion_data::Food),
         }
         let mut buckets: std::collections::BTreeMap<
             &'static str,
@@ -176,9 +176,8 @@ impl Dashboard {
                 visible_groups.push(group);
                 let open = group_open(&self.food_closed, group);
                 flat.push(Row::Header(group, items.len(), open));
-                if open {
-                    flat.extend(items.iter().map(|f| Row::Item(group, f)));
-                }
+                // Closed groups keep rows for shrink animation.
+                flat.extend(items.iter().map(|f| Row::Item(group, open, f)));
             }
         }
         ui.horizontal(|ui| {
@@ -270,7 +269,7 @@ impl Dashboard {
                                 *count,
                                 (list_width - crate::ui_polish::SCROLLBAR_INSET).max(24.0),
                             ),
-                            Row::Item(_, food) => {
+                            Row::Item(_, _, food) => {
                                 // Garden cards carry Food/Water badges
                                 // under the habitat/growth line, each
                                 // only when that value is known. At
@@ -353,6 +352,25 @@ impl Dashboard {
                             }
                         })
                         .collect();
+                    let spacing_y = ui.spacing().item_spacing.y;
+                    let row_heights: Vec<f32> = flat
+                        .iter()
+                        .zip(row_heights.iter())
+                        .map(|(row, base)| match row {
+                            Row::Item(group, open, _) => {
+                                crate::ui_polish::animated_group_row_height(
+                                    *base,
+                                    crate::ui_polish::group_openness(
+                                        ui,
+                                        ("food", self.food_mode, group),
+                                        *open,
+                                    ),
+                                    spacing_y,
+                                )
+                            }
+                            Row::Header(..) => *base,
+                        })
+                        .collect();
                     crate::ui_polish::bounded_variable_virtual_list_scroll(
                         ui,
                         "food-catalog",
@@ -383,7 +401,7 @@ impl Dashboard {
                                         }
                                         continue;
                                     }
-                                    Row::Item(group, food) => (group, food),
+                                    Row::Item(group, _, food) => (group, food),
                                 };
                                 // Allocate exactly the declared row
                                 // height: the virtualised scroll area

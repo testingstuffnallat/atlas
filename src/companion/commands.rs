@@ -569,16 +569,19 @@ impl Dashboard {
                     // headers/rows are laid out (Events pattern).
                     enum Row {
                         Header(&'static str, usize, bool),
-                        Command(usize),
+                        Command(usize, &'static str, bool),
                     }
                     let searching = !query.is_empty();
                     let mut flat: Vec<Row> = Vec::new();
                     for (group, members) in grouped_command_rows(&self.commands, &rows) {
                         let open = searching || !self.commands_closed_groups.contains(group);
                         flat.push(Row::Header(group, members.len(), open));
-                        if open {
-                            flat.extend(members.into_iter().map(Row::Command));
-                        }
+                        // Closed groups keep rows for shrink animation.
+                        flat.extend(
+                            members
+                                .into_iter()
+                                .map(|index| Row::Command(index, group, open)),
+                        );
                     }
                     let content_width =
                         (ui.available_width() - crate::ui_polish::SCROLLBAR_INSET).max(24.0);
@@ -588,7 +591,7 @@ impl Dashboard {
                             Row::Header(group, count, open) => {
                                 (0, group.to_string(), *count, *open)
                             }
-                            Row::Command(index) => {
+                            Row::Command(index, ..) => {
                                 (1, self.commands[*index].name.clone(), *index, false)
                             }
                         })
@@ -605,7 +608,7 @@ impl Dashboard {
                                         content_width,
                                     )
                                 }
-                                Row::Command(index) => crate::ui_polish::text_list_row_height(
+                                Row::Command(index, ..) => crate::ui_polish::text_list_row_height(
                                     ui,
                                     commands[*index].name.clone(),
                                     (content_width - crate::ui_polish::COLLAPSING_INDENT).max(24.0),
@@ -614,6 +617,25 @@ impl Dashboard {
                             })
                             .collect()
                     });
+                    let spacing_y = ui.spacing().item_spacing.y;
+                    let heights: Vec<f32> = flat
+                        .iter()
+                        .zip(heights.iter())
+                        .map(|(row, base)| match row {
+                            Row::Command(_, group, open) => {
+                                crate::ui_polish::animated_group_row_height(
+                                    *base,
+                                    crate::ui_polish::group_openness(
+                                        ui,
+                                        ("commands-group", group),
+                                        *open,
+                                    ),
+                                    spacing_y,
+                                )
+                            }
+                            Row::Header(..) => *base,
+                        })
+                        .collect();
                     crate::ui_polish::bounded_variable_virtual_list_scroll(
                         ui,
                         "commands-list",
@@ -643,7 +665,7 @@ impl Dashboard {
                                                 }
                                             }
                                         }
-                                        Row::Command(index) => {
+                                        Row::Command(index, ..) => {
                                             let command = &self.commands[*index];
                                             ui.horizontal_top(|ui| {
                                                 ui.add_space(crate::ui_polish::COLLAPSING_INDENT);

@@ -76,6 +76,8 @@ enum ListRow {
     Event {
         index: usize,
         title: String,
+        category: String,
+        open: bool,
     },
     Empty,
     Spacer,
@@ -377,9 +379,8 @@ impl Events {
                 count: indices.len(),
                 open,
             });
-            if !open {
-                continue;
-            }
+            // Closed groups keep their rows so the shared group
+            // animation can shrink them; heights scale to zero.
             // Duplicate occurrence suffixes are resolved once while
             // building the cached rows, not by rescanning the whole
             // category for every row on every frame.
@@ -400,7 +401,12 @@ impl Events {
                 } else {
                     base.clone()
                 };
-                rows.push(ListRow::Event { index, title });
+                rows.push(ListRow::Event {
+                    index,
+                    title,
+                    category: category.clone(),
+                    open,
+                });
             }
         }
         rows.push(ListRow::Spacer);
@@ -490,11 +496,26 @@ impl Events {
                     }
                 });
                 ensure_heights(&mut self.list_cache, &badges, ui, width);
-                let heights = self
+                let base_heights = self
                     .list_cache
                     .as_ref()
                     .map(|cache| cache.heights.clone())
                     .unwrap_or_default();
+                let spacing_y = ui.spacing().item_spacing.y;
+                let heights: Vec<f32> = rows
+                    .iter()
+                    .zip(base_heights.iter())
+                    .map(|(row, base)| match row {
+                        ListRow::Event { category, open, .. } => {
+                            crate::ui_polish::animated_group_row_height(
+                                *base,
+                                crate::ui_polish::group_openness(ui, ("events", category), *open),
+                                spacing_y,
+                            )
+                        }
+                        _ => *base,
+                    })
+                    .collect();
                 // Only the visible slice is laid out. Titles, search
                 // text, duplicate suffixes, badges and row heights
                 // are cached above, so scrolling 968 Below Zero
@@ -533,7 +554,7 @@ impl Events {
                                             self.list_cache = None;
                                         }
                                     }
-                                    ListRow::Event { index, title } => {
+                                    ListRow::Event { index, title, .. } => {
                                         let event = &document.events[*index];
                                         ui.horizontal_top(|ui| {
                                             // Rows indent by the header's
@@ -830,7 +851,7 @@ fn ensure_heights(
             ListRow::Header {
                 category, count, ..
             } => crate::ui_polish::group_header_height(ui, category, *count, content_width),
-            ListRow::Event { index, title } => {
+            ListRow::Event { index, title, .. } => {
                 let badge_widths: Vec<f32> = badges
                     .get(*index)
                     .map(|row_badges| {
