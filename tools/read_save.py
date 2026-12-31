@@ -1392,8 +1392,27 @@ def read_save(folder, data_dir=None):
         raise ValueError("Invalid gameinfo document")
     if info.get("corrupted"):
         raise ValueError("The game marks this save as corrupted")
-    if info.get("protoBufVersion") != 13:
-        raise ValueError("Unsupported save format: expected protobuf version 13")
+    if info.get("isFallback"):
+        raise ValueError(
+            "Damaged save: the game could not read its gameinfo"
+        )
+    proto = info.get("protoBufVersion")
+    if proto != 13:
+        if isinstance(proto, int) and proto > 13:
+            raise ValueError(
+                "Save is from a newer game version "
+                f"(protobuf {proto}, Atlas reads 13)"
+            )
+        raise ValueError(
+            "Unsupported save format: "
+            f"protobuf {proto!r}, Atlas reads 13 for Subnautica"
+        )
+    version = info.get("version")
+    if isinstance(version, int) and version > 2:
+        raise ValueError(
+            "Save is from a newer game version "
+            f"(gameinfo version {version}, Atlas reads 2)"
+        )
     raw, end = message(scene_data, 0)
     if end != len(scene_data):
         raise ValueError("Unexpected trailing scene data")

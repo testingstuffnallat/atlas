@@ -59,6 +59,21 @@ struct DetectedSave {
     play_time: Option<u64>,
     mode: Option<&'static str>,
     corrupted: bool,
+    /// Why Load is disabled, when the slot cannot be read for
+    /// the active game (corrupted, damaged gameinfo, or a
+    /// format Atlas does not read). Mirrors the game hiding
+    /// Load for corrupted/invalid slots, plus the reader's
+    /// exact-format requirement, so a card never looks
+    /// loadable only to fail after clicking.
+    load_block: Option<String>,
+    /// Short status badge for `load_block` ("Corrupted",
+    /// "Damaged", "Newer Version", "Unsupported Format").
+    status_badge: Option<&'static str>,
+    /// Folder name is not a game slot name (`slotNNNN`): a
+    /// backup or extracted copy. Shown, still loadable when
+    /// otherwise valid, but badged so it is not mistaken for
+    /// a live slot.
+    non_slot_folder: bool,
     /// `GameInfo.dateTicks`: .NET ticks in local time, stamped
     /// when the game wrote the slot.
     date_ticks: Option<i64>,
@@ -158,6 +173,111 @@ fn game_mode_label(value: &Value) -> Option<&'static str> {
     }
 }
 
+/// `(gameinfo version, protoBufVersion)` the current build of
+/// each game writes (`SaveLoadManager.GameInfo`).
+fn expected_save_format(game: crate::game_profile::Game) -> (u64, u64) {
+    match game {
+        crate::game_profile::Game::Subnautica => (2, 13),
+        crate::game_profile::Game::BelowZero => (3, 5),
+    }
+}
+
+/// Validate one detected slot's gameinfo for the active game.
+/// Returns `(load_block, status_badge)`.
+fn save_load_block(
+    info: Option<&Value>,
+    game: crate::game_profile::Game,
+) -> (Option<String>, Option<&'static str>) {
+    let Some(info) = info else {
+        return (
+            Some("Damaged save: gameinfo.json could not be read.".into()),
+            Some("Damaged"),
+        );
+    };
+    if info["corrupted"].as_bool() == Some(true) {
+        return (
+            Some("The game marks this save as corrupted.".into()),
+            Some("Corrupted"),
+        );
+    }
+    if info["isFallback"].as_bool() == Some(true) {
+        return (
+            Some("Damaged save: the game could not read its gameinfo.".into()),
+            Some("Damaged"),
+        );
+    }
+    let (expected_version, expected_proto) = expected_save_format(game);
+    // Protobuf first: a Below Zero slot under Subnautica has a
+    // higher gameinfo version but a lower protobuf version,
+    // and must read as unsupported format, not newer version.
+    match info["protoBufVersion"].as_u64() {
+        Some(proto) if proto == expected_proto => {}
+        Some(proto) if proto > expected_proto => {
+            return (
+                Some(format!(
+                    "Save is from a newer game version (protobuf {proto}, Atlas reads {expected_proto} for this game)."
+                )),
+                Some("Newer Version"),
+            );
+        }
+        Some(proto) => {
+            return (
+                Some(format!(
+                    "Unsupported save format: protobuf {proto}, Atlas reads {expected_proto} for this game."
+                )),
+                Some("Unsupported Format"),
+            );
+        }
+        None => {
+            return (
+                Some("Unsupported save format: no protobuf version recorded.".into()),
+                Some("Unsupported Format"),
+            );
+        }
+    }
+    let version = info["version"].as_u64();
+    if version.is_some_and(|version| version > expected_version) {
+        return (
+            Some(format!(
+                "Save is from a newer game version (gameinfo version {}, Atlas reads {expected_version} for this game).",
+                version.unwrap()
+            )),
+            Some("Newer Version"),
+        );
+    }
+    (None, None)
+}
+
+fn is_slot_folder_name(name: &str) -> bool {
+    name.len() == 8
+        && name.starts_with("slot")
+        && name[4..].bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Sort key matching the game's load menu: `dateTicks`
+/// descending, with file mtime converted to .NET ticks only
+/// as a fallback for slots whose gameinfo has no date.
+fn detected_sort_ticks(save: &DetectedSave) -> i64 {
+    if let Some(ticks) = save.date_ticks.filter(|ticks| *ticks > 0) {
+        return ticks;
+    }
+    save.modified
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|elapsed| {
+            (elapsed.as_secs() as i64 + 62_135_596_800) * 10_000_000
+                + i64::from(elapsed.subsec_nanos() / 100)
+        })
+        .unwrap_or(0)
+}
+
+fn sort_detected_saves(saves: &mut [DetectedSave]) {
+    saves.sort_by(|a, b| {
+        detected_sort_ticks(b)
+            .cmp(&detected_sort_ticks(a))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
 /// The install's `SNAppData/SavedGames` folder, if it exists.
 /// The game builds it from the parent of its data folder
 /// (`PlatformServicesSteam`/`PlatformServicesNull`), which is
@@ -230,13 +350,25 @@ fn persistent_data_bases() -> Vec<std::path::PathBuf> {
     bases
 }
 
-/// Every existing `SavedGames` folder for the game: the
-/// install's `SNAppData` (Steam/standalone) plus Epic/Discord
-/// persistent-data locations, deduplicated.
+/// Every existing saves folder for the game: the install's
+/// `SNAppData` (Steam/standalone), Epic/Discord persistent-data
+/// locations and the Oculus `%AppData%\Subnautica` folder,
+/// deduplicated.
 fn detected_saves_folders(game: crate::game_profile::Game) -> Vec<std::path::PathBuf> {
     let mut folders: Vec<std::path::PathBuf> = install_saves_folder(game).into_iter().collect();
     for base in persistent_data_bases() {
         folders.extend(persistent_saves_folders(&base, game));
+    }
+    // Oculus builds save directly under
+    // `%AppData%\Subnautica` (`PlatformServicesOculus`), with
+    // slots as immediate subfolders, no SavedGames level.
+    if cfg!(target_os = "windows") && game == crate::game_profile::Game::Subnautica {
+        if let Some(app_data) = std::env::var_os("APPDATA") {
+            let folder = std::path::PathBuf::from(app_data).join("Subnautica");
+            if folder.is_dir() {
+                folders.push(folder);
+            }
+        }
     }
     let mut seen = std::collections::HashSet::new();
     folders.retain(|folder| {
@@ -247,7 +379,7 @@ fn detected_saves_folders(game: crate::game_profile::Game) -> Vec<std::path::Pat
 }
 
 /// Merge scans from every location: same slot folder reached
-/// twice appears once, newest modified first overall.
+/// twice appears once, newest saved first overall.
 fn merge_detected_saves(scans: Vec<Vec<DetectedSave>>) -> Vec<DetectedSave> {
     let mut seen = std::collections::HashSet::new();
     let mut saves: Vec<DetectedSave> = scans
@@ -258,19 +390,20 @@ fn merge_detected_saves(scans: Vec<Vec<DetectedSave>>) -> Vec<DetectedSave> {
             seen.insert(key)
         })
         .collect();
-    saves.sort_by(|a, b| {
-        b.modified
-            .cmp(&a.modified)
-            .then_with(|| a.name.cmp(&b.name))
-    });
+    sort_detected_saves(&mut saves);
     saves.truncate(200);
     saves
 }
 
-/// Scan one `SavedGames` folder: immediate subfolders holding a
-/// `gameinfo.json`, newest modified first, as the game's own
-/// load list orders them. Only `gameinfo.json` is read.
-fn scan_detected_saves(folder: &std::path::Path) -> Vec<DetectedSave> {
+/// Scan one saves folder: immediate subfolders holding a
+/// `gameinfo.json`, newest saved first (`dateTicks`, as the
+/// game's own load list orders them). Only `gameinfo.json`
+/// is read. The 200 cap applies after sorting, so it drops
+/// the oldest slots, never arbitrary directory-order entries.
+fn scan_detected_saves(
+    folder: &std::path::Path,
+    game: crate::game_profile::Game,
+) -> Vec<DetectedSave> {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return Vec::new();
     };
@@ -298,8 +431,13 @@ fn scan_detected_saves(folder: &std::path::Path) -> Vec<DetectedSave> {
                 serde_json::from_slice::<Value>(bytes).ok()
             });
             let screenshot = path.join("screenshot.jpg").is_file();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let (load_block, status_badge) = save_load_block(info.as_ref(), game);
             Some(DetectedSave {
-                name: entry.file_name().to_string_lossy().into_owned(),
+                non_slot_folder: !is_slot_folder_name(&name),
+                load_block,
+                status_badge,
+                name,
                 folder: path,
                 modified,
                 play_time: info.as_ref().and_then(|info| {
@@ -344,13 +482,9 @@ fn scan_detected_saves(folder: &std::path::Path) -> Vec<DetectedSave> {
                 screenshot,
             })
         })
-        .take(200)
         .collect();
-    saves.sort_by(|a, b| {
-        b.modified
-            .cmp(&a.modified)
-            .then_with(|| a.name.cmp(&b.name))
-    });
+    sort_detected_saves(&mut saves);
+    saves.truncate(200);
     saves
 }
 /// Largest rect with `size`'s aspect ratio centred in `rect`.
@@ -473,8 +607,14 @@ fn detected_save_card(
                             crate::ui_polish::MUTED(),
                         ));
                     }
-                    if save.corrupted {
-                        badges.push(("Corrupted".to_owned(), crate::ui_polish::GOLD()));
+                    if let Some(badge) = save.status_badge {
+                        badges.push((badge.to_owned(), crate::ui_polish::GOLD()));
+                    }
+                    if save.non_slot_folder {
+                        badges.push((
+                            "Non-Slot Folder".to_owned(),
+                            crate::ui_polish::MUTED(),
+                        ));
                     }
                     let spacing = 8.0;
                     let badge_widths: Vec<f32> = badges
@@ -548,9 +688,18 @@ fn detected_save_card(
                             .max_rect(load_rect)
                             .layout(egui::Layout::left_to_right(egui::Align::Center)),
                     );
-                    load_clicked = load_ui
-                        .add_enabled(enabled, egui::Button::new("Load"))
-                        .clicked();
+                    let load_button = load_ui.add_enabled(
+                        enabled && save.load_block.is_none(),
+                        egui::Button::new("Load"),
+                    );
+                    if let Some(reason) = &save.load_block {
+                        load_button.clone().disabled_hover_text_once(reason);
+                    } else if !enabled {
+                        load_button
+                            .clone()
+                            .disabled_hover_text_once("Already reading a save…");
+                    }
+                    load_clicked = load_button.clicked();
                     if !badges_in_header && !badges.is_empty() {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = spacing;
@@ -795,7 +944,7 @@ impl Saves {
         self.detected = Some(merge_detected_saves(
             detected_saves_folders(game)
                 .iter()
-                .map(|folder| scan_detected_saves(folder))
+                .map(|folder| scan_detected_saves(folder, game))
                 .collect(),
         ));
         self.detected_game = Some(game);
@@ -1540,25 +1689,40 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         write(
             "slot0001",
-            r#"{"gameTime": 120, "gameMode": 3, "corrupted": true}"#,
+            r#"{"version": 2, "protoBufVersion": 13, "dateTicks": 637000000000000000, "gameTime": 120, "gameMode": 3, "corrupted": true}"#,
         );
         write("slot0002", "not json");
+        write(
+            "backup-copy",
+            r#"{"version": 2, "protoBufVersion": 13, "dateTicks": 641000000000000000, "gameTime": 60, "gameMode": 0, "corrupted": false}"#,
+        );
         std::fs::write(root.join("slot0000").join("screenshot.jpg"), b"jpeg").unwrap();
         std::fs::create_dir_all(root.join("not-a-save")).unwrap();
         std::fs::write(root.join("loose.txt"), "x").unwrap();
 
-        let saves = super::scan_detected_saves(&root);
+        let saves = super::scan_detected_saves(&root, crate::game_profile::Game::Subnautica);
         let names: Vec<&str> = saves.iter().map(|save| save.name.as_str()).collect();
-        assert_eq!(names.len(), 3);
-        assert_eq!(names[2], "slot0000", "oldest save sorts last: {names:?}");
+        assert_eq!(names.len(), 4);
+        // dateTicks order, as the game's load menu: the backup
+        // copy saved latest first, the old slot last, whatever
+        // the file mtimes say.
+        assert_eq!(names[0], "backup-copy", "{names:?}");
+        assert_eq!(names[3], "slot0001", "oldest save sorts last: {names:?}");
+        let backup = saves.iter().find(|save| save.name == "backup-copy").unwrap();
+        assert!(backup.non_slot_folder);
+        assert!(backup.load_block.is_none(), "valid backup stays loadable");
         let creative = saves.iter().find(|save| save.name == "slot0001").unwrap();
         assert_eq!(creative.mode, Some("Creative"));
         assert_eq!(creative.play_time, Some(120));
         assert!(creative.corrupted);
+        assert_eq!(creative.status_badge, Some("Corrupted"));
+        assert!(creative.load_block.is_some());
         let survival = saves.iter().find(|save| save.name == "slot0000").unwrap();
         assert_eq!(survival.mode, Some("Survival"));
         assert_eq!(survival.play_time, Some(3661));
         assert!(!survival.corrupted);
+        assert!(survival.load_block.is_none());
+        assert!(!survival.non_slot_folder);
         assert_eq!(survival.date_ticks, Some(639_343_397_400_000_000));
         assert!(survival.cyclops_present && survival.exosuit_present && survival.base_present);
         assert!(survival.seatruck_present && !survival.snowfox_present);
@@ -1568,7 +1732,15 @@ mod tests {
         let unreadable = saves.iter().find(|save| save.name == "slot0002").unwrap();
         assert_eq!(unreadable.mode, None);
         assert_eq!(unreadable.play_time, None);
-        assert!(super::scan_detected_saves(&root.join("missing")).is_empty());
+        assert_eq!(unreadable.status_badge, Some("Damaged"));
+        assert!(unreadable.load_block.is_some());
+        assert!(
+            super::scan_detected_saves(
+                &root.join("missing"),
+                crate::game_profile::Game::Subnautica
+            )
+            .is_empty()
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
     #[test]
@@ -1588,6 +1760,35 @@ mod tests {
             );
         }
         assert_eq!(super::game_mode_label(&serde_json::Value::Null), None);
+    }
+    #[test]
+    fn save_load_block_distinguishes_damaged_future_and_other_game() {
+        let sn = crate::game_profile::Game::Subnautica;
+        let block = |info: serde_json::Value| {
+            super::save_load_block(Some(&info), sn)
+        };
+        assert_eq!(
+            block(serde_json::json!({"version": 2, "protoBufVersion": 13})),
+            (None, None)
+        );
+        let (reason, badge) =
+            block(serde_json::json!({"version": 2, "protoBufVersion": 99}));
+        assert_eq!(badge, Some("Newer Version"));
+        assert!(reason.unwrap().contains("newer game version"));
+        // A Below Zero slot picked under Subnautica: distinct
+        // unsupported-format reason, not "damaged".
+        let (reason, badge) =
+            block(serde_json::json!({"version": 3, "protoBufVersion": 5}));
+        assert_eq!(badge, Some("Unsupported Format"));
+        assert!(reason.unwrap().contains("protobuf 5"));
+        let (_, badge) = block(serde_json::json!({
+            "version": 2, "protoBufVersion": 13, "isFallback": true
+        }));
+        assert_eq!(badge, Some("Damaged"));
+        assert!(super::is_slot_folder_name("slot0000"));
+        assert!(super::is_slot_folder_name("slot9999"));
+        assert!(!super::is_slot_folder_name("slot10000"));
+        assert!(!super::is_slot_folder_name("backup-copy"));
     }
     #[test]
     fn persistent_saves_folders_cover_product_variants_and_merge_dedupes() {
@@ -1641,7 +1842,9 @@ mod tests {
         let scans: Vec<Vec<super::DetectedSave>> = bz
             .iter()
             .chain(bz.iter())
-            .map(|folder| super::scan_detected_saves(folder))
+            .map(|folder| {
+                super::scan_detected_saves(folder, crate::game_profile::Game::BelowZero)
+            })
             .collect();
         let merged = super::merge_detected_saves(scans);
         let names: Vec<&str> = merged.iter().map(|save| save.name.as_str()).collect();
@@ -1697,6 +1900,9 @@ mod tests {
             play_time: Some(3661),
             mode: Some("Survival"),
             corrupted: false,
+            load_block: None,
+            status_badge: None,
+            non_slot_folder: false,
             date_ticks: Some(639_343_397_400_000_000),
             cyclops_present: true,
             seamoth_present: false,
@@ -1933,6 +2139,9 @@ mod tests {
             play_time: Some(60),
             mode: Some("Survival"),
             corrupted: false,
+            load_block: None,
+            status_badge: None,
+            non_slot_folder: false,
             date_ticks: None,
             cyclops_present: false,
             seamoth_present: false,

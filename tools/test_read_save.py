@@ -408,15 +408,18 @@ class ReaderTests(unittest.TestCase):
             reader.tree(record(field(1, 0)) + b"extra")
 
     def test_rejects_version_and_corruption(self):
-        for info in (
-            {"protoBufVersion": 999},
-            {"protoBufVersion": 13, "corrupted": True},
+        for info, message in (
+            ({"protoBufVersion": 999}, "newer game version"),
+            ({"protoBufVersion": 5, "version": 3}, "Unsupported save format"),
+            ({"protoBufVersion": 13, "corrupted": True}, "corrupted"),
+            ({"protoBufVersion": 13, "isFallback": True}, "Damaged save"),
+            ({"protoBufVersion": 13, "version": 99}, "newer game version"),
         ):
             with tempfile.TemporaryDirectory() as tmp:
                 folder = Path(tmp)
                 fixture(folder)
                 (folder / "gameinfo.json").write_text(json.dumps(info))
-                with self.assertRaises(ValueError):
+                with self.assertRaisesRegex(ValueError, message):
                     reader.read_save(folder)
 
     def test_rejects_oversized_input(self):
