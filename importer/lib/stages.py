@@ -32,29 +32,44 @@ def _data(context) -> Path:
 
 
 def _copy(source: Path, destination: Path) -> None:
+    """Copy atomically: readers see old or new, never mid-copy."""
     destination.parent.mkdir(parents=True, exist_ok=True)
-    if destination.is_dir() and not destination.is_symlink():
-        shutil.rmtree(destination)
-    elif destination.exists() or destination.is_symlink():
-        destination.unlink()
-    if source.is_dir():
-        shutil.copytree(source, destination)
-    elif source.is_file():
-        shutil.copy2(source, destination)
-    else:
+    if not source.exists():
         raise ValueError(f"Import output is missing: {source}")
+    temporary = destination.with_name(
+        f".{destination.name}.tmp-{uuid.uuid4().hex}"
+    )
+    try:
+        if source.is_dir():
+            shutil.copytree(source, temporary)
+        elif source.is_file():
+            shutil.copy2(source, temporary)
+        else:
+            raise ValueError(f"Import output is missing: {source}")
+        if destination.is_dir() and not destination.is_symlink():
+            shutil.rmtree(destination)
+        os.replace(temporary, destination)
+    finally:
+        if temporary.is_dir() and not temporary.is_symlink():
+            shutil.rmtree(temporary, ignore_errors=True)
+        elif temporary.exists() or temporary.is_symlink():
+            temporary.unlink(missing_ok=True)
 
 
 def _stage_files(context, node, names) -> Path:
     staging = context.staging(node["id"])
     data = _data(context)
-    for name in names:
-        _copy(data / name, staging / name)
+    # Copy out under the build-data lock so pruning/publishing a
+    # sibling section cannot delete or replace a file mid-stage.
+    with context.locks["build-data"]:
+        for name in names:
+            _copy(data / name, staging / name)
     return staging
 
 
 def _state(context, name: str) -> set:
-    return context.__dict__.setdefault(name, set())
+    with context.state_lock:
+        return context.__dict__.setdefault(name, set())
 
 
 def _language(importer) -> Path:
@@ -182,6 +197,11 @@ def extract_prefab_data(context, node):
 
 
 def _ensure_overlay_evidence(context):
+    with context.locks["world-catalog"]:
+        _ensure_overlay_evidence_locked(context)
+
+
+def _ensure_overlay_evidence_locked(context):
     importer = _imp(context)
     state = _state(context, "_catalog_state")
     if "overlay" in state:
@@ -249,53 +269,63 @@ def prepare_planning_context(context, node):
 def _planning_tool(context, only, output):
     importer = _imp(context)
     prepare_planning_context(context, {"id": "intermediate:planning-context"})
+    if only in (None, "blueprint-rules"):
+        # Blueprint routes join Data Box sites and event unlocks;
+        # regenerate that evidence for this generation instead of
+        # joining whatever generation seeded build/data.
+        with context.locks["world-catalog"]:
+            _ensure_overlay_evidence(context)
+        _ensure_events_evidence(context)
     importer.tool(
         "extract_planning.py",
         "--evidence", importer.build / "evidence",
         "--dump", importer.build / "work/planning",
         "--language", _language(importer),
         "--output", output,
-        "--context", _data(context), "--context", context.output,
+        "--context", _data(context),
         "--tech-data", importer.build / "work/field-guide-techdata/TechData.txt",
         "--only", only,
     )
 
 
 def _ensure_blueprint_evidence(context):
-    if "blueprint-evidence" in _state(context, "_context_state"):
-        return
-    _planning_tool(context, "blueprint-rules", _data(context) / "blueprint-rules.json")
-    _state(context, "_context_state").add("blueprint-evidence")
+    with context.locks["blueprint-evidence"]:
+        if "blueprint-evidence" in _state(context, "_context_state"):
+            return
+        _planning_tool(context, "blueprint-rules", _data(context) / "blueprint-rules.json")
+        _state(context, "_context_state").add("blueprint-evidence")
 
 
 def _ensure_recipes_evidence(context):
-    if "recipes-evidence" in _state(context, "_context_state"):
-        return
-    _imp(context).recipes(icons=False)
-    _state(context, "_context_state").add("recipes-evidence")
+    with context.locks["recipes-evidence"]:
+        if "recipes-evidence" in _state(context, "_context_state"):
+            return
+        _imp(context).recipes(icons=False)
+        _state(context, "_context_state").add("recipes-evidence")
 
 
 def _ensure_events_evidence(context):
-    if "events-evidence" in _state(context, "_context_state"):
-        return
-    _imp(context).events(audio=False)
-    _state(context, "_context_state").add("events-evidence")
+    with context.locks["events-evidence"]:
+        if "events-evidence" in _state(context, "_context_state"):
+            return
+        _imp(context).events(audio=False)
+        _state(context, "_context_state").add("events-evidence")
 
 
 def _ensure_encyclopedia_evidence(context):
-    if "encyclopedia-evidence" in _state(context, "_context_state"):
-        return
-    importer = _imp(context)
-    prepare_pda_entries(context, {"id": "intermediate:pda-entries"})
-    importer.tool(
-        "extract_encyclopedia.py",
-        "--dump", importer.build / "work/main-scene/PDAData.txt",
-        "--textures", importer.build / "work/encyclopedia-textures",
-        "--language", _language(importer), "--output", _data(context),
-        "--only", "entries",
-    )
-    _state(context, "_context_state").add("encyclopedia-evidence")
-
+    with context.locks["encyclopedia-evidence"]:
+        if "encyclopedia-evidence" in _state(context, "_context_state"):
+            return
+        importer = _imp(context)
+        prepare_pda_entries(context, {"id": "intermediate:pda-entries"})
+        importer.tool(
+            "extract_encyclopedia.py",
+            "--dump", importer.build / "work/main-scene/PDAData.txt",
+            "--textures", importer.build / "work/encyclopedia-textures",
+            "--language", _language(importer), "--output", _data(context),
+            "--only", "entries",
+        )
+        _state(context, "_context_state").add("encyclopedia-evidence")
 
 def prepare_details_context(context, node):
     with context.locks["details-context"]:
@@ -321,6 +351,8 @@ def prepare_builder_census(context, node):
         if "builder-census" in _state(context, "_context_state"):
             return importer.build / "work/base-planner"
         extract_prefab_data(context, node)
+        if importer.profile.events_before_planning:
+            _ensure_events_evidence(context)
         data = _data(context)
         if not (data / "manifest.json").is_file():
             (data / "manifest.json").write_text(
@@ -589,6 +621,18 @@ def build_mesh(context, node):
     return staging
 
 
+def _verify_artifact_generation(context, folder, label):
+    """Fail loud when an input artifact is another generation."""
+    try:
+        doc = json.loads((Path(folder) / "artifact.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        raise ValueError(f"{label} has no valid manifest; reimport it first")
+    if doc.get("game_id") != context.game_id:
+        raise ValueError(f"{label} is for another game; reimport it first")
+    if context.source_fingerprint and doc.get("source_fingerprint") != context.source_fingerprint:
+        raise ValueError(f"{label} is from a previous game version; reimport it first")
+
+
 def sample_mapping(context, node):
     importer = _imp(context)
     identity = node["artifact"]["id"]
@@ -596,6 +640,8 @@ def sample_mapping(context, node):
         raise ValueError("Scanner Terrain Texture Mapping is disabled")
     mesh_folder = context.output / "map-artifacts/meshes" / identity
     palette_folder = context.output / "map-artifacts/palette"
+    _verify_artifact_generation(context, mesh_folder, f"Terrain Mesh {identity}")
+    _verify_artifact_generation(context, palette_folder, "Texture Palette")
     stage_root = context.scratch / f"mapping-{identity}-{uuid.uuid4().hex}"
     with context.locks["terrain-colours"]:
         staged = importer.sample_mapping(
@@ -636,6 +682,9 @@ def build_mesh_depth(context, node):
         raise ValueError(
             f"Mesh Depth requires Terrain Mesh {mesh_id}, which is not imported"
         )
+    _ = context.importer  # source fingerprint for generation check
+    _verify_artifact_generation(context, mesh, f"Terrain Mesh {mesh_id}")
+    _verify_artifact_generation(context, grid, f"Terrain Grid {grid_id}")
     for path in sorted(grid.iterdir()):
         if path.is_file() and path.name != "artifact.json":
             try:
@@ -667,46 +716,46 @@ def build_mesh_depth(context, node):
     return staging
 
 def _prune_unreferenced(context, folder_name: str, index_name: str) -> None:
-    """Remove seeded files the new index no longer references.
+    with context.locks["build-data"]:
+        """Remove seeded files the new index no longer references.
 
-    Icon/audio extraction writes into build/data seeded from the
-    published flat view. Without pruning, hash-named files from a
-    previous game version would be staged and published forever
-    even though the replacement index does not reference them.
-    """
-    data = _data(context)
-    index = json.loads((data / index_name).read_text(encoding="utf-8-sig"))
-    prefix = folder_name + "/"
-    referenced: set[str] = set()
+        Icon/audio extraction writes into build/data seeded from the
+        published flat view. Without pruning, hash-named files from a
+        previous game version would be staged and published forever
+        even though the replacement index does not reference them.
+        """
+        data = _data(context)
+        index = json.loads((data / index_name).read_text(encoding="utf-8-sig"))
+        prefix = folder_name + "/"
+        referenced: set[str] = set()
 
-    def collect(value) -> None:
-        if isinstance(value, str):
-            if value.startswith(prefix):
-                referenced.add(value[len(prefix):])
-        elif isinstance(value, dict):
-            for child in value.values():
-                collect(child)
-        elif isinstance(value, list):
-            for child in value:
-                collect(child)
+        def collect(value) -> None:
+            if isinstance(value, str):
+                if value.startswith(prefix):
+                    referenced.add(value[len(prefix):])
+            elif isinstance(value, dict):
+                for child in value.values():
+                    collect(child)
+            elif isinstance(value, list):
+                for child in value:
+                    collect(child)
 
-    collect(index)
-    folder = data / folder_name
-    if not folder.is_dir():
-        raise ValueError(f"Import output is missing: {folder}")
-    missing = sorted(name for name in referenced if not (folder / name).is_file())
-    if missing:
-        raise ValueError(f"{index_name} references missing files: {missing}")
-    for path in sorted(folder.rglob("*"), reverse=True):
-        if path.is_file() or path.is_symlink():
-            if path.relative_to(folder).as_posix() not in referenced:
-                path.unlink()
-        elif path.is_dir():
-            try:
-                path.rmdir()
-            except OSError:
-                pass
-
+        collect(index)
+        folder = data / folder_name
+        if not folder.is_dir():
+            raise ValueError(f"Import output is missing: {folder}")
+        missing = sorted(name for name in referenced if not (folder / name).is_file())
+        if missing:
+            raise ValueError(f"{index_name} references missing files: {missing}")
+        for path in sorted(folder.rglob("*"), reverse=True):
+            if path.is_file() or path.is_symlink():
+                if path.relative_to(folder).as_posix() not in referenced:
+                    path.unlink()
+            elif path.is_dir():
+                try:
+                    path.rmdir()
+                except OSError:
+                    pass
 
 # ---------------------------------------------------------------- crafting/events
 

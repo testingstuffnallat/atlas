@@ -15,10 +15,12 @@ use std::{
     sync::OnceLock,
 };
 
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct Estimate {
     pub bytes: Option<u64>,
     pub seconds: Option<f64>,
+    #[serde(default)]
+    pub basis: Option<String>,
 }
 
 /// One registry section (a published, independently importable
@@ -70,6 +72,14 @@ pub struct Script {
     pub fingerprint_files: Vec<String>,
     #[serde(default)]
     pub estimate: Option<Estimate>,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub resource: String,
+    #[serde(default)]
+    pub intermediate: Option<String>,
+    #[serde(default)]
+    pub code_fingerprint: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -163,8 +173,241 @@ pub fn registry() -> &'static Registry {
         let registry: Registry = serde_json::from_str(include_str!("../importer/registry.json"))
             .expect("Embedded import registry");
         assert_eq!(registry.format_version, 2, "Import registry format");
+        validate_registry(&registry).expect("Embedded import registry is consistent");
         registry
     })
+}
+
+
+/// Fail closed on registry inconsistency, mirroring
+/// `importer/lib/registry.py::validate`: every referenced id
+/// exists, script paths/kinds/resources/estimates are known, and
+/// section/intermediate inputs match their scripts. A registry typo
+/// is a load-time error in both languages, never a dropped edge.
+fn validate_registry(registry: &Registry) -> Result<(), String> {
+    use std::collections::BTreeSet;
+    let section_keys: BTreeSet<&str> = registry.sections.iter().map(|p| p.key.as_str()).collect();
+    let script_ids: BTreeSet<&str> = registry.scripts.iter().map(|s| s.id.as_str()).collect();
+    let intermediate_ids: BTreeSet<&str> = registry
+        .intermediates
+        .iter()
+        .map(|i| i.id.as_str())
+        .collect();
+    if section_keys.len() != registry.sections.len()
+        || script_ids.len() != registry.scripts.len()
+        || intermediate_ids.len() != registry.intermediates.len()
+    {
+        return Err("Duplicate id in import registry".into());
+    }
+    let script_by_id = |id: &str| registry.scripts.iter().find(|s| s.id == id);
+    let valid_estimate = |estimate: &Option<Estimate>| {
+        estimate.as_ref().is_some_and(|e| {
+            e.bytes.is_some()
+                && e.seconds.is_some_and(|v| v.is_finite() && v >= 0.0)
+                && matches!(
+                    e.basis.as_deref(),
+                    Some("measured" | "estimated" | "cold-estimated")
+                )
+        })
+    };
+    let mut owned = BTreeSet::new();
+    for part in &registry.sections {
+        if part.files.is_empty() || !valid_estimate(&part.estimate) {
+            return Err(format!("Section {} is invalid", part.key));
+        }
+        for name in &part.files {
+            if name.is_empty() || name.contains('/') || name.contains("..") || !owned.insert(name) {
+                return Err(format!("Section {} file {name} is invalid or duplicated", part.key));
+            }
+        }
+        if part
+            .games
+            .iter()
+            .any(|g| !matches!(g.as_str(), "subnautica" | "below-zero"))
+        {
+            return Err(format!("Section {} games are invalid", part.key));
+        }
+        let Some(script) = script_by_id(&part.script) else {
+            return Err(format!("Section {} has no script", part.key));
+        };
+        if script.kind != "section" || script.section.as_deref() != Some(part.key.as_str()) {
+            return Err(format!("Section {} script does not name it back", part.key));
+        }
+        let mut a = part.intermediates.clone();
+        let mut b = script.inputs.clone();
+        a.sort();
+        b.sort();
+        if a != b {
+            return Err(format!(
+                "Section {} intermediates do not match its script inputs",
+                part.key
+            ));
+        }
+        for dep in &part.requires {
+            if !section_keys.contains(dep.as_str()) || dep == &part.key {
+                return Err(format!("Section {} requires unknown {dep}", part.key));
+            }
+        }
+        for input in &part.intermediates {
+            if !intermediate_ids.contains(input.as_str()) {
+                return Err(format!("Section {} needs unknown intermediate {input}", part.key));
+            }
+        }
+    }
+    // Requires graph acyclic.
+    fn visit<'a>(
+        node: &'a str,
+        graph: &BTreeMap<&'a str, Vec<&'a str>>,
+        visiting: &mut BTreeSet<&'a str>,
+        visited: &mut BTreeSet<&'a str>,
+    ) -> Result<(), String> {
+        if visited.contains(node) {
+            return Ok(());
+        }
+        if !visiting.insert(node) {
+            return Err(format!("Dependency cycle at {node}"));
+        }
+        for dep in graph.get(node).into_iter().flatten() {
+            visit(dep, graph, visiting, visited)?;
+        }
+        visiting.remove(node);
+        visited.insert(node);
+        Ok(())
+    }
+    let requires_graph: BTreeMap<&str, Vec<&str>> = registry
+        .sections
+        .iter()
+        .map(|p| (p.key.as_str(), p.requires.iter().map(String::as_str).collect()))
+        .collect();
+    let (mut visiting, mut visited) = (BTreeSet::new(), BTreeSet::new());
+    for node in requires_graph.keys() {
+        visit(node, &requires_graph, &mut visiting, &mut visited)?;
+    }
+    for script in &registry.scripts {
+        if !matches!(script.kind.as_str(), "section" | "intermediate" | "artifact")
+            || !matches!(
+                script.resource.as_str(),
+                "cpu" | "assetstudio" | "terrain" | "io"
+            )
+            || script.path != format!("importer/scripts/{}.py", script.id)
+            || script.code_fingerprint.len() != 64
+            || !script
+                .code_fingerprint
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+            || !valid_estimate(&script.estimate)
+        {
+            return Err(format!("Script {} is invalid", script.id));
+        }
+        for input in &script.inputs {
+            if input != "terrain-stream" && !intermediate_ids.contains(input.as_str()) {
+                return Err(format!("Script {} needs unknown {input}", script.id));
+            }
+        }
+        match script.kind.as_str() {
+            "section" if script.section.as_deref().is_none_or(|k| !section_keys.contains(k)) => {
+                return Err(format!("Script {} names an unknown section", script.id));
+            }
+            "intermediate"
+                if script
+                    .intermediate
+                    .as_deref()
+                    .is_none_or(|k| !intermediate_ids.contains(k)) =>
+            {
+                return Err(format!("Script {} names an unknown intermediate", script.id));
+            }
+            _ => {}
+        }
+    }
+    for intermediate in &registry.intermediates {
+        let Some(script) = script_by_id(&intermediate.script) else {
+            return Err(format!("Intermediate {} has no script", intermediate.id));
+        };
+        if script.kind != "intermediate"
+            || script.intermediate.as_deref() != Some(intermediate.id.as_str())
+        {
+            return Err(format!(
+                "Intermediate {} script does not name it back",
+                intermediate.id
+            ));
+        }
+        let mut a = intermediate.inputs.clone();
+        let mut b = script.inputs.clone();
+        a.sort();
+        b.sort();
+        if a != b {
+            return Err(format!(
+                "Intermediate {} inputs do not match its script inputs",
+                intermediate.id
+            ));
+        }
+        for dep in &intermediate.inputs {
+            if !intermediate_ids.contains(dep.as_str()) {
+                return Err(format!("Intermediate {} needs unknown {dep}", intermediate.id));
+            }
+        }
+    }
+    let intermediate_graph: BTreeMap<&str, Vec<&str>> = registry
+        .intermediates
+        .iter()
+        .map(|i| (i.id.as_str(), i.inputs.iter().map(String::as_str).collect()))
+        .collect();
+    let (mut visiting, mut visited) = (BTreeSet::new(), BTreeSet::new());
+    for node in intermediate_graph.keys() {
+        visit(node, &intermediate_graph, &mut visiting, &mut visited)?;
+    }
+    let valid_artifacts = |entries: &[ArtifactSelection]| {
+        entries.iter().all(|entry| {
+            matches!(
+                entry.kind.as_str(),
+                "palette" | "grids" | "mesh" | "mapping" | "mesh-depth"
+            ) && !entry.id.is_empty()
+                && !entry.id.contains(['/', '\\'])
+                && !entry.id.contains("..")
+                && (entry.kind != "mesh-depth" || entry.grid_id.is_some())
+                && (entry.kind == "mesh-depth" || entry.grid_id.is_none())
+        })
+    };
+    for checkbox in &registry.checkboxes {
+        if checkbox
+            .sections
+            .iter()
+            .any(|k| !section_keys.contains(k.as_str()))
+            || !valid_artifacts(&checkbox.artifacts)
+        {
+            return Err(format!("Checkbox {} is invalid", checkbox.id));
+        }
+    }
+    for (card, sections) in &registry.basic_cards {
+        if sections.iter().any(|k| !section_keys.contains(k.as_str())) {
+            return Err(format!("Basic card {card} is invalid"));
+        }
+    }
+    for (preset, value) in &registry.basic_presets {
+        let specs: Vec<PresetSpec> = ["subnautica", "below-zero"]
+            .iter()
+            .filter_map(|game| value.get(game))
+            .filter_map(|spec| serde_json::from_value(spec.clone()).ok())
+            .collect();
+        let specs = if specs.is_empty() {
+            serde_json::from_value::<PresetSpec>(value.clone())
+                .map(|spec| vec![spec])
+                .unwrap_or_default()
+        } else {
+            specs
+        };
+        if specs.is_empty()
+            || specs.iter().any(|spec| {
+                spec.sections
+                    .iter()
+                    .any(|k| !section_keys.contains(k.as_str()))
+                    || !valid_artifacts(&spec.artifacts)
+            })
+        {
+            return Err(format!("Basic preset {preset} is invalid"));
+        }
+    }
+    Ok(())
 }
 
 pub fn section(key: &str) -> Option<&'static Part> {
@@ -405,6 +648,7 @@ fn scaled_artifact_estimate(
             .bytes
             .map(|bytes| (bytes as f64 * factor).round() as u64),
         seconds: estimate.seconds.map(|seconds| seconds * factor.max(0.1)),
+        basis: estimate.basis.clone(),
     })
 }
 
@@ -413,7 +657,7 @@ fn script_estimate(id: &str) -> Option<Estimate> {
         .scripts
         .iter()
         .find(|script| script.id == id)
-        .and_then(|script| script.estimate)
+        .and_then(|script| script.estimate.clone())
 }
 
 /// Per-mesh Mesh Depth estimate at a resolution, from the
@@ -453,7 +697,7 @@ pub fn estimate_with_resolution(
     mesh_depth_resolution: Option<usize>,
 ) -> (f64, f64, bool) {
     // Node id -> (estimate, dependencies, section key).
-    type EstimateNode = (Option<Estimate>, Vec<String>, Option<String>);
+    type EstimateNode = (Option<Estimate>, Vec<String>, Option<String>, String);
     type EstimateNodes = BTreeMap<String, EstimateNode>;
     let mut nodes: EstimateNodes = BTreeMap::new();
     fn add_intermediate(id: &str, nodes: &mut EstimateNodes) -> String {
@@ -465,18 +709,16 @@ pub fn estimate_with_resolution(
             return node_id;
         };
         // Insert before recursing so a malformed cycle terminates.
-        nodes.insert(node_id.clone(), (None, Vec::new(), None));
+        nodes.insert(node_id.clone(), (None, Vec::new(), None, "cpu".into()));
         let dependencies: Vec<String> = row
             .inputs
             .iter()
             .map(|input| add_intermediate(input, nodes))
             .collect();
-        let estimate = registry()
-            .scripts
-            .iter()
-            .find(|script| script.id == row.script)
-            .and_then(|script| script.estimate);
-        nodes.insert(node_id.clone(), (estimate, dependencies, None));
+        let script = registry().scripts.iter().find(|script| script.id == row.script);
+        let estimate = script.and_then(|script| script.estimate.clone());
+        let resource = script.map_or_else(|| "cpu".into(), |script| script.resource.clone());
+        nodes.insert(node_id.clone(), (estimate, dependencies, None, resource));
         node_id
     }
     for key in sections {
@@ -492,9 +734,14 @@ pub fn estimate_with_resolution(
             .map(|name| add_intermediate(name, &mut nodes))
             .collect();
         dependencies.extend(part.requires.iter().map(|dep| format!("section:{dep}")));
+        let resource = registry()
+            .scripts
+            .iter()
+            .find(|script| script.id == part.script)
+            .map_or_else(|| "cpu".into(), |script| script.resource.clone());
         nodes.insert(
             format!("section:{key}"),
-            (part.estimate, dependencies, Some(key.clone())),
+            (part.estimate.clone(), dependencies, Some(key.clone()), resource),
         );
     }
     let artifact_scripts = [
@@ -537,7 +784,7 @@ pub fn estimate_with_resolution(
                 });
                 nodes.insert(
                     stream_id.clone(),
-                    (stream_estimate, vec![world_decode], None),
+                    (stream_estimate, vec![world_decode], None, "terrain".into()),
                 );
             }
             dependencies.push(stream_id.clone());
@@ -554,6 +801,7 @@ pub fn estimate_with_resolution(
                         ),
                         vec![stream_id],
                         None,
+                        "terrain".into(),
                     ),
                 );
                 dependencies.push(cave_id);
@@ -581,18 +829,19 @@ pub fn estimate_with_resolution(
                 scaled_artifact_estimate(
                     &entry.kind,
                     &entry.id,
-                    script.and_then(|script| script.estimate),
+                    script.and_then(|script| script.estimate.clone()),
                     mesh_depth_resolution,
                 ),
                 dependencies,
                 None,
+                script.map_or_else(|| "cpu".into(), |script| script.resource.clone()),
             ),
         );
     }
     let _ = game;
     let mut bytes = 0.0_f64;
     let mut unknown = false;
-    for (estimate, _, section_key) in nodes.values() {
+    for (estimate, _, section_key, _) in nodes.values() {
         if section_key
             .as_ref()
             .is_some_and(|key| imported_current.contains(key))
@@ -607,54 +856,142 @@ pub fn estimate_with_resolution(
             None => unknown = true,
         }
     }
-    fn critical(
-        node_id: &str,
-        nodes: &EstimateNodes,
-        imported_current: &BTreeSet<String>,
-        memo: &mut BTreeMap<String, f64>,
-        visiting: &mut BTreeSet<String>,
-    ) -> f64 {
-        if let Some(value) = memo.get(node_id) {
-            return *value;
-        }
-        let Some((estimate, dependencies, section_key)) = nodes.get(node_id) else {
-            return 0.0;
-        };
-        if !visiting.insert(node_id.to_owned()) {
-            return 0.0;
-        }
-        let own = if section_key
-            .as_ref()
-            .is_some_and(|key| imported_current.contains(key))
-        {
-            0.0
-        } else {
-            estimate
-                .and_then(|estimate| estimate.seconds)
-                .unwrap_or(0.0)
-        };
-        let longest = dependencies
+    // Resource-capped list schedule, mirroring
+    // lib.registry.simulate_schedule_seconds: priority is longest
+    // downstream path, caps cpu 4 / assetstudio 2 / terrain 1 / io 1.
+    let seconds = {
+        let durations: BTreeMap<String, f64> = nodes
             .iter()
-            .map(|dep| critical(dep, nodes, imported_current, memo, visiting))
-            .fold(0.0_f64, f64::max);
-        visiting.remove(node_id);
-        let total = own + longest;
-        memo.insert(node_id.to_owned(), total);
-        total
-    }
-    let mut memo = BTreeMap::new();
-    let seconds = nodes
-        .keys()
-        .map(|id| {
-            critical(
+            .map(|(id, (estimate, _, _, _))| {
+                (
+                    id.clone(),
+                    estimate
+                        .as_ref()
+                        .and_then(|e| e.seconds)
+                        .unwrap_or(0.0),
+                )
+            })
+            .collect();
+        let mut dependents: BTreeMap<String, Vec<String>> =
+            nodes.keys().map(|id| (id.clone(), Vec::new())).collect();
+        for (id, (_, dependencies, _, _)) in &nodes {
+            for dep in dependencies {
+                if let Some(children) = dependents.get_mut(dep) {
+                    children.push(id.clone());
+                }
+            }
+        }
+        fn critical_path(
+            node_id: &str,
+            durations: &BTreeMap<String, f64>,
+            dependents: &BTreeMap<String, Vec<String>>,
+            memo: &mut BTreeMap<String, f64>,
+            visiting: &mut BTreeSet<String>,
+        ) -> f64 {
+            if let Some(value) = memo.get(node_id) {
+                return *value;
+            }
+            if !visiting.insert(node_id.to_owned()) {
+                return durations.get(node_id).copied().unwrap_or(0.0);
+            }
+            let downstream = dependents
+                .get(node_id)
+                .into_iter()
+                .flatten()
+                .map(|child| critical_path(child, durations, dependents, memo, visiting))
+                .fold(0.0_f64, f64::max);
+            visiting.remove(node_id);
+            let total = durations.get(node_id).copied().unwrap_or(0.0) + downstream;
+            memo.insert(node_id.to_owned(), total);
+            total
+        }
+        let mut critical = BTreeMap::new();
+        for id in nodes.keys() {
+            critical_path(
                 id,
-                &nodes,
-                imported_current,
-                &mut memo,
+                &durations,
+                &dependents,
+                &mut critical,
                 &mut BTreeSet::new(),
-            )
-        })
-        .fold(0.0_f64, f64::max);
+            );
+        }
+        let caps: BTreeMap<&str, usize> = [
+            ("cpu", 4),
+            ("assetstudio", 2),
+            ("terrain", 1),
+            ("io", 1),
+        ]
+        .into_iter()
+        .collect();
+        let mut completed = BTreeSet::new();
+        let mut started = BTreeSet::new();
+        let mut active: Vec<(f64, String, String)> = Vec::new();
+        let mut usage: BTreeMap<String, usize> = BTreeMap::new();
+        let mut finishes: BTreeMap<String, f64> = BTreeMap::new();
+        let mut current = 0.0_f64;
+        while completed.len() < nodes.len() {
+            let mut ready: Vec<String> = nodes
+                .iter()
+                .filter(|(id, (_, dependencies, _, _))| {
+                    !started.contains(*id)
+                        && dependencies
+                            .iter()
+                            .filter(|dep| nodes.contains_key(*dep))
+                            .all(|dep| completed.contains(dep))
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            ready.sort_by(|a, b| {
+                critical[b]
+                    .partial_cmp(&critical[a])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.cmp(b))
+            });
+            let mut progressed = false;
+            for node_id in ready {
+                let resource = nodes[&node_id].3.clone();
+                let resource = if caps.contains_key(resource.as_str()) {
+                    resource
+                } else {
+                    "cpu".into()
+                };
+                if usage.get(&resource).copied().unwrap_or(0) >= caps[resource.as_str()] {
+                    continue;
+                }
+                let finish = current + durations[&node_id];
+                finishes.insert(node_id.clone(), finish);
+                started.insert(node_id.clone());
+                progressed = true;
+                if durations[&node_id] <= 0.0 {
+                    completed.insert(node_id);
+                } else {
+                    *usage.entry(resource.clone()).or_default() += 1;
+                    active.push((finish, node_id, resource));
+                }
+            }
+            if completed.len() >= nodes.len() {
+                break;
+            }
+            if !active.is_empty() {
+                current = active
+                    .iter()
+                    .map(|(finish, _, _)| *finish)
+                    .fold(f64::INFINITY, f64::min);
+                let (finishing, remaining): (Vec<_>, Vec<_>) =
+                    active.into_iter().partition(|(finish, _, _)| *finish <= current);
+                active = remaining;
+                for (_, node_id, resource) in finishing {
+                    completed.insert(node_id);
+                    if let Some(count) = usage.get_mut(&resource) {
+                        *count = count.saturating_sub(1);
+                    }
+                }
+            } else if !progressed {
+                break;
+            }
+        }
+        finishes.values().copied().fold(0.0_f64, f64::max)
+    };
     (bytes, seconds, unknown)
 }
 
@@ -688,10 +1025,17 @@ pub fn dataset_gate(root: &Path, game: atlas_core::Game) -> DatasetGate {
         if manifest_path.exists() {
             return DatasetGate::Repair;
         }
+        // Any non-metadata file is old flat data, not just JSON:
+        // a legacy folder holding only .bin/model data must not be
+        // treated as missing and composed over.
         let has_flat = std::fs::read_dir(root).is_ok_and(|entries| {
-            entries
-                .flatten()
-                .any(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+            entries.flatten().any(|entry| {
+                let name = entry.file_name().to_string_lossy().to_lowercase();
+                !matches!(
+                    name.as_str(),
+                    ".ds_store" | ".localized" | "thumbs.db" | "ehthumbs.db" | "desktop.ini"
+                ) && !name.starts_with("._")
+            })
         });
         return if has_flat {
             DatasetGate::Legacy
@@ -826,6 +1170,7 @@ pub fn section_statuses(root: &Path, game: atlas_core::Game) -> BTreeMap<String,
                 let folder = root.join("sections").join(&part.key);
                 match read_json(&folder.join("section.json")).filter(|value| value.is_object()) {
                     Some(manifest) => ready_section_state(
+                        game,
                         part,
                         &folder,
                         &manifest,
@@ -950,7 +1295,135 @@ fn builder_catalogue_current(folder: &Path) -> bool {
     structural > 0
 }
 
+
+/// SHA-256 facts matching Python `dataset._file_facts`: a file
+/// hashes its bytes; a directory hashes relative path + bytes per
+/// file in sorted order, OS metadata excluded. Streamed, and
+/// memoised by (path, size, mtime) so repeated status derivations
+/// do not rehash gigabytes; a same-size swap changes mtime.
+fn owned_file_digest(path: &Path) -> Option<(u64, u64, String)> {
+    use sha2::Digest;
+    use std::io::Read;
+    fn is_os_metadata(path: &Path) -> bool {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        matches!(
+            name.as_str(),
+            ".ds_store"
+                | ".localized"
+                | "thumbs.db"
+                | "ehthumbs.db"
+                | "desktop.ini"
+                | "$recycle.bin"
+                | "system volume information"
+        ) || name.starts_with("._")
+    }
+    fn collect(path: &Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let child = entry.path();
+            if is_os_metadata(&child) {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&child) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                collect(&child, out);
+            } else if meta.is_file() {
+                out.push(child);
+            }
+        }
+    }
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
+    let cache_key = {
+        let modified = meta.modified().ok()?;
+        let duration = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+        format!(
+            "{}|{}|{}|{}",
+            path.display(),
+            meta.len(),
+            duration.as_secs(),
+            duration.subsec_nanos()
+        )
+    };
+    static CACHE: std::sync::Mutex<Option<BTreeMap<String, (u64, u64, String)>>> =
+        std::sync::Mutex::new(None);
+    if meta.is_file() {
+        if let Ok(guard) = CACHE.lock() {
+            if let Some(cached) = guard.as_ref().and_then(|map| map.get(&cache_key)) {
+                return Some(cached.clone());
+            }
+        }
+    }
+    let mut hasher = sha2::Sha256::new();
+    let (mut total, mut count) = (0_u64, 0_u64);
+    let mut hash_file = |file_path: &Path, hasher: &mut sha2::Sha256| -> Option<u64> {
+        let mut file = std::fs::File::open(file_path).ok()?;
+        let mut size = 0_u64;
+        let mut chunk = [0_u8; 64 * 1024];
+        loop {
+            let read = file.read(&mut chunk).ok()?;
+            if read == 0 {
+                break;
+            }
+            size += read as u64;
+            hasher.update(&chunk[..read]);
+        }
+        Some(size)
+    };
+    if meta.is_file() {
+        total = hash_file(path, &mut hasher)?;
+        count = 1;
+    } else if meta.is_dir() {
+        let mut children = Vec::new();
+        collect(path, &mut children);
+        children.sort();
+        for child in &children {
+            let relative = child.strip_prefix(path).ok()?;
+            // Python str(Path) uses the OS separator; on Windows the
+            // recorded digest was made with backslashes there too.
+            hasher.update(relative.to_string_lossy().as_bytes());
+            let size = hash_file(child, &mut hasher)?;
+            if size == 0 {
+                return Some((0, children.len() as u64, String::new()));
+            }
+            total += size;
+            count += 1;
+        }
+    } else {
+        return None;
+    }
+    let digest: String = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let result = (total, count, digest);
+    if meta.is_file() {
+        if let Ok(mut guard) = CACHE.lock() {
+            let map = guard.get_or_insert_with(BTreeMap::new);
+            if map.len() > 4096 {
+                map.clear();
+            }
+            map.insert(cache_key, result.clone());
+        }
+    }
+    Some(result)
+}
+
 fn ready_section_state(
+    game: atlas_core::Game,
     part: &Part,
     folder: &Path,
     manifest: &serde_json::Value,
@@ -971,7 +1444,18 @@ fn ready_section_state(
     };
     if manifest.get("format_version").and_then(|v| v.as_u64()) != Some(2)
         || manifest.get("section").and_then(|v| v.as_str()) != Some(part.key.as_str())
+        || manifest.get("game_id").and_then(|v| v.as_str()) != Some(game.id())
     {
+        return state(SectionStatus::Stale);
+    }
+    // Extractor code fingerprint: a manifest produced by older
+    // extractor code (or predating fingerprinting) is Out of Date.
+    let expected_code = registry()
+        .scripts
+        .iter()
+        .find(|script| script.id == part.script)
+        .map(|script| script.code_fingerprint.as_str());
+    if manifest.get("code_fingerprint").and_then(|v| v.as_str()) != expected_code {
         return state(SectionStatus::Stale);
     }
     if let Some(failure) = failure
@@ -989,22 +1473,32 @@ fn ready_section_state(
                 .collect()
         })
         .unwrap_or_default();
+    if recorded.len() != part.files.len()
+        || part.files.iter().any(|name| !recorded.contains_key(name.as_str()))
+    {
+        return state(SectionStatus::Stale);
+    }
     let mut missing = false;
     let mut mismatched = false;
     for name in &part.files {
-        let (count, size) = tree_size(&folder.join(name));
+        let Some((size, count, digest)) = owned_file_digest(&folder.join(name)) else {
+            missing = true;
+            continue;
+        };
         if count == 0 {
             missing = true;
             continue;
         }
-        if let Some(fact) = recorded.get(name.as_str()) {
-            let recorded_bytes = fact.get("bytes").and_then(|v| v.as_u64());
-            let recorded_files = fact.get("files").and_then(|v| v.as_u64());
-            if recorded_bytes.is_some_and(|value| value != size)
-                || recorded_files.is_some_and(|value| value != count)
-            {
-                mismatched = true;
-            }
+        if size == 0 {
+            mismatched = true;
+            continue;
+        }
+        let fact = recorded[name.as_str()];
+        if fact.get("bytes").and_then(|v| v.as_u64()) != Some(size)
+            || fact.get("files").and_then(|v| v.as_u64()) != Some(count)
+            || fact.get("sha256").and_then(|v| v.as_str()) != Some(digest.as_str())
+        {
+            mismatched = true;
         }
     }
     if missing {
@@ -1016,8 +1510,8 @@ fn ready_section_state(
     let section_fingerprint = manifest
         .get("source_fingerprint")
         .and_then(|value| value.as_str());
-    if let (Some(root), Some(section)) = (root_fingerprint, section_fingerprint)
-        && root != section
+    if let Some(root) = root_fingerprint
+        && section_fingerprint != Some(root)
     {
         return state(SectionStatus::Stale);
     }
@@ -1085,5 +1579,45 @@ pub fn aggregate_state(
             bytes,
             completed_unix,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_validates_and_estimate_matches_python_golden() {
+        validate_registry(registry()).unwrap();
+        let cards: BTreeMap<String, bool> = [
+            "crafting",
+            "base-planning",
+            "tools",
+            "encyclopedia",
+            "events",
+        ]
+        .into_iter()
+        .map(|card| (card.to_owned(), true))
+        .collect();
+        let (sections, artifacts) = expand_selection(
+            atlas_core::Game::Subnautica,
+            &[],
+            &[],
+            Some("standard"),
+            &cards,
+            &[],
+            false,
+        )
+        .unwrap();
+        let (bytes, seconds, unknown) = estimate(
+            atlas_core::Game::Subnautica,
+            &sections,
+            &artifacts,
+            &BTreeSet::new(),
+        );
+        // Golden values from importer/lib/registry.py estimate().
+        assert_eq!(bytes, 5_154_180_950.0);
+        assert_eq!(seconds, 400.0);
+        assert!(!unknown);
     }
 }

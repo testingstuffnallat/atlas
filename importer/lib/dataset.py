@@ -16,6 +16,7 @@ succeeds, and status reports every section as Stale.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -50,10 +51,15 @@ def _strip_os_metadata(folder: Path) -> None:
                 path.unlink(missing_ok=True)
 
 def replace_with_retry(source, target) -> None:
-    """os.replace with a bounded retry: on Windows a rename can
-    transiently fail with PermissionError while antivirus or an
-    open handle holds the target. Rollback semantics in callers
-    are unchanged; the final failure still raises."""
+    """os.replace with bounded Windows retry and cross-device fallback.
+
+    Staging lives under scratch and the destination under the data
+    folder; on multi-drive setups those are different volumes and a
+    rename fails with EXDEV after extraction succeeded. Fall back to
+    copy-then-remove (directories copy beside the target first, then
+    swap) so publish still lands or fails with the old data intact.
+    """
+    source, target = Path(source), Path(target)
     for attempt in range(10):
         try:
             os.replace(source, target)
@@ -62,6 +68,35 @@ def replace_with_retry(source, target) -> None:
             if attempt == 9:
                 raise
             time.sleep(0.2 * (attempt + 1))
+        except OSError as error:
+            if error.errno != errno.EXDEV:
+                raise
+            break
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if source.is_dir() and not source.is_symlink():
+        temporary = target.with_name(target.name + f".copy-{uuid.uuid4().hex}")
+        try:
+            shutil.copytree(source, temporary, symlinks=True)
+            if target.exists() or target.is_symlink():
+                # Callers swap via a backup first; a live target here
+                # means replace semantics, so remove then rename.
+                if target.is_dir() and not target.is_symlink():
+                    shutil.rmtree(target)
+                else:
+                    target.unlink()
+            os.replace(temporary, target)
+        finally:
+            if temporary.exists():
+                shutil.rmtree(temporary, ignore_errors=True)
+        shutil.rmtree(source)
+    else:
+        temporary = target.with_name(target.name + f".copy-{uuid.uuid4().hex}")
+        try:
+            shutil.copy2(source, temporary)
+            os.replace(temporary, target)
+        finally:
+            temporary.unlink(missing_ok=True)
+        source.unlink()
 
 
 
@@ -91,8 +126,12 @@ def gate(root: Path, game_id: str) -> str:
         if (root / "manifest.json").exists():
             return "repair"
         # A folder with old flat data but no manifest is still an
-        # old import, not an empty one.
-        if any(root.glob("*.json")) or (root / "metadata.json").exists():
+        # old import, not an empty one. Any non-metadata file counts:
+        # a legacy folder holding only .bin/model data must not be
+        # treated as missing and composed over.
+        if root.is_dir() and any(
+            not _is_os_metadata(entry) for entry in root.iterdir()
+        ):
             return "legacy"
         return "missing"
     version = manifest.get("format_version")
@@ -152,44 +191,85 @@ def section_manifest(root: Path, key: str) -> dict | None:
     return _read_json(section_dir(root, key) / "section.json")
 
 
+_facts_cache: dict = {}
+
+
+def _stream_digest(path: Path, digest=None):
+    digest = digest or hashlib.sha256()
+    total = 0
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            total += len(block)
+            digest.update(block)
+    return total, digest
+
+
 def _file_facts(folder: Path, names: list[str]) -> list[dict]:
+    """Size/count/SHA-256 per owned name, streamed and memoised.
+
+    Memoisation keys on (path, size, mtime_ns) per file so composing
+    the flat view after a one-section reimport does not rehash the
+    whole dataset in-process; a same-size content swap changes mtime
+    and is rehashed. Zero-byte owned files (including inside owned
+    directories) are empty output and fail closed.
+    """
     facts = []
     for name in names:
         path = folder / name
-        if path.is_dir():
+        if path.is_dir() and not path.is_symlink():
+            children = sorted(
+                child
+                for child in path.rglob("*")
+                if child.is_file() and not _is_os_metadata(child)
+            )
+            cache_key = (
+                str(path),
+                tuple(
+                    (str(child.relative_to(path)), child.stat().st_size, child.stat().st_mtime_ns)
+                    for child in children
+                ),
+            )
+            cached = _facts_cache.get(cache_key)
+            if cached is not None:
+                facts.append(dict(cached, path=name))
+                continue
             total = 0
-            count = 0
             digest = hashlib.sha256()
-            for child in sorted(
-                    p for p in path.rglob("*")
-                    if p.is_file() and not _is_os_metadata(p)
-                ):
-                data = child.read_bytes()
-                total += len(data)
-                count += 1
+            for child in children:
+                if child.stat().st_size <= 0:
+                    raise ValueError(f"Section output is empty: {name}/{child.relative_to(path)}")
                 digest.update(str(child.relative_to(path)).encode())
-                digest.update(data)
-            facts.append(
-                {
-                    "path": name,
-                    "bytes": total,
-                    "files": count,
-                    "sha256": digest.hexdigest(),
-                }
-            )
+                size, digest = _stream_digest(child, digest)
+                total += size
+            fact = {
+                "path": name,
+                "bytes": total,
+                "files": len(children),
+                "sha256": digest.hexdigest(),
+            }
+            _facts_cache[cache_key] = fact
+            facts.append(fact)
         elif path.is_file():
-            data = path.read_bytes()
-            facts.append(
-                {
-                    "path": name,
-                    "bytes": len(data),
-                    "files": 1,
-                    "sha256": hashlib.sha256(data).hexdigest(),
-                }
-            )
+            stat = path.stat()
+            if stat.st_size <= 0:
+                raise ValueError(f"Section output is empty: {name}")
+            cache_key = (str(path), stat.st_size, stat.st_mtime_ns)
+            cached = _facts_cache.get(cache_key)
+            if cached is not None:
+                facts.append(dict(cached, path=name))
+                continue
+            total, digest = _stream_digest(path)
+            fact = {
+                "path": name,
+                "bytes": total,
+                "files": 1,
+                "sha256": digest.hexdigest(),
+            }
+            _facts_cache[cache_key] = fact
+            facts.append(fact)
         else:
             raise ValueError(f"Section output is missing: {name}")
-        if facts[-1]["bytes"] <= 0 and facts[-1]["files"] == 0:
+        if facts[-1]["bytes"] <= 0 or facts[-1]["files"] == 0:
             raise ValueError(f"Section output is empty: {name}")
     return facts
 
@@ -203,6 +283,8 @@ def publish_section(
     source_fingerprint: str,
     script_id: str,
     fingerprint: str,
+    code_fingerprint: str | None = None,
+    runtime_fingerprint: str | None = None,
 ) -> dict:
     """Atomically replace one section folder and its manifest.
 
@@ -227,6 +309,8 @@ def publish_section(
         "generation": uuid.uuid4().hex,
         "script": script_id,
         "fingerprint": fingerprint,
+        "code_fingerprint": code_fingerprint,
+        "runtime_fingerprint": runtime_fingerprint,
         "source_fingerprint": source_fingerprint,
         "files": facts,
         "bytes": sum(fact["bytes"] for fact in facts),
@@ -480,12 +564,21 @@ def section_status(
             "reason": "output-mismatch",
             "generation": manifest.get("generation"),
         }
-    expected_fingerprint = (failures or {}).get("__fingerprints__", {}).get(key) if failures else None
-    if expected_fingerprint and manifest.get("fingerprint") not in (None, expected_fingerprint):
+    if manifest.get("game_id") != game_id or manifest.get("format_version") != FORMAT_VERSION or manifest.get("section") != key:
+        return {"key": key, "status": "stale", "bytes": manifest.get("bytes", 0), "reason": "manifest-mismatch", "generation": manifest.get("generation")}
+    # Expected code fingerprint comes from the registry script row
+    # (section dicts carry it via all_statuses); the legacy
+    # __fingerprints__ side-channel is still honoured for callers
+    # that pass one. A manifest with no code fingerprint predates
+    # extractor fingerprinting and is Out of Date, never Imported.
+    expected_code = section.get("code_fingerprint") or (
+        (failures or {}).get("__fingerprints__", {}).get(key) if failures else None
+    )
+    if expected_code and manifest.get("code_fingerprint") != expected_code:
         return {"key": key, "status": "stale", "bytes": manifest.get("bytes", 0), "reason": "script-updated", "generation": manifest.get("generation")}
     if (
         source_fingerprint
-        and manifest.get("source_fingerprint") not in (None, source_fingerprint)
+        and manifest.get("source_fingerprint") != source_fingerprint
     ):
         return {
             "key": key,
@@ -509,7 +602,12 @@ def all_statuses(root: Path, registry, game_id: str, failures=None, source_finge
     return {
         section["key"]: section_status(
             root,
-            section,
+            {
+                **section,
+                "code_fingerprint": registry.scripts[section["script"]].get(
+                    "code_fingerprint"
+                ),
+            },
             game_id=game_id,
             source_fingerprint=source,
             failures=failures,

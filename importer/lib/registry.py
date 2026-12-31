@@ -9,13 +9,21 @@ sibling section: prerequisites are intermediates, never sections.
 
 from __future__ import annotations
 
+import ast
+import hashlib
 import json
+import math
 from pathlib import Path
 
 import fs_ops
 
 REGISTRY_PATH = fs_ops.normalize_windows_path(Path(__file__).resolve().parents[1]) / "registry.json"
 FORMAT_VERSION = 2
+RESOURCE_CAPS = {"cpu": 4, "assetstudio": 2, "terrain": 1, "io": 1}
+SCRIPT_KINDS = {"section", "intermediate", "artifact"}
+ESTIMATE_BASES = {"measured", "estimated", "cold-estimated"}
+GAME_IDS = {"subnautica", "below-zero"}
+ARTIFACT_KINDS = {"palette", "grids", "mesh", "mapping", "mesh-depth"}
 
 
 def load(path: Path | None = None) -> dict:
@@ -24,87 +32,650 @@ def load(path: Path | None = None) -> dict:
     return registry
 
 
+def _require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def _validate_estimate(owner, estimate):
+    _require(isinstance(estimate, dict), f"{owner} has no estimate")
+    _require(
+        set(estimate) <= {"bytes", "seconds", "basis"},
+        f"{owner} estimate has unknown fields",
+    )
+    for field in ("bytes", "seconds"):
+        value = estimate.get(field)
+        _require(
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+            and value >= 0,
+            f"{owner} estimate {field} is invalid",
+        )
+    _require(
+        estimate.get("basis") in ESTIMATE_BASES,
+        f"{owner} estimate basis is invalid",
+    )
+
+
+def _validate_artifact_entry(owner, entry):
+    _require(isinstance(entry, dict), f"{owner} artifact is invalid")
+    _require(
+        set(entry) <= {"kind", "id", "grid_id"},
+        f"{owner} artifact has unknown fields",
+    )
+    _require(entry.get("kind") in ARTIFACT_KINDS, f"{owner} artifact kind is unknown")
+    _require(
+        isinstance(entry.get("id"), str) and entry["id"],
+        f"{owner} artifact id is invalid",
+    )
+    if entry["kind"] == "mesh-depth":
+        _require(
+            isinstance(entry.get("grid_id"), str) and entry["grid_id"],
+            f"{owner} Mesh Depth artifact has no grid",
+        )
+    else:
+        _require("grid_id" not in entry, f"{owner} artifact has a stray grid_id")
+
+
 def validate(registry: dict) -> None:
-    if registry.get("format_version") != FORMAT_VERSION:
-        raise ValueError("Import registry format is not version 2")
+    """Fail closed on any registry inconsistency.
+
+    The registry is the most-edited import file and both languages
+    consume it; a typo must be a load-time error, never a silently
+    dropped dependency or a section that estimates as free.
+    """
+    _require(isinstance(registry, dict), "Import registry is not an object")
+    _require(
+        set(registry)
+        == {
+            "format_version", "intermediates", "scripts", "sections",
+            "checkboxes", "basic_presets", "basic_cards",
+        },
+        "Import registry has unknown or missing fields",
+    )
+    _require(
+        registry.get("format_version") == FORMAT_VERSION,
+        "Import registry format is not version 2",
+    )
     sections = registry["sections"]
     scripts = registry["scripts"]
     intermediates = registry["intermediates"]
+    checkboxes = registry["checkboxes"]
     for name, rows in (
         ("section", sections),
         ("script", scripts),
         ("intermediate", intermediates),
+        ("checkbox", checkboxes),
     ):
-        ids = [row["key"] if name == "section" else row["id"] for row in rows]
-        if len(ids) != len(set(ids)):
-            raise ValueError(f"Duplicate {name} id in import registry")
+        _require(isinstance(rows, list) and rows, f"Import registry {name}s missing")
+        _require(
+            all(isinstance(row, dict) for row in rows),
+            f"Import registry {name} row is invalid",
+        )
+        ids = [row.get("key") if name == "section" else row.get("id") for row in rows]
+        _require(
+            all(isinstance(value, str) and value for value in ids),
+            f"Import registry {name} id is invalid",
+        )
+        _require(len(ids) == len(set(ids)), f"Duplicate {name} id in import registry")
     section_keys = {row["key"] for row in sections}
     script_ids = {row["id"] for row in scripts}
     intermediate_ids = {row["id"] for row in intermediates}
+    scripts_by_id = {row["id"]: row for row in scripts}
+
     owned: dict[str, str] = {}
     for section in sections:
-        if section["script"] not in script_ids:
-            raise ValueError(f"Section {section['key']} has no script")
+        _require(
+            set(section)
+            == {
+                "key", "group", "label", "files", "games", "script",
+                "intermediates", "requires", "unfinished", "default", "estimate",
+            },
+            f"Section {section['key']} has unknown or missing fields",
+        )
+        _require(
+            isinstance(section["group"], str) and section["group"]
+            and isinstance(section["label"], str) and section["label"],
+            f"Section {section['key']} label is invalid",
+        )
+        _require(
+            isinstance(section["files"], list)
+            and section["files"]
+            and len(section["files"]) == len(set(section["files"]))
+            and all(
+                isinstance(name, str)
+                and name
+                and not name.startswith(("/", "."))
+                and ".." not in Path(name).parts
+                and "/" not in name
+                for name in section["files"]
+            ),
+            f"Section {section['key']} files are invalid",
+        )
+        _require(
+            isinstance(section["games"], list)
+            and set(section["games"]) <= GAME_IDS
+            and len(section["games"]) == len(set(section["games"])),
+            f"Section {section['key']} games are invalid",
+        )
+        _require(
+            isinstance(section["unfinished"], bool)
+            and isinstance(section["default"], bool),
+            f"Section {section['key']} flags are invalid",
+        )
+        _validate_estimate(f"Section {section['key']}", section["estimate"])
+        _require(section["script"] in script_ids, f"Section {section['key']} has no script")
+        script = scripts_by_id[section["script"]]
+        _require(
+            script.get("kind") == "section" and script.get("section") == section["key"],
+            f"Section {section['key']} script does not name it back",
+        )
+        _require(
+            isinstance(section["intermediates"], list)
+            and len(section["intermediates"]) == len(set(section["intermediates"]))
+            and set(section["intermediates"]) == set(script.get("inputs") or []),
+            f"Section {section['key']} intermediates do not match its script inputs",
+        )
         for name in section["files"]:
-            if name in owned:
-                raise ValueError(
-                    f"File {name} is owned by both {owned[name]} and {section['key']}"
-                )
+            _require(
+                name not in owned,
+                f"File {name} is owned by both {owned.get(name)} and {section['key']}",
+            )
             owned[name] = section["key"]
+        _require(
+            isinstance(section["requires"], list)
+            and len(section["requires"]) == len(set(section["requires"]))
+            and section["key"] not in section["requires"],
+            f"Section {section['key']} requires are invalid",
+        )
         for dependency in section["requires"]:
-            if dependency not in section_keys:
-                raise ValueError(f"Section {section['key']} requires unknown {dependency}")
+            _require(
+                dependency in section_keys,
+                f"Section {section['key']} requires unknown {dependency}",
+            )
         for intermediate in section["intermediates"]:
-            if intermediate not in intermediate_ids:
-                raise ValueError(
-                    f"Section {section['key']} needs unknown intermediate {intermediate}"
-                )
+            _require(
+                intermediate in intermediate_ids,
+                f"Section {section['key']} needs unknown intermediate {intermediate}",
+            )
+
+    # Section requires graph must be acyclic (expand_selection walks it).
+    requires_graph = {row["key"]: list(row["requires"]) for row in sections}
+    _validate_acyclic(requires_graph, "Section requires")
+
     for script in scripts:
+        _require(
+            set(script)
+            <= {
+                "id", "purpose", "kind", "section", "intermediate", "path",
+                "resource", "inputs", "estimate", "progress_phases",
+                "fingerprint_files", "code_fingerprint",
+            },
+            f"Script {script['id']} has unknown fields",
+        )
+        _require(
+            isinstance(script.get("purpose"), str) and script["purpose"],
+            f"Script {script['id']} purpose is invalid",
+        )
+        _require(script.get("kind") in SCRIPT_KINDS, f"Script {script['id']} kind is unknown")
+        _require(
+            script.get("resource") in RESOURCE_CAPS,
+            f"Script {script['id']} resource is unknown",
+        )
+        _require(
+            script.get("path") == f"importer/scripts/{script['id']}.py",
+            f"Script {script['id']} path does not match its id",
+        )
+        _require(
+            isinstance(script.get("inputs"), list)
+            and len(script["inputs"]) == len(set(script["inputs"])),
+            f"Script {script['id']} inputs are invalid",
+        )
         for intermediate in script["inputs"]:
-            if intermediate not in intermediate_ids:
-                raise ValueError(f"Script {script['id']} needs unknown {intermediate}")
-        if script["kind"] == "section" and script["section"] not in section_keys:
-            raise ValueError(f"Script {script['id']} names an unknown section")
+            _require(
+                intermediate in intermediate_ids or intermediate == "terrain-stream",
+                f"Script {script['id']} needs unknown {intermediate}",
+            )
+        if script["kind"] == "section":
+            _require(
+                script.get("section") in section_keys and "intermediate" not in script,
+                f"Script {script['id']} names an unknown section",
+            )
+        elif script["kind"] == "intermediate":
+            _require(
+                script.get("intermediate") in intermediate_ids
+                and "section" not in script,
+                f"Script {script['id']} names an unknown intermediate",
+            )
+        else:
+            _require(
+                "section" not in script and "intermediate" not in script,
+                f"Script {script['id']} artifact row is invalid",
+            )
+        fingerprint = script.get("code_fingerprint")
+        _require(
+            isinstance(fingerprint, str)
+            and len(fingerprint) == 64
+            and all(char in "0123456789abcdef" for char in fingerprint),
+            f"Script {script['id']} code fingerprint is missing; "
+            "run PYTHONPATH=importer python3 -m lib.registry --write-fingerprints",
+        )
         for name in script.get("fingerprint_files", []):
-            if not isinstance(name, str) or name.startswith("/") or ".." in Path(name).parts:
-                raise ValueError(f"Script {script['id']} has invalid fingerprint file")
+            _require(
+                isinstance(name, str)
+                and name
+                and not name.startswith("/")
+                and ".." not in Path(name).parts,
+                f"Script {script['id']} has invalid fingerprint file",
+            )
+        _validate_estimate(f"Script {script['id']}", script.get("estimate"))
         phases = script.get("progress_phases", {})
-        if not isinstance(phases, dict) or any(
-            not isinstance(name, str)
-            or not isinstance(share, (int, float))
-            or not 0 < share < 1
-            for name, share in phases.items()
-        ) or sum(phases.values()) >= 1:
-            raise ValueError(f"Script {script['id']} has invalid progress phases")
+        _require(
+            isinstance(phases, dict)
+            and all(
+                isinstance(name, str)
+                and name
+                and isinstance(share, (int, float))
+                and not isinstance(share, bool)
+                and math.isfinite(share)
+                and 0 < share < 1
+                for name, share in phases.items()
+            )
+            and sum(phases.values()) < 1,
+            f"Script {script['id']} has invalid progress phases",
+        )
+
     for intermediate in intermediates:
-        if intermediate["script"] not in script_ids:
-            raise ValueError(f"Intermediate {intermediate['id']} has no script")
+        _require(
+            set(intermediate) == {"id", "label", "script", "inputs"},
+            f"Intermediate {intermediate['id']} has unknown or missing fields",
+        )
+        _require(
+            isinstance(intermediate["label"], str) and intermediate["label"],
+            f"Intermediate {intermediate['id']} label is invalid",
+        )
+        _require(
+            intermediate["script"] in script_ids,
+            f"Intermediate {intermediate['id']} has no script",
+        )
+        script = scripts_by_id[intermediate["script"]]
+        _require(
+            script.get("kind") == "intermediate"
+            and script.get("intermediate") == intermediate["id"],
+            f"Intermediate {intermediate['id']} script does not name it back",
+        )
+        _require(
+            isinstance(intermediate["inputs"], list)
+            and len(intermediate["inputs"]) == len(set(intermediate["inputs"]))
+            and set(intermediate["inputs"]) == set(script.get("inputs") or []),
+            f"Intermediate {intermediate['id']} inputs do not match its script inputs",
+        )
         for dependency in intermediate["inputs"]:
-            if dependency not in intermediate_ids:
-                raise ValueError(
-                    f"Intermediate {intermediate['id']} needs unknown {dependency}"
-                )
-    # Dependency cycles would make a plan unschedulable; reject them
-    # at load rather than deadlocking an import.
-    graph = {
-        row["id"]: list(row["inputs"]) for row in intermediates
-    }
+            _require(
+                dependency in intermediate_ids,
+                f"Intermediate {intermediate['id']} needs unknown {dependency}",
+            )
+    _validate_acyclic(
+        {row["id"]: list(row["inputs"]) for row in intermediates},
+        "Intermediate dependency",
+    )
+
+    for checkbox in checkboxes:
+        _require(
+            set(checkbox) == {"id", "label", "sections", "artifacts"},
+            f"Checkbox {checkbox['id']} has unknown or missing fields",
+        )
+        _require(
+            isinstance(checkbox["label"], str) and checkbox["label"],
+            f"Checkbox {checkbox['id']} label is invalid",
+        )
+        _validate_section_list(f"Checkbox {checkbox['id']}", checkbox["sections"], section_keys)
+        _require(
+            isinstance(checkbox["artifacts"], list),
+            f"Checkbox {checkbox['id']} artifacts are invalid",
+        )
+        for entry in checkbox["artifacts"]:
+            _validate_artifact_entry(f"Checkbox {checkbox['id']}", entry)
+
+    presets = registry["basic_presets"]
+    _require(isinstance(presets, dict) and presets, "Basic presets missing")
+    for preset_id, preset in presets.items():
+        _require(isinstance(preset, dict) and preset, f"Basic preset {preset_id} is invalid")
+        specs = (
+            [preset[game] for game in preset if game in GAME_IDS]
+            if set(preset) <= GAME_IDS
+            else [preset]
+        )
+        _require(specs, f"Basic preset {preset_id} is invalid")
+        for spec in specs:
+            _require(
+                isinstance(spec, dict) and set(spec) == {"sections", "artifacts"},
+                f"Basic preset {preset_id} has unknown or missing fields",
+            )
+            _validate_section_list(f"Basic preset {preset_id}", spec["sections"], section_keys)
+            _require(
+                isinstance(spec["artifacts"], list),
+                f"Basic preset {preset_id} artifacts are invalid",
+            )
+            for entry in spec["artifacts"]:
+                _validate_artifact_entry(f"Basic preset {preset_id}", entry)
+
+    cards = registry["basic_cards"]
+    _require(isinstance(cards, dict) and cards, "Basic cards missing")
+    for card_id, card_sections in cards.items():
+        _validate_section_list(f"Basic card {card_id}", card_sections, section_keys)
+
+
+def _validate_section_list(owner, values, section_keys):
+    _require(
+        isinstance(values, list) and len(values) == len(set(values)),
+        f"{owner} sections are invalid",
+    )
+    for key in values:
+        _require(key in section_keys, f"{owner} names unknown section {key}")
+
+
+def _validate_acyclic(graph, label):
     visiting: set[str] = set()
     visited: set[str] = set()
 
     def visit(node: str) -> None:
         if node in visited:
             return
-        if node in visiting:
-            raise ValueError(f"Intermediate dependency cycle at {node}")
+        _require(node not in visiting, f"{label} cycle at {node}")
         visiting.add(node)
-        for dependency in graph[node]:
+        for dependency in graph.get(node, []):
             visit(dependency)
         visiting.discard(node)
         visited.add(node)
 
     for node in graph:
         visit(node)
+
+
+
+# ---------------------------------------------------------------- code fingerprints
+#
+# A section's published manifest records the code fingerprint of the
+# script that produced it. The expected value lives in the registry
+# (so Rust status can compare without running Python) and is derived
+# from the real extractor closure: the wrapper, the stage plumbing,
+# every tool the stage (and its intermediates) names, those tools'
+# sibling imports/literals, declared fingerprint files and helper
+# sources. Shipping an extractor fix therefore marks existing
+# sections Out of Date instead of leaving wrong data labelled
+# Imported. Regenerate after touching importer/tools code:
+#   PYTHONPATH=importer python3 -m lib.registry --write-fingerprints
+# A test recomputes every fingerprint, so forgetting fails CI.
+
+_CODE_SUFFIXES = {".py", ".cpp", ".h", ".cs"}
+_fingerprint_memo: dict = {}
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def _stage_function_literals(root: Path) -> dict[str, tuple[set[str], set[str]]]:
+    """Per stage function: (code-file literals, importer methods called).
+
+    Follows calls to sibling stage helpers transitively, so a section
+    that reaches a tool through ``_ensure_*``/``_planning_tool`` still
+    fingerprints that tool.
+    """
+    memo_key = ("stage", str(root))
+    if memo_key in _fingerprint_memo:
+        return _fingerprint_memo[memo_key]
+    stages_path = root / "importer/lib/stages.py"
+    tree = ast.parse(stages_path.read_text(encoding="utf-8-sig"))
+    functions = {
+        node.name: node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    direct: dict[str, tuple[set[str], set[str], set[str]]] = {}
+    for name, node in functions.items():
+        literals, methods, calls = set(), set(), set()
+        for child in ast.walk(node):
+            if isinstance(child, ast.Constant) and isinstance(child.value, str):
+                if Path(child.value).suffix in _CODE_SUFFIXES:
+                    literals.add(Path(child.value).name)
+            elif isinstance(child, ast.Call):
+                func = child.func
+                if isinstance(func, ast.Name) and func.id in functions:
+                    calls.add(func.id)
+                elif isinstance(func, ast.Attribute):
+                    methods.add(func.attr)
+        # Helper binaries are reached through importer accessors, not
+        # file literals.
+        if "schema_probe_path" in methods:
+            literals.add("SchemaProbe/Program.cs")
+        if "terrain_probe" in methods:
+            literals.add("TerrainProbe/Program.cs")
+        direct[name] = (literals, methods, calls)
+    resolved: dict[str, tuple[set[str], set[str]]] = {}
+
+    def resolve(name: str, visiting=frozenset()):
+        if name in resolved:
+            return resolved[name]
+        if name not in direct or name in visiting:
+            return set(), set()
+        literals, methods, calls = direct[name]
+        literals, methods = set(literals), set(methods)
+        for call in calls:
+            child_literals, child_methods = resolve(call, visiting | {name})
+            literals |= child_literals
+            methods |= child_methods
+        resolved[name] = (literals, methods)
+        return resolved[name]
+
+    result = {name: resolve(name) for name in functions}
+    _fingerprint_memo[memo_key] = result
+    return result
+
+
+def _importer_method_literals(root: Path) -> dict[str, set[str]]:
+    """Code-file literals per Importer method, following self-calls."""
+    memo_key = ("methods", str(root))
+    if memo_key in _fingerprint_memo:
+        return _fingerprint_memo[memo_key]
+    path = root / "importer/import_game.py"
+    tree = ast.parse(path.read_text(encoding="utf-8-sig"))
+    methods: dict[str, ast.AST] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            for child in node.body:
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    methods[child.name] = child
+    direct = {}
+    for name, node in methods.items():
+        literals, calls = set(), set()
+        for child in ast.walk(node):
+            if isinstance(child, ast.Constant) and isinstance(child.value, str):
+                if Path(child.value).suffix in _CODE_SUFFIXES:
+                    literals.add(Path(child.value).name)
+            elif isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute):
+                if isinstance(child.func.value, ast.Name) and child.func.value.id == "self":
+                    calls.add(child.func.attr)
+        if "schema_probe_path" in calls:
+            literals.add("SchemaProbe/Program.cs")
+        if "terrain_probe" in calls:
+            literals.add("TerrainProbe/Program.cs")
+        direct[name] = (literals, calls)
+    resolved: dict[str, set[str]] = {}
+
+    def resolve(name: str, visiting=frozenset()):
+        if name in resolved:
+            return resolved[name]
+        if name not in direct or name in visiting:
+            return set()
+        literals, calls = direct[name]
+        literals = set(literals)
+        for call in calls:
+            literals |= resolve(call, visiting | {name})
+        resolved[name] = literals
+        return literals
+
+    result = {name: resolve(name) for name in methods}
+    _fingerprint_memo[memo_key] = result
+    return result
+
+
+def _locate_code_file(root: Path, name: str) -> Path | None:
+    if "/" in name:
+        candidate = root / "importer" / name
+        return candidate if candidate.is_file() else None
+    for folder in (
+        root / "tools",
+        root / "importer",
+        root / "importer/lib",
+        root / "importer/SchemaProbe",
+        root / "importer/TerrainProbe",
+        root / "distribution",
+    ):
+        candidate = folder / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _tool_closure(root: Path, entry_names) -> set[Path]:
+    """Transitive sibling imports/literals of the named code files."""
+    memo_key = ("closure", str(root), tuple(sorted(entry_names)))
+    if memo_key in _fingerprint_memo:
+        return set(_fingerprint_memo[memo_key])
+    seen: dict[str, Path] = {}
+    pending = list(entry_names)
+    while pending:
+        name = pending.pop()
+        path = _locate_code_file(root, name)
+        if path is None:
+            continue
+        key = str(path.relative_to(root))
+        if key in seen:
+            continue
+        seen[key] = path
+        if path.suffix == ".py":
+            parse_key = ("parse", str(path))
+            names = _fingerprint_memo.get(parse_key)
+            if names is None:
+                names = []
+                try:
+                    tree = ast.parse(path.read_text(encoding="utf-8-sig"))
+                except (OSError, SyntaxError, UnicodeDecodeError):
+                    tree = None
+                if tree is not None:
+                    for node in ast.walk(tree):
+                        if isinstance(node, ast.Import):
+                            names.extend(alias.name.split(".")[0] + ".py" for alias in node.names)
+                        elif isinstance(node, ast.ImportFrom) and node.module:
+                            names.append(node.module.split(".")[0] + ".py")
+                        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                            if Path(node.value).suffix in _CODE_SUFFIXES:
+                                names.append(Path(node.value).name)
+                _fingerprint_memo[parse_key] = names
+            pending.extend(names)
+        elif path.suffix in (".cpp", ".h"):
+            try:
+                text = path.read_text(encoding="utf-8-sig", errors="ignore")
+            except OSError:
+                text = ""
+            import re
+
+            pending.extend(
+                Path(include).name
+                for include in re.findall(r'#include\s*"([^"]+)"', text)
+            )
+    result = set(seen.values())
+    _fingerprint_memo[memo_key] = result
+    return set(result)
+
+
+def code_fingerprint_files(registry: dict, script_id: str, root: Path | None = None) -> list[Path]:
+    """Every file whose contents can change this script's output."""
+    root = root or _repo_root()
+    scripts = {row["id"]: row for row in registry["scripts"]}
+    intermediates = {row["id"]: row for row in registry["intermediates"]}
+    stage_literals = _stage_function_literals(root)
+    method_literals = _importer_method_literals(root)
+    files: set[Path] = set()
+    visited_scripts: set[str] = set()
+
+    def add_script(current_id: str) -> None:
+        if current_id in visited_scripts:
+            return
+        visited_scripts.add(current_id)
+        script = scripts[current_id]
+        wrapper = root / script["path"]
+        if wrapper.is_file():
+            files.add(wrapper)
+        literals, methods = stage_literals.get(current_id, (set(), set()))
+        names = set(literals)
+        for method in methods:
+            names |= method_literals.get(method, set())
+        files.update(_tool_closure(root, names))
+        for name in script.get("fingerprint_files", []):
+            candidate = root / name
+            if candidate.is_file():
+                files.add(candidate)
+            files.update(_tool_closure(root, [Path(name).name]))
+        # Intermediates are part of the producing code: a fix in a
+        # prerequisite extractor changes this section's data too.
+        for intermediate_id in script.get("inputs", []):
+            if intermediate_id == "terrain-stream":
+                add_script("prepare_terrain_stream")
+            elif intermediate_id in intermediates:
+                add_script(intermediates[intermediate_id]["script"])
+
+    add_script(script_id)
+    # Shared plumbing every script runs through.
+    for relative in (
+        "importer/lib/stages.py",
+        "importer/lib/context.py",
+        "importer/lib/script_main.py",
+        "importer/lib/registry.py",
+        "importer/import_game.py",
+        "importer/fs_ops.py",
+        "importer/map_artifacts.py",
+        "tools/cache_key.py",
+        "tools/fs_utils.py",
+    ):
+        candidate = root / relative
+        if candidate.is_file():
+            files.add(candidate)
+    return sorted(files, key=lambda path: str(path.relative_to(root)))
+
+
+def compute_code_fingerprint(registry: dict, script_id: str, root: Path | None = None) -> str:
+    root = root or _repo_root()
+    digest = hashlib.sha256()
+    digest.update(b"atlas-code-fingerprint-v1\0")
+    digest.update(script_id.encode())
+    for path in code_fingerprint_files(registry, script_id, root):
+        digest.update(b"\0")
+        digest.update(str(path.relative_to(root)).encode())
+        digest.update(b"\0")
+        file_key = ("file", str(path))
+        file_digest = _fingerprint_memo.get(file_key)
+        if file_digest is None:
+            inner = hashlib.sha256()
+            with path.open("rb") as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    inner.update(block)
+            file_digest = inner.hexdigest()
+            _fingerprint_memo[file_key] = file_digest
+        digest.update(file_digest.encode())
+    return digest.hexdigest()
+
+
+def write_code_fingerprints(path: Path | None = None) -> None:
+    path = path or REGISTRY_PATH
+    registry = json.loads(path.read_text(encoding="utf-8"))
+    for script in registry["scripts"]:
+        script["code_fingerprint"] = compute_code_fingerprint(registry, script["id"])
+    # Align the one intermediate whose script inputs had drifted.
+    path.write_text(json.dumps(registry, indent=2) + "\n", encoding="utf-8")
 
 
 # Registry artifact estimates are the measured Full Terrain 1 m
@@ -144,6 +715,93 @@ def scaled_artifact_estimate(kind, artifact_id, estimate, mesh_depth_resolution=
     if scaled.get("seconds") is not None:
         scaled["seconds"] = scaled["seconds"] * max(factor, 0.1)
     return scaled
+
+
+
+def simulate_schedule_seconds(nodes: list[dict]) -> float:
+    """Resource-capped list-schedule makespan for plan nodes.
+
+    Priority is longest downstream path, matching the orchestrator
+    progress simulation; caps are RESOURCE_CAPS. Shared shape with
+    the Rust estimate so UI and orchestrator totals agree.
+    """
+    if not nodes:
+        return 0.0
+    by_id = {node["id"]: node for node in nodes}
+    order = {node["id"]: index for index, node in enumerate(nodes)}
+    durations = {
+        node["id"]: float((node.get("estimate") or {}).get("seconds") or 0)
+        for node in nodes
+    }
+    dependents = {node["id"]: [] for node in nodes}
+    for node in nodes:
+        for dependency in node.get("depends_on", []):
+            if dependency in dependents:
+                dependents[dependency].append(node["id"])
+    critical: dict[str, float] = {}
+
+    def critical_path(node_id: str, visiting=frozenset()) -> float:
+        if node_id in critical:
+            return critical[node_id]
+        if node_id in visiting:
+            return durations[node_id]
+        downstream = max(
+            (critical_path(child, visiting | {node_id}) for child in dependents[node_id]),
+            default=0.0,
+        )
+        critical[node_id] = durations[node_id] + downstream
+        return critical[node_id]
+
+    for node in nodes:
+        critical_path(node["id"])
+    completed: set[str] = set()
+    started: set[str] = set()
+    active: list[tuple[float, str, str]] = []
+    usage = {name: 0 for name in RESOURCE_CAPS}
+    finishes: dict[str, float] = {}
+    current = 0.0
+    while len(completed) < len(nodes):
+        ready = [
+            node["id"]
+            for node in nodes
+            if node["id"] not in started
+            and all(
+                dependency in completed
+                for dependency in node.get("depends_on", [])
+                if dependency in by_id
+            )
+        ]
+        ready.sort(key=lambda node_id: (-critical[node_id], node_id))
+        progressed = False
+        for node_id in ready:
+            resource = by_id[node_id].get("resource") or "cpu"
+            if resource not in usage:
+                resource = "cpu"
+            if usage[resource] >= RESOURCE_CAPS[resource]:
+                continue
+            finish = current + durations[node_id]
+            finishes[node_id] = finish
+            started.add(node_id)
+            progressed = True
+            if durations[node_id] <= 0:
+                completed.add(node_id)
+            else:
+                active.append((finish, node_id, resource))
+                usage[resource] += 1
+        if len(completed) >= len(nodes):
+            break
+        if active:
+            current = min(finish for finish, _, _ in active)
+            finishing = [entry for entry in active if entry[0] <= current]
+            active = [entry for entry in active if entry[0] > current]
+            for _, node_id, resource in finishing:
+                completed.add(node_id)
+                usage[resource] -= 1
+        elif not progressed:
+            # Cycle/missing dependency: validation rejects these in
+            # the registry; never invent a long estimate for them.
+            break
+    return max(finishes.values(), default=0.0)
 
 
 class Registry:
@@ -297,6 +955,7 @@ class Registry:
                 "fingerprint_files": self.scripts[row["script"]].get(
                     "fingerprint_files", []
                 ),
+                "code_fingerprint": self.scripts[row["script"]]["code_fingerprint"],
             }
             return node_id
 
@@ -321,6 +980,7 @@ class Registry:
                 "fingerprint_files": self.scripts[section["script"]].get(
                     "fingerprint_files", []
                 ),
+                "code_fingerprint": self.scripts[section["script"]]["code_fingerprint"],
             }
         artifact_scripts = {
             "palette": "extract_palette",
@@ -443,13 +1103,30 @@ class Registry:
                 "fingerprint_files": self.scripts[script].get(
                     "fingerprint_files", []
                 ),
+                "code_fingerprint": self.scripts[script]["code_fingerprint"],
             }
+        # A dependency outside the plan is an already-imported
+        # prerequisite (exact-artifacts mapping/Mesh Depth, or a
+        # section requirement the game does not support). It is
+        # recorded explicitly and verified against the published
+        # manifest before the node runs; it never silently vanishes
+        # and the node never runs against whatever is on disk.
         for node in nodes.values():
-            node["depends_on"] = [
-                dependency
-                for dependency in node["depends_on"]
-                if dependency in nodes
-            ]
+            external = []
+            internal = []
+            for dependency in node["depends_on"]:
+                if dependency in nodes:
+                    if dependency not in internal:
+                        internal.append(dependency)
+                elif dependency.startswith(("section:", "artifact:")):
+                    if dependency not in external:
+                        external.append(dependency)
+                else:
+                    raise ValueError(
+                        f"Import plan node {node['id']} depends on unknown {dependency}"
+                    )
+            node["depends_on"] = internal
+            node["external_depends_on"] = external
         return list(nodes.values())
 
     def _terrain_stream_estimate(self, source: str):
@@ -469,42 +1146,64 @@ class Registry:
     ) -> dict:
         """Checkbox estimate: scripts plus uncached intermediates.
 
-        Bytes sum; time is the critical path through the DAG.
-        Unknown estimates contribute nothing and are flagged, never
-        invented.  Already-imported current sections estimate zero.
+        Bytes sum; time is a resource-capped list schedule of the
+        DAG (the same caps the orchestrator runs), not the bare
+        critical path, so parallel branches beyond the caps are
+        charged serially. Unknown estimates contribute nothing and
+        are flagged, never invented. Already-imported current
+        sections estimate zero and pull in no intermediates.
         """
         imported = imported or set()
         nodes = self.script_plan(expanded, mesh_depth_resolution)
         by_id = {node["id"]: node for node in nodes}
+        # Keep only nodes reachable from work that will actually run.
+        reachable: set[str] = set()
+        stack = [
+            node["id"]
+            for node in nodes
+            if not (node["kind"] == "section" and node["section"] in imported)
+            and node["kind"] in ("section", "artifact")
+        ]
+        while stack:
+            node_id = stack.pop()
+            if node_id in reachable:
+                continue
+            reachable.add(node_id)
+            stack.extend(by_id[node_id]["depends_on"])
+        nodes = [node for node in nodes if node["id"] in reachable]
+        by_id = {node["id"]: node for node in nodes}
         total_bytes = 0
         unknown = False
         for node in nodes:
-            if node["kind"] == "section" and node["section"] in imported:
-                continue
             estimate = node.get("estimate")
-            if not estimate:
-                unknown = True
-                continue
-            if estimate.get("bytes") is None:
+            if not estimate or estimate.get("bytes") is None:
                 unknown = True
             else:
                 total_bytes += estimate["bytes"]
-
-        memo: dict[str, float] = {}
-
-        def critical(node_id: str) -> float:
-            if node_id in memo:
-                return memo[node_id]
-            node = by_id[node_id]
-            own = 0.0
-            if not (node["kind"] == "section" and node["section"] in imported):
-                estimate = node.get("estimate") or {}
-                own = float(estimate.get("seconds") or 0)
-            memo[node_id] = own + max(
-                (critical(dep) for dep in node["depends_on"] if dep in by_id),
-                default=0.0,
-            )
-            return memo[node_id]
-
-        seconds = max((critical(node["id"]) for node in nodes), default=0.0)
+            if not estimate or estimate.get("seconds") is None:
+                unknown = True
+        seconds = simulate_schedule_seconds(nodes)
         return {"bytes": total_bytes, "seconds": seconds, "unknown": unknown}
+
+
+if __name__ == "__main__":
+    import sys
+
+    if sys.argv[1:] == ["--write-fingerprints"]:
+        write_code_fingerprints()
+        print("Code fingerprints updated")
+    elif sys.argv[1:] == ["--check-fingerprints"]:
+        data = load()
+        stale = [
+            script["id"]
+            for script in data["scripts"]
+            if script["code_fingerprint"] != compute_code_fingerprint(data, script["id"])
+        ]
+        if stale:
+            raise SystemExit(
+                "Stale code fingerprints: " + ", ".join(stale)
+                + "; run PYTHONPATH=importer python3 -m lib.registry --write-fingerprints"
+            )
+        print("Code fingerprints current")
+    else:
+        raise SystemExit("Usage: python3 -m lib.registry --write-fingerprints|--check-fingerprints")

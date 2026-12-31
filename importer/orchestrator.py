@@ -43,12 +43,11 @@ if str(HERE) not in sys.path:
 
 from lib import dataset  # noqa: E402
 from lib.context import ImportCancelled, ImportContext  # noqa: E402
-from lib.registry import Registry  # noqa: E402
+from lib.registry import RESOURCE_CAPS, Registry  # noqa: E402
 import fs_ops  # noqa: E402
 
 HERE = fs_ops.normalize_windows_path(HERE)
 
-RESOURCE_CAPS = {"cpu": 4, "assetstudio": 2, "terrain": 1, "io": 1}
 _started = time.monotonic()
 
 
@@ -388,26 +387,50 @@ def _script_module(script_id: str):
 
 
 def _fingerprint(context: ImportContext, node: dict) -> str:
+    """Manifest fingerprint binding source generation to extractor code.
+
+    The code half is the registry code fingerprint (real extractor
+    closure, see lib.registry); the source half is the game source
+    fingerprint. Either changing makes the published section stale.
+    """
     digest = hashlib.sha256()
     digest.update(context.source_fingerprint.encode())
+    digest.update(b"\0")
     digest.update(node["id"].encode())
-    paths = [
-        HERE / "scripts" / f"{node['script']}.py",
-        HERE / "lib/stages.py",
-        HERE / "registry.json",
-    ]
-    # Declared extractor dependencies (for Builder Catalogue, the
-    # Base Planning extractor and the modules it imports) are part
-    # of the section fingerprint, so changing floorplan generation
-    # cannot leave an old section looking current.
-    paths.extend(HERE.parent / name for name in node.get("fingerprint_files", []))
-    for path in paths:
-        digest.update(str(path.relative_to(HERE.parent)).encode())
-        if path.is_file():
-            digest.update(path.read_bytes())
-        else:
-            digest.update(b"<missing>")
+    digest.update(b"\0")
+    digest.update(str(node.get("code_fingerprint") or "").encode())
     return digest.hexdigest()
+
+
+def _runtime_fingerprint(context: ImportContext) -> str:
+    """Python/package/helper identity at publish time.
+
+    Recorded in the manifest so a later import can prove what ran;
+    status comparison uses the registry code fingerprint (Rust has
+    no Python/helper paths to compare against).
+    """
+    import platform
+    import importlib.metadata
+
+    payload = {"python": platform.python_version()}
+    for package in ("Pillow", "numpy", "shapely"):
+        try:
+            payload[package] = importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:
+            payload[package] = None
+    tools = context.plan.get("tools") or {}
+    for key in ("dotnet", "assetstudio", "schema_probe", "terrain_probe", "rasterizers"):
+        value = tools.get(key)
+        if value:
+            path = Path(value)
+            try:
+                stat = path.stat()
+                payload[key] = [path.name, stat.st_size, stat.st_mtime_ns]
+            except OSError:
+                payload[key] = [path.name, None, None]
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, default=str).encode()
+    ).hexdigest()
 
 
 def _failure_file(plan: dict, output: Path) -> Path:
@@ -754,6 +777,7 @@ def _publish_artifact(context: ImportContext, node: dict, staging: Path) -> None
         fingerprint=context.source_fingerprint,
         game_id=context.game_id,
         extra=extra,
+        code_fingerprint=node.get("code_fingerprint"),
     )
     # Staging is validated as a whole (manifest identity, file
     # list, required content) before anything is swapped in.
@@ -764,6 +788,7 @@ def _publish_artifact(context: ImportContext, node: dict, staging: Path) -> None
         entry.get("grid_id"),
         game_id=context.game_id,
         fingerprint=context.source_fingerprint,
+        code_fingerprint=node.get("code_fingerprint"),
     )
     backup = destination.with_name(destination.name + f".old-{uuid.uuid4().hex}")
     had_previous = destination.exists()
@@ -842,6 +867,54 @@ def _is_cancelled(error: BaseException, context: ImportContext) -> bool:
     if type(error).__name__ == "ImportCancelled":
         return True
     return bool(context.cancel_file and context.cancel_file.exists())
+
+
+
+def _external_dependency_error(context: ImportContext, registry: Registry, dependency: str) -> str | None:
+    """Verify an already-imported prerequisite is current generation.
+
+    Exact-artifacts plans (mapping/Mesh Depth alone) and section
+    requirements outside the plan must never join fresh work against
+    a previous game/Atlas generation and stamp it current.
+    """
+    if dependency.startswith("section:"):
+        key = dependency.removeprefix("section:")
+        manifest = dataset.section_manifest(context.output, key)
+        if manifest is None:
+            return f"Required data is not imported: {registry.sections[key]['label']}; import it first"
+        expected_code = registry.scripts[registry.sections[key]["script"]].get("code_fingerprint")
+        if manifest.get("code_fingerprint") != expected_code:
+            return f"Required data is out of date: {registry.sections[key]['label']}; reimport it first"
+        if context.source_fingerprint and manifest.get("source_fingerprint") != context.source_fingerprint:
+            return f"Required data is from a previous game version: {registry.sections[key]['label']}; reimport it first"
+        return None
+    if dependency.startswith("artifact:"):
+        parts = dependency.split(":")
+        kind, identity = parts[1], parts[2] if len(parts) > 2 else "palette"
+        base = context.output / "map-artifacts"
+        folder = {
+            "palette": base / "palette",
+            "grids": base / "grids" / identity,
+            "mesh": base / "meshes" / identity,
+            "mapping": base / "mappings" / identity,
+        }.get(kind)
+        label = {"palette": "Texture Palette", "grids": "Terrain Grid", "mesh": "Terrain Mesh", "mapping": "Texture Mapping"}.get(kind, "Map Data")
+        if folder is None or not folder.is_dir():
+            return f"{label} {identity} is not imported; import it first"
+        try:
+            doc = json.loads((folder / "artifact.json").read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return f"{label} {identity} has no valid manifest; reimport it first"
+        if doc.get("game_id") != context.game_id:
+            return f"{label} {identity} is for another game; reimport it first"
+        if context.source_fingerprint and doc.get("source_fingerprint") != context.source_fingerprint:
+            return f"{label} {identity} is from a previous game version; reimport it first"
+        script_id = {"palette": "extract_palette", "grids": "build_grid", "mesh": "build_mesh", "mapping": "sample_mapping"}.get(kind)
+        expected_code = registry.scripts[script_id].get("code_fingerprint") if script_id in registry.scripts else None
+        if expected_code and doc.get("code_fingerprint") != expected_code:
+            return f"{label} {identity} is out of date; reimport it first"
+        return None
+    return f"Unknown import dependency: {dependency}"
 
 
 def run_import(plan: dict, registry: Registry) -> dict:
@@ -979,6 +1052,14 @@ def run_import(plan: dict, registry: Registry) -> dict:
                 ),
             )
             return
+        external_errors = [
+            error
+            for dependency in node.get("external_depends_on", [])
+            if (error := _external_dependency_error(context, registry, dependency))
+        ]
+        if external_errors:
+            fail_node(node, "dependency-failed", "; ".join(external_errors))
+            return
         semaphore = semaphores.get(node["resource"], semaphores["cpu"])
         with semaphore:
             progress.update(node_id, "running", reset=True)
@@ -1001,10 +1082,8 @@ def run_import(plan: dict, registry: Registry) -> dict:
                                 work_output, section, Path(staging), game_id=game_id,
                                 source_fingerprint=context.source_fingerprint,
                                 script_id=node["script"], fingerprint=_fingerprint(context, node),
-                            )
-                            dataset.ensure_root_manifest(
-                                work_output, game_id, context.source_fingerprint,
-                                plan.get("game"),
+                                code_fingerprint=node.get("code_fingerprint"),
+                                runtime_fingerprint=_runtime_fingerprint(context),
                             )
                     else:
                         with context.locks["publish"]:
@@ -1013,10 +1092,6 @@ def run_import(plan: dict, registry: Registry) -> dict:
                                 plan.get("game"), update_source=False,
                             )
                             _publish_artifact(context, node, Path(staging))
-                            dataset.ensure_root_manifest(
-                                work_output, game_id, context.source_fingerprint,
-                                plan.get("game"),
-                            )
                     key = _node_failure_key(node)
                     if staging_dataset is not None:
                         record_terminal(
@@ -1167,6 +1242,16 @@ def run_import(plan: dict, registry: Registry) -> dict:
                 for result in terminal.values()
                 if result["status"] == "published" and result["key"]
             ]
+        # Root source flips once, at job finalisation, only when
+        # something actually published: a job that fails or cancels
+        # midway must not suddenly mark every untouched section Out
+        # of Date before its own results land. Per-section manifests
+        # carry their own source fingerprint regardless.
+        if published_keys and context.source_fingerprint:
+            with context.locks["publish"]:
+                dataset.ensure_root_manifest(
+                    output, game_id, context.source_fingerprint, plan.get("game")
+                )
         # Clearing happens once, after the staging swap / publish
         # and composed view, never per staged section.
         for key in published_keys:

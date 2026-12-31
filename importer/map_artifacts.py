@@ -410,7 +410,7 @@ def grids_ready(folder, identity):
 
 
 def describe(folder, kind, identity=None, grid_id=None, fingerprint=None,
-             migrated_from=None, game_id=None, extra=None):
+             migrated_from=None, game_id=None, extra=None, code_fingerprint=None):
     """Write artifact.json from the actual files; return the document.
 
     ``bytes`` and ``files`` cover every file except artifact.json
@@ -442,6 +442,9 @@ def describe(folder, kind, identity=None, grid_id=None, fingerprint=None,
         files = [entry(path) for path in paths]
     if not files or sum(item["bytes"] for item in files) <= 0:
         raise ValueError(f"Artifact {kind}:{identity} staging is empty")
+    empty = [item["path"] for item in files if item["bytes"] <= 0]
+    if empty:
+        raise ValueError(f"Artifact {kind}:{identity} staging has empty files: {empty[:10]}")
     option = BY_ID.get(identity) if identity else None
     doc = {
         "version": 1,
@@ -451,6 +454,7 @@ def describe(folder, kind, identity=None, grid_id=None, fingerprint=None,
         "files": files,
         "game_id": game_id,
         "source_fingerprint": fingerprint,
+        "code_fingerprint": code_fingerprint,
         "updated_at": time.time(),
     }
     if option is not None:
@@ -513,7 +517,7 @@ def describe(folder, kind, identity=None, grid_id=None, fingerprint=None,
 
 
 def validate_artifact_manifest(folder, kind, identity=None, grid_id=None,
-                               game_id=None, fingerprint=None):
+                               game_id=None, fingerprint=None, code_fingerprint=None):
     """Validate a staged artifact and its artifact.json before publish.
 
     The manifest is required, valid and nonempty; its kind, id,
@@ -551,6 +555,7 @@ def validate_artifact_manifest(folder, kind, identity=None, grid_id=None,
         or (kind == "mesh-depth" and doc.get("mesh_id") != identity)
         or doc.get("game_id") != game_id
         or doc.get("source_fingerprint") != fingerprint
+        or (code_fingerprint is not None and doc.get("code_fingerprint") != code_fingerprint)
     ):
         raise ValueError(f"Artifact {kind}:{identity} manifest identity does not match")
     option = BY_ID.get(identity)
@@ -573,7 +578,7 @@ def validate_artifact_manifest(folder, kind, identity=None, grid_id=None,
             not isinstance(name, str) or not name or name == "artifact.json"
             or Path(name).is_absolute() or ".." in Path(name).parts
             or name in listed
-            or not isinstance(size, int) or isinstance(size, bool) or size < 0
+            or not isinstance(size, int) or isinstance(size, bool) or size <= 0
             or not _is_sha256(digest)
             or not (folder / name).is_file()
             or (folder / name).stat().st_size != size

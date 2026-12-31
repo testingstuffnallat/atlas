@@ -147,7 +147,8 @@
         "bytes": 0,
         "seconds": 5,
         "basis": "cold-estimated"
-      }
+      },
+      "code_fingerprint": "293b81a5bef840705afbb2b804efb3591fca9c765446f55e71702d6ab3d778b1"
     },
     {
       "id": "prepare_asset_exports",
@@ -161,7 +162,8 @@
         "bytes": 0,
         "seconds": 8,
         "basis": "cold-estimated"
-      }
+      },
+      "code_fingerprint": "c8dda61abf1b10af74db202490d241560a7d4ad914ce4867d6dce0dc26097ae2"
     },
     {
       "id": "prepare_main_scene_dump",
@@ -177,7 +179,8 @@
         "bytes": 0,
         "seconds": 5,
         "basis": "cold-estimated"
-      }
+      },
+      "code_fingerprint": "ed0b2565af95f9cbd0eb21e03632de0e29456e879c1d90f6f068289fd6963fc0"
     },
     {
       "id": "prepare_techdata",
@@ -193,7 +196,8 @@
         "bytes": 0,
         "seconds": 5,
         "basis": "cold-estimated"
-      }
+      },
+      "code_fingerprint": "478768f0ae351df94669ca347a2df8c584c53f2fbd23f06491d11ad6c4a93dec"
     },
     {
       "id": "prepare_prefab_dumps",
@@ -211,7 +215,8 @@
         "bytes": 0,
         "seconds": 15,
         "basis": "cold-estimated"
-      }
+      },
+      "code_fingerprint": "e78f0aa535117162ca5d96f5a9d4657e0d927f6ebd1d04e473d5a573d68fc053"
     },
     {
       "id": "decode_world",
@@ -229,7 +234,8 @@
         "bytes": 0,
         "seconds": 12,
         "basis": "cold-estimated"
-      }
+      },
+      "code_fingerprint": "cd2a92bdf7c2ce7f9e7ecc85ab2348f1aa1671c9807ccdb782aa4d67657bfbb4"
     },
     {
       "id": "prepare_terrain_stream",
@@ -248,7 +254,8 @@
       },
       "progress_phases": {
         "full-terrain": 0.95
-      }
+      },
+      "code_fingerprint": "eeffd600c482d8a4e921a40cb4ec5ed48c75162115a758423ba8c896b25a5431"
     },
     {
       "id": "prepare_pda_entries",
@@ -264,7 +271,8 @@
         "bytes": 0,
         "seconds": 5,
         "basis": "estimated"
-      }
+      },
+      "code_fingerprint": "8d72e3896793fa74254c848cdd8413d40f2ba68b645b0e37db100d275239eadf"
     },
     {
       "id": "prepare_pda_textures",
@@ -281,7 +289,8 @@
         "bytes": 0,
         "seconds": 8,
         "basis": "cold-estimated"
-      }
+      },
+      "code_fingerprint": "a414f586bb9d01527f0bb5b4e08d403a127228c6e4064e282d053681b72f2700"
     },
     {
       "id": "extract_prefab_data",
@@ -305,7 +314,8 @@
         "texture-batch": 0.35,
         "prefab": 0.1,
         "texture": 0.1
-      }
+      },
+      "code_fingerprint": "54b4d97f0421f7b10b2a01467b462eab0f6760f634412ac7532fa5165381cacb"
     },
     {
       "id": "prepare_planning_context",
@@ -323,7 +333,8 @@
         "bytes": 0,
         "seconds": 10,
         "basis": "cold-estimated"
-      }
+      },
+      "code_fingerprint": "5b1fa41ca53385ba39c1edcebabfcf70599b8ed995749268893a3614475230d1"
     },
     {
       "id": "prepare_details_context",
@@ -335,14 +346,16 @@
         "prefab-data",
         "pda-entries",
         "schema-evidence",
-        "world-decode"
+        "world-decode",
+        "techdata"
       ],
       "resource": "cpu",
       "estimate": {
         "bytes": 0,
         "seconds": 15,
         "basis": "cold-estimated"
-      }
+      },
+      "code_fingerprint": "415847a3173338b4d5f975b94cfadbb7302b0938a1d953d3744d0323b29baff3"
     },
     {
       "id": "prepare_world_feature_census",
@@ -359,7 +372,8 @@
         "bytes": 0,
         "seconds": 15,
         "basis": "cold-estimated"
-      }
+      },
+      "code_fingerprint": "5f3a6077e056b564da030bd26adb40f07647ee4cf0b20a7cee56867edf415af7"
     },
     {
       "id": "prepare_builder_census",
@@ -394,7 +408,8 @@
       },
       "progress_phases": {
         "base-planner-prefab": 0.9
-      }
+      },
+      "code_fingerprint": "8803941d39151ad18156aaa3c4cc297d4ea9074de4cf39476d07bd4655cf1fcb"
     },
     {
       "id": "prepare_model_cache",
@@ -414,7 +429,8 @@
       "progress_phases": {
         "model-batch": 0.45,
         "texture-batch": 0.45
-      }
+      },
+      "code_fingerprint": "f3dc7781b973aadea07961e5db4c72f84427f10d428cb5e4c18c7961df7edac4"
     },
     {
       "id": "assemble_map_objects",
@@ -431,7 +447,8 @@
         "bytes": 80000000,
         "seconds": 30,
         "basis": "estimated"
-      }
+      },
+      "code_fingerprint": "7591b0edc87bcbefb6d9b7c0643d0d592e47dc31d8b40558c24f1fecf73c9907"
     },
     {
       "id": "extract_item_data",
@@ -450,7 +467,8 @@
         "bytes": 30000000,
         "seconds": 40,
         "basis": "estimated"
-      }
+      },
+      "code_fingerprint": "10192354cdc438595fd908daf645bfc93f96a758ceb5de8817d3fdcce0f4a7a3"
     },
     {
       "id": "extract_sites",
@@ -468,7 +486,8 @@
         "bytes": 5000000,
         "seconds": 17,
         "basis": "measured"
-      }
+      },
+      "code_fingerprint": "662e148f867a2e19bbaba6abc355769a3ca6cf7baa37ee1e983f5c95e96a55bd"
     },
     {
       "id": "extract_lifepod_mask",
@@ -484,7 +503,8 @@
         "bytes": 1000000,
         "seconds": 3,
         "basis": "measured"
-      }
+      },
+      "code_fingerprint": "2ca17ca682948dbcd310d19031591badf1040933c87bfbb1528f6c1350a63c91"
     },
     {
       "id": "extract_aurora_shape",
@@ -501,7 +521,8 @@
         "bytes": 20000000,
         "seconds": 15,
         "basis": "measured"
-      }
+      },
+      "code_fingerprint": "f749cbd4e3ab30bdb42b75d99ad36a38efc4ff648bd50fa1bb00acd0aea0320a"
     },
     {
       "id": "extract_aurora_hazards",
@@ -519,7 +540,8 @@
         "bytes": 5000000,
         "seconds": 90,
         "basis": "estimated"
-      }
+      },
+      "code_fingerprint": "47f3c46d75b56b8650edf13f09e43842fea111d9dea7a795cf4158c26e842478"
     },
     {
       "id": "extract_sea_treader_paths",
@@ -536,7 +558,8 @@
         "bytes": 1000000,
         "seconds": 1,
         "basis": "measured"
-      }
+      },
+      "code_fingerprint": "35bc2be98724da9269fd739bf615b5ea230ca2ddf061ab1a0738daa588d818e5"
     },
     {
       "id": "extract_vehicle_bay",
@@ -553,7 +576,8 @@
         "bytes": 1000000,
         "seconds": 1,
         "basis": "measured"
-      }
+      },
+      "code_fingerprint": "96885c8b29782cb15826005a12f24d62faf739560086bf790d02d0d47c0e38fb"
     },
     {
       "id": "extract_save_floorplans",
@@ -585,7 +609,8 @@
         "bytes": 2000000,
         "seconds": 60,
         "basis": "estimated"
-      }
+      },
+      "code_fingerprint": "2dd6990990afa3b126179581a401c6686deee7510ab8239e0248ec918a08a473"
     },
     {
       "id": "extract_pda_signal_icons",
@@ -608,7 +633,8 @@
         "bytes": 500000,
         "seconds": 10,
         "basis": "estimated"
-      }
+      },
+      "code_fingerprint": "60520898b97fa28c370b67476fa30f10606d917b28e8aa8d2bcc7f5fe43a03a2"
     },
     {
       "id": "extract_recipes",
@@ -625,7 +651,8 @@
         "bytes": 2000000,
         "seconds": 1,
         "basis": "measured"
-      }
+      },
+      "code_fingerprint": "5ca04ff5fff99158b6cead8b8ef3bbe59c754d14f13e8d89336bfb9afe7144c4"
     },
     {
       "id": "extract_icons",
@@ -648,7 +675,8 @@
         "tools/asset_export_cache.py",
         "tools/fs_utils.py",
         "tools/cache_key.py"
-      ]
+      ],
+      "code_fingerprint": "bb32f09bf412fa665a158661521d809b456d4ade5da0543f948d59aea783e37f"
     },
     {
       "id": "extract_builder_catalogue",
@@ -684,7 +712,8 @@
       "progress_phases": {
         "base-planner-prefab": 0.45,
         "base-planner-assembly": 0.45
-      }
+      },
+      "code_fingerprint": "1b6ab701715b027786b2c46505fd5f642feebced4f7444f84612f213b2c2e351"
     },
     {
       "id": "extract_placement_rules",
@@ -721,7 +750,8 @@
       "progress_phases": {
         "base-planner-prefab": 0.45,
         "base-planner-assembly": 0.45
-      }
+      },
+      "code_fingerprint": "86479b4d2bd553097f0465555afe81421a5d93226969ae800b5962270fe82000"
     },
     {
       "id": "extract_builder_models",
@@ -758,7 +788,8 @@
         "base-planner-prefab": 0.15,
         "base-planner-assembly": 0.1,
         "base-planner-texture": 0.15
-      }
+      },
+      "code_fingerprint": "22c482c9f187fe7cf00b3c076fc16848aa664fe4779f4621274e0959c558c820"
     },
     {
       "id": "extract_blueprint_rules",
@@ -774,7 +805,8 @@
         "bytes": 5000000,
         "seconds": 10,
         "basis": "estimated"
-      }
+      },
+      "code_fingerprint": "4f3c912c790ba2e3f3315abb8b7101f98ca61628c5d6c38d7f9c042561e65b0e"
     },
     {
       "id": "extract_scanner_rules",
@@ -790,7 +822,8 @@
         "bytes": 2000000,
         "seconds": 5,
         "basis": "estimated"
-      }
+      },
+      "code_fingerprint": "03b735e6c2448371b91402319e108ab1b40f57df04105da4fc9a61b1dde65cbf"
     },
     {
       "id": "extract_temperature_rules",
@@ -806,7 +839,8 @@
         "bytes": 2000000,
         "seconds": 5,
         "basis": "estimated"
-      }
+      },
+      "code_fingerprint": "ae4a0ea3ed876338ce34b72c48ecf38b8b316dbe957ec1bc5f54c7bf040859e6"
     },
     {
       "id": "extract_fuel_power_rules",
@@ -823,7 +857,8 @@
         "bytes": 5000000,
         "seconds": 10,
         "basis": "estimated"
-      }
+      },
+      "code_fingerprint": "43a760ca40c190173a22647948231213b086eb6395ebae0d22d7ba6423ae67fc"
     },
     {
       "id": "extract_commands",
@@ -840,7 +875,8 @@
         "bytes": 2000000,
         "seconds": 12,
         "basis": "measured"
-      }
+      },
+      "code_fingerprint": "e0fc132689d144ae3ab2404ad67e6d5a9972c5d5c3420d092ad9480a0201a554"
     },
     {
       "id": "extract_food_rules",
@@ -858,7 +894,8 @@
         "bytes": 2000000,
         "seconds": 5,
         "basis": "estimated"
-      }
+      },
+      "code_fingerprint": "033dd7c2bf7fc04c999cc28036ed6e51d460dd8829b9f6d401d15135331ac2da"
     },
     {
       "id": "extract_garden_rules",
@@ -876,7 +913,8 @@
         "bytes": 2000000,
         "seconds": 5,
         "basis": "estimated"
-      }
+      },
+      "code_fingerprint": "2ff7932f6675423955bfda456f5305b8b9ad1b4c631fd3b21be7d17446259cd9"
     },
     {
       "id": "extract_renewable_rules",
@@ -894,7 +932,8 @@
         "bytes": 2000000,
         "seconds": 5,
         "basis": "estimated"
-      }
+      },
+      "code_fingerprint": "43ead8b64741e7750c2bfbcfd8f415f385640387843ee84a4c658b5d3a9c8906"
     },
     {
       "id": "extract_encyclopedia_entries",
@@ -910,7 +949,8 @@
         "bytes": 10000000,
         "seconds": 1,
         "basis": "measured"
-      }
+      },
+      "code_fingerprint": "812d22fa3b1bcceee112751a4ffe06541446fbb72f1b9e607dd5982b3750375c"
     },
     {
       "id": "extract_encyclopedia_images",
@@ -927,7 +967,8 @@
         "bytes": 150000000,
         "seconds": 1,
         "basis": "measured"
-      }
+      },
+      "code_fingerprint": "65d338df3203572f2ef0a0383aa192055d2c5fd07acdd4cb872b9392656c7509"
     },
     {
       "id": "extract_statistics",
@@ -944,7 +985,8 @@
         "bytes": 10000000,
         "seconds": 10,
         "basis": "estimated"
-      }
+      },
+      "code_fingerprint": "1d415fe876d8bf9628e051b4b3ecb3b4b5ad4da7fc73046b41da2be01eeb663c"
     },
     {
       "id": "extract_acquisition",
@@ -960,7 +1002,8 @@
         "bytes": 10000000,
         "seconds": 10,
         "basis": "estimated"
-      }
+      },
+      "code_fingerprint": "0767ac276dda9842ca7176bbbf8dcd3b42c8001645a1fddefb76adef76a2411f"
     },
     {
       "id": "extract_game_reference",
@@ -977,7 +1020,8 @@
         "bytes": 50000000,
         "seconds": 15,
         "basis": "estimated"
-      }
+      },
+      "code_fingerprint": "e688cba265e0fd3bcbb21a942d3664b04e85f78e7c9ba7e654525ee3948d3760"
     },
     {
       "id": "extract_events",
@@ -994,7 +1038,8 @@
         "bytes": 20000000,
         "seconds": 110,
         "basis": "estimated"
-      }
+      },
+      "code_fingerprint": "5718dd4b031b278daa523e5f823aca57397bccc2812cd318f15bd47de598f765"
     },
     {
       "id": "extract_event_audio",
@@ -1013,7 +1058,8 @@
       },
       "progress_phases": {
         "audio": 0.88
-      }
+      },
+      "code_fingerprint": "ada0e1655e529f554d21327d9db4f101d8fccd26f35a058dba860e7486937115"
     },
     {
       "id": "extract_alien_arch_links",
@@ -1030,7 +1076,8 @@
         "bytes": 1000000,
         "seconds": 10,
         "basis": "estimated"
-      }
+      },
+      "code_fingerprint": "e9746f6c8f7d47eaf83342ffdb13108dae852a11beeee4464818a189e26da533"
     },
     {
       "id": "extract_brine_pools",
@@ -1047,7 +1094,8 @@
         "bytes": 5000000,
         "seconds": 10,
         "basis": "estimated"
-      }
+      },
+      "code_fingerprint": "bf73e19b1a412052ee2d92cd65732dddabd020e9c4e96fcc1de4bc8568023cc3"
     },
     {
       "id": "extract_aurora_models",
@@ -1064,7 +1112,8 @@
         "bytes": 67947725,
         "seconds": 90,
         "basis": "measured"
-      }
+      },
+      "code_fingerprint": "1c43acafb27d0bfe7c35cfa92582afad84d8bfcd2efe29b12a5ff5a2a2fba6c9"
     },
     {
       "id": "extract_base_models",
@@ -1087,7 +1136,8 @@
         "base-planner-prefab": 0.15,
         "base-planner-assembly": 0.1,
         "base-planner-texture": 0.15
-      }
+      },
+      "code_fingerprint": "cf7642eea87b2ba3c504565159c34ea8cc6c6948f248655e957ca2040de16aba"
     },
     {
       "id": "extract_object_models",
@@ -1110,7 +1160,8 @@
         "texture-batch": 0.35,
         "prefab": 0.1,
         "texture": 0.1
-      }
+      },
+      "code_fingerprint": "16ebe906c57f36894843a2a9589c76e414ba768a643dc345ac781a3d3a4c8659"
     },
     {
       "id": "extract_fragment_models",
@@ -1129,7 +1180,8 @@
         "bytes": 101082726,
         "seconds": 180,
         "basis": "measured"
-      }
+      },
+      "code_fingerprint": "4523c06ead7fc6092459d16475409c61f6e7284994a0828e62487acdab5d1303"
     },
     {
       "id": "extract_palette",
@@ -1145,7 +1197,8 @@
         "bytes": 211829960,
         "seconds": 30,
         "basis": "measured"
-      }
+      },
+      "code_fingerprint": "51a8b80f789b84a4427c978e1622e84e0446bb67b7fb6ed1cc76d656f39a4d42"
     },
     {
       "id": "build_grid",
@@ -1161,7 +1214,8 @@
         "bytes": 613558444,
         "seconds": 12,
         "basis": "measured"
-      }
+      },
+      "code_fingerprint": "1e858f1b4de3b2aaa1301e70a38d7b42c2b81fe05a6b928ce7d362184dc5f0f2"
     },
     {
       "id": "build_small_caves",
@@ -1177,7 +1231,8 @@
         "bytes": 20000000,
         "seconds": 11,
         "basis": "measured"
-      }
+      },
+      "code_fingerprint": "1416c57aa48a350a332d579838ee41926a7be7e49064d69f48f55692718116db"
     },
     {
       "id": "build_mesh",
@@ -1192,7 +1247,8 @@
         "bytes": 1939067019,
         "seconds": 22,
         "basis": "measured"
-      }
+      },
+      "code_fingerprint": "eba4e14da4e720d819f7a4ad877416c34a5e49516e9c8ecc868dc2ac1f5eca01"
     },
     {
       "id": "sample_mapping",
@@ -1207,7 +1263,8 @@
         "bytes": 91054532,
         "seconds": 34,
         "basis": "measured"
-      }
+      },
+      "code_fingerprint": "e32839f7984bcc52544cf50f6f9cd14b254e94058e553987aceeccaa73ff6f89"
     },
     {
       "id": "build_mesh_depth",
@@ -1220,7 +1277,8 @@
         "bytes": 200000000,
         "seconds": 60,
         "basis": "estimated"
-      }
+      },
+      "code_fingerprint": "8d5d97a4ecee91d6c580f368fe209f3abfa1b065e506b90551398e27a51af853"
     }
   ],
   "sections": [
