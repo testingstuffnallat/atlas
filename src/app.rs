@@ -3118,6 +3118,14 @@ impl eframe::App for DistributionApp {
         self.saves.poll();
         self.encyclopedia.save = self.saves.snapshot_for_active();
         if let Some(atlas) = &mut self.atlas {
+            // Floor Plans and Show Interior turn on whenever a
+            // save finishes loading, overriding a persisted off;
+            // toggling them off afterwards lasts until the next load.
+            if self.saves.take_load_finished() {
+                atlas.save_floor_plans = true;
+                atlas.save_show_interior = true;
+                atlas.dirty = true;
+            }
             atlas.set_save(self.saves.snapshot_for_active());
         }
         self.events.save = self.saves.snapshot_for_active();

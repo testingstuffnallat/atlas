@@ -42,6 +42,10 @@ pub struct Saves {
     /// list collapses on the next Saves frame. Failed loads and
     /// manual expanding never set it.
     collapse_detected_pending: bool,
+    /// Set when a save load finishes successfully; the app
+    /// consumes it to turn Floor Plans and Show Interior on,
+    /// overriding a persisted off. Held until the map exists.
+    load_finished_pending: bool,
 }
 
 /// One save folder found under the game install's
@@ -703,10 +707,15 @@ impl Saves {
                     self.snapshot = Some(Arc::new(value));
                     self.loaded = Some(SystemTime::now());
                     self.collapse_detected_pending = true;
+                    self.load_finished_pending = true;
                 }
                 Err(error) => self.error = Some(error),
             }
         }
+    }
+    /// Whether a save load finished since the last call.
+    pub fn take_load_finished(&mut self) -> bool {
+        std::mem::take(&mut self.load_finished_pending)
     }
     /// Snapshot only when it belongs to the active game. Untagged
     /// legacy snapshots are not applied either: their game is
@@ -1886,6 +1895,7 @@ mod tests {
         tx.send(Err("nope".into())).unwrap();
         saves.poll();
         assert!(!saves.collapse_detected_pending);
+        assert!(!saves.take_load_finished());
         // Successful load: collapse pending.
         let (tx, rx) = std::sync::mpsc::channel();
         saves.receiver = Some(rx);
@@ -1893,6 +1903,10 @@ mod tests {
             .unwrap();
         saves.poll();
         assert!(saves.collapse_detected_pending);
+        // Load-finished signal fires once, for the app to turn
+        // Floor Plans and Show Interior on.
+        assert!(saves.take_load_finished());
+        assert!(!saves.take_load_finished());
 
         // Rendering consumes the pending collapse; the card is
         // hidden, and clicking the header triangle re-expands.
