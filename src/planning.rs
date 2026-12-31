@@ -317,13 +317,13 @@ pub enum BlueprintSource {
 impl BlueprintSource {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Default => "Default (PDA)",
+            Self::Default => "Default",
             Self::FragmentScan => "Scan Fragments",
-            Self::ObjectScan => "Scan Object",
-            Self::DataBox => "Data Box",
-            Self::Hand => "Analyse Item",
+            Self::ObjectScan => "Scan",
+            Self::DataBox => "Databox",
+            Self::Hand => "Analysis",
             Self::Event => "Story Event",
-            Self::Compound => "Combined Unlock",
+            Self::Compound => "Compound",
             Self::Other => "Other",
         }
     }
@@ -387,16 +387,18 @@ impl Data {
         }
         self.compute_sources(tech)
     }
-    /// Text labels for a blueprint's unlock sources. A combined
+    /// Text labels for a blueprint's unlock sources. A compound
     /// unlock expands to the sources of each required blueprint
-    /// (recursively, cycle-safe, de-duplicated by source).
+    /// (recursively, cycle-safe, de-duplicated by blueprint and
+    /// source, so two required blueprints unlocked the same way
+    /// both stay listed).
     pub fn source_labels(&self, tech: &str) -> Vec<String> {
         fn expand(
             data: &Data,
             tech: &str,
             via: Option<&str>,
             seen: &mut BTreeSet<String>,
-            seen_sources: &mut BTreeSet<BlueprintSource>,
+            seen_sources: &mut BTreeSet<(String, BlueprintSource)>,
             out: &mut Vec<String>,
         ) {
             if !seen.insert(tech.to_owned()) {
@@ -414,15 +416,11 @@ impl Data {
                 } else {
                     let label = match via {
                         Some(_) => {
-                            format!(
-                                "Combined Unlock: {} ({})",
-                                data.display_name(tech),
-                                source.label()
-                            )
+                            format!("Compound: {} ({})", data.display_name(tech), source.label())
                         }
                         None => source.label().to_owned(),
                     };
-                    if seen_sources.insert(source) {
+                    if seen_sources.insert((tech.to_owned(), source)) {
                         out.push(label);
                     }
                 }
@@ -796,6 +794,59 @@ impl Data {
                         .is_some_and(|v| v.iter().any(|v| v.as_u64() == Some(*id)))
                 })
             })
+    }
+    /// KnownTech unlock visibility: Available when known, Locked
+    /// when a partial scanner entry (locked routes start partial
+    /// at zero) or compound progress exists, otherwise Hidden.
+    /// Returns the state and, for Locked, the largest partial
+    /// scan progress as (done, required).
+    pub fn unlock_state(
+        &self,
+        save: Option<&Value>,
+        tech: &str,
+    ) -> (&'static str, Option<(u64, u64)>) {
+        if self.known(save, tech) {
+            return ("Available", None);
+        }
+        let mut best: Option<(u64, u64)> = None;
+        for route in self.blueprints.get(tech).into_iter().flatten() {
+            if route.kind == "scan" {
+                let required = route.count.unwrap_or(1).max(1);
+                let done = self.scanned(save, &route.tech, tech).min(required);
+                let partial = done > 0
+                    || route.locked == Some(true)
+                    || save.is_some_and(|s| {
+                        s["partial_scans"].as_array().is_some_and(|rows| {
+                            rows.iter().any(|row| {
+                                [self.tech_ids.get(tech), self.tech_ids.get(&route.tech)]
+                                    .into_iter()
+                                    .flatten()
+                                    .any(|id| row["tech"].as_u64() == Some(*id))
+                            })
+                        })
+                    });
+                if partial && best.is_none_or(|(_, total)| required > total) {
+                    best = Some((done, required));
+                }
+            }
+            if is_pda_listing(route) && best.is_none() {
+                best = Some((0, 0));
+            }
+        }
+        if let Some(progress) = best {
+            return ("Locked", Some(progress));
+        }
+        for route in self.blueprints.get(tech).into_iter().flatten() {
+            if route.kind == "compound"
+                && route
+                    .requires
+                    .iter()
+                    .any(|required| self.known(save, required))
+            {
+                return ("Locked", None);
+            }
+        }
+        ("Hidden", None)
     }
     pub fn scanned(&self, save: Option<&Value>, tech: &str, target: &str) -> u64 {
         let ids = [self.tech_ids.get(tech), self.tech_ids.get(target)];
@@ -1965,6 +2016,20 @@ impl Tools {
                         if known { ACCENT() } else { GOLD() },
                         if known { "Unlocked" } else { "Unlock Plan" },
                     );
+                    if !known {
+                        let (state, progress) = data.unlock_state(save, &self.selected);
+                        crate::ui_polish::badge(
+                            ui,
+                            match progress {
+                                Some((done, required)) if required > 0 => {
+                                    format!("{state} \u{2013} {done} of {required} Scans")
+                                }
+                                _ => state.to_owned(),
+                            }
+                            .as_str(),
+                            GOLD(),
+                        );
+                    }
                     if data.categories.contains_key(&self.selected)
                         && ui
                             .small_button("Open in Crafting")
@@ -2031,7 +2096,7 @@ impl Tools {
                                 .contains(&BlueprintSource::Default)
                             {
                                 ui.label(format!(
-                                    "Default (PDA) \u{2013} {}",
+                                    "Default \u{2013} {}",
                                     if known {
                                         "Unlocked"
                                     } else if save.is_none() {
@@ -3993,15 +4058,15 @@ fn blueprint_method_summary(
     };
     let method = match route.kind.as_str() {
         "location" => format!(
-            "Data Box: {}{}",
-            route.name.as_deref().unwrap_or("Data Box"),
+            "Databox: {}{}",
+            route.name.as_deref().unwrap_or("Databox"),
             if location_count > 1 {
                 format!(", {location_count} Locations")
             } else {
                 String::new()
             }
         ),
-        "analysis" => format!("Analyse Item: {}", data.display_name(&route.tech)),
+        "analysis" => format!("Analysis: {}", data.display_name(&route.tech)),
         "event" if is_pda_listing(route) => format!(
             "Locked in PDA: {}",
             route.name.as_deref().unwrap_or("Unknown")
@@ -4011,7 +4076,7 @@ fn blueprint_method_summary(
             route.name.as_deref().unwrap_or("Unknown")
         ),
         "compound" => format!(
-            "Combined Unlock: {}",
+            "Compound: {}",
             route
                 .requires
                 .iter()
@@ -4176,13 +4241,30 @@ fn blueprint_route_card(
                 data.display_name(source),
                 scan_time_label(route.seconds)
             ));
+            if route.locked == Some(true) {
+                ui.weak("Listed Locked in PDA");
+            }
+            if let Some(goal) = &route.unlock_story_goal {
+                ui.weak(format!("Unlock Story Goal: {goal}"));
+            }
+            if let (Some(min), Some(max)) = (route.min_fragments, route.max_fragments)
+                && (min > 0 || max > 0)
+            {
+                ui.weak(format!("Fragments: {min} \u{2013} {max}"));
+            }
+            if route.destroy_after_scan == Some(true) {
+                ui.weak("Destroyed After Scan \u{2013} Repeat Scans Give 2 Titanium");
+            }
+            if let Some(entry) = &route.encyclopedia {
+                ui.weak(format!("Encyclopedia Entry: {entry}"));
+            }
             if ui.button("Find on Map").clicked() {
                 *action = Some(Action::Map(source.into()));
             }
         }
         "analysis" => {
             let source = route.tech.as_str();
-            ui.label(format!("Analyse Item: {}", data.display_name(source)));
+            ui.label(format!("Analysis: {}", data.display_name(source)));
             if ui.button("Find on Map").clicked() {
                 *action = Some(Action::Map(source.into()));
             }
@@ -4193,8 +4275,8 @@ fn blueprint_route_card(
                 .copied()
                 .unwrap_or(1);
             ui.label(format!(
-                "Find Data Box: {}{}",
-                route.name.as_deref().unwrap_or("Data Box"),
+                "Find Databox: {}{}",
+                route.name.as_deref().unwrap_or("Databox"),
                 if locations > 1 {
                     format!(", {locations} Locations")
                 } else {
@@ -5112,11 +5194,38 @@ mod tests {
         assert_eq!(
             shown,
             vec![
-                "Combined Unlock: Free (Default (PDA))".to_owned(),
-                "Combined Unlock: ScanPart (Scan Fragments)".to_owned(),
+                "Compound: Free (Default)".to_owned(),
+                "Compound: ScanPart (Scan Fragments)".to_owned(),
             ]
         );
         assert!(data.source_labels("EmptyCombo").is_empty());
+        // Two required blueprints unlocked the same way both stay
+        // listed: de-duplication is by blueprint and source.
+        data.blueprints.insert(
+            "ScanPart2".into(),
+            vec![BlueprintRoute {
+                kind: "scan".into(),
+                tech: "ScanPart2Fragment".into(),
+                is_fragment: Some(true),
+                ..Default::default()
+            }],
+        );
+        data.blueprints.insert(
+            "Combo2".into(),
+            vec![BlueprintRoute {
+                kind: "compound".into(),
+                requires: vec!["ScanPart".into(), "ScanPart2".into()],
+                ..Default::default()
+            }],
+        );
+        data.build_indexes();
+        assert_eq!(
+            data.source_labels("Combo2"),
+            vec![
+                "Compound: ScanPart (Scan Fragments)".to_owned(),
+                "Compound: ScanPart2 (Scan Fragments)".to_owned(),
+            ]
+        );
     }
     #[test]
     fn non_scan_blueprint_routes_show_method_and_status_not_progress() {
@@ -5129,11 +5238,11 @@ mod tests {
         };
         assert_eq!(
             blueprint_method_summary(&data, Some(&save), false, &databox, 2).as_deref(),
-            Some("Data Box: Aurora, 2 Locations \u{2013} Not Unlocked")
+            Some("Databox: Aurora, 2 Locations \u{2013} Not Unlocked")
         );
         assert_eq!(
             blueprint_method_summary(&data, Some(&save), true, &databox, 1).as_deref(),
-            Some("Data Box: Aurora \u{2013} Unlocked")
+            Some("Databox: Aurora \u{2013} Unlocked")
         );
         let scan = BlueprintRoute {
             kind: "scan".into(),

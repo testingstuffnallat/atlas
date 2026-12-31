@@ -156,10 +156,23 @@ impl Dashboard {
                     .chain(rules.default_blueprints.iter())
                     .collect::<BTreeSet<_>>()
                 {
+                    // Partial fragment progress is not obtained,
+                    // but it is progress: show it on the row
+                    // instead of a bare not-obtained state.
+                    let (state, progress) = rules.unlock_state(save, tech);
+                    let display = match progress {
+                        Some((done, required)) if required > 0 && done > 0 && state == "Locked" => {
+                            format!(
+                                "{} \u{2013} {done} of {required} Scans",
+                                rules.display_name(tech)
+                            )
+                        }
+                        _ => rules.display_name(tech),
+                    };
                     rows.push(Row {
                         id: format!("blueprint:{tech}"),
                         title: rules.name(tech).into(),
-                        display: rules.display_name(tech),
+                        display,
                         category: "Blueprints".into(),
                         obtained: if rules.known_with(&known_ids, tech) {
                             Some(true)
