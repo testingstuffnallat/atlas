@@ -978,7 +978,15 @@ impl Saves {
             .into_iter()
             .map(|(key, title)| {
                 let values = save[key].as_array().map(Vec::as_slice).unwrap_or_default();
-                let rows = values.iter().map(|value| save_row(save, key, value)).collect();
+                // The game seeds locked scanner entries at
+                // unlocked=0 before any scan; those are not
+                // partial scans and must not inflate the count.
+                // The snapshot keeps them for other consumers.
+                let rows = values
+                    .iter()
+                    .filter(|value| key != "partial_scans" || partial_scan_started(value))
+                    .map(|value| save_row(save, key, value))
+                    .collect();
                 (key, title, rows)
             })
             .collect();
@@ -1116,6 +1124,9 @@ fn entry_row(save: &Value, key: &str) -> SaveRow {
         partial: None,
     }
 }
+fn partial_scan_started(value: &Value) -> bool {
+    value["unlocked"].as_u64().unwrap_or_default() > 0
+}
 fn partial_row(save: &Value, value: &Value) -> SaveRow {
     let id = value["tech"].as_u64().unwrap_or_default();
     let mut row = tech_row(save, id);
@@ -1148,21 +1159,21 @@ fn partial_row(save: &Value, value: &Value) -> SaveRow {
             crate::ui_polish::GOLD()
         },
     ));
-    // `progress` is the current scan's completion fraction and
-    // `unlocked` is the count of completed scans toward the route's
-    // required count, matching the Blueprints progress bar.
-    let progress = value["progress"].as_f64().unwrap_or_default();
-    let (fraction, status) = if (0.0..=1.0).contains(&progress) {
-        let scans = match required {
-            Some(required) => format!("{unlocked} of {required} Scans"),
-            None => format!("{unlocked} Scanned"),
-        };
-        (
-            Some(progress as f32),
-            format!("{}%, {scans}", (progress * 100.0).round() as u64),
-        )
-    } else {
-        (None, format!("Progress {progress}, {unlocked} Scanned"))
+    // Scanner v2 never advances Entry.progress; only
+    // `unlocked` (completed scans) moves, so the fraction is
+    // unlocked/required, as the game's own scan message shows.
+    let (fraction, status) = match required {
+        Some(required) => {
+            let fraction = (unlocked as f64 / required as f64).min(1.0);
+            (
+                Some(fraction as f32),
+                format!(
+                    "{}%, {unlocked} of {required} Scans",
+                    (fraction * 100.0).round() as u64
+                ),
+            )
+        }
+        None => (None, format!("{unlocked} Scanned")),
     };
     row.search.push_str(&format!(
         " {status} {}",
@@ -1489,9 +1500,12 @@ mod tests {
             "known_tech": [],
             "tech_labels": {"801": {"tech": "Fragment", "name": "Fragment", "required": 3, "target": "Part"}},
         });
+        assert!(!super::partial_scan_started(
+            &serde_json::json!({"tech": 801, "unlocked": 0})
+        ));
         let row = super::partial_row(
             &save,
-            &serde_json::json!({"progress": 0, "tech": 801, "unlocked": 0}),
+            &serde_json::json!({"progress": 0, "tech": 801, "unlocked": 1}),
         );
         assert_eq!(row.label, "Fragment");
         assert!(
@@ -1501,8 +1515,8 @@ mod tests {
         );
         assert!(row.badges.iter().any(|(badge, _)| badge == "Locked"));
         let partial = row.partial.unwrap();
-        assert_eq!(partial.fraction, Some(0.0));
-        assert_eq!(partial.status, "0%, 0 of 3 Scans");
+        assert!((partial.fraction.unwrap() - 1.0 / 3.0).abs() < 1e-6);
+        assert_eq!(partial.status, "33%, 1 of 3 Scans");
         assert!(!row.search.contains('{'));
         let unresolved = super::tech_row(&save, 999);
         assert_eq!(unresolved.label, "Unknown Technology – 999");
