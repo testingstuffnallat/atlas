@@ -556,7 +556,8 @@ function draw() {
   updateCounts();
   const bar = $("scale-bar");
   const barWidth = 100 * state.scale;
-  bar.hidden = !(barWidth < width * 0.8);
+  bar.hidden = !($("opt-scale-bar").checked && barWidth < width * 0.8);
+  $("compass").hidden = !$("opt-compass").checked;
   const barSpan = bar.querySelector("span");
   if (Math.abs(parseFloat(barSpan.style.width) - barWidth) > 0.5) {
     barSpan.style.width = `${barWidth}px`;
@@ -1501,6 +1502,8 @@ function saveView() {
       visible: [...state.visible], resolution: $("layer-resolution").value,
       trimMapEdge: $("opt-trim-map-edge").checked,
       terrainLod: $("opt-terrain-lod").checked,
+      compass: $("opt-compass").checked,
+      scaleBar: $("opt-scale-bar").checked,
     }));
   } catch {}
 }
@@ -2417,6 +2420,12 @@ async function init() {
         if (typeof view.terrainLod === "boolean") {
           $("opt-terrain-lod").checked = view.terrainLod;
         }
+        if (typeof view.compass === "boolean") {
+          $("opt-compass").checked = view.compass;
+        }
+        if (typeof view.scaleBar === "boolean") {
+          $("opt-scale-bar").checked = view.scaleBar;
+        }
       }
     } catch {}
     updateLayerControls();
@@ -2562,12 +2571,14 @@ for (const id of ["opt-grid", "opt-grid-batch",
                   "opt-grid-height-slice", "opt-grid-scanner-coverage",
                   "opt-grid-spawn-density", "opt-grid-world-edge",
                   "opt-objects", "opt-markers",
-                  "opt-group-dense", "opt-crater", "opt-radiation",
+                  "opt-group-dense", "opt-compass", "opt-scale-bar",
+                  "opt-crater", "opt-radiation",
                   "opt-explosion", "opt-treaders", "opt-grazing",
                   "opt-lifepod", "opt-vehicle", "opt-scanner"]) {
   $(id).addEventListener("change", () => {
     $("radiation-controls").hidden = !$("opt-radiation").checked;
     if (id === "opt-lifepod") renderLegendAndColours();
+    if (id === "opt-compass" || id === "opt-scale-bar") scheduleSaveView();
     scheduleDraw();
   });
 }

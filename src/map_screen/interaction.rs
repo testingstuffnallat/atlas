@@ -614,6 +614,8 @@ impl Atlas {
                                     {
                                         self.marker_grid = 0.0;
                                     }
+                                    crate::ui_polish::checkbox_top(ui, &mut self.show_compass, "Show Compass");
+                                    crate::ui_polish::checkbox_top(ui, &mut self.show_scale_bar, "Show Scale Bar");
                                     if self.meta.capabilities().floating_island { ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut self.render_floating_island, "Render Floating Island")); }
                                     if ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut self.only_current_layer, "Only Show Objects in Current Layer")).changed() { self.reset_map_selection(); }
                                 });
@@ -2073,38 +2075,40 @@ impl Atlas {
                 }
                 // Compass labels on each side: +Z is north (up) and
                 // +X is east (right) in the map projection.
-                for (pos, anchor, label) in [
-                    (
-                        rect.center_top() + Vec2::new(0., 10.),
-                        egui::Align2::CENTER_TOP,
-                        "N",
-                    ),
-                    (
-                        rect.right_center() + Vec2::new(-10., 0.),
-                        egui::Align2::RIGHT_CENTER,
-                        "E",
-                    ),
-                    (
-                        rect.center_bottom() + Vec2::new(0., -10.),
-                        egui::Align2::CENTER_BOTTOM,
-                        "S",
-                    ),
-                    (
-                        rect.left_center() + Vec2::new(10., 0.),
-                        egui::Align2::LEFT_CENTER,
-                        "W",
-                    ),
-                ] {
-                    crate::ui_polish::map_caption(
-                        &painter,
-                        pos,
-                        anchor,
-                        label,
-                        egui::TextStyle::Small.resolve(ui.style()),
-                    );
+                if self.show_compass {
+                    for (pos, anchor, label) in [
+                        (
+                            rect.center_top() + Vec2::new(0., 10.),
+                            egui::Align2::CENTER_TOP,
+                            "N",
+                        ),
+                        (
+                            rect.right_center() + Vec2::new(-10., 0.),
+                            egui::Align2::RIGHT_CENTER,
+                            "E",
+                        ),
+                        (
+                            rect.center_bottom() + Vec2::new(0., -10.),
+                            egui::Align2::CENTER_BOTTOM,
+                            "S",
+                        ),
+                        (
+                            rect.left_center() + Vec2::new(10., 0.),
+                            egui::Align2::LEFT_CENTER,
+                            "W",
+                        ),
+                    ] {
+                        crate::ui_polish::map_caption(
+                            &painter,
+                            pos,
+                            anchor,
+                            label,
+                            egui::TextStyle::Small.resolve(ui.style()),
+                        );
+                    }
                 }
                 let bar = 100.0 * scale;
-                if bar < rect.width() * 0.8 {
+                if self.show_scale_bar && bar < rect.width() * 0.8 {
                     let a = rect.left_bottom() + Vec2::new(16.0, -25.0);
                     painter.line_segment(
                         [a, a + Vec2::new(bar, 0.0)],

@@ -146,6 +146,8 @@ pub(crate) struct Atlas {
     pub(crate) pins: Vec<CustomPin>,
     pub(crate) placing_pin: bool,
     pub(crate) show_markers: bool,
+    pub(crate) show_compass: bool,
+    pub(crate) show_scale_bar: bool,
     /// Last pin selection already revealed in the Markers panel;
     /// a change means the panel must highlight/scroll to the new one.
     pub(crate) revealed_pin: Option<usize>,
@@ -730,6 +732,8 @@ impl Atlas {
             pins,
             placing_pin: false,
             show_markers: true,
+            show_compass: true,
+            show_scale_bar: true,
             revealed_pin: None,
             goto_marker: None,
             crater_outline: false,

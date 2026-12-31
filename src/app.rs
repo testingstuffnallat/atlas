@@ -425,6 +425,10 @@ pub(crate) struct MapViewState {
     pub(crate) save_pda_signals: bool,
     #[serde(default = "default_true")]
     pub(crate) save_show_hidden_signals: bool,
+    #[serde(default = "default_true")]
+    pub(crate) show_compass: bool,
+    #[serde(default = "default_true")]
+    pub(crate) show_scale_bar: bool,
 }
 impl Default for MapViewState {
     fn default() -> Self {
@@ -441,6 +445,8 @@ impl Default for MapViewState {
             save_show_interior: true,
             save_pda_signals: true,
             save_show_hidden_signals: true,
+            show_compass: true,
+            show_scale_bar: true,
         }
     }
 }
@@ -481,6 +487,8 @@ impl MapViewState {
             save_show_interior: atlas.save_show_interior,
             save_pda_signals: atlas.save_pda_signals,
             save_show_hidden_signals: atlas.save_show_hidden_signals,
+            show_compass: atlas.show_compass,
+            show_scale_bar: atlas.show_scale_bar,
         }
     }
     pub(crate) fn apply(&self, atlas: &mut Atlas) {
@@ -510,6 +518,8 @@ impl MapViewState {
         atlas.save_show_interior = view.save_show_interior;
         atlas.save_pda_signals = view.save_pda_signals;
         atlas.save_show_hidden_signals = view.save_show_hidden_signals;
+        atlas.show_compass = view.show_compass;
+        atlas.show_scale_bar = view.show_scale_bar;
         atlas.dirty = true;
     }
 }
