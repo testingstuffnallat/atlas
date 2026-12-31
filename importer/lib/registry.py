@@ -773,6 +773,7 @@ def simulate_schedule_seconds(nodes: list[dict]) -> float:
         ]
         ready.sort(key=lambda node_id: (-critical[node_id], node_id))
         progressed = False
+        completed_zero = False
         for node_id in ready:
             resource = by_id[node_id].get("resource") or "cpu"
             if resource not in usage:
@@ -785,11 +786,16 @@ def simulate_schedule_seconds(nodes: list[dict]) -> float:
             progressed = True
             if durations[node_id] <= 0:
                 completed.add(node_id)
+                completed_zero = True
             else:
                 active.append((finish, node_id, resource))
                 usage[resource] += 1
         if len(completed) >= len(nodes):
             break
+        if completed_zero:
+            # Newly ready nodes start at the current time, not
+            # after the next active finish.
+            continue
         if active:
             current = min(finish for finish, _, _ in active)
             finishing = [entry for entry in active if entry[0] <= current]

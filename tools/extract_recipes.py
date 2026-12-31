@@ -522,8 +522,12 @@ def extract(tech_data, enum_path, craft_data, language, craft_tree=None):
     counts = Counter(item["name"].casefold() for item in result)
     # Keep meaningful current variants, but disambiguate duplicate deprecated forms.
     for item in result:
-        if counts[item["name"].casefold()] > 1 and item["legacy"]:
-            item["name"] += " (" + item["tech_type"] + ", legacy)"
+        if counts[item["name"].casefold()] > 1:
+            # Duplicate display names stay distinguishable even
+            # when neither recipe is legacy under the current
+            # blacklist/menu definition.
+            suffix = ", legacy" if item["legacy"] else ""
+            item["name"] += " (" + item["tech_type"] + suffix + ")"
     seen_ids = {}
     for item in result:
         if item["id"] in seen_ids:

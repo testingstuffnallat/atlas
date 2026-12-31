@@ -129,8 +129,11 @@ def gate(root: Path, game_id: str) -> str:
         # old import, not an empty one. Any non-metadata file counts:
         # a legacy folder holding only .bin/model data must not be
         # treated as missing and composed over.
+        # Empty skeleton folders (e.g. map-artifacts/) hold no
+        # data to protect and do not make a fresh dataset legacy.
         if root.is_dir() and any(
-            not _is_os_metadata(entry) for entry in root.iterdir()
+            entry.is_file() and not _is_os_metadata(entry)
+            for entry in root.rglob("*")
         ):
             return "legacy"
         return "missing"

@@ -194,6 +194,7 @@ class ImporterTests(unittest.TestCase):
             imp = object.__new__(module.Importer)
             imp.log = root / "import.log"
             imp.build = root
+            imp.scratch = root
             imp.env = {}
             imp.args = argparse.Namespace(cancel_file=None)
             imp.completed = 0

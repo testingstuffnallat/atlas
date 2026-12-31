@@ -1012,6 +1012,7 @@ pub fn estimate_with_resolution(
                     .then_with(|| a.cmp(b))
             });
             let mut progressed = false;
+            let mut completed_zero = false;
             for node_id in ready {
                 let resource = nodes[&node_id].3.clone();
                 let resource = if caps.contains_key(resource.as_str()) {
@@ -1028,6 +1029,7 @@ pub fn estimate_with_resolution(
                 progressed = true;
                 if durations[&node_id] <= 0.0 {
                     completed.insert(node_id);
+                    completed_zero = true;
                 } else {
                     *usage.entry(resource.clone()).or_default() += 1;
                     active.push((finish, node_id, resource));
@@ -1035,6 +1037,11 @@ pub fn estimate_with_resolution(
             }
             if completed.len() >= nodes.len() {
                 break;
+            }
+            if completed_zero {
+                // Newly ready nodes start at the current time, not
+                // after the next active finish.
+                continue;
             }
             if !active.is_empty() {
                 current = active
@@ -1093,15 +1100,30 @@ pub fn dataset_gate(root: &Path, game: atlas_core::Game) -> DatasetGate {
         // Any non-metadata file is old flat data, not just JSON:
         // a legacy folder holding only .bin/model data must not be
         // treated as missing and composed over.
-        let has_flat = std::fs::read_dir(root).is_ok_and(|entries| {
+        // Empty skeleton folders (e.g. map-artifacts/) hold no
+        // data to protect and do not make a fresh dataset legacy.
+        fn has_data_file(dir: &Path) -> bool {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return false;
+            };
             entries.flatten().any(|entry| {
                 let name = entry.file_name().to_string_lossy().to_lowercase();
-                !matches!(
+                if matches!(
                     name.as_str(),
                     ".ds_store" | ".localized" | "thumbs.db" | "ehthumbs.db" | "desktop.ini"
-                ) && !name.starts_with("._")
+                ) || name.starts_with("._")
+                {
+                    return false;
+                }
+                let path = entry.path();
+                if path.is_dir() {
+                    has_data_file(&path)
+                } else {
+                    true
+                }
             })
-        });
+        }
+        let has_flat = has_data_file(root);
         return if has_flat {
             DatasetGate::Legacy
         } else {

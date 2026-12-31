@@ -48,7 +48,7 @@ class RecipesTests(unittest.TestCase):
         )
         by = {item["id"]: item for item in result}
         self.assertEqual(set(by), {"made", "raw", "cycle"})
-        self.assertTrue(by["cycle"]["cyclic"])
+        self.assertEqual(by["cycle"]["recipe_issue"], "cyclic")
         self.assertEqual(by["made"]["output"], 4)
         self.assertEqual(by["made"]["ingredients"], [dict(item="raw", quantity=1)])
         self.assertEqual(by["made"]["linked_items"], ["Raw"])
@@ -66,7 +66,7 @@ class RecipesTests(unittest.TestCase):
         self.assertEqual(len(visible), len(set(visible)))
         self.assertEqual(
             next(item for item in result if item["id"] == "old")["name"],
-            "Made (Old, legacy)",
+            "Made (Old)",
         )
 
     def test_below_zero_shaped_categories_are_not_legacy(self):

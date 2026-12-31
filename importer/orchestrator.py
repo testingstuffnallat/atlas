@@ -222,6 +222,7 @@ class Progress:
                 key=lambda node_id: (-critical[node_id], self.order[node_id])
             )
             progressed = False
+            completed_zero = False
             for node_id in ready:
                 resource = self.by_id[node_id].get("resource") or "cpu"
                 if resource not in usage:
@@ -234,11 +235,14 @@ class Progress:
                 progressed = True
                 if durations[node_id] <= 0:
                     completed.add(node_id)
+                    completed_zero = True
                 else:
                     active.append((finish, node_id, resource))
                     usage[resource] += 1
             if len(completed) >= len(self.nodes):
                 break
+            if completed_zero:
+                continue
             if active:
                 current_time = min(finish for finish, _, _ in active)
                 finishing = [entry for entry in active if entry[0] <= current_time]
@@ -339,9 +343,9 @@ class Progress:
                 overall = min(0.99, elapsed / (elapsed + remaining))
             else:
                 overall = 0.0
-            # Not monotonic-pinned: when a node overruns its
-            # estimate, remaining grows and overall honestly moves
-            # back instead of sticking at 99% for the real wait.
+            # Overall never moves backwards when a node overruns
+            # its estimate; remaining_seconds still grows honestly.
+            overall = max(self._overall, overall)
             self._overall = overall
             running = [
                 node for node in self.nodes if self.state[node["id"]] == "running"

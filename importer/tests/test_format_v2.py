@@ -314,9 +314,9 @@ class RegistryExpansionTests(unittest.TestCase):
     def test_estimate_is_critical_path_and_imported_sections_are_free(self):
         data = copy.deepcopy(self.registry.data)
         for row in data["sections"]:
-            row["estimate"] = {"bytes": 100, "seconds": 10}
+            row["estimate"] = {"bytes": 100, "seconds": 10, "basis": "cold-estimated"}
         for row in data["scripts"]:
-            row["estimate"] = {"bytes": 0, "seconds": 0}
+            row["estimate"] = {"bytes": 0, "seconds": 0, "basis": "cold-estimated"}
         registry = Registry(data)
         expanded = registry.expand_selection(
             {"sections": ["recipes", "blueprint-rules"]}, "subnautica"
@@ -345,6 +345,7 @@ def publish(root, registry, key, payloads=None, fingerprint="fp"):
         root, section, staging, game_id="subnautica",
         source_fingerprint=fingerprint, script_id=section["script"],
         fingerprint="script-" + key,
+        code_fingerprint=registry.scripts[section["script"]]["code_fingerprint"],
     )
 
 
@@ -609,8 +610,11 @@ class DatasetTests(unittest.TestCase):
             (data / folder / kept).write_bytes(b"kept")
             (data / folder / orphan).write_bytes(b"orphan")
             (data / index_name).write_text(json.dumps(index))
+        import threading
+
         context = SimpleNamespace(
-            importer=SimpleNamespace(build=Path(self.tmp.name) / "build")
+            importer=SimpleNamespace(build=Path(self.tmp.name) / "build"),
+            locks={"build-data": threading.RLock()},
         )
         # _data() is build/data; point the fixture there.
         (Path(self.tmp.name) / "build").mkdir(exist_ok=True)
@@ -800,19 +804,33 @@ class OrchestratorTests(unittest.TestCase):
         return module
 
     def run_import(self, plan, failing=()):
+        fake_importer = SimpleNamespace(
+            verify_source_unchanged=lambda: None,
+            set_progress_sink=lambda node_id, sink: None,
+            clear_progress_sink=lambda: None,
+        )
         with patch.object(orchestrator, "_script_module",
                           self.fake_scripts(failing)), \
                 patch("lib.context.ImportContext.copy_to_build_data",
                       lambda self, staging, names: None), \
+                patch("lib.context.ImportContext._make_importer",
+                      lambda self: fake_importer), \
                 redirect_stdout(io.StringIO()):
             return orchestrator.run_import(plan, self.registry)
 
     def run_import_events(self, plan, failing=()):
         out = io.StringIO()
+        fake_importer = SimpleNamespace(
+            verify_source_unchanged=lambda: None,
+            set_progress_sink=lambda node_id, sink: None,
+            clear_progress_sink=lambda: None,
+        )
         with patch.object(orchestrator, "_script_module",
                           self.fake_scripts(failing)), \
                 patch("lib.context.ImportContext.copy_to_build_data",
                       lambda self, staging, names: None), \
+                patch("lib.context.ImportContext._make_importer",
+                      lambda self: fake_importer), \
                 redirect_stdout(out):
             result = orchestrator.run_import(plan, self.registry)
         events = []
