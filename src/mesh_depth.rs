@@ -1514,9 +1514,31 @@ pub(crate) fn shade_block(
                                 let bottom = at(x0, y1) * (1.0 - tx) + at(x1, y1) * tx;
                                 top * (1.0 - ty) + bottom * ty
                             };
+                            let profile_x = out_x * meta.width / request.output_side;
+                            // Depth Colouring void cells are flat,
+                            // matching the height-grid raster; the
+                            // trim-style mask is applied by the
+                            // desktop/web/export caller as well.
+                            if params.depth_colouring
+                                && request
+                                    .names
+                                    .get(
+                                        request.regions[profile_y * meta.width + profile_x]
+                                            as usize,
+                                    )
+                                    .is_some_and(|name| maps::void_biome(name))
+                            {
+                                *pixel_out = Color32::from_rgb(
+                                    maps::DEPTH_COLOUR_VOID[0],
+                                    maps::DEPTH_COLOUR_VOID[1],
+                                    maps::DEPTH_COLOUR_VOID[2],
+                                );
+                                continue;
+                            }
                             let light = shader.value_with_sampler(h, sample);
                             if request.neutral {
                                 *pixel_out = maps::depth_colour(
+                                    h,
                                     light,
                                     [128.0; 3],
                                     params,
@@ -1525,7 +1547,6 @@ pub(crate) fn shade_block(
                                 );
                                 continue;
                             }
-                            let profile_x = out_x * meta.width / request.output_side;
                             let channels = if let Some(pigment) = pigment {
                                 let c = pigment[profile_y * meta.width + profile_x];
                                 [c[0] as f32, c[1] as f32, c[2] as f32]
@@ -1559,6 +1580,7 @@ pub(crate) fn shade_block(
                                 }
                             };
                             *pixel_out = maps::depth_colour(
+                                h,
                                 light,
                                 channels,
                                 params,

@@ -2872,6 +2872,12 @@ impl DistributionApp {
                             changed |= ui
                                 .checkbox(&mut params.void_exclusion, "Void Exclusion")
                                 .changed();
+                            changed |= ui
+                                .checkbox(&mut params.depth_colouring, "Depth Colouring")
+                                .changed();
+                            changed |= ui
+                                .checkbox(&mut params.depth_legend, "Depth Legend")
+                                .changed();
                         });
                         ui.separator();
                         let mut slider =
@@ -2882,6 +2888,30 @@ impl DistributionApp {
                                 ui.label(label);
                                 changed |= ui.add(egui::Slider::new(value, range)).changed();
                             };
+                        slider(
+                            ui,
+                            "Ramp Minimum Coord Y",
+                            &mut params.depth_colour_min_y,
+                            -2500.0..=0.0,
+                        );
+                        slider(
+                            ui,
+                            "Ramp Maximum Coord Y",
+                            &mut params.depth_colour_max_y,
+                            0.0..=500.0,
+                        );
+                        slider(
+                            ui,
+                            "Contour Strength",
+                            &mut params.contour_strength,
+                            0.0..=1.0,
+                        );
+                        slider(
+                            ui,
+                            "Contour Interval",
+                            &mut params.contour_interval,
+                            1.0..=200.0,
+                        );
                         slider(
                             ui,
                             "Relief Strength",
@@ -2952,18 +2982,6 @@ impl DistributionApp {
                             "Pigment Strength",
                             &mut params.pigment_strength,
                             0.0..=2.0,
-                        );
-                        slider(
-                            ui,
-                            "Contour Strength",
-                            &mut params.contour_strength,
-                            0.0..=1.0,
-                        );
-                        slider(
-                            ui,
-                            "Contour Interval",
-                            &mut params.contour_interval,
-                            1.0..=200.0,
                         );
                         slider(ui, "Edge Strength", &mut params.edge_strength, 0.0..=1.0);
                         slider(ui, "Percentile Low", &mut params.percentile_low, 0.0..=49.0);

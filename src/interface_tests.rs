@@ -224,6 +224,45 @@ fn trim_map_edge_lives_in_settings_appearance_not_map_options() {
     );
 }
 #[test]
+fn colour_depth_controls_live_only_in_debug_depth_window() {
+    // Colour Depth is a Debug Depth Map Settings preset with its
+    // extra controls in that floating window only: no main-facing
+    // Map Options, Settings or web control for it.
+    let app = include_str!("app.rs");
+    let window = app
+        .split("fn depth_debug_window")
+        .nth(1)
+        .unwrap()
+        .split("pub(crate) fn tabs")
+        .next()
+        .unwrap();
+    for label in [
+        "\"Depth Colouring\"",
+        "\"Depth Legend\"",
+        "\"Ramp Minimum Coord Y\"",
+        "\"Ramp Maximum Coord Y\"",
+        "\"Contour Strength\"",
+        "\"Contour Interval\"",
+    ] {
+        assert!(window.contains(label), "{label} in Depth Map Settings");
+        assert_eq!(
+            app.matches(label).count(),
+            1,
+            "{label} only in Depth Map Settings"
+        );
+    }
+    let interaction = include_str!("map_screen/interaction.rs");
+    for label in [
+        "\"Depth Colouring\"",
+        "\"Colour Depth\"",
+        "\"Depth Legend\"",
+    ] {
+        assert!(!interaction.contains(label), "{label} not a Map option");
+    }
+    assert!(!include_str!("../web-map/index.html").contains("Depth Colouring"));
+    assert!(!include_str!("../web-map/index.html").contains("Colour Depth"));
+}
+#[test]
 fn settings_menus_group_checkboxes_before_buttons_and_selectors() {
     // Settings ordering rule: Theme first overall (above), and
     // within each menu checkboxes are grouped together before

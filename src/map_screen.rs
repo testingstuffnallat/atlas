@@ -1453,7 +1453,10 @@ impl Atlas {
         }
         let sidecar = self.mesh_sidecar.clone()?;
         let params = maps::depth_params();
-        let neutral = neutral || params.neutral;
+        // Depth Colouring: Biome Map on blends pigment over the
+        // ramp even for a neutral-flagged custom setting, matching
+        // the height-grid raster.
+        let neutral = neutral || (params.neutral && !params.depth_colouring);
         // Desktop texture memory is the cap: 8192 RGBA is about
         // 256 MiB before the GPU copy, 12288 about 576 MiB. The
         // sidecar resolution still applies to web and export
@@ -2024,9 +2027,24 @@ impl Atlas {
     }
     /// Opaque map-background outside the world edge, transparent
     /// inside: drawn over the terrain raster/textures for Trim Map
-    /// Edge, under borders and markers.
-    pub(crate) fn trim_mask_texture(&mut self, ctx: &egui::Context) -> egui::TextureId {
-        let background = crate::ui_polish::TEXT_EDIT_FILL();
+    /// Edge, under borders and markers. With `void_colour` the
+    /// outside is the flat Colour Depth void colour instead; that
+    /// mode applies this trim-style mask without flipping the
+    /// Trim Map Edge toggle.
+    pub(crate) fn trim_mask_texture(
+        &mut self,
+        ctx: &egui::Context,
+        void_colour: bool,
+    ) -> egui::TextureId {
+        let background = if void_colour {
+            Color32::from_rgb(
+                maps::DEPTH_COLOUR_VOID[0],
+                maps::DEPTH_COLOUR_VOID[1],
+                maps::DEPTH_COLOUR_VOID[2],
+            )
+        } else {
+            crate::ui_polish::TEXT_EDIT_FILL()
+        };
         if self
             .trim_texture
             .as_ref()

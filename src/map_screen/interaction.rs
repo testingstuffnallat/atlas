@@ -1356,13 +1356,27 @@ impl Atlas {
                         tint,
                     );
                 }
+                // Depth Colouring displayed as depth shading (not
+                // covered by Terrain Textures): void cells take
+                // the flat void colour through the trim-style mask
+                // even with Trim Map Edge off, and the legend bar
+                // shows below. The toggle itself is not flipped.
+                let colour_depth_active = crate::maps::depth_params().depth_colouring
+                    && self.depth_view_effective()
+                    && !textured;
                 let mesh_fill = biome_mesh && self.biome_map_effective() && !textured;
                 if mesh_fill {
                     self.paint_biome_mesh(
                         &painter,
                         rect,
                         screen,
-                        ((if self.depth_view_effective() {
+                        // Colour Depth: biome fill blends over the
+                        // ramp by the full Biome Shading strength
+                        // (0% pure ramp, 100% full tint), as in the
+                        // raster blend.
+                        ((if colour_depth_active {
+                            255.0
+                        } else if self.depth_view_effective() {
                             160.0
                         } else {
                             255.0
@@ -1373,10 +1387,10 @@ impl Atlas {
                     );
                 }
                 if self.grids_available
-                    && self.trim_map_edge
+                    && (self.trim_map_edge || colour_depth_active)
                     && (textured || image.is_some() || mesh_fill)
                 {
-                    let mask = self.trim_mask_texture(ctx);
+                    let mask = self.trim_mask_texture(ctx, colour_depth_active);
                     painter.image(
                         mask,
                         Rect::from_min_max(screen(minx, maxz), screen(maxx, minz)),
@@ -2050,6 +2064,14 @@ impl Atlas {
                             egui::TextStyle::Small.resolve(ui.style()),
                         );
                     }
+                }
+                if colour_depth_active {
+                    crate::maps::paint_depth_legend(
+                        &painter,
+                        rect,
+                        crate::maps::depth_params(),
+                        egui::TextStyle::Small.resolve(ui.style()),
+                    );
                 }
                 let bar = 100.0 * scale;
                 if self.show_scale_bar && bar < rect.width() * 0.8 {

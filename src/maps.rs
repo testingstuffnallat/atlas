@@ -539,6 +539,18 @@ pub(crate) struct DepthParams {
     pub(crate) depth_tone: bool,
     pub(crate) invert_depth: bool,
     pub(crate) neutral: bool,
+    /// Colour Depth mode: shade an absolute Coord Y colour ramp
+    /// instead of grey/biome pigment alone. Only the Debug Depth
+    /// Map Settings window exposes this and the controls below.
+    pub(crate) depth_colouring: bool,
+    /// Ramp endpoints in Coord Y. The authored stops below are
+    /// remapped proportionally between these endpoints, so the
+    /// default +150..-1500 range reproduces them exactly.
+    pub(crate) depth_colour_min_y: f32,
+    pub(crate) depth_colour_max_y: f32,
+    /// Show the Coord Y legend bar while Depth Colouring is the
+    /// displayed depth shading.
+    pub(crate) depth_legend: bool,
 }
 impl Default for DepthParams {
     fn default() -> Self {
@@ -591,6 +603,15 @@ impl DepthParams {
             depth_tone: true,
             invert_depth: false,
             neutral: false,
+            depth_colouring: false,
+            depth_colour_min_y: -1500.0,
+            depth_colour_max_y: 150.0,
+            // On by default so enabling Depth Colouring on a
+            // custom setting shows its scale; it only renders
+            // while colouring is active, so other presets are
+            // unaffected and older saved objects keep matching
+            // their preset when these fields are filled in.
+            depth_legend: true,
         }
     }
 }
@@ -642,6 +663,22 @@ impl DepthParams {
         clamp(&mut self.depth_exponent, d.depth_exponent, 0.2, 4.0);
         clamp(&mut self.percentile_low, d.percentile_low, 0.0, 49.0);
         clamp(&mut self.percentile_high, d.percentile_high, 51.0, 100.0);
+        clamp(
+            &mut self.depth_colour_min_y,
+            d.depth_colour_min_y,
+            -2500.0,
+            0.0,
+        );
+        clamp(
+            &mut self.depth_colour_max_y,
+            d.depth_colour_max_y,
+            0.0,
+            500.0,
+        );
+        if self.depth_colour_max_y - self.depth_colour_min_y < 10.0 {
+            self.depth_colour_max_y = (self.depth_colour_min_y + 10.0).min(500.0);
+            self.depth_colour_min_y = self.depth_colour_max_y - 10.0;
+        }
         self
     }
     pub(crate) fn preset(self) -> DepthPreset {
@@ -654,6 +691,7 @@ impl DepthParams {
             DepthPreset::FlatDepth,
             DepthPreset::NoShadows,
             DepthPreset::Reference,
+            DepthPreset::ColourDepth,
         ]
         .into_iter()
         .find(|preset| preset.params() == self.sanitized())
@@ -675,10 +713,11 @@ pub(crate) enum DepthPreset {
     FlatDepth,
     NoShadows,
     Reference,
+    ColourDepth,
     Custom,
 }
 impl DepthPreset {
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 9] = [
         Self::DesktopClassic,
         Self::DesktopNew,
         Self::Soft,
@@ -687,6 +726,7 @@ impl DepthPreset {
         Self::FlatDepth,
         Self::NoShadows,
         Self::Reference,
+        Self::ColourDepth,
     ];
     pub(crate) fn label(self) -> &'static str {
         match self {
@@ -698,6 +738,7 @@ impl DepthPreset {
             Self::FlatDepth => "Flat Depth",
             Self::NoShadows => "No Shadows",
             Self::Reference => "Reference",
+            Self::ColourDepth => "Colour Depth",
             Self::Custom => "Custom",
         }
     }
@@ -923,6 +964,23 @@ impl DepthPreset {
                 p.percentile_low = 1.0;
                 p.percentile_high = 99.0;
                 p.neutral = true;
+            }
+            Self::ColourDepth => {
+                // Desktop Classic relief shading over the absolute
+                // Coord Y ramp. Depth Tone is off: the ramp itself
+                // carries absolute depth, so tone would only wash
+                // the authored colours toward grey-brown. Gentle
+                // 50 m contours keep depth bands readable without
+                // turning the ramp into a line drawing.
+                p.occlusion_radius = 200.0;
+                p.occlusion_strength = 0.20;
+                p.depth_tone = false;
+                p.contour_interval = 50.0;
+                p.contour_strength = 0.18;
+                p.depth_colouring = true;
+                p.depth_colour_min_y = -1500.0;
+                p.depth_colour_max_y = 150.0;
+                p.depth_legend = true;
             }
             Self::NoShadows => {
                 // The offset lobes come mainly from local relief at
@@ -1326,6 +1384,173 @@ impl ReliefShader {
     }
 }
 
+/// Authored Colour Depth ramp stops at absolute Coord Y for the
+/// default +150..-1500 range. The +150 endpoint repeats the +130
+/// colour so land above +130 stays that red instead of extrapolating.
+/// The +65 yellow-olive (184, 191, 38) and 0 cyan/mint
+/// (52, 214, 190) stops were chosen to bridge the authored
+/// orange-red and bright cyan stops.
+pub(crate) const DEPTH_COLOUR_STOPS: [(f32, [u8; 3]); 11] = [
+    (150.0, [239, 59, 17]),
+    (130.0, [239, 59, 17]),
+    (65.0, [184, 191, 38]),
+    (0.0, [52, 214, 190]),
+    (-60.0, [3, 195, 248]),
+    (-250.0, [2, 95, 182]),
+    (-500.0, [4, 23, 141]),
+    (-650.0, [8, 3, 128]),
+    (-1000.0, [100, 3, 127]),
+    (-1200.0, [126, 3, 123]),
+    (-1500.0, [84, 4, 125]),
+];
+/// Flat colour for void/world-edge cells while Depth Colouring is
+/// displayed. Deliberately unshaded and distinct from the ramp's
+/// deep purple stops.
+pub(crate) const DEPTH_COLOUR_VOID: [u8; 3] = [0, 0, 127];
+
+/// Ramp colour (0..=255 channels) at a Coord Y height. Custom
+/// ramp endpoints remap the authored stops proportionally: a
+/// height at the same fraction between max and min Y gets the
+/// same colour as at that fraction of +150..-1500.
+pub(crate) fn depth_colour_ramp(height: f32, params: DepthParams) -> [f32; 3] {
+    let params = params.sanitized();
+    if !height.is_finite() {
+        return DEPTH_COLOUR_VOID.map(|v| v as f32);
+    }
+    let fraction = ((params.depth_colour_max_y - height)
+        / (params.depth_colour_max_y - params.depth_colour_min_y))
+        .clamp(0.0, 1.0);
+    let y = 150.0 - fraction * 1650.0;
+    for pair in DEPTH_COLOUR_STOPS.windows(2) {
+        let (y0, c0) = pair[0];
+        let (y1, c1) = pair[1];
+        if y <= y0 && y >= y1 {
+            let t = if y0 > y1 { (y0 - y) / (y0 - y1) } else { 0.0 };
+            return std::array::from_fn(|i| c0[i] as f32 + (c1[i] as f32 - c0[i] as f32) * t);
+        }
+    }
+    DEPTH_COLOUR_STOPS[DEPTH_COLOUR_STOPS.len() - 1]
+        .1
+        .map(|v| v as f32)
+}
+
+/// Legend stops as (Coord Y, RGB) under the current ramp
+/// endpoints, top (max Y) first.
+pub(crate) fn depth_colour_legend_stops(params: DepthParams) -> Vec<(f32, [u8; 3])> {
+    let params = params.sanitized();
+    DEPTH_COLOUR_STOPS
+        .iter()
+        .map(|(y, colour)| {
+            let fraction = (150.0 - y) / 1650.0;
+            (
+                params.depth_colour_max_y
+                    - fraction * (params.depth_colour_max_y - params.depth_colour_min_y),
+                *colour,
+            )
+        })
+        .collect()
+}
+
+/// Whether the legend bar should show for these parameters. The
+/// caller still gates on depth shading actually being displayed
+/// (Depth Map on, Terrain Textures not covering it).
+pub(crate) fn depth_legend_active(params: DepthParams) -> bool {
+    let params = params.sanitized();
+    params.depth_colouring && params.depth_legend
+}
+
+fn depth_legend_label(y: f32) -> String {
+    if y > 0.0 {
+        format!("+{y:.0} m")
+    } else {
+        format!("{y:.0} m")
+    }
+}
+
+/// Paint the Colour Depth legend bar centred at the bottom of
+/// `rect`: gradient from ramp max Y (left) to min Y (right), with
+/// max, zero (when in range) and min Coord Y labels above it.
+/// Shared by the desktop 2D and 3D maps.
+pub(crate) fn paint_depth_legend(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    params: DepthParams,
+    font: egui::FontId,
+) {
+    if !depth_legend_active(params) || rect.width() < 80.0 || rect.height() < 48.0 {
+        return;
+    }
+    let params = params.sanitized();
+    let width = (rect.width() * 0.45)
+        .clamp(160.0, 360.0)
+        .min(rect.width() - 24.0);
+    let bar = egui::Rect::from_min_size(
+        egui::pos2(rect.center().x - width / 2.0, rect.bottom() - 30.0),
+        egui::vec2(width, 12.0),
+    );
+    // Backing panel so labels and bar stay readable over terrain.
+    painter.rect_filled(
+        bar.expand2(egui::vec2(8.0, 22.0))
+            .with_min_y(bar.top() - 24.0),
+        4.0,
+        Color32::from_rgba_unmultiplied(4, 18, 28, 205),
+    );
+    let segments = 72usize;
+    for i in 0..segments {
+        let t0 = i as f32 / segments as f32;
+        let t1 = (i + 1) as f32 / segments as f32;
+        let y = params.depth_colour_max_y
+            - (t0 + t1) / 2.0 * (params.depth_colour_max_y - params.depth_colour_min_y);
+        let c = depth_colour_ramp(y, params);
+        painter.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(bar.left() + width * t0, bar.top()),
+                egui::pos2(bar.left() + width * t1 + 0.5, bar.bottom()),
+            ),
+            0.0,
+            Color32::from_rgb(
+                c[0].clamp(0.0, 255.0) as u8,
+                c[1].clamp(0.0, 255.0) as u8,
+                c[2].clamp(0.0, 255.0) as u8,
+            ),
+        );
+    }
+    painter.rect_stroke(
+        bar,
+        0.0,
+        egui::Stroke::new(1.0_f32, Color32::from_white_alpha(180)),
+        egui::StrokeKind::Inside,
+    );
+    let label = |x: f32, anchor: egui::Align2, y: f32| {
+        painter.text(
+            egui::pos2(x, bar.top() - 4.0),
+            anchor,
+            depth_legend_label(y),
+            font.clone(),
+            Color32::WHITE,
+        );
+    };
+    label(
+        bar.left(),
+        egui::Align2::LEFT_BOTTOM,
+        params.depth_colour_max_y,
+    );
+    label(
+        bar.right(),
+        egui::Align2::RIGHT_BOTTOM,
+        params.depth_colour_min_y,
+    );
+    if params.depth_colour_min_y < 0.0 && params.depth_colour_max_y > 0.0 {
+        let zero_x = bar.left()
+            + width * params.depth_colour_max_y
+                / (params.depth_colour_max_y - params.depth_colour_min_y);
+        // Keep the zero label clear of the endpoint labels.
+        if zero_x > bar.left() + 52.0 && zero_x < bar.right() - 52.0 {
+            label(zero_x, egui::Align2::CENTER_BOTTOM, 0.0);
+        }
+    }
+}
+
 /// Biome pigment at a given strength. Strength 1 is the original
 /// desktop pigment channel formula, 0 is neutral grey at the same
 /// relief value; the relief value itself includes the shared
@@ -1358,17 +1583,42 @@ pub(crate) fn biome_tinted_params(params: DepthParams, biome_map: bool) -> Depth
     params
 }
 
-/// One shaded depth pixel from a relief value and averaged biome
-/// pigment channels. Neutral rendering ignores pigment; every other
-/// preset, including a neutral preset shown with Biome Map on in a
-/// caller that asks for pigment, goes through the same formula.
+/// One shaded depth pixel from a height, relief value and
+/// averaged biome pigment channels. Neutral rendering ignores
+/// pigment; every other preset, including a neutral preset shown
+/// with Biome Map on in a caller that asks for pigment, goes
+/// through the same formula.
+///
+/// With Depth Colouring on the subject is `ramp(height) * light`.
+/// Neutral (Biome Map off) shows that pure ramp; with Biome Map
+/// on, biome pigment blends over the ramp by the Biome Shading
+/// strength, so 0% is the pure ramp and 100% is the full biome
+/// tint at the same relief value.
 pub(crate) fn depth_colour(
+    height: f32,
     light: f32,
     pigment: [f32; 3],
     params: DepthParams,
     neutral: bool,
     shading: f32,
 ) -> Color32 {
+    let params = params.sanitized();
+    if params.depth_colouring {
+        let ramp = depth_colour_ramp(height, params);
+        let blend = if neutral {
+            0.0
+        } else {
+            sanitize_biome_shading(shading)
+        };
+        // Biome Map on floors pigment strength, as on the grid.
+        let tint_params = biome_tinted_params(params, !neutral);
+        let channel = |i: usize| {
+            let subject = ramp[i] * light;
+            let tint = pigment_channel(pigment[i], light, tint_params);
+            (subject + blend * (tint - subject)).clamp(0.0, 255.0) as u8
+        };
+        return Color32::from_rgb(channel(0), channel(1), channel(2));
+    }
     if neutral {
         return Color32::from_gray((255.0 * light).clamp(0.0, 255.0) as u8);
     }
@@ -1677,9 +1927,25 @@ fn depth_pixels(
             // default even with the toggle off. Void Exclusion
             // still controls only the relief range above, so the
             // outer abyss does not flatten crater contrast.
+            // Depth Colouring is the exception: void cells are
+            // flat DEPTH_COLOUR_VOID in that mode, and the map
+            // also applies its trim-style mask over this texture
+            // without flipping the Trim Map Edge toggle.
+            if params.depth_colouring
+                && names
+                    .get(regions[i] as usize)
+                    .is_some_and(|name| void_biome(name))
+            {
+                depth.push(Color32::from_rgb(
+                    DEPTH_COLOUR_VOID[0],
+                    DEPTH_COLOUR_VOID[1],
+                    DEPTH_COLOUR_VOID[2],
+                ));
+                continue;
+            }
             let light = shader.value(heights, meta, x, y);
             if !biome_map {
-                depth.push(Color32::from_gray((255.0 * light).clamp(0.0, 255.0) as u8));
+                depth.push(depth_colour(h, light, [128.0; 3], params, true, 0.0));
                 continue;
             }
             // Biome pigment is part of the terrain color, modulated by real height.
@@ -1702,16 +1968,15 @@ fn depth_pixels(
                 }
             }
             for v in &mut rgb {
-                *v = biome_shaded_channel(
-                    shader.pigment_channel(*v / total.max(1.0), light),
-                    light,
-                    biome_shading(),
-                );
+                *v /= total.max(1.0);
             }
-            depth.push(Color32::from_rgb(
-                rgb[0].clamp(0.0, 255.0) as u8,
-                rgb[1].clamp(0.0, 255.0) as u8,
-                rgb[2].clamp(0.0, 255.0) as u8,
+            depth.push(depth_colour(
+                h,
+                light,
+                rgb,
+                tint_params,
+                false,
+                biome_shading(),
             ));
         }
         depth
@@ -3018,9 +3283,103 @@ mod tests {
         assert_eq!(sanitize_biome_shading(-1.0), 0.0);
         assert_eq!(sanitize_biome_shading(2.0), 1.0);
         assert_eq!(sanitize_biome_shading(f32::NAN), 1.0);
-        let colour = depth_colour(0.5, [255.0, 0.0, 0.0], DepthParams::default(), false, 0.0);
+        let colour = depth_colour(
+            -100.0,
+            0.5,
+            [255.0, 0.0, 0.0],
+            DepthParams::default(),
+            false,
+            0.0,
+        );
         assert_eq!(colour.r(), colour.g());
         assert_eq!(colour.g(), colour.b());
+    }
+    #[test]
+    fn colour_depth_ramp_stops_blend_and_void() {
+        let params = DepthPreset::ColourDepth.params();
+        assert_eq!(params.preset(), DepthPreset::ColourDepth);
+        assert!(params.depth_colouring && params.depth_legend);
+        assert!(!params.depth_tone, "ramp carries absolute depth");
+        assert_eq!(params.depth_colour_min_y, -1500.0);
+        assert_eq!(params.depth_colour_max_y, 150.0);
+        assert_eq!(params.contour_interval, 50.0);
+        assert!(params.contour_strength > 0.0);
+        // Authored stops reproduce exactly at default endpoints,
+        // including the chosen +65 yellow-olive and 0 cyan/mint.
+        for (y, rgb) in [
+            (150.0, [239, 59, 17]),
+            (130.0, [239, 59, 17]),
+            (65.0, [184, 191, 38]),
+            (0.0, [52, 214, 190]),
+            (-60.0, [3, 195, 248]),
+            (-250.0, [2, 95, 182]),
+            (-500.0, [4, 23, 141]),
+            (-650.0, [8, 3, 128]),
+            (-1000.0, [100, 3, 127]),
+            (-1200.0, [126, 3, 123]),
+            (-1500.0, [84, 4, 125]),
+        ] {
+            assert_eq!(
+                depth_colour_ramp(y, params),
+                rgb.map(|v| v as f32),
+                "stop {y}"
+            );
+        }
+        // Above/below the range clamps to the endpoint colours.
+        assert_eq!(depth_colour_ramp(400.0, params), [239.0, 59.0, 17.0]);
+        assert_eq!(depth_colour_ramp(-2000.0, params), [84.0, 4.0, 125.0]);
+        // Custom endpoints remap stops proportionally: the midpoint
+        // of a 0..-1000 ramp is the authored midpoint colour.
+        let mut custom = params;
+        custom.depth_colour_max_y = 0.0;
+        custom.depth_colour_min_y = -1000.0;
+        assert_eq!(
+            depth_colour_ramp(-500.0, custom),
+            depth_colour_ramp(150.0 - 825.0, params)
+        );
+        let legend = depth_colour_legend_stops(custom);
+        assert_eq!(legend.first().unwrap().0, 0.0);
+        assert_eq!(legend.last().unwrap().0, -1000.0);
+        assert!(depth_legend_active(params));
+        let mut no_legend = params;
+        no_legend.depth_legend = false;
+        assert!(!depth_legend_active(no_legend));
+        // colour = ramp(h) x shade with Biome Map off or Biome
+        // Shading at 0%; 100% is the full biome tint.
+        let pigment = [255.0, 0.0, 0.0];
+        let pure = depth_colour(-60.0, 0.5, pigment, params, true, 1.0);
+        assert_eq!(pure, Color32::from_rgb(1, 97, 124));
+        assert_eq!(depth_colour(-60.0, 0.5, pigment, params, false, 0.0), pure);
+        let full = depth_colour(-60.0, 0.5, pigment, params, false, 1.0);
+        let tint = |v: f32| pigment_channel(v, 0.5, params).clamp(0.0, 255.0) as u8;
+        assert_eq!(full, Color32::from_rgb(tint(255.0), tint(0.0), tint(0.0)));
+        let half = depth_colour(-60.0, 0.5, pigment, params, false, 0.5);
+        assert!(half.r() > pure.r() && half.r() < full.r());
+        // Raster: void cells are flat void colour, subject cells
+        // are ramp-shaded, in both Biome Map states. Biome
+        // Shading is shared state; this test only checks the
+        // void/subject distinction, not the blend amount.
+        let meta = relief_metadata(4);
+        let names = vec!["safeShallows".into(), "void".into()];
+        let regions = vec![0u16, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1];
+        let heights = vec![-60.0; 16];
+        for biome_map in [false, true] {
+            let pixels = depth_pixels(&meta, &heights, &regions, &names, params, biome_map);
+            // North-first output: raster (1, 3) void is pixel 1.
+            assert_eq!(
+                pixels[1],
+                Color32::from_rgb(0, 0, 127),
+                "biome_map={biome_map}"
+            );
+            assert_ne!(pixels[0], Color32::from_rgb(0, 0, 127));
+            assert_ne!(pixels[0], Color32::from_rgb(6, 21, 33));
+        }
+        // Older saved objects without the new fields fill colour
+        // off and keep matching their preset.
+        let partial: DepthParams = serde_json::from_str(r#"{"ambient_fill":0.63}"#).unwrap();
+        assert!(!partial.depth_colouring);
+        assert_eq!(partial.depth_colour_min_y, -1500.0);
+        assert_eq!(partial.depth_colour_max_y, 150.0);
     }
     #[test]
     fn biome_map_tints_every_preset_without_changing_preset_values() {
