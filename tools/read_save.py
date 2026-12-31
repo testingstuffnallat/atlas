@@ -636,6 +636,219 @@ def equipped_item_ids(objects):
     return result
 
 
+# Proven serialized state fields (ProtoMember numbers from the
+# game classes). Only finite values enter the snapshot; absent
+# fields stay absent rather than becoming invented defaults.
+# EnergyMixin.energy is -1 until first powered, a sentinel, not
+# a charge level, so -1 is omitted for both energy fields.
+def extract_state(obj):
+    comp = obj.get("components", {})
+    state = {}
+
+    def put(key, component, field, omit=None):
+        payload = comp.get(component)
+        if payload is None or field not in payload:
+            return
+        value = finite_value(one(payload, field))
+        if value is None or (omit is not None and value == omit):
+            return
+        state[key] = value
+
+    put("charge", "Battery", 2)
+    put("capacity", "Battery", 3)
+    put("energy", "EnergyMixin", 1, omit=-1)
+    put("max_energy", "EnergyMixin", 2, omit=-1)
+    put("health", "LiveMixin", 1)
+    put("decay_start", "Eatable", 1)
+    put("oxygen", "Oxygen", 1)
+    for key, component in (("label_text", "ColoredLabel"), ("sign_text", "Sign")):
+        if component in comp:
+            text_value = _text_field(comp[component], 2)
+            if text_value:
+                state[key] = text_value
+    return state
+
+
+def custom_name(obj):
+    """Player-written name on this object, or "" when none is saved.
+
+    ColoredLabel/Sign text, beacon label and vehicle/sub name are
+    the editable fields; imported type names are not custom names.
+    """
+    comp = obj.get("components", {})
+    for component in ("ColoredLabel", "Sign", "Beacon", "Vehicle", "SubRoot"):
+        if component in comp:
+            value = _text_field(comp[component], 2)
+            if value:
+                return value
+    return ""
+
+
+CONTAINER_COMPONENTS = (
+    "StorageContainer",
+    "SeamothStorageContainer",
+    "ItemsContainer",
+)
+
+# Code-built containers with no serialized container component:
+# their contents still belong in inspect_items, grouped by the
+# host object id, for the UI to size from game rules.
+CODE_CONTAINER_COMPONENTS = ("BaseBioReactor", "Planter")
+
+
+def _sibling_orders(objs):
+    """id -> index among objects sharing the same parent, in
+    encounter order. This is the saved hierarchy/child order;
+    no grid coordinates are serialized for container items."""
+    counts = {}
+    orders = {}
+    for obj in objs:
+        uid = obj.get("id")
+        if not uid or uid in orders:
+            continue
+        parent = obj.get("parent") or ""
+        orders[uid] = counts.get(parent, 0)
+        counts[parent] = orders[uid] + 1
+    return orders
+
+
+def _nearest_ancestor(obj, objects, predicate):
+    chain = _ancestor_chain(obj, objects)
+    if not chain:
+        return None
+    for node in chain[1:]:
+        if predicate(node):
+            return node
+    return None
+
+
+def _container_host(obj, objects):
+    """Nearest strict ancestor carrying a container component
+    (serialized or code-built), or None."""
+    return _nearest_ancestor(
+        obj,
+        objects,
+        lambda node: any(
+            name in node.get("components", {})
+            for name in CONTAINER_COMPONENTS + CODE_CONTAINER_COMPONENTS
+        ),
+    )
+
+
+def extract_containers(objects, labels, inspect_items=()):
+    """One record per serialized container component host.
+
+    Covers base lockers, Cyclops/lifepod built-in lockers (child
+    hosts), vehicle storage modules and deployable lockers.
+    item_ids are the direct contents in saved child order;
+    nested items (a battery in a tool) are reached through
+    inspect_items parent_id, not listed here.
+    """
+    item_ids = {item["id"] for item in inspect_items}
+    direct = {}
+    for item in inspect_items:
+        container_id = item.get("container_id")
+        if container_id and item.get("parent_id") not in item_ids:
+            direct.setdefault(container_id, []).append(item["id"])
+    containers = []
+    seen_ids = set()
+    for uid, obj in objects.items():
+        comp = obj.get("components", {})
+        for component in CONTAINER_COMPONENTS:
+            if component not in comp:
+                continue
+            record_id = uid
+            if record_id in seen_ids:
+                record_id = f"{uid}:{component}"
+            seen_ids.add(record_id)
+            meta = labels.get(obj.get("class_id"), {})
+            containers.append(
+                {
+                    "id": record_id,
+                    "host_id": uid,
+                    "owner_id": owner_id(obj, objects, labels),
+                    "tech": meta.get("tech") or "",
+                    "name": meta.get("name") or "",
+                    "component": component,
+                    "position": world_position(obj, objects),
+                    "item_ids": direct.get(record_id, []),
+                }
+            )
+    return containers
+
+
+def extract_inspect_items(objects, labels, kinds, stored, groups, player_id):
+    """Every owned pickupable for inspection, crafting ledger aside.
+
+    groups is [(scope, [objects])] for the player's serialized
+    inventory/equipment/pending trees. World items follow in
+    encounter order: equipped slot items, then stored/container
+    contents. Loose world loot is excluded (map_objects covers
+    it). Nested items keep their raw parent_id, so a battery in
+    a tool is found by walking parent_id to the tool's row.
+    """
+    result = []
+    seen = set()
+    world_orders = _sibling_orders(objects.values())
+
+    def add(obj, scope, order, container_id, owner):
+        uid = obj.get("id")
+        if not uid or uid in seen or "Pickupable" not in obj["components"]:
+            return
+        seen.add(uid)
+        label = labels.get(obj.get("class_id"), {})
+        result.append(
+            {
+                "id": uid,
+                "tech": label.get("tech", ""),
+                "name": label.get("name", obj.get("class_id") or "Unknown item"),
+                "class_id": obj.get("class_id") or "",
+                "parent_id": obj.get("parent") or None,
+                "container_id": container_id,
+                "owner_id": owner,
+                "scope": scope,
+                "order": order,
+                "state": extract_state(obj),
+            }
+        )
+
+    for scope, group in groups:
+        orders = _sibling_orders(group)
+        for obj in group:
+            add(obj, scope, orders.get(obj.get("id"), 0), None, player_id)
+
+    equipped = equipped_item_ids(objects)
+    for uid, obj in objects.items():
+        if "Pickupable" not in obj["components"]:
+            continue
+        host = _container_host(obj, objects)
+        if uid in equipped:
+            scope = "equipped"
+        elif host is not None or uid in stored:
+            scope = "storage"
+        else:
+            continue
+        owner = owner_id(obj, objects, labels)
+        if owner is None:
+            owner = host["id"] if host is not None else None
+        if owner is None:
+            owner_node = _nearest_ancestor(
+                obj,
+                objects,
+                lambda node: kinds.get(node["id"])
+                in ("Storage", "Vehicle", "Lifepod", "Time capsule"),
+            )
+            owner = owner_node["id"] if owner_node is not None else None
+        add(
+            obj,
+            scope,
+            world_orders.get(uid, 0),
+            host["id"] if host is not None else None,
+            owner,
+        )
+    return result
+
+
 def inventory_ownership(objects, kinds, labels):
     """Resolve pickupables through child identifiers to their owning containers.
 
@@ -683,8 +896,10 @@ def inventory_ledger(objects, kinds, labels, player_groups):
     result = []
     seen = set()
     equipped = equipped_item_ids(objects)
+    world_orders = _sibling_orders(objects.values())
+    player_orders = _sibling_orders(player_groups)
 
-    def add(obj, owner, scope):
+    def add(obj, owner, scope, order, container_id):
         uid = obj.get("id")
         if not uid or uid in seen or "Pickupable" not in obj["components"]:
             return
@@ -698,11 +913,16 @@ def inventory_ledger(objects, kinds, labels, player_groups):
                 tech=label.get("tech", ""),
                 name=label.get("name", obj["class_id"]),
                 quantity=1,
+                class_id=obj.get("class_id") or "",
+                parent_id=obj.get("parent") or None,
+                container_id=container_id,
+                order=order,
+                state=extract_state(obj),
             )
         )
 
     for obj in player_groups:
-        add(obj, "Player", "player")
+        add(obj, "Player", "player", player_orders.get(obj.get("id"), 0), None)
     for obj in objects.values():
         if obj.get("id") in equipped:
             continue
@@ -719,7 +939,14 @@ def inventory_ledger(objects, kinds, labels, player_groups):
             if kind == "Time capsule":
                 break
             if kind in ("Storage", "Vehicle", "Lifepod"):
-                add(obj, current, "storage")
+                host = _container_host(obj, objects)
+                add(
+                    obj,
+                    current,
+                    "storage",
+                    world_orders.get(obj.get("id"), 0),
+                    host["id"] if host is not None else None,
+                )
                 break
             current = objects[current]["parent"]
     return result
@@ -946,6 +1173,20 @@ def _localised(save_map, key, fallback=""):
     return value if isinstance(value, str) and value else fallback
 
 
+def _ping_custom_name(chain):
+    """Player-written ping name separable from the generic label."""
+    for node in chain:
+        comp = node.get("components", {})
+        if "Rocket" in comp:
+            value = _component_text(node, "Rocket", 5)
+            if value:
+                return value
+        value = custom_name(node)
+        if value:
+            return value
+    return ""
+
+
 def _ping_label(chain, ping_type, save_map, labels):
     # Owner-specific saved labels first; localisation keys are game keys,
     # never invented display text. Ping<Type> is the game's generic key.
@@ -1060,6 +1301,8 @@ def extract_signals(objects, labels, stored, save_map, coverage, equipment_objec
             record.pop("guid", None)
         if record.get("owner_id") is None:
             record.pop("owner_id", None)
+        if not record.get("custom_name"):
+            record.pop("custom_name", None)
         guid = record.get("guid") or ""
         if guid and guid in seen_guids:
             return
@@ -1172,6 +1415,8 @@ def extract_signals(objects, labels, stored, save_map, coverage, equipment_objec
                 "visible": bool(one(payload, 2, 1)),
                 "display_in_manager": bool(metadata.get("display_in_manager", True)),
                 "source": obj.get("source") or "scene",
+                "parent_id": obj.get("parent") or None,
+                "custom_name": _ping_custom_name(chain),
             }
         )
 
@@ -1210,6 +1455,7 @@ def extract_signals(objects, labels, stored, save_map, coverage, equipment_objec
                 "visible": bool(metadata.get("default_visible", True)),
                 "display_in_manager": bool(metadata.get("display_in_manager", True)),
                 "source": "equipment",
+                "parent_id": None,
             }
         )
 
@@ -1243,6 +1489,7 @@ def extract_signals(objects, labels, stored, save_map, coverage, equipment_objec
                         sunbeam.get("display_in_manager", False)
                     ),
                     "source": "sunbeam",
+                    "parent_id": None,
                 }
             )
         else:
@@ -1274,8 +1521,10 @@ def _module_records(obj, objects, labels):
         tech = meta.get("tech") or ""
         modules.append({
             "slot": slot,
+            "id": item_id,
             "tech": tech,
             "name": meta.get("name") or tech or item_id,
+            "state": extract_state(item),
         })
 
     # Seamoth/Prawn: Vehicle.serializedModuleSlots slot -> item object id.
@@ -1330,24 +1579,34 @@ def extract_structures(objects, labels, contents):
         elif kind == "Cyclops":
             custom = _component_text(obj, "SubRoot", 2)
         name = custom or meta.get("name") or tech
-        structures.append(
-            {
-                "id": uid,
-                "kind": kind,
-                "tech": tech,
-                "name": name,
-                "custom_name": custom,
-                "position": transform["position"],
-                "rotation": transform["rotation"],
-                "scale": transform["scale"],
-                "parent_id": obj.get("parent") or None,
-                "owner_id": owner_id(obj, objects, labels),
-                # Contents are emitted once, on the structure's
-                # map object; duplicating the name list here
-                # doubled that part of the snapshot.
-                "modules": _module_records(obj, objects, labels),
-            }
-        )
+        state = extract_state(obj)
+        record = {
+            "id": uid,
+            "kind": kind,
+            "tech": tech,
+            "name": name,
+            "custom_name": custom,
+            "class_id": obj.get("class_id") or "",
+            "position": transform["position"],
+            "rotation": transform["rotation"],
+            "scale": transform["scale"],
+            "parent_id": obj.get("parent") or None,
+            "owner_id": owner_id(obj, objects, labels),
+            # Contents are emitted once, on the structure's
+            # map object; duplicating the name list here
+            # doubled that part of the snapshot.
+            "modules": _module_records(obj, objects, labels),
+        }
+        # Health/energy only when the structure's own saved
+        # components carry them; absence is unknown, not zero.
+        if "health" in state:
+            record["health"] = state["health"]
+        energy = {
+            key: state[key] for key in ("energy", "max_energy") if key in state
+        }
+        if energy:
+            record["energy"] = energy
+        structures.append(record)
     return structures
 
 
@@ -1493,7 +1752,7 @@ def read_save(folder, data_dir=None):
     kinds = {uid: object_kind(obj, labels) for uid, obj in object_index.items()}
     contents, stored = inventory_ownership(object_index, kinds, labels)
     result = {
-        "snapshot_version": 3,
+        "snapshot_version": 4,
         "folder": str(folder),
         "game_info": info,
         "encyclopedia": dictionary(8),
@@ -1515,6 +1774,7 @@ def read_save(folder, data_dir=None):
     inventory = components.get("Inventory", {})
     player_items = []
     equipment_objects = []
+    pending_objects = []
     equipment_slots = _string_dict(inventory, 5)
     for key, label in ((2, "Player"), (4, "Equipment"), (7, "Pending")):
         raw_inventory = one(inventory, key, b"")
@@ -1524,6 +1784,8 @@ def read_save(folder, data_dir=None):
                 player_items = children
             if label == "Equipment":
                 equipment_objects = children
+            if label == "Pending":
+                pending_objects = children
             names = [
                 labels.get(obj["class_id"], {}).get(
                     "name", obj["class_id"] or "Unknown item"
@@ -1544,12 +1806,29 @@ def read_save(folder, data_dir=None):
             "name": labels.get(
                 equipment_by_id[item_id]["class_id"], {}
             ).get("name", equipment_by_id[item_id]["class_id"]),
+            "class_id": equipment_by_id[item_id].get("class_id") or "",
+            "state": extract_state(equipment_by_id[item_id]),
         }
         for slot, item_id in sorted(equipment_slots.items())
         if item_id in equipment_by_id
     ]
     result["inventory_items"] = inventory_ledger(
         object_index, kinds, labels, player_items
+    )
+    result["inspect_items"] = extract_inspect_items(
+        object_index,
+        labels,
+        kinds,
+        stored,
+        [
+            ("player", player_items),
+            ("equipment", equipment_objects),
+            ("pending", pending_objects),
+        ],
+        player.get("id"),
+    )
+    result["containers"] = extract_containers(
+        object_index, labels, result["inspect_items"]
     )
     # The app embeds this helper before the reader; standalone use imports it.
     # A standalone isolated reader without tools still produces a usable snapshot.
@@ -1599,6 +1878,13 @@ def read_save(folder, data_dir=None):
                 value = finite_value(one(components[component], key))
                 if value is not None:
                     result["condition"][label] = value
+    player_transform = world_transform(player, object_index) or {}
+    result["player"] = {
+        "id": player.get("id"),
+        "position": player_transform.get("position"),
+        "rotation": player_transform.get("rotation"),
+        "condition": dict(result["condition"]),
+    }
     for uid, obj in object_index.items():
         comp = obj["components"]
         for name, payload in comp.items():
@@ -1749,6 +2035,14 @@ def read_save(folder, data_dir=None):
             ]
             if constructable:
                 record["components"] = constructable
+            # Only when present: most map objects have neither,
+            # and this list can hold hundreds of thousands.
+            custom = custom_name(obj)
+            if custom:
+                record["custom_name"] = custom
+            state = extract_state(obj)
+            if state:
+                record["state"] = state
             result["map_objects"].append(record)
     if (
         data_dir

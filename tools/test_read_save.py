@@ -72,7 +72,7 @@ class PrefabNameTests(unittest.TestCase):
             self.assertEqual(
                 result.returncode, 0, result.stderr.decode(errors="replace")
             )
-            self.assertEqual(json.loads(result.stdout)["snapshot_version"], 3)
+            self.assertEqual(json.loads(result.stdout)["snapshot_version"], 4)
             (unmanaged / "prefabs.db").unlink()
             self.assertEqual(reader.metadata_labels(root), {})
 
@@ -758,8 +758,10 @@ class SignalStructureTests(unittest.TestCase):
         structures = reader.extract_structures(objects, labels, {})
         self.assertEqual(structures[0]["modules"], [{
             "slot": "ExosuitArmLeft",
+            "id": "arm-1",
             "tech": "ExosuitDrillArmModule",
             "name": "Prawn Suit Drill Arm",
+            "state": {},
         }])
 
     def test_beacon_deployed_attached_hidden_custom_and_duplicate_guid(self):
@@ -882,3 +884,207 @@ class NestedStructureAndStorySignalTests(unittest.TestCase):
             {"story": story}, {}, set(), save_map, self.coverage())
         self.assertEqual(signals[0]["ping_type"], "Signal")
         self.assertEqual(signals[0]["label"], "Lifepod 7")
+
+
+class InspectSnapshotTests(unittest.TestCase):
+    def test_state_fields_and_energy_sentinel(self):
+        obj = _obj("tool", components={
+            "Battery": {2: [42.5], 3: [100.0]},
+            "EnergyMixin": {1: [-1.0], 2: [200.0]},
+            "LiveMixin": {1: [80.0]},
+            "Eatable": {1: [123.0]},
+            "Oxygen": {1: [30.0]},
+            "ColoredLabel": {2: [b"Ore"]},
+            "Sign": {2: [b"Base"]},
+        })
+        self.assertEqual(reader.extract_state(obj), {
+            "charge": 42.5,
+            "capacity": 100.0,
+            "max_energy": 200.0,
+            "health": 80.0,
+            "decay_start": 123.0,
+            "oxygen": 30.0,
+            "label_text": "Ore",
+            "sign_text": "Base",
+        })
+        obj["components"]["EnergyMixin"] = {1: [55.0], 2: [-1.0]}
+        state = reader.extract_state(obj)
+        self.assertEqual(state["energy"], 55.0)
+        self.assertNotIn("max_energy", state)
+        self.assertEqual(reader.custom_name(obj), "Ore")
+
+    def _world(self):
+        pair = field(1, "SeamothModule1") + field(2, "storage-module")
+        objects = {o["id"]: o for o in [
+            _obj("cyclops", class_id="cyclops-class",
+                 components={"SubRoot": {2: [b"Nautilus"]},
+                             "CyclopsMotorMode": {},
+                             "LiveMixin": {1: [900.0]}}),
+            _obj("cyclops-locker", parent="cyclops",
+                 components={"StorageContainer": {}}),
+            _obj("locker-root", parent="cyclops-locker"),
+            _obj("ore", parent="locker-root", class_id="ore-class",
+                 components={"Pickupable": {}}),
+            _obj("tool", parent="locker-root", class_id="tool-class",
+                 components={"Pickupable": {}}),
+            _obj("battery", parent="tool", class_id="battery-class",
+                 components={"Pickupable": {},
+                             "Battery": {2: [10.0], 3: [100.0]}}),
+            _obj("moth", class_id="moth-class", pos=(5, 0, 0),
+                 components={"SeaMoth": {},
+                             "Vehicle": {2: [b"Zippy"], 5: [pair]},
+                             "LiveMixin": {1: [300.0]},
+                             "EnergyMixin": {1: [150.0], 2: [200.0]}}),
+            _obj("storage-module", parent="moth", class_id="module-class",
+                 components={"Pickupable": {},
+                             "SeamothStorageContainer": {}}),
+            _obj("module-root", parent="storage-module"),
+            _obj("fish", parent="module-root", class_id="fish-class",
+                 components={"Pickupable": {}, "Eatable": {1: [7.0]}}),
+            _obj("loose", class_id="ore-class",
+                 components={"Pickupable": {}}),
+            _obj("sign", class_id="sign-class",
+                 components={"Sign": {2: [b"Welcome"]}}),
+        ]}
+        labels = {
+            "cyclops-class": {"tech": "Cyclops", "name": "Cyclops"},
+            "moth-class": {"tech": "Seamoth", "name": "Seamoth"},
+            "ore-class": {"tech": "Titanium", "name": "Titanium"},
+            "tool-class": {"tech": "Scanner", "name": "Scanner"},
+            "battery-class": {"tech": "Battery", "name": "Battery"},
+            "module-class": {"tech": "SeamothStorageModule",
+                             "name": "Storage module"},
+            "fish-class": {"tech": "Peeper", "name": "Peeper"},
+            "sign-class": {"tech": "Sign", "name": "Sign"},
+        }
+        kinds = {uid: reader.object_kind(o, labels)
+                 for uid, o in objects.items()}
+        return objects, labels, kinds
+
+    def test_containers_inspect_items_and_nested_parent_chain(self):
+        objects, labels, kinds = self._world()
+        _contents, stored = reader.inventory_ownership(objects, kinds, labels)
+        player_tool = _obj("p-tool", parent="p-root", class_id="tool-class",
+                           components={"Pickupable": {}})
+        player_battery = _obj("p-battery", parent="p-tool",
+                              class_id="battery-class",
+                              components={"Pickupable": {},
+                                          "Battery": {2: [5.0], 3: [100.0]}})
+        tank = _obj("tank", class_id="tank-class",
+                    components={"Pickupable": {}, "Oxygen": {1: [90.0]}})
+        pending = _obj("pending-item", class_id="ore-class",
+                       components={"Pickupable": {}})
+        labels["tank-class"] = {"tech": "Tank", "name": "Tank"}
+        items = reader.extract_inspect_items(
+            objects, labels, kinds, stored,
+            [("player", [player_tool, player_battery]),
+             ("equipment", [tank]),
+             ("pending", [pending])],
+            "player-1",
+        )
+        by_id = {item["id"]: item for item in items}
+        self.assertNotIn("loose", by_id)
+        self.assertEqual(by_id["p-tool"]["scope"], "player")
+        self.assertEqual(by_id["p-battery"]["parent_id"], "p-tool")
+        self.assertEqual(by_id["p-battery"]["state"]["charge"], 5.0)
+        self.assertEqual(by_id["tank"]["scope"], "equipment")
+        self.assertEqual(by_id["tank"]["state"], {"oxygen": 90.0})
+        self.assertEqual(by_id["pending-item"]["scope"], "pending")
+        self.assertEqual(by_id["storage-module"]["scope"], "equipped")
+        self.assertEqual(by_id["ore"]["container_id"], "cyclops-locker")
+        self.assertEqual(by_id["ore"]["owner_id"], "cyclops")
+        self.assertEqual(by_id["battery"]["parent_id"], "tool")
+        self.assertEqual(by_id["battery"]["container_id"], "cyclops-locker")
+        self.assertLess(by_id["ore"]["order"], by_id["tool"]["order"])
+        self.assertEqual(by_id["fish"]["container_id"], "storage-module")
+        self.assertEqual(by_id["fish"]["owner_id"], "moth")
+
+        containers = reader.extract_containers(objects, labels, items)
+        by_container = {c["id"]: c for c in containers}
+        self.assertEqual(set(by_container),
+                         {"cyclops-locker", "storage-module"})
+        locker = by_container["cyclops-locker"]
+        self.assertEqual(locker["host_id"], "cyclops-locker")
+        self.assertEqual(locker["owner_id"], "cyclops")
+        self.assertEqual(locker["component"], "StorageContainer")
+        # Direct contents only: the nested battery is not listed.
+        self.assertEqual(locker["item_ids"], ["ore", "tool"])
+        module = by_container["storage-module"]
+        self.assertEqual(module["tech"], "SeamothStorageModule")
+        self.assertEqual(module["owner_id"], "moth")
+        self.assertEqual(module["item_ids"], ["fish"])
+
+    def test_ledger_enrichment_keeps_crafting_semantics(self):
+        objects, labels, kinds = self._world()
+        rows = reader.inventory_ledger(objects, kinds, labels, [])
+        by_id = {row["id"]: row for row in rows}
+        # Equipped storage module stays out of crafting stock;
+        # its contents and the Cyclops locker contents are stock.
+        self.assertNotIn("storage-module", by_id)
+        self.assertNotIn("loose", by_id)
+        self.assertEqual(by_id["ore"]["owner"], "cyclops-locker")
+        self.assertEqual(by_id["ore"]["container_id"], "cyclops-locker")
+        self.assertEqual(by_id["ore"]["class_id"], "ore-class")
+        self.assertEqual(by_id["battery"]["parent_id"], "tool")
+        self.assertEqual(by_id["battery"]["state"]["charge"], 10.0)
+        self.assertEqual(by_id["fish"]["container_id"], "storage-module")
+
+    def test_structure_health_energy_class_and_signal_custom(self):
+        objects, labels, _kinds = self._world()
+        structures = {s["id"]: s
+                      for s in reader.extract_structures(objects, labels, {})}
+        self.assertEqual(structures["cyclops"]["class_id"], "cyclops-class")
+        self.assertEqual(structures["cyclops"]["health"], 900.0)
+        self.assertNotIn("energy", structures["cyclops"])
+        self.assertEqual(structures["moth"]["health"], 300.0)
+        self.assertEqual(structures["moth"]["energy"],
+                         {"energy": 150.0, "max_energy": 200.0})
+        beacon = _obj("beacon", components={
+            "Beacon": {2: [b"Home"]}, "Pickupable": {6: [0]},
+        })
+        ping = _obj("beacon-ping", parent="beacon",
+                    components={"PingInstance": _ping("g1")})
+        signals = reader.extract_signals(
+            {"beacon": beacon, "beacon-ping": ping}, {}, set(), {},
+            {"warnings": []},
+        )
+        self.assertEqual(signals[0]["parent_id"], "beacon")
+        self.assertEqual(signals[0]["custom_name"], "Home")
+
+
+class InspectIntegrationTests(unittest.TestCase):
+    def test_snapshot_v4_player_containers_and_map_custom_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            fixture(folder)
+            locker = record(field(1, 1)) + saved_object(
+                "locker", "locker-class", extra={"StorageContainer": b""}
+            )
+            item = record(field(1, 1)) + saved_object(
+                "item", "quartz-class", parent="locker",
+                extra={"Pickupable": b""},
+            )
+            sign = record(field(1, 1)) + saved_object(
+                "sign", "sign-class",
+                extra={"Sign": field(2, "Welcome"),
+                       "LiveMixin": float_field(1, 50.0)},
+            )
+            write_cells(folder, locker + item + sign, waiter=True)
+            value = reader.read_save(folder)
+            self.assertEqual(value["snapshot_version"], 4)
+            self.assertEqual(value["player"]["id"], "player")
+            self.assertEqual(value["player"]["position"], [0.0, 0.0, 0.0])
+            self.assertIn("condition", value["player"])
+            containers = {c["id"]: c for c in value["containers"]}
+            self.assertEqual(containers["locker"]["item_ids"], ["item"])
+            inspect = {i["id"]: i for i in value["inspect_items"]}
+            self.assertEqual(inspect["item"]["container_id"], "locker")
+            self.assertEqual(inspect["item"]["scope"], "storage")
+            marker = next(o for o in value["map_objects"] if o["id"] == "sign")
+            self.assertEqual(marker["custom_name"], "Welcome")
+            self.assertEqual(marker["state"]["sign_text"], "Welcome")
+            self.assertEqual(marker["state"]["health"], 50.0)
+            locker_marker = next(
+                o for o in value["map_objects"] if o["id"] == "locker")
+            self.assertNotIn("custom_name", locker_marker)
+            self.assertNotIn("state", locker_marker)
