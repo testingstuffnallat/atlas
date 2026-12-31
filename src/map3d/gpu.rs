@@ -4,7 +4,8 @@ pub(crate) struct RenderOptions<'a> {
     pub(crate) eye: V3,
     pub(crate) target: V3,
     pub(crate) opening: f32,
-    pub(crate) biome: bool,
+    /// Biome Shading strength 0..=1; 0 is no biome tint.
+    pub(crate) biome: f32,
     pub(crate) relief: bool,
     pub(crate) depth_params: crate::maps::DepthParams,
     pub(crate) terrain: bool,
@@ -983,7 +984,7 @@ impl Gpu {
             gl.uniform_1_f32(self.uniforms.opening.as_ref(), options.opening);
             gl.uniform_1_f32(
                 self.uniforms.biome.as_ref(),
-                if options.biome { 1.0 } else { 0.0 },
+                crate::maps::sanitize_biome_shading(options.biome),
             );
             gl.uniform_1_f32(
                 self.uniforms.relief.as_ref(),
@@ -1008,7 +1009,7 @@ impl Gpu {
                     // desktop and web rasters; with Biome Map
                     // off the preset's neutral desaturation is
                     // preserved.
-                    if depth.neutral && !options.biome {
+                    if depth.neutral && options.biome <= 0.0 {
                         1.0
                     } else {
                         0.0

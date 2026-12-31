@@ -1124,14 +1124,18 @@ impl Data {
         // The web map always shades from the height grid and draws
         // the biome raster, even when those desktop features are
         // enabled for this profile.
+        // Biome Shading changes every mode's bake (flat biome
+        // included), so it is part of every key; the shared
+        // version also bumps, which is what the page polls.
+        let shading = crate::maps::biome_shading();
         let key = if matches!(mode, "depth" | "neutral") {
             format!(
-                "{}/{mode}/{side}/{island}/{trim}/{version}/{}",
+                "{}/{mode}/{side}/{island}/{trim}/{version}/{}/{shading}",
                 layer.id(),
                 params.cache_key()
             )
         } else {
-            format!("{}/{mode}/{side}/{island}/{trim}", layer.id())
+            format!("{}/{mode}/{side}/{island}/{trim}/{shading}", layer.id())
         };
         self.cached_image(&key, || {
             let depth_owned = raster_bytes(&self.root, self.profile, file)?;
@@ -1173,6 +1177,7 @@ impl Data {
                 heights,
                 params,
                 trim,
+                shading,
             )
         })
     }
@@ -1497,6 +1502,7 @@ fn bake_png(
         heights,
         crate::maps::DepthParams::default(),
         false,
+        1.0,
     )
 }
 fn encode_png_rgba(width: usize, height: usize, rgba: &[u8]) -> Result<Vec<u8>, String> {
@@ -1526,7 +1532,9 @@ fn bake_png_with(
     heights: Option<&[f32]>,
     params: crate::maps::DepthParams,
     trim: bool,
+    biome_shading: f32,
 ) -> Result<Vec<u8>, String> {
+    let biome_shading = crate::maps::sanitize_biome_shading(biome_shading);
     let params = params.sanitized();
     if meta.width == 0
         || meta.height == 0
@@ -1637,9 +1645,12 @@ fn bake_png_with(
                 // range, not to pixel visibility.
                 let light = shader.value(relief_heights, meta, x, y);
                 let pigment = |channel: u8| {
-                    shader
-                        .pigment_channel(channel as f32, light)
-                        .clamp(0.0, 255.0) as u8
+                    crate::maps::biome_shaded_channel(
+                        shader.pigment_channel(channel as f32, light),
+                        light,
+                        biome_shading,
+                    )
+                    .clamp(0.0, 255.0) as u8
                 };
                 if mode == "neutral" {
                     let shade = (255.0 * light).clamp(0.0, 255.0) as u8;
@@ -1651,6 +1662,19 @@ fn bake_png_with(
                     g = pigment(g);
                     b = pigment(b);
                 }
+            }
+            if mode == "biome" && biome_shading < 1.0 {
+                // Flat biome fill fades toward the map background,
+                // matching the desktop alpha over its background.
+                let fade = |channel: u8, background: u8| {
+                    (background as f32
+                        + biome_shading * (channel as f32 - background as f32))
+                        .round()
+                        .clamp(0.0, 255.0) as u8
+                };
+                r = fade(r, 6);
+                g = fade(g, 21);
+                b = fade(b, 33);
             }
             row[out..out + 4].copy_from_slice(&[r, g, b, 255]);
         }
@@ -2842,6 +2866,7 @@ mod tests {
                 None,
                 crate::maps::DepthParams::default(),
                 true,
+                1.0,
             )
             .unwrap();
             let decoder = png::Decoder::new(std::io::Cursor::new(&png));
@@ -2938,6 +2963,7 @@ mod tests {
             None,
             default,
             false,
+            1.0,
         )
         .unwrap();
         let b = bake_png_with(
@@ -2952,6 +2978,7 @@ mod tests {
             None,
             reference,
             false,
+            1.0,
         )
         .unwrap();
         assert_ne!(a, b);
@@ -2985,6 +3012,7 @@ mod tests {
                     None,
                     params,
                     false,
+                    1.0,
                 )
                 .unwrap(),
             );
@@ -3001,6 +3029,7 @@ mod tests {
                     None,
                     params,
                     false,
+                    1.0,
                 )
                 .unwrap(),
             );

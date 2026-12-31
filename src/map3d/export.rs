@@ -37,6 +37,9 @@ pub(super) struct Options {
     floating_island: bool,
     trim_map_edge: bool,
     depth: bool,
+    /// Biome Shading strength frozen when the export is queued.
+    #[serde(default = "default_biome_shading")]
+    biome_shading: f32,
     /// Depth shading frozen when the export is queued or started.
     /// The 3D shader applies relief, ambient, light, neutral and
     /// tone controls, with the export's Biome Map option winning
@@ -248,6 +251,9 @@ fn paint_preview(
     }
 }
 
+fn default_biome_shading() -> f32 {
+    1.0
+}
 impl Default for Options {
     fn default() -> Self {
         Self {
@@ -273,6 +279,7 @@ impl Default for Options {
             floating_island: true,
             trim_map_edge: false,
             depth: true,
+            biome_shading: 1.0,
             depth_params: maps::DepthParams::default(),
             mesh_depth: false,
             mesh_depth_key: String::new(),
@@ -822,6 +829,7 @@ pub fn run_export_worker(path: Option<PathBuf>) -> eframe::Result {
         Box::new(move |cc| {
             assets::load_directory(&config.core).map_err(std::io::Error::other)?;
             maps::set_depth_params(config.options.depth_params);
+            maps::set_biome_shading(config.options.biome_shading);
             let mut atlas = Atlas::from_context(&cc.egui_ctx);
             // Always apply the composed view, even when it is the
             // core folder, so availability flags are correct.
@@ -1581,6 +1589,7 @@ impl Viewer {
             biome: atlas.biome_map_effective(),
             depth: atlas.depth_view_effective(),
             depth_params: maps::depth_params(),
+            biome_shading: maps::biome_shading(),
             borders: atlas.grids_available && atlas.biome_borders,
             exploded: atlas.aurora_exploded,
             fast_png: true,
@@ -2606,7 +2615,11 @@ impl Job {
                 eye: [0., 10000., 0.],
                 target: [0.; 3],
                 opening: 0.,
-                biome: self.options.biome && atlas.grids_available,
+                biome: if self.options.biome && atlas.grids_available {
+                    maps::sanitize_biome_shading(self.options.biome_shading)
+                } else {
+                    0.0
+                },
                 relief: if atlas.grids_available {
                     self.options.depth
                 } else {
@@ -2916,7 +2929,11 @@ impl Job {
                                 }
                             }
                             for v in &mut rgb {
-                                *v = shader.pigment_channel(*v / total.max(1.0), light);
+                                *v = maps::biome_shaded_channel(
+                                    shader.pigment_channel(*v / total.max(1.0), light),
+                                    light,
+                                    self.options.biome_shading,
+                                );
                             }
                             egui::Color32::from_rgb(
                                 rgb[0].clamp(0.0, 255.0) as u8,
@@ -2934,7 +2951,15 @@ impl Job {
                     continue;
                 };
                 let dst = ((self.height - 1 - top) * self.width + x) * 4;
-                pixels[dst..dst + 4].copy_from_slice(&[colour.r(), colour.g(), colour.b(), 255]);
+                // Flat biome fill fades with Biome Shading, as on
+                // the desktop map; depth shading bakes it in above.
+                let alpha = if !self.options.depth && self.options.biome {
+                    (255.0 * maps::sanitize_biome_shading(self.options.biome_shading)).round()
+                        as u8
+                } else {
+                    255
+                };
+                pixels[dst..dst + 4].copy_from_slice(&[colour.r(), colour.g(), colour.b(), alpha]);
             }
         }
         self.decorate(&mut pixels, atlas);
@@ -3148,6 +3173,7 @@ impl Job {
                     names: &atlas.meta.biomes,
                     params: self.options.depth_params,
                     neutral: !self.options.biome || self.options.depth_params.neutral,
+                    biome_shading: self.options.biome_shading,
                     output_side: self.size,
                     rect: [self.x, self.y, self.width, self.height],
                     background_alpha: true,

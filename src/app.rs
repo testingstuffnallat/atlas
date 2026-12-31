@@ -612,6 +612,10 @@ pub(crate) struct DistributionApp {
     /// flag so Settings can change it before a map loads; stored
     /// under the existing `trim_map_edge` preference key.
     pub(crate) trim_map_edge: bool,
+    /// Biome Shading strength 0..=1 (Settings → Appearance).
+    /// Global appearance preference like the theme; 1 is the
+    /// original full strength.
+    pub(crate) biome_shading: f32,
     /// Preferences exactly as loaded, so saving can preserve keys this
     /// build does not know about instead of dropping them.
     pub(crate) preferences: serde_json::Value,
@@ -987,6 +991,15 @@ impl DistributionApp {
             .or_else(|| preferences["hide_game_switcher"].as_bool())
             .unwrap_or(false);
         game_profile::set_switcher_hidden(hide_game_switcher);
+        let biome_shading = maps::sanitize_biome_shading(
+            appearance
+                .get("biome_shading")
+                .and_then(|v| v.as_f64())
+                .or_else(|| preferences["biome_shading"].as_f64())
+                .map(|v| v as f32)
+                .unwrap_or(1.0),
+        );
+        maps::set_biome_shading(biome_shading);
         let wrap_list_entries = preferences["wrap_list_entries"]
             .as_bool()
             .unwrap_or(crate::ui_polish::DEFAULT_LIST_ENTRY_WRAP);
@@ -1158,6 +1171,7 @@ impl DistributionApp {
             show_temperature: preferences["show_temperature"].as_bool().unwrap_or(false),
             hide_game_switcher,
             trim_map_edge: trim_map_edge_preference(&preferences),
+            biome_shading,
             display: serde_json::from_value(preferences["display"].clone()).unwrap_or_default(),
             preferences,
             unfinished,
@@ -1267,6 +1281,7 @@ impl DistributionApp {
         // Trim Map Edge is an Appearance setting initialised from
         // the stored value, so writing it always is exact, map or not.
         known["trim_map_edge"] = serde_json::json!(self.trim_map_edge);
+        known["biome_shading"] = serde_json::json!(self.biome_shading);
         if let Some(atlas) = &self.atlas {
             known["render_floating_island"] = serde_json::json!(atlas.render_floating_island);
             known["terrain_lod"] = serde_json::json!(atlas.terrain_lod);
@@ -1281,7 +1296,7 @@ impl DistributionApp {
         }
         persistence::save(
             &setup::app_dir().join("appearance.json"),
-            &serde_json::json!({"theme": self.theme_name.key(), "theme_dark": self.theme_dark, "hide_game_switcher": self.hide_game_switcher}),
+            &serde_json::json!({"theme": self.theme_name.key(), "theme_dark": self.theme_dark, "hide_game_switcher": self.hide_game_switcher, "biome_shading": self.biome_shading}),
         );
     }
     // Refresh independent tabs after import; an already loaded map may require a restart.
@@ -2175,6 +2190,23 @@ impl DistributionApp {
                             "Map Marker Size",
                             "3.00×",
                         );
+                        let mut biome_shading_percent = self.biome_shading * 100.0;
+                        if crate::ui_polish::slider(
+                            ui,
+                            egui::Slider::new(&mut biome_shading_percent, 0.0..=100.0)
+                                .step_by(1.0)
+                                .text("Biome Shading")
+                                .suffix("%"),
+                            "Biome Shading",
+                            "100%",
+                        )
+                        .changed()
+                        {
+                            self.biome_shading =
+                                maps::sanitize_biome_shading(biome_shading_percent / 100.0);
+                            maps::set_biome_shading(self.biome_shading);
+                            self.save_preferences();
+                        }
                         if crate::ui_polish::slider(ui, egui::Slider::new(&mut self.list_entry_scale, 0.75..=1.75).text("List Entry Size").suffix("×"), "List Entry Size", "1.75×").changed() {
                             crate::ui_polish::set_list_entry_options(self.wrap_list_entries, self.list_entry_scale);
                             self.save_preferences();

@@ -415,6 +415,7 @@ fn settings_debug_shows_depth_map_settings_button() {
         show_temperature: false,
         hide_game_switcher: false,
         trim_map_edge: false,
+        biome_shading: 1.0,
         preferences: Default::default(),
         display: Default::default(),
         unfinished: Default::default(),
@@ -930,6 +931,7 @@ fn top_tabs_switch_screens_and_preserve_map_state() {
         show_temperature: false,
         hide_game_switcher: false,
         trim_map_edge: false,
+        biome_shading: 1.0,
         preferences: Default::default(),
         display: Default::default(),
         unfinished: Unfinished {

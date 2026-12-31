@@ -1441,9 +1441,10 @@ impl Atlas {
             .resolution()
             .min(ctx.input(|input| input.max_texture_side).max(1));
         let key = format!(
-            "{}|{}|{neutral}|{side}",
+            "{}|{}|{neutral}|{side}|{}",
             sidecar.cache_key(),
-            params.cache_key()
+            params.cache_key(),
+            maps::biome_shading()
         );
         if let Some((texture_key, texture_neutral, texture)) = &self.mesh_texture
             && *texture_key == key

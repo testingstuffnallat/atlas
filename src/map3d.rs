@@ -1333,7 +1333,11 @@ impl Viewer {
         // away that floor using the object/slot vertical filter.
         let range = [-10000.0, 10000.0];
         let relief = atlas.depth_view_effective();
-        let biome = atlas.biome_map_effective();
+        let biome = if atlas.biome_map_effective() {
+            crate::maps::biome_shading()
+        } else {
+            0.0
+        };
         let trim_map_edge = atlas.grids_available && atlas.trim_map_edge;
         painter.add(egui::PaintCallback {
             rect,
@@ -1673,7 +1677,11 @@ impl Viewer {
                 let eye = self.camera.eye();
                 let target = self.camera.target;
                 // No grids: neutral, biome-independent shading.
-                let biome = atlas.as_deref().is_some_and(|a| a.biome_map_effective());
+                let biome = if atlas.as_deref().is_some_and(|a| a.biome_map_effective()) {
+                    crate::maps::biome_shading()
+                } else {
+                    0.0
+                };
                 let relief = atlas
                     .as_deref()
                     .is_none_or(|a| !a.grids_available || a.depth_view);

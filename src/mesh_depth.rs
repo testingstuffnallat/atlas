@@ -1291,6 +1291,8 @@ pub(crate) struct ShadeRequest<'a> {
     pub(crate) names: &'a [String],
     pub(crate) params: DepthParams,
     pub(crate) neutral: bool,
+    /// Biome Shading strength frozen by the caller.
+    pub(crate) biome_shading: f32,
     pub(crate) output_side: usize,
     pub(crate) rect: [usize; 4],
     /// Transparent no-hit background instead of the map background
@@ -1514,7 +1516,7 @@ pub(crate) fn shade_block(
                             };
                             let light = shader.value_with_sampler(h, sample);
                             if request.neutral {
-                                *pixel_out = maps::depth_colour(light, [128.0; 3], params, true);
+                                *pixel_out = maps::depth_colour(light, [128.0; 3], params, true, request.biome_shading);
                                 continue;
                             }
                             let profile_x = out_x * meta.width / request.output_side;
@@ -1550,7 +1552,7 @@ pub(crate) fn shade_block(
                                     [128.0; 3]
                                 }
                             };
-                            *pixel_out = maps::depth_colour(light, channels, params, false);
+                            *pixel_out = maps::depth_colour(light, channels, params, false, request.biome_shading);
                         }
                     }
                 });
@@ -1589,6 +1591,7 @@ pub(crate) fn shade_full_from_root(
             names: &meta.biomes,
             params,
             neutral,
+            biome_shading: maps::biome_shading(),
             output_side,
             rect: [0, 0, output_side, output_side],
             background_alpha: false,
@@ -1796,6 +1799,7 @@ pub(crate) fn run(args: &[String]) -> Result<String, String> {
             names: &meta.biomes,
             params,
             neutral: true,
+            biome_shading: 1.0,
             output_side: resolution,
             rect: [0, 0, resolution, resolution],
             background_alpha: true,
@@ -2478,6 +2482,7 @@ mod tests {
                     names: &meta.biomes,
                     params,
                     neutral: true,
+                    biome_shading: 1.0,
                     output_side: 64,
                     rect: [0, 0, 64, 64],
                     background_alpha: true,

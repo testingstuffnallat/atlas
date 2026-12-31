@@ -1433,11 +1433,22 @@ impl Atlas {
                         viewer.paint_top_down(ctx, frame, &painter, rect, self.center, scale, self)
                     });
                 if let Some(image) = image.filter(|_| !textured) {
+                    // Flat biome fill (Biome Map without Depth Map)
+                    // fades with Biome Shading; depth textures bake
+                    // the strength in and draw at full alpha.
+                    let flat_biome = !self.depth_view_effective() && !biome_mesh;
+                    let tint = if flat_biome {
+                        Color32::from_white_alpha(
+                            (255.0 * crate::maps::biome_shading()).round() as u8,
+                        )
+                    } else {
+                        Color32::WHITE
+                    };
                     painter.image(
                         image,
                         Rect::from_min_max(screen(minx, maxz), screen(maxx, minz)),
                         Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
+                        tint,
                     );
                 }
                 let mesh_fill = biome_mesh && self.biome_map_effective() && !textured;
@@ -1446,11 +1457,12 @@ impl Atlas {
                         &painter,
                         rect,
                         screen,
-                        if self.depth_view_effective() {
-                            160
+                        ((if self.depth_view_effective() {
+                            160.0
                         } else {
-                            255
-                        },
+                            255.0
+                        }) * crate::maps::biome_shading())
+                        .round() as u8,
                         None,
                         None,
                     );

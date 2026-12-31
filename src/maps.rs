@@ -52,6 +52,7 @@ pub struct MapView {
     pub depth: egui::TextureHandle,
     neutral: Option<egui::TextureHandle>,
     depth_params: DepthParams,
+    biome_shading: f32,
 }
 impl MapView {
     pub(crate) fn estimated_bytes(&self) -> usize {
@@ -89,14 +90,14 @@ impl MapView {
     /// stale until shown, so Refresh never rebuilds every layer.
     pub fn depth_texture(&mut self, ctx: &egui::Context, meta: &Metadata) -> egui::TextureId {
         let params = depth_params();
-        if self.depth_params != params {
+        if self.depth_params != params || self.biome_shading != biome_shading() {
             self.rerender_depth(ctx, meta, params);
         }
         self.depth.id()
     }
     pub fn neutral_depth(&mut self, ctx: &egui::Context, meta: &Metadata) -> egui::TextureId {
         let params = depth_params();
-        if self.depth_params != params {
+        if self.depth_params != params || self.biome_shading != biome_shading() {
             self.rerender_depth(ctx, meta, params);
         }
         // The depth texture is the Biome Map render, tinted for
@@ -131,7 +132,7 @@ impl MapView {
         params: DepthParams,
     ) {
         let params = params.sanitized();
-        if self.depth_params == params {
+        if self.depth_params == params && self.biome_shading == biome_shading() {
             return;
         }
         // Update in place rather than allocating a fresh full-map
@@ -152,6 +153,7 @@ impl MapView {
         );
         self.neutral = None;
         self.depth_params = params;
+        self.biome_shading = biome_shading();
     }
 }
 fn profile_pixels(meta: &Metadata) -> Result<usize, String> {
@@ -964,6 +966,47 @@ pub(crate) fn set_depth_params(params: DepthParams) -> bool {
     true
 }
 
+/// Biome Shading strength, 0..=1: how strongly biome colour is
+/// applied over depth shading and flat biome fill. 1 is the
+/// original full strength; 0 leaves neutral depth shading (or no
+/// flat fill). Shared desktop and web state like the depth
+/// parameters, and changing it bumps the same version the web map
+/// polls so an open web map rebakes its layer images.
+static BIOME_SHADING: std::sync::RwLock<f32> = std::sync::RwLock::new(1.0);
+pub(crate) fn biome_shading() -> f32 {
+    BIOME_SHADING
+        .read()
+        .map(|v| sanitize_biome_shading(*v))
+        .unwrap_or(1.0)
+}
+pub(crate) fn sanitize_biome_shading(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+/// Returns true when the value changed.
+pub(crate) fn set_biome_shading(value: f32) -> bool {
+    let value = sanitize_biome_shading(value);
+    let Ok(mut current) = BIOME_SHADING.write() else {
+        return false;
+    };
+    if *current == value {
+        return false;
+    }
+    *current = value;
+    DEPTH_VERSION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    true
+}
+
+/// Blend one biome-tinted channel toward the neutral grey channel
+/// at the same relief value by the Biome Shading strength.
+pub(crate) fn biome_shaded_channel(tinted: f32, light: f32, shading: f32) -> f32 {
+    let grey = 255.0 * light;
+    grey + sanitize_biome_shading(shading) * (tinted - grey)
+}
+
 // Percentiles keep isolated mesh spikes and abyss edges from flattening the useful depth range.
 fn relief_range(heights: &[f32], params: DepthParams) -> [f32; 2] {
     let stride = (heights.len() / 65536).max(1);
@@ -1324,15 +1367,16 @@ pub(crate) fn depth_colour(
     pigment: [f32; 3],
     params: DepthParams,
     neutral: bool,
+    shading: f32,
 ) -> Color32 {
     if neutral {
         return Color32::from_gray((255.0 * light).clamp(0.0, 255.0) as u8);
     }
-    Color32::from_rgb(
-        pigment_channel(pigment[0], light, params).clamp(0.0, 255.0) as u8,
-        pigment_channel(pigment[1], light, params).clamp(0.0, 255.0) as u8,
-        pigment_channel(pigment[2], light, params).clamp(0.0, 255.0) as u8,
-    )
+    let channel = |value: f32| {
+        biome_shaded_channel(pigment_channel(value, light, params), light, shading)
+            .clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgb(channel(pigment[0]), channel(pigment[1]), channel(pigment[2]))
 }
 
 /// Gentle local contrast, separate from directional slope lighting. This is
@@ -1568,6 +1612,7 @@ impl PreparedView {
         );
         MapView {
             depth_params: depth_params(),
+            biome_shading: biome_shading(),
             neutral: None,
             borders: self.borders,
             names: self.names,
@@ -1653,7 +1698,11 @@ fn depth_pixels(
                 }
             }
             for v in &mut rgb {
-                *v = shader.pigment_channel(*v / total.max(1.0), light);
+                *v = biome_shaded_channel(
+                    shader.pigment_channel(*v / total.max(1.0), light),
+                    light,
+                    biome_shading(),
+                );
             }
             depth.push(Color32::from_rgb(
                 rgb[0].clamp(0.0, 255.0) as u8,
@@ -2953,6 +3002,21 @@ mod tests {
         .unwrap();
         assert_eq!(saved_classic, DepthPreset::DesktopClassic.params());
         assert_eq!(saved_classic.preset(), DepthPreset::DesktopClassic);
+    }
+    #[test]
+    fn biome_shading_blends_toward_neutral_grey() {
+        // 100% is the original tint exactly, 0% is neutral grey at
+        // the same relief value, and out-of-range or non-finite
+        // stored values sanitize instead of breaking the render.
+        assert_eq!(biome_shaded_channel(200.0, 0.5, 1.0), 200.0);
+        assert_eq!(biome_shaded_channel(200.0, 0.5, 0.0), 127.5);
+        assert_eq!(biome_shaded_channel(200.0, 0.5, 0.5), 163.75);
+        assert_eq!(sanitize_biome_shading(-1.0), 0.0);
+        assert_eq!(sanitize_biome_shading(2.0), 1.0);
+        assert_eq!(sanitize_biome_shading(f32::NAN), 1.0);
+        let colour = depth_colour(0.5, [255.0, 0.0, 0.0], DepthParams::default(), false, 0.0);
+        assert_eq!(colour.r(), colour.g());
+        assert_eq!(colour.g(), colour.b());
     }
     #[test]
     fn biome_map_tints_every_preset_without_changing_preset_values() {
