@@ -18,18 +18,11 @@ struct ExamplePlan {
     file_name: &'static str,
     contents: &'static str,
 }
-const EXAMPLE_PLANS: &[ExamplePlan] = &[
-    ExamplePlan {
-        id: "performance-benchmark",
-        file_name: "Performance Benchmark - 972 components.json",
-        contents: include_str!("../assets/base-plan-benchmark.json"),
-    },
-    ExamplePlan {
-        id: "floor-plan-test",
-        file_name: "Floor Plan Test.json",
-        contents: include_str!("../assets/base-plan-floor-plan-test.json"),
-    },
-];
+const EXAMPLE_PLANS: &[ExamplePlan] = &[ExamplePlan {
+    id: "performance-benchmark",
+    file_name: "Performance Benchmark - 972 components.json",
+    contents: include_str!("../assets/base-plan-benchmark.json"),
+}];
 
 /// Seed each example plan once. A user's own plan with the same
 /// filename is never overwritten, and deleting a seeded example
@@ -1391,7 +1384,8 @@ mod tests {
 
     #[test]
     fn example_plans_seed_once_without_overwriting_user_plans() {
-        // Fresh library: both examples seed, then deletions stick.
+        // Fresh library: the example seeds, then deletions stick.
+        // Floor Plan Test is no longer seeded.
         let dir = seed_dir("fresh");
         seed_example_plans(&dir, true).unwrap();
         for example in EXAMPLE_PLANS {
@@ -1403,18 +1397,22 @@ mod tests {
                 example.id
             );
         }
-        let (name, _) = Library::read_plan(&dir.join("Floor Plan Test.json")).unwrap();
-        assert_eq!(name, "Floor Plan Test");
-        std::fs::remove_file(dir.join("Floor Plan Test.json")).unwrap();
-        seed_example_plans(&dir, true).unwrap();
         assert!(
             !dir.join("Floor Plan Test.json").exists(),
+            "Floor Plan Test must not be seeded"
+        );
+        std::fs::remove_file(dir.join("Performance Benchmark - 972 components.json")).unwrap();
+        seed_example_plans(&dir, true).unwrap();
+        assert!(
+            !dir.join("Performance Benchmark - 972 components.json")
+                .exists(),
             "deleted example must not be seeded again"
         );
+        assert!(!dir.join("Floor Plan Test.json").exists());
         std::fs::remove_dir_all(&dir).unwrap();
 
-        // A user's own plan with the example filename is kept, and
-        // removing it afterwards does not resurrect the example.
+        // A user's existing Floor Plan Test copy is left untouched, and
+        // removing it afterwards does not resurrect a seeded copy.
         let dir = seed_dir("user-plan");
         std::fs::write(dir.join("Floor Plan Test.json"), b"user plan").unwrap();
         seed_example_plans(&dir, true).unwrap();
@@ -1448,7 +1446,11 @@ mod tests {
     #[test]
     fn floor_plan_test_loads_and_every_piece_and_attachment_is_legal() {
         let dir = seed_dir("floor-plan-test");
-        seed_example_plans(&dir, true).unwrap();
+        std::fs::write(
+            dir.join("Floor Plan Test.json"),
+            include_str!("../tests/fixtures/base-plan-floor-plan-test.json"),
+        )
+        .unwrap();
         let (name, plan) = Library::read_plan(&dir.join("Floor Plan Test.json")).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(name, "Floor Plan Test");

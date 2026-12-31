@@ -10,7 +10,7 @@ pub const CELL_SIZE: [f32; 3] = [5.0, 3.5, 5.0];
 /// Current imported floorplan record version. Keep in step with
 /// `FLOORPLAN_VERSION` in tools/extract_base_planner.py; an older
 /// Builder Catalogue is Stale rather than silently drawn.
-pub const FLOORPLAN_VERSION: u64 = 5;
+pub const FLOORPLAN_VERSION: u64 = 6;
 /// Secondary decorative polygons below both limits are removed at
 /// import and again during catalogue preparation for older imports.
 /// The largest polygon is always retained for small exterior pieces.
@@ -2380,6 +2380,27 @@ pub fn attachment_transform(
     }
 }
 
+/// World point a slot is targeted by. Face pieces on corridors anchor
+/// their render transform at the cell centre (geometry already offset
+/// to the face), so nearest-slot picking by transform position ties
+/// every side/top/bottom slot and always offers the first. The wall
+/// record position is the actual face centre for every owner.
+pub fn slot_anchor(
+    pieces: &(impl PieceLookup + ?Sized),
+    parent: &Placement,
+    component: &Piece,
+    slot: usize,
+) -> Option<[f32; 3]> {
+    let owner = find_piece(pieces, &parent.tech)?;
+    match component.occupancy.as_str() {
+        "wall" | "bulkhead" | "console" => owner
+            .walls
+            .get(slot)
+            .map(|wall| world(wall.position, parent)),
+        _ => attachment_transform(pieces, parent, component, Some(slot)).map(|(pos, _)| pos),
+    }
+}
+
 /// Cell connections remove their two facing solid walls in Base.Fix*Links.
 /// Refuse to overwrite an explicitly occupied structural wall; those accessories
 /// must be removed first. Interior decorative furniture does not reserve a face.
@@ -2606,8 +2627,8 @@ fn is_partition_door(piece: &Piece) -> bool {
 
 /// Synthetic catalogue mirroring the extractor's authored geometry
 /// (cell footprints, wall slots and connection sockets in
-/// `tools/extract_base_planner.py`) for the seeded Floor Plan Test
-/// plan. Shapes are plain rectangles: tests using this fixture prove
+/// `tools/extract_base_planner.py`) for the Floor Plan Test
+/// fixture plan. Shapes are plain rectangles: tests using this fixture prove
 /// placement, attachment and join logic, never imported silhouettes.
 #[cfg(test)]
 pub(crate) fn floor_plan_test_catalogue() -> Vec<Piece> {
@@ -3170,6 +3191,49 @@ mod tests {
         assert_eq!(attachment_variant_key(&pieces[0], Some(1)), "CorridorSide");
         assert_eq!(attachment_variant_key(&pieces[0], Some(2)), "CorridorTop");
         assert_eq!(attachment_variant_key(&pieces[0], Some(0)), "Corridor");
+    }
+    #[test]
+    fn slot_anchors_are_face_centres_not_cell_centre() {
+        // Mouse targeting picks the nearest slot anchor; corridor face
+        // pieces render from the cell centre, so anchors must be the
+        // distinct face centres or every side/top/bottom ties.
+        let mut corridor = cell_piece("BaseCorridorI", "Corridor", [1, 1, 1]);
+        corridor.walls = vec![
+            Connector {
+                position: [2.5, 0., 0.],
+                normal: [1, 0, 0],
+                kind: "wall".into(),
+                ..Default::default()
+            },
+            Connector {
+                position: [-2.5, 0., 0.],
+                normal: [-1, 0, 0],
+                kind: "wall".into(),
+                ..Default::default()
+            },
+            Connector {
+                position: [0., 1.75, 0.],
+                normal: [0, 1, 0],
+                kind: "wall".into(),
+                ..Default::default()
+            },
+            Connector {
+                position: [0., -1.75, 0.],
+                normal: [0, -1, 0],
+                kind: "wall".into(),
+                ..Default::default()
+            },
+        ];
+        let hatch = component("BaseHatch", "wall");
+        let pieces = vec![corridor, hatch.clone()];
+        let placed = at(1, "BaseCorridorI", [10., 0., 0.]);
+        let anchors: Vec<_> = (0..4)
+            .map(|slot| slot_anchor(&pieces, &placed, &hatch, slot).unwrap())
+            .collect();
+        assert_eq!(anchors[0], [12.5, 0., 0.]);
+        assert_eq!(anchors[1], [7.5, 0., 0.]);
+        assert_eq!(anchors[2], [10., 1.75, 0.]);
+        assert_eq!(anchors[3], [10., -1.75, 0.]);
     }
     #[test]
     fn corridor_face_inserts_anchor_at_cell_centre_with_authored_yaw() {

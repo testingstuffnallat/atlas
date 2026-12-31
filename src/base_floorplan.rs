@@ -4315,8 +4315,10 @@ mod tests {
     }
 
     fn floor_plan_test() -> (Vec<Placement>, Vec<Attachment>) {
-        let document: serde_json::Value =
-            serde_json::from_str(include_str!("../assets/base-plan-floor-plan-test.json")).unwrap();
+        let document: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/base-plan-floor-plan-test.json"
+        ))
+        .unwrap();
         assert_eq!(document["name"], "Floor Plan Test");
         (
             serde_json::from_value(document["plan"]["placements"].clone()).unwrap(),
@@ -4325,7 +4327,7 @@ mod tests {
     }
 
     #[test]
-    fn seeded_floor_plan_test_composes_every_join_and_level() {
+    fn floor_plan_test_fixture_composes_every_join_and_level() {
         let pieces = crate::base_planner_rules::floor_plan_test_catalogue();
         let (placements, attachments) = floor_plan_test();
         assert_eq!((placements.len(), attachments.len()), (70, 138));
@@ -4401,7 +4403,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires an imported builder catalogue in ATLAS_FLOORPLAN_CATALOGUE"]
-    fn real_catalogue_seeded_floor_plan_test_is_legal_and_joined() {
+    fn real_catalogue_floor_plan_test_fixture_is_legal_and_joined() {
         let Some(prepared) = real_catalogue() else {
             return;
         };

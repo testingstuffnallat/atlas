@@ -494,7 +494,7 @@ class FloorplanTests(unittest.TestCase):
             self.assertEqual(floorplan["y_bounds"], [-2.0, 2.0])
 
     def test_structural_and_interior_floorplan_classification(self):
-        self.assertEqual(planner.FLOORPLAN_VERSION, 5)
+        self.assertEqual(planner.FLOORPLAN_VERSION, 6)
         rust = (
             Path(__file__).resolve().parents[1]
             / "src"
@@ -694,6 +694,23 @@ class FloorplanTests(unittest.TestCase):
         ):
             self.assertIn(field, catalogue["pieces"][0])
             self.assertNotIn(field, rules["pieces"][0])
+
+
+class AssemblyVariantTests(unittest.TestCase):
+    def test_waterpark_combo_variants_not_overwritten_by_duplicate_tail(self):
+        source = Path(planner.__file__).read_text()
+        # A duplicated assembly tail reset mesh_variants after building
+        # the WaterPark ceiling/floor combos, leaving only plain owner
+        # variants in the catalogue (solid aquarium tops, stacked caps).
+        self.assertEqual(source.count("mesh_variants = {}"), 1)
+        self.assertIn('variant_key = f"{owner}:{ceiling_name}:{floor_name}"', source)
+
+    def test_reactor_under_dome_variants_declared(self):
+        source = Path(planner.__file__).read_text()
+        self.assertIn('"BaseBioReactor": {"UnderDome": "RoomBioReactorUnderDome"}', source)
+        self.assertIn(
+            '"BaseNuclearReactor": {"UnderDome": "RoomNuclearReactorUnderDome"}', source
+        )
 
 
 class CorridorFaceSlotsTests(unittest.TestCase):

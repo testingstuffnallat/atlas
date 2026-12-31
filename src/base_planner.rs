@@ -2365,6 +2365,38 @@ impl Planner {
             .filter(|s| !s.is_empty())
             .unwrap_or(&piece.mesh)
     }
+    fn has_dome(&self, parent_id: u64) -> bool {
+        self.plan.attachments.iter().any(|a| {
+            a.parent_id == parent_id
+                && rules::find_piece(&self.data.pieces, &a.tech)
+                    .is_some_and(|piece| piece.occupancy == "ceiling")
+        })
+    }
+    /// Attachment mesh honouring the authored UnderDome variant
+    /// (bio/nuclear reactors) when the parent room has a glass dome.
+    fn attachment_mesh_in_room(
+        &self,
+        piece: &Piece,
+        parent: &Placement,
+        slot: Option<usize>,
+    ) -> String {
+        if self.has_dome(parent.id)
+            && let Some(mesh) = piece
+                .extra
+                .get("mesh_variants")
+                .and_then(|variants| variants.get("UnderDome"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|mesh| !mesh.is_empty())
+        {
+            return mesh.to_owned();
+        }
+        Self::attachment_mesh(
+            piece,
+            rules::find_piece(&self.data.pieces, &parent.tech),
+            slot,
+        )
+        .to_owned()
+    }
     fn partition_mesh(&self, key: &str) -> Option<&str> {
         let piece = rules::find_piece(&self.data.pieces, "BasePartition")?;
         piece
@@ -2670,6 +2702,8 @@ impl Planner {
                         }
                         if roof && matches!(role, "roof" | "ceiling_cover")
                             || role == "roof" && above
+                            || role == "ceiling_cover" && above
+                            || role == "floor_cover" && below
                             || matches!(role, "exterior_floor" | "exterior_support") && below
                         {
                             continue;
@@ -2826,12 +2860,7 @@ impl Planner {
                                 .to_owned()
                             })
                     } else {
-                        Self::attachment_mesh(
-                            piece,
-                            rules::find_piece(&self.data.pieces, &parent.tech),
-                            a.wall_slot,
-                        )
-                        .to_owned()
+                        self.attachment_mesh_in_room(piece, parent, a.wall_slot)
                     },
                     position,
                     rotation: Instance::yaw_rotation(yaw),
@@ -3341,20 +3370,41 @@ impl Planner {
                             } else {
                                 point
                             };
+                            // Nearest pointed face wins, using each
+                            // slot's face-centre anchor (corridor face
+                            // pieces all render from the cell centre, so
+                            // transform distance ties every side).
+                            // Valid slots beat nearer invalid ones so an
+                            // occupied/wrong-type face never traps the
+                            // preview on one side.
                             (0..count).min_by(|a, b| {
-                                let distance = |slot| {
-                                    rules::attachment_transform(
+                                let score = |slot| {
+                                    let invalid = rules::interior_allowed(
                                         &self.data.pieces,
-                                        &parent,
+                                        &self.plan.placements,
+                                        &self.plan.attachments,
+                                        parent.id,
                                         &piece,
                                         Some(slot),
                                     )
-                                    .map(|(p, _)| {
+                                    .is_err();
+                                    let distance = rules::slot_anchor(
+                                        &self.data.pieces,
+                                        &parent,
+                                        &piece,
+                                        slot,
+                                    )
+                                    .map(|p| {
                                         (0..3).map(|k| (p[k] - target[k]).powi(2)).sum::<f32>()
                                     })
-                                    .unwrap_or(f32::INFINITY)
+                                    .unwrap_or(f32::INFINITY);
+                                    (invalid, distance)
                                 };
-                                distance(*a).total_cmp(&distance(*b))
+                                let (invalid_a, distance_a) = score(*a);
+                                let (invalid_b, distance_b) = score(*b);
+                                invalid_a
+                                    .cmp(&invalid_b)
+                                    .then_with(|| distance_a.total_cmp(&distance_b))
                             })
                         } else {
                             self.component_slot(&piece, Some(parent.id))
@@ -3386,7 +3436,7 @@ impl Planner {
                             }
                             .unwrap_or((parent.position, parent.yaw as f32 * 90.));
                             let mut ghost_mesh =
-                                Self::attachment_mesh(&piece, Some(&owner), slot).to_owned();
+                                self.attachment_mesh_in_room(&piece, &parent, slot);
                             let (mut position, mut yaw) = (position, yaw);
                             if matches!(piece.occupancy.as_str(), "partition" | "partition_door")
                                 && let Some(slot) = slot
@@ -4455,6 +4505,86 @@ mod tests {
         let domed = names(&app);
         assert!(domed.contains("inside-top-glass") && domed.contains("dome"));
         assert!(!domed.contains("outer-top") && !domed.contains("inside-top"));
+    }
+    #[test]
+    fn reactor_under_dome_and_stacked_room_covers() {
+        let root = std::env::temp_dir().join("atlas-planner-reactor-dome-fixture");
+        let mut app = Planner::new(root.clone(), root);
+        let mut room = Piece {
+            tech: "BaseRoom".into(),
+            cell_type: "Room".into(),
+            grid_cells: vec![[0, 0, 0]],
+            center_slots: 1,
+            ..Default::default()
+        };
+        room.extra
+            .insert("body_mesh".into(), serde_json::json!("body"));
+        room.extra.insert(
+            "mesh_parts".into(),
+            serde_json::json!([
+                {"mesh":"ceiling-cover","role":"ceiling_cover","cell":[0,0,0]},
+                {"mesh":"floor-cover","role":"floor_cover","cell":[0,0,0]}
+            ]),
+        );
+        let dome = Piece {
+            tech: "BaseGlassDome".into(),
+            occupancy: "ceiling".into(),
+            mesh: "dome".into(),
+            ..Default::default()
+        };
+        let mut reactor = Piece {
+            tech: "BaseNuclearReactor".into(),
+            occupancy: "center".into(),
+            mesh: "reactor".into(),
+            ..Default::default()
+        };
+        reactor.extra.insert(
+            "mesh_variants".into(),
+            serde_json::json!({"UnderDome": "reactor-under-dome"}),
+        );
+        app.data.pieces = vec![room, dome, reactor].into();
+        *app.plan.placements = vec![
+            Placement {
+                id: 1,
+                tech: "BaseRoom".into(),
+                ..Default::default()
+            },
+            Placement {
+                id: 2,
+                tech: "BaseRoom".into(),
+                position: [0., 3.5, 0.],
+                ..Default::default()
+            },
+        ];
+        *app.plan.attachments = vec![Attachment {
+            id: 3,
+            parent_id: 1,
+            tech: "BaseNuclearReactor".into(),
+            wall_slot: Some(0),
+            ..Default::default()
+        }];
+        let names = |app: &Planner| {
+            app.build_instances()
+                .iter()
+                .map(|i| i.mesh.clone())
+                .collect::<Vec<_>>()
+        };
+        // Stacked rooms: no ceiling/floor cover slabs between layers,
+        // plain reactor top without a dome.
+        let stacked = names(&app);
+        assert_eq!(stacked.iter().filter(|m| *m == "ceiling-cover").count(), 1);
+        assert_eq!(stacked.iter().filter(|m| *m == "floor-cover").count(), 1);
+        assert!(stacked.iter().any(|m| m == "reactor"));
+        app.plan.attachments.push(Attachment {
+            id: 4,
+            parent_id: 1,
+            tech: "BaseGlassDome".into(),
+            wall_slot: Some(0),
+            ..Default::default()
+        });
+        let domed = names(&app);
+        assert!(domed.iter().any(|m| m == "reactor-under-dome"));
+        assert!(!domed.iter().any(|m| m == "reactor"));
     }
     #[test]
     fn stacked_aquariums_use_hole_shells_and_middle_pieces() {
