@@ -2954,8 +2954,7 @@ impl Job {
                 // Flat biome fill fades with Biome Shading, as on
                 // the desktop map; depth shading bakes it in above.
                 let alpha = if !self.options.depth && self.options.biome {
-                    (255.0 * maps::sanitize_biome_shading(self.options.biome_shading)).round()
-                        as u8
+                    (255.0 * maps::sanitize_biome_shading(self.options.biome_shading)).round() as u8
                 } else {
                     255
                 };

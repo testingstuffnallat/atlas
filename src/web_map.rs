@@ -1383,9 +1383,7 @@ impl Data {
                         continue;
                     }
                     let text = match value {
-                        serde_json::Value::String(text) if !text.trim().is_empty() => {
-                            text.clone()
-                        }
+                        serde_json::Value::String(text) if !text.trim().is_empty() => text.clone(),
                         serde_json::Value::Number(number) => number.to_string(),
                         serde_json::Value::Bool(flag) => {
                             if *flag { "Yes" } else { "No" }.to_owned()
@@ -1715,8 +1713,7 @@ fn bake_png_with(
                 // Flat biome fill fades toward the map background,
                 // matching the desktop alpha over its background.
                 let fade = |channel: u8, background: u8| {
-                    (background as f32
-                        + biome_shading * (channel as f32 - background as f32))
+                    (background as f32 + biome_shading * (channel as f32 - background as f32))
                         .round()
                         .clamp(0.0, 255.0) as u8
                 };
@@ -1879,14 +1876,12 @@ fn route(data: &Data, path: &str, query: &str) -> Response {
         }
         "/app.js" => Response::ok_static("text/javascript; charset=utf-8", APP_JS.as_bytes()),
         "/style.css" => Response::ok_static("text/css; charset=utf-8", STYLE_CSS.as_bytes()),
-        "/api/icon/biome-legend.png" => Response::ok_static(
-            "image/png",
-            include_bytes!("../assets/biome-legend.png"),
-        ),
-        "/api/icon/marker-colours.png" => Response::ok_static(
-            "image/png",
-            include_bytes!("../assets/marker-colours.png"),
-        ),
+        "/api/icon/biome-legend.png" => {
+            Response::ok_static("image/png", include_bytes!("../assets/biome-legend.png"))
+        }
+        "/api/icon/marker-colours.png" => {
+            Response::ok_static("image/png", include_bytes!("../assets/marker-colours.png"))
+        }
         "/api/meta.json" => Response::ok_shared("application/json", data.meta_json.clone()),
         "/api/depth.json" => Response::ok_owned("application/json", depth_payload()),
         "/api/objects.bin" => {
@@ -3437,10 +3432,8 @@ mod tests {
         // rules) still read from the core data directory, so an
         // imported Scanner section is not gated as missing; mesh
         // and texture paths stay unserved.
-        let core = std::env::temp_dir().join(format!(
-            "atlas-web-overlay-core-{}",
-            std::process::id()
-        ));
+        let core =
+            std::env::temp_dir().join(format!("atlas-web-overlay-core-{}", std::process::id()));
         std::fs::create_dir_all(&core).unwrap();
         std::fs::write(
             core.join("scanner-rules.json"),

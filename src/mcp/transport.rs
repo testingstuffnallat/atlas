@@ -60,8 +60,7 @@ fn call_endpoint(ep: &Endpoint, method: &str, params: Value) -> Result<Value, St
     let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, ep.port);
     let mut stream =
         TcpStream::connect_timeout(&address.into(), Duration::from_secs(2)).map_err(|_| {
-            "Atlas is not available. Start Atlas and enable Settings → Debug → MCP."
-                .to_string()
+            "Atlas is not available. Start Atlas and enable Settings → Debug → MCP.".to_string()
         })?;
     stream
         .set_read_timeout(Some(Duration::from_secs(35)))

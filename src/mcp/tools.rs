@@ -480,7 +480,10 @@ fn check_access(config: Config, busy: bool, name: &str, args: &Value) -> Result<
     }
     if requires_write(name, args) {
         if !config.allow_changes {
-            return Err("Read-only MCP: enable Allow changes in Atlas Settings to use this operation".into());
+            return Err(
+                "Read-only MCP: enable Allow changes in Atlas Settings to use this operation"
+                    .into(),
+            );
         }
         expected_game(args)?;
         if name != "atlas_import_cancel" && busy {

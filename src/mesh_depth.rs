@@ -1516,7 +1516,13 @@ pub(crate) fn shade_block(
                             };
                             let light = shader.value_with_sampler(h, sample);
                             if request.neutral {
-                                *pixel_out = maps::depth_colour(light, [128.0; 3], params, true, request.biome_shading);
+                                *pixel_out = maps::depth_colour(
+                                    light,
+                                    [128.0; 3],
+                                    params,
+                                    true,
+                                    request.biome_shading,
+                                );
                                 continue;
                             }
                             let profile_x = out_x * meta.width / request.output_side;
@@ -1552,7 +1558,13 @@ pub(crate) fn shade_block(
                                     [128.0; 3]
                                 }
                             };
-                            *pixel_out = maps::depth_colour(light, channels, params, false, request.biome_shading);
+                            *pixel_out = maps::depth_colour(
+                                light,
+                                channels,
+                                params,
+                                false,
+                                request.biome_shading,
+                            );
                         }
                     }
                 });

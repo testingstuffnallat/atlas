@@ -801,7 +801,9 @@ fn temperature_map_controls_are_gated_by_unfinished_temperature() {
         .split("\"settings-about\"")
         .next()
         .unwrap();
-    let mcp_checkbox = debug.find("checkbox(&mut self.unfinished.mcp, \"MCP\")").unwrap();
+    let mcp_checkbox = debug
+        .find("checkbox(&mut self.unfinished.mcp, \"MCP\")")
+        .unwrap();
     let mcp_list = debug.find("collapsing_header(ui, \"MCP\")").unwrap();
     assert!(mcp_checkbox < mcp_list, "MCP list below its checkbox");
     assert!(app.contains(

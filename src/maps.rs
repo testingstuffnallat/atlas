@@ -1376,7 +1376,11 @@ pub(crate) fn depth_colour(
         biome_shaded_channel(pigment_channel(value, light, params), light, shading)
             .clamp(0.0, 255.0) as u8
     };
-    Color32::from_rgb(channel(pigment[0]), channel(pigment[1]), channel(pigment[2]))
+    Color32::from_rgb(
+        channel(pigment[0]),
+        channel(pigment[1]),
+        channel(pigment[2]),
+    )
 }
 
 /// Gentle local contrast, separate from directional slope lighting. This is

@@ -1344,7 +1344,7 @@ impl Atlas {
                     let flat_biome = !self.depth_view_effective() && !biome_mesh;
                     let tint = if flat_biome {
                         Color32::from_white_alpha(
-                            (255.0 * crate::maps::biome_shading()).round() as u8,
+                            (255.0 * crate::maps::biome_shading()).round() as u8
                         )
                     } else {
                         Color32::WHITE
@@ -2223,7 +2223,6 @@ impl Atlas {
         false
     }
 
-
     fn marker_colours_content(&self, ui: &mut egui::Ui) {
         // Only categories actually enabled: a kind with a selected
         // type, plus overlays that are on and have data. An empty
@@ -2370,8 +2369,7 @@ impl Atlas {
                 );
                 for (index, panel) in panels.into_iter().enumerate() {
                     let button = egui::Rect::from_min_size(
-                        outer_min
-                            + Vec2::new(PADDING + index as f32 * (BUTTON + GAP), PADDING),
+                        outer_min + Vec2::new(PADDING + index as f32 * (BUTTON + GAP), PADDING),
                         Vec2::splat(BUTTON),
                     );
                     let response = ui.interact(
@@ -2463,9 +2461,7 @@ impl Atlas {
                             .auto_shrink([false, true])
                             .show(ui, |ui| match panel {
                                 LegendPanel::BiomeLegend => self.biome_legend_content(ui),
-                                LegendPanel::MarkerColours => {
-                                    self.marker_colours_content(ui)
-                                }
+                                LegendPanel::MarkerColours => self.marker_colours_content(ui),
                             });
                     });
             });

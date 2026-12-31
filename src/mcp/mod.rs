@@ -32,11 +32,7 @@ impl Config {
 /// changes nothing; it only widens an `--enable-mcp` launch.
 /// Returns the config to save, or `None` when the flags must be
 /// ignored.
-pub fn apply_cli_flags(
-    mut config: Config,
-    enable: bool,
-    allow_changes: bool,
-) -> Option<Config> {
+pub fn apply_cli_flags(mut config: Config, enable: bool, allow_changes: bool) -> Option<Config> {
     if !enable {
         return None;
     }

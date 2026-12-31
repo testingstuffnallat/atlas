@@ -402,7 +402,11 @@ fn local_terrain_gpu_renders_full_map() {
                     eye: camera.eye(),
                     target: camera.target,
                     opening: 0.,
-                    biome: if name == "terrain-tint-proof" { 1.0 } else { 0.0 },
+                    biome: if name == "terrain-tint-proof" {
+                        1.0
+                    } else {
+                        0.0
+                    },
                     relief: true,
                     depth_params: crate::maps::DepthParams::default(),
                     terrain: true,
