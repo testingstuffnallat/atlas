@@ -15,7 +15,13 @@ use std::{
 /// free placements) pushed a large real save past the old
 /// 64 MiB cap, truncating the JSON mid-value; the reader is
 /// Atlas's own embedded script over a local save, so the cap
-/// is a runaway guard, not a data limit.
+/// is a runaway guard, not a data limit. The parsed
+/// `serde_json::Value` retained in memory is several times
+/// the JSON size, so this cap is also the memory ceiling:
+/// the reader trims default fields and caps saved-object
+/// counts so real saves stay far below it, and an over-cap
+/// snapshot is rejected before parsing, not after allocating
+/// a partial value.
 const MAX_SNAPSHOT_BYTES: usize = 512 * 1024 * 1024;
 
 /// State for the Saves tab. A failed refresh deliberately preserves `snapshot`.
@@ -824,16 +830,14 @@ impl Saves {
                 )
                 .map_err(|e| format!("Cannot run the save reader: {e}"))?;
                 if output.status.success() {
-                    let mut value: Value = serde_json::from_slice(&output.stdout).map_err(|e| {
-                        if output.stdout.len() >= MAX_SNAPSHOT_BYTES {
-                            format!(
-                                "Save snapshot exceeds {} MiB; the save is too large for Atlas to load",
-                                MAX_SNAPSHOT_BYTES / (1024 * 1024)
-                            )
-                        } else {
-                            format!("Invalid snapshot: {e}")
-                        }
-                    })?;
+                    if output.stdout.len() >= MAX_SNAPSHOT_BYTES {
+                        return Err(format!(
+                            "Save snapshot exceeds {} MiB; the save is too large for Atlas to load",
+                            MAX_SNAPSHOT_BYTES / (1024 * 1024)
+                        ));
+                    }
+                    let mut value: Value = serde_json::from_slice(&output.stdout)
+                        .map_err(|e| format!("Invalid snapshot: {e}"))?;
                     let object = value
                         .as_object_mut()
                         .ok_or_else(|| "Invalid snapshot: not an object".to_owned())?;
@@ -1441,10 +1445,61 @@ pub fn coverage_partial(save: &Value) -> bool {
             .is_some_and(|warnings| !warnings.is_empty())
         || cells_cache_coverage_note(coverage).is_some()
         || coverage["duplicate_records"].as_u64().unwrap_or_default() > 0
+        || coverage["unresolved_signals"].as_u64().unwrap_or_default() > 0
         // base_plans_available is a top-level snapshot field, not
         // part of coverage; checking coverage alone never tripped.
         || save["base_plans_available"].as_bool() == Some(false)
         || coverage["base_plans_available"].as_bool() == Some(false)
+}
+
+/// Headline naming every cause that made the read partial,
+/// so it never reads "0 Skipped, 0 Unresolved Positions"
+/// when warnings, duplicates, signals or base plans are the
+/// actual reason. Zero counts are omitted.
+fn coverage_headline(save: &Value) -> String {
+    let coverage = &save["coverage"];
+    let count = |key: &str| coverage[key].as_u64().unwrap_or_default();
+    let mut parts: Vec<String> = Vec::new();
+    if count("skipped_records") > 0 {
+        parts.push(format!(
+            "{} Skipped",
+            crate::format::plural(count("skipped_records"), "record", "records")
+        ));
+    }
+    if count("unresolved_positions") > 0 {
+        parts.push(format!(
+            "{} Unresolved Positions",
+            crate::format::grouped(count("unresolved_positions"))
+        ));
+    }
+    if count("unresolved_signals") > 0 {
+        parts.push(format!(
+            "{} Unresolved Signals",
+            crate::format::grouped(count("unresolved_signals"))
+        ));
+    }
+    if count("duplicate_records") > 0 {
+        parts.push(format!(
+            "{} Duplicate",
+            crate::format::plural(count("duplicate_records"), "record", "records")
+        ));
+    }
+    let warnings = coverage["warnings"]
+        .as_array()
+        .map_or(0, |warnings| warnings.len());
+    if warnings > 0 {
+        parts.push(crate::format::plural(warnings, "warning", "warnings"));
+    }
+    if save["base_plans_available"].as_bool() == Some(false)
+        || coverage["base_plans_available"].as_bool() == Some(false)
+    {
+        parts.push("Base Plans Unavailable".into());
+    }
+    if parts.is_empty() {
+        "Partial Read".into()
+    } else {
+        format!("Partial Read: {}", parts.join(", "))
+    }
 }
 
 /// Coverage is part of the snapshot, rather than an assumption based on reader success.
@@ -1453,19 +1508,8 @@ pub fn coverage_ui(ui: &mut egui::Ui, save: &Value) {
         ui.weak("Refresh this save to check read coverage.");
         return;
     };
-    let skipped = coverage["skipped_records"].as_u64().unwrap_or_default();
-    let unresolved = coverage["unresolved_positions"]
-        .as_u64()
-        .unwrap_or_default();
     if coverage_partial(save) {
-        ui.colored_label(
-            crate::ui_polish::GOLD(),
-            format!(
-                "Partial Read: {} Skipped, {} Unresolved Positions",
-                crate::format::plural(skipped, "record", "records"),
-                crate::format::grouped(unresolved)
-            ),
-        );
+        ui.colored_label(crate::ui_polish::GOLD(), coverage_headline(save));
     } else {
         ui.weak("All saved records read.");
     }
@@ -1561,6 +1605,29 @@ mod tests {
         assert!(!super::coverage_partial(&serde_json::json!({
             "coverage": {"partial": false},
             "base_plans_available": true
+        })));
+    }
+    #[test]
+    fn coverage_headline_names_every_partial_cause() {
+        assert_eq!(
+            super::coverage_headline(&serde_json::json!({
+                "coverage": {"partial": true, "skipped_records": 0,
+                             "unresolved_positions": 0,
+                             "unresolved_signals": 2,
+                             "duplicate_records": 1,
+                             "warnings": ["a", "b"]}
+            })),
+            "Partial Read: 2 Unresolved Signals, 1 record Duplicate, 2 warnings"
+        );
+        assert_eq!(
+            super::coverage_headline(&serde_json::json!({
+                "coverage": {"partial": true},
+                "base_plans_available": false
+            })),
+            "Partial Read: Base Plans Unavailable"
+        );
+        assert!(super::coverage_partial(&serde_json::json!({
+            "coverage": {"partial": false, "unresolved_signals": 1}
         })));
     }
     #[test]
