@@ -29,6 +29,8 @@ struct StorageSection {
     host_id: String,
     tech: String,
     position: Option<[f32; 3]>,
+    /// Size-unit capacity for alien containment; no grid.
+    capacity: Option<u64>,
 }
 
 /// TechTypes the player deploys rather than builds into a base.
@@ -314,12 +316,24 @@ impl Atlas {
         title: &str,
         items: &[ItemRef],
         size: Option<[u32; 2]>,
+        capacity: Option<u64>,
         salt: &str,
         expandable: bool,
         default_open: bool,
     ) -> Option<String> {
         let mut clicked = None;
         let mut body = |ui: &mut egui::Ui, this: &mut Self| {
+            if let Some(capacity) = capacity {
+                let used: u64 = items
+                    .iter()
+                    .map(|(_, tech, _, _)| {
+                        item_size(&this.tech_info, tech)
+                            .map(|size| u64::from(size[0]))
+                            .unwrap_or(1)
+                    })
+                    .sum();
+                ui.label(format!("Capacity: {used} / {capacity}"));
+            }
             if items.is_empty() {
                 ui.weak("No items.");
                 return;
@@ -361,9 +375,23 @@ impl Atlas {
             }
             for (id, tech, name, _) in listed {
                 let label = if name.is_empty() { tech } else { name };
-                if ui.selectable_label(false, label).clicked() {
-                    clicked = Some(id.clone());
-                }
+                ui.horizontal(|ui| {
+                    let root = crate::storage::data_dir();
+                    if let Some(path) = planning.item_icon(tech)
+                        && let Some(texture) =
+                            this.inspect_icons
+                                .get(ui.ctx(), &root, path, planning.icons_revision)
+                    {
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(crate::ui_polish::ICON_SLOT, crate::ui_polish::ICON_SLOT),
+                            egui::Sense::hover(),
+                        );
+                        crate::ui_polish::paint_icon_aspect(ui, &texture, rect);
+                    }
+                    if ui.selectable_label(false, label).clicked() {
+                        clicked = Some(id.clone());
+                    }
+                });
             }
         };
         if expandable {
@@ -432,6 +460,7 @@ impl Atlas {
                 host_id: host_id.to_owned(),
                 tech,
                 position: None,
+                capacity: None,
             }];
         }
         let wanted: BTreeSet<&str> = containers
@@ -462,7 +491,12 @@ impl Atlas {
                 let tech = text(container, "tech");
                 let component = text(container, "component");
                 let code = size_override.or_else(|| code_container(&tech, &component));
-                let size = resolve_container_size(&self.tech_info, &tech, code);
+                let capacity = container["capacity"].as_u64();
+                let size = if capacity.is_some() {
+                    None
+                } else {
+                    resolve_container_size(&self.tech_info, &tech, code)
+                };
                 let name = text(container, "name");
                 StorageSection {
                     title: if name.is_empty() {
@@ -476,6 +510,7 @@ impl Atlas {
                     host_id: text(container, "host_id"),
                     tech,
                     position: position_of(&container["position"]),
+                    capacity,
                 }
             })
             .collect()
@@ -495,6 +530,7 @@ impl Atlas {
                 &section.title,
                 &section.items,
                 section.size,
+                section.capacity,
                 &section.salt,
                 expandable,
                 default_open,
@@ -1504,7 +1540,8 @@ impl Atlas {
             self.snapshot_containers()
                 .iter()
                 .filter(|container| {
-                    text(container, "tech") == tech && text(container, "owner_id") == structure_id
+                    crate::save_map::tech_matches(&tech, &text(container, "tech"))
+                        && text(container, "owner_id") == structure_id
                 })
                 .filter_map(|container| {
                     let at = position_of(&container["position"])?;
@@ -1682,6 +1719,7 @@ impl Atlas {
             "Inventory",
             &inventory,
             Some(CodeContainer::Player.size()),
+            None,
             "player-inventory",
             false,
             true,
@@ -1694,6 +1732,7 @@ impl Atlas {
                 ui,
                 "Pending Items",
                 &pending,
+                None,
                 None,
                 "player-pending",
                 false,
@@ -1805,8 +1844,13 @@ impl Atlas {
 fn code_container(tech: &str, component: &str) -> Option<CodeContainer> {
     match (tech, component) {
         ("BaseBioReactor", _) => Some(CodeContainer::BioReactor),
+        ("BaseFiltrationMachine" | "FiltrationMachine", _) => Some(CodeContainer::Filtration),
+        ("EscapePod", _) => Some(CodeContainer::EscapePod),
         ("TimeCapsule", _) => Some(CodeContainer::TimeCapsule),
-        (_, "SeamothStorageContainer") => Some(CodeContainer::SeamothStorage),
+        // Torpedo modules share SeamothStorageContainer but
+        // carry their own serialized 3x2 in tech-info; only the
+        // vehicle storage module is the code-sized 4x4.
+        ("VehicleStorageModule", _) => Some(CodeContainer::SeamothStorage),
         _ => None,
     }
 }
@@ -1966,8 +2010,20 @@ mod tests {
             Some(CodeContainer::TimeCapsule)
         );
         assert_eq!(
-            code_container("SeamothStorageModule", "SeamothStorageContainer"),
+            code_container("VehicleStorageModule", "SeamothStorageContainer"),
             Some(CodeContainer::SeamothStorage)
+        );
+        assert_eq!(
+            code_container("SeamothTorpedoModule", "SeamothStorageContainer"),
+            None
+        );
+        assert_eq!(
+            code_container("BaseFiltrationMachine", "StorageContainer"),
+            Some(CodeContainer::Filtration)
+        );
+        assert_eq!(
+            code_container("EscapePod", "EscapePod"),
+            Some(CodeContainer::EscapePod)
         );
         // Ordinary lockers resolve through tech-info, not a
         // code default.

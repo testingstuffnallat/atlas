@@ -509,9 +509,50 @@ def localized_json(path):
     return json.loads(source, strict=False)
 
 
+def _blueprint_names(data_dir):
+    """Imported TechType -> localized name, or {} when unavailable."""
+    rules = _imported_json(data_dir, "blueprint-rules.json") if data_dir else None
+    names = (rules or {}).get("names") if isinstance(rules, dict) else None
+    if not isinstance(names, dict):
+        return {}
+    return {
+        str(tech): name
+        for tech, name in names.items()
+        if isinstance(name, str) and name
+    }
+
+
+def _humanised_tech(tech):
+    """Last-resort display name from a TechType, never a class id."""
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", str(tech or ""))
+    spaced = re.sub(r"(?<=[A-Za-z])(?=[0-9])", " ", spaced)
+    return spaced.strip()
+
+
+def display_name(label, fallback="Unknown item"):
+    """Imported name for a label; raw class ids never display.
+
+    A label whose name is just its TechType (entity identifiers
+    carry no localized name) humanises that tech as a flagged
+    fallback; blueprint names normally resolve it first in
+    metadata_labels. No label at all is the generic fallback.
+    """
+    label = label or {}
+    name = label.get("name") or ""
+    tech = label.get("tech") or ""
+    if name and name != tech:
+        return name
+    if tech:
+        return _humanised_tech(tech) or fallback
+    if name and not re.fullmatch(r"[0-9a-fA-F-]{36}", name):
+        return name
+    return fallback
+
+
 # Supplement world-object names with localized inventory-only prefabs when the source game is still available.
 def metadata_labels(data_dir, warnings=None):
     labels = {}
+    blueprint_names = _blueprint_names(data_dir)
     if data_dir and (Path(data_dir) / "metadata.json").is_file():
         metadata = json.loads(
             (Path(data_dir) / "metadata.json").read_text(encoding="utf-8-sig")
@@ -522,11 +563,12 @@ def metadata_labels(data_dir, warnings=None):
             for class_id, item in json.loads(
                 index_path.read_text(encoding="utf-8-sig")
             ).items():
+                tech = item.get("tech_name") or ""
                 labels.setdefault(
                     class_id,
                     {
-                        "name": item.get("tech_name") or class_id,
-                        "tech": item.get("tech_name") or "",
+                        "name": blueprint_names.get(tech) or tech,
+                        "tech": tech,
                         "prefab": "",
                     },
                 )
@@ -575,8 +617,14 @@ def metadata_labels(data_dir, warnings=None):
             if warnings is not None:
                 warnings.append(
                     "Inventory item names could not be read from the "
-                    f"source game ({error}); some items show internal IDs."
+                    f"source game ({error}); some items show generic names."
                 )
+    # Imported localized names win over a bare TechType wherever
+    # the label source only proved identity, seeds included.
+    for label in labels.values():
+        tech = label.get("tech") or ""
+        if tech in blueprint_names and label.get("name") in ("", tech):
+            label["name"] = blueprint_names[tech]
     return labels
 
 
@@ -606,6 +654,8 @@ def object_kind(obj, labels):
     ):
         return "Vehicle"
     if "StorageContainer" in comp or "ItemsContainer" in comp:
+        return "Storage"
+    if any(name.endswith("WaterPark") for name in comp):
         return "Storage"
     if "Constructable" in comp or "Base" in comp:
         return "Base / constructed"
@@ -692,8 +742,60 @@ CONTAINER_COMPONENTS = (
 
 # Code-built containers with no serialized container component:
 # their contents still belong in inspect_items, grouped by the
-# host object id, for the UI to size from game rules.
-CODE_CONTAINER_COMPONENTS = ("BaseBioReactor", "Planter")
+# host object id, for the UI to size from game rules. EscapePod
+# storage is code-built on the pod itself; a serialized child
+# locker, when a save has one, is nearer and wins as host.
+CODE_CONTAINER_COMPONENTS = ("BaseBioReactor", "Planter", "EscapePod")
+
+# Explicit component -> TechType identities for container hosts
+# whose class id proves no tech (base generator children and
+# code-built hosts). Names still come from imported blueprint
+# names for these techs, never from this table.
+HOST_COMPONENT_TECHS = {
+    "FiltrationMachine": "BaseFiltrationMachine",
+    "BaseBioReactor": "BaseBioReactor",
+    "BaseNuclearReactor": "BaseNuclearReactor",
+    "MapRoomFunctionality": "BaseMapRoom",
+    "EscapePod": "EscapePod",
+}
+
+
+def _waterpark_component(obj):
+    """Alien containment component name on this object, or None.
+
+    LargeRoomWaterPark and RoomWaterPark are the containment
+    hosts; WaterParkCreature/Data ride on creatures and do not
+    end with WaterPark, so they never match.
+    """
+    for name in obj.get("components", {}):
+        if name.endswith("WaterPark"):
+            return name
+    return None
+
+
+def _host_tech_name(obj, labels, names):
+    """(tech, name) for a container host from imported labels.
+
+    Label identity first; a known host component supplies the
+    tech only when the class id resolved none or a generator
+    tech the base piece does not carry (FiltrationMachine).
+    """
+    meta = labels.get(obj.get("class_id"), {})
+    tech = meta.get("tech") or ""
+    comp = obj.get("components", {})
+    if _waterpark_component(obj):
+        tech = "BaseWaterPark"
+    else:
+        for component, component_tech in HOST_COMPONENT_TECHS.items():
+            if component in comp and (
+                not tech or tech == component
+            ):
+                tech = component_tech
+                break
+    name = (names or {}).get(tech) or display_name(
+        {"tech": tech, "name": meta.get("name") or ""}, ""
+    )
+    return tech, name
 
 
 def _sibling_orders(objs):
@@ -728,21 +830,60 @@ def _container_host(obj, objects):
     return _nearest_ancestor(
         obj,
         objects,
-        lambda node: any(
+        lambda node: _waterpark_component(node) is not None
+        or any(
             name in node.get("components", {})
             for name in CONTAINER_COMPONENTS + CODE_CONTAINER_COMPONENTS
         ),
     )
 
 
-def extract_containers(objects, labels, inspect_items=()):
-    """One record per serialized container component host.
+def _waterpark_capacities(objects, labels):
+    """WaterPark host id -> size-unit capacity, 10 per level.
 
-    Covers base lockers, Cyclops/lifepod built-in lockers (child
-    hosts), vehicle storage modules and deployable lockers.
+    Height is derived from the save: containment hosts sharing
+    an owner and world XZ column stack one level per distinct
+    world Y. A host with no resolved position counts one level.
+    """
+    columns = {}
+    hosts = {}
+    for uid, obj in objects.items():
+        if not _waterpark_component(obj):
+            continue
+        position = world_position(obj, objects)
+        hosts[uid] = position
+        if position:
+            key = (
+                owner_id(obj, objects, labels),
+                round(position[0], 1),
+                round(position[2], 1),
+            )
+            columns.setdefault(key, set()).add(round(position[1], 1))
+    capacities = {}
+    for uid, position in hosts.items():
+        height = 1
+        if position:
+            key = (
+                owner_id(objects[uid], objects, labels),
+                round(position[0], 1),
+                round(position[2], 1),
+            )
+            height = max(1, len(columns.get(key, ())))
+        capacities[uid] = 10 * height
+    return capacities
+
+
+def extract_containers(objects, labels, inspect_items=(), names=None):
+    """One record per container host.
+
+    Covers serialized hosts (base lockers, Cyclops built-in
+    lockers, vehicle storage modules, deployable lockers),
+    alien containment hosts, and the lifepod's code-built
+    storage when no serialized child locker carries it.
     item_ids are the direct contents in saved child order;
     nested items (a battery in a tool) are reached through
-    inspect_items parent_id, not listed here.
+    inspect_items parent_id, not listed here. Containment
+    records carry capacity in size units, not a grid.
     """
     item_ids = {item["id"] for item in inspect_items}
     direct = {}
@@ -750,30 +891,51 @@ def extract_containers(objects, labels, inspect_items=()):
         container_id = item.get("container_id")
         if container_id and item.get("parent_id") not in item_ids:
             direct.setdefault(container_id, []).append(item["id"])
+    capacities = _waterpark_capacities(objects, labels)
+    # Lifepods whose storage is a serialized descendant host
+    # need no synthetic record; the descendant is the host and
+    # the pod its owner.
+    pods_with_serialized = set()
+    for obj in objects.values():
+        if not any(name in obj.get("components", {}) for name in CONTAINER_COMPONENTS):
+            continue
+        chain = _ancestor_chain(obj, objects) or []
+        for node in chain[1:]:
+            if "EscapePod" in node.get("components", {}):
+                pods_with_serialized.add(node["id"])
     containers = []
     seen_ids = set()
+
+    def add(uid, obj, component, owner):
+        record_id = uid
+        if record_id in seen_ids:
+            record_id = f"{uid}:{component}"
+        seen_ids.add(record_id)
+        tech, name = _host_tech_name(obj, labels, names)
+        record = {
+            "id": record_id,
+            "host_id": uid,
+            "owner_id": owner,
+            "tech": tech,
+            "name": name,
+            "component": component,
+            "position": world_position(obj, objects),
+            "item_ids": direct.get(record_id, []),
+        }
+        if uid in capacities and component.endswith("WaterPark"):
+            record["capacity"] = capacities[uid]
+        containers.append(record)
+
     for uid, obj in objects.items():
         comp = obj.get("components", {})
         for component in CONTAINER_COMPONENTS:
-            if component not in comp:
-                continue
-            record_id = uid
-            if record_id in seen_ids:
-                record_id = f"{uid}:{component}"
-            seen_ids.add(record_id)
-            meta = labels.get(obj.get("class_id"), {})
-            containers.append(
-                {
-                    "id": record_id,
-                    "host_id": uid,
-                    "owner_id": owner_id(obj, objects, labels),
-                    "tech": meta.get("tech") or "",
-                    "name": meta.get("name") or "",
-                    "component": component,
-                    "position": world_position(obj, objects),
-                    "item_ids": direct.get(record_id, []),
-                }
-            )
+            if component in comp:
+                add(uid, obj, component, owner_id(obj, objects, labels))
+        waterpark = _waterpark_component(obj)
+        if waterpark:
+            add(uid, obj, waterpark, owner_id(obj, objects, labels))
+        if "EscapePod" in comp and uid not in pods_with_serialized:
+            add(uid, obj, "EscapePod", uid)
     return containers
 
 
@@ -801,7 +963,7 @@ def extract_inspect_items(objects, labels, kinds, stored, groups, player_id):
             {
                 "id": uid,
                 "tech": label.get("tech", ""),
-                "name": label.get("name", obj.get("class_id") or "Unknown item"),
+                "name": display_name(label),
                 "class_id": obj.get("class_id") or "",
                 "parent_id": obj.get("parent") or None,
                 "container_id": container_id,
@@ -876,11 +1038,11 @@ def inventory_ownership(objects, kinds, labels):
                 # Equipped gear stays "stored" so it does not
                 # plot as a loose world object, but it is not
                 # container contents.
-                if uid not in equipped:
+                if uid not in equipped and not _waterpark_component(
+                    objects[current]
+                ):
                     contents[current].append(
-                        labels.get(item["class_id"], {}).get(
-                            "name", item["class_id"] or "Unknown item"
-                        )
+                        display_name(labels.get(item["class_id"], {}))
                     )
                 stored.add(uid)
             current = objects[current]["parent"]
@@ -911,7 +1073,7 @@ def inventory_ledger(objects, kinds, labels, player_groups):
                 owner=owner,
                 scope=scope,
                 tech=label.get("tech", ""),
-                name=label.get("name", obj["class_id"]),
+                name=display_name(label),
                 quantity=1,
                 class_id=obj.get("class_id") or "",
                 parent_id=obj.get("parent") or None,
@@ -939,6 +1101,8 @@ def inventory_ledger(objects, kinds, labels, player_groups):
             if kind == "Time capsule":
                 break
             if kind in ("Storage", "Vehicle", "Lifepod"):
+                if _waterpark_component(objects[current]):
+                    break
                 host = _container_host(obj, objects)
                 add(
                     obj,
@@ -1523,7 +1687,7 @@ def _module_records(obj, objects, labels):
             "slot": slot,
             "id": item_id,
             "tech": tech,
-            "name": meta.get("name") or tech or item_id,
+            "name": display_name(meta),
             "state": extract_state(item),
         })
 
@@ -1546,7 +1710,7 @@ def _module_records(obj, objects, labels):
     return modules
 
 
-def extract_structures(objects, labels, contents):
+def extract_structures(objects, labels, contents, names=None):
     structures = []
     for uid in sorted(objects):
         obj = objects[uid]
@@ -1578,7 +1742,7 @@ def extract_structures(objects, labels, contents):
             custom = _component_text(obj, "Vehicle", 2)
         elif kind == "Cyclops":
             custom = _component_text(obj, "SubRoot", 2)
-        name = custom or meta.get("name") or tech
+        name = custom or (names or {}).get(tech) or display_name({**meta, "tech": tech})
         state = extract_state(obj)
         record = {
             "id": uid,
@@ -1787,9 +1951,7 @@ def read_save(folder, data_dir=None):
             if label == "Pending":
                 pending_objects = children
             names = [
-                labels.get(obj["class_id"], {}).get(
-                    "name", obj["class_id"] or "Unknown item"
-                )
+display_name(labels.get(obj["class_id"], {}))
                 for obj in children
                 if "Pickupable" in obj["components"]
             ]
@@ -1803,9 +1965,9 @@ def read_save(folder, data_dir=None):
             "tech": labels.get(
                 equipment_by_id[item_id]["class_id"], {}
             ).get("tech", ""),
-            "name": labels.get(
-                equipment_by_id[item_id]["class_id"], {}
-            ).get("name", equipment_by_id[item_id]["class_id"]),
+            "name": display_name(
+                labels.get(equipment_by_id[item_id]["class_id"], {})
+            ),
             "class_id": equipment_by_id[item_id].get("class_id") or "",
             "state": extract_state(equipment_by_id[item_id]),
         }
@@ -1827,8 +1989,9 @@ def read_save(folder, data_dir=None):
         ],
         player.get("id"),
     )
+    blueprint_names = _blueprint_names(data_dir)
     result["containers"] = extract_containers(
-        object_index, labels, result["inspect_items"]
+        object_index, labels, result["inspect_items"], blueprint_names
     )
     # The app embeds this helper before the reader; standalone use imports it.
     # A standalone isolated reader without tools still produces a usable snapshot.
@@ -1858,7 +2021,9 @@ def read_save(folder, data_dir=None):
     save_map = _imported_json(data_dir, "save-floorplans.json") or {}
     if not isinstance(save_map, dict):
         save_map = {}
-    result["structures"] = extract_structures(object_index, labels, contents)
+    result["structures"] = extract_structures(
+        object_index, labels, contents, blueprint_names
+    )
     result["signals"] = extract_signals(
         object_index,
         labels,
@@ -1979,7 +2144,14 @@ def read_save(folder, data_dir=None):
             continue
         if (obj.get("source") == "cache" and obj["class_id"]) or kind:
             meta = labels.get(obj["class_id"], {})
-            name = meta.get("name") or kind or obj["class_id"]
+            host_tech = host_name = ""
+            if _waterpark_component(obj) or any(
+                component in comp for component in HOST_COMPONENT_TECHS
+            ):
+                host_tech, host_name = _host_tech_name(
+                    obj, labels, blueprint_names
+                )
+            name = host_name or display_name(meta, kind or "Unknown object")
             own_inventory = contents.get(uid, [])
             has_container = any(
                 c in comp for c in ("StorageContainer", "ItemsContainer")
@@ -2013,8 +2185,8 @@ def read_save(folder, data_dir=None):
                 record["inventory_status"] = inventory_status
             if obj.get("parent"):
                 record["parent_id"] = obj["parent"]
-            if meta.get("tech"):
-                record["tech"] = meta["tech"]
+            if host_tech or meta.get("tech"):
+                record["tech"] = host_tech or meta["tech"]
             if meta.get("prefab"):
                 record["prefab"] = meta["prefab"]
             if transform.get("rotation") is not None:

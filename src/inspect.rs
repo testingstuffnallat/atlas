@@ -192,6 +192,8 @@ pub(crate) fn container_size(tech_info: &Value, tech: &str) -> Option<[u32; 2]> 
 pub(crate) enum CodeContainer {
     Player,
     BioReactor,
+    Filtration,
+    EscapePod,
     TimeCapsule,
     SeamothStorage,
     /// Prawn storage: width 6, height 4 plus one row per
@@ -206,6 +208,8 @@ impl CodeContainer {
         match self {
             Self::Player => [6, 8],
             Self::BioReactor => [4, 4],
+            Self::Filtration => [2, 2],
+            Self::EscapePod => [4, 8],
             Self::TimeCapsule => [2, 3],
             Self::SeamothStorage => [4, 4],
             Self::Prawn { storage_modules } => [6, 4 + storage_modules],
@@ -396,6 +400,8 @@ mod tests {
         assert_eq!(CodeContainer::Player.size(), [6, 8]);
         assert_eq!(CodeContainer::TimeCapsule.size(), [2, 3]);
         assert_eq!(CodeContainer::SeamothStorage.size(), [4, 4]);
+        assert_eq!(CodeContainer::Filtration.size(), [2, 2]);
+        assert_eq!(CodeContainer::EscapePod.size(), [4, 8]);
         assert_eq!(CodeContainer::Prawn { storage_modules: 2 }.size(), [6, 6]);
     }
 }

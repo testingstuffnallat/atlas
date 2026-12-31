@@ -269,6 +269,18 @@ impl SaveObject {
     }
 }
 
+/// Base piece TechType against saved host TechType. Generator
+/// children carry the unprefixed tech (FiltrationMachine) for
+/// the Base-prefixed piece, so one optional Base prefix is the
+/// general alias; nothing else is equated.
+pub(crate) fn tech_matches(entry_tech: &str, object_tech: &str) -> bool {
+    !entry_tech.is_empty()
+        && !object_tech.is_empty()
+        && (entry_tech == object_tech
+            || entry_tech.strip_prefix("Base") == Some(object_tech)
+            || object_tech.strip_prefix("Base") == Some(entry_tech))
+}
+
 /// Flag floor-plan entries whose saved object is storage, so
 /// their fallback circle can follow the Storage toggle. Plan
 /// entries carry no object link, so match by TechType, nearest
@@ -279,7 +291,7 @@ fn mark_storage_entries(entries: &mut [GeometryEntry], objects: &[SaveObject]) {
         let nearest = entries
             .iter()
             .enumerate()
-            .filter(|(index, entry)| !claimed[*index] && entry.tech == object.tech)
+            .filter(|(index, entry)| !claimed[*index] && tech_matches(&entry.tech, &object.tech))
             .min_by(|(_, a), (_, b)| {
                 distance(a.position, object.position)
                     .total_cmp(&distance(b.position, object.position))
@@ -310,9 +322,7 @@ fn link_source_objects(entries: &mut [GeometryEntry], objects: &[SaveObject]) {
             .iter()
             .enumerate()
             .filter(|(_, entry)| {
-                entry.source_object_id.is_none()
-                    && !entry.tech.is_empty()
-                    && entry.tech == object.tech
+                entry.source_object_id.is_none() && tech_matches(&entry.tech, &object.tech)
             })
             .min_by(|(_, a), (_, b)| {
                 distance(a.position, object.position)

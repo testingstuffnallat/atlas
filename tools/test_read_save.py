@@ -1029,6 +1029,84 @@ class InspectSnapshotTests(unittest.TestCase):
         self.assertEqual(by_id["battery"]["state"]["charge"], 10.0)
         self.assertEqual(by_id["fish"]["container_id"], "storage-module")
 
+    def test_lifepod_filtration_waterpark_and_seed_labels(self):
+        # Guardrail for the Inspect host fixes: the lifepod's
+        # code-built storage exists even when empty, filtration
+        # hosts carry the base-piece tech, containment contents
+        # group under the park with stacked capacity, wild
+        # creatures stay out, and seed/unknown items never show
+        # a raw class id.
+        objects = {o["id"]: o for o in [
+            _obj("pod", components={"EscapePod": {}}),
+            _obj("base", components={"Base": {}}),
+            _obj("filtration", parent="base", pos=(1, 0, 0),
+                 components={"FiltrationMachine": {},
+                             "StorageContainer": {}}),
+            _obj("salt", parent="filtration", class_id="salt-class",
+                 components={"Pickupable": {}}),
+            _obj("park-low", parent="base", pos=(10, 0, 0),
+                 components={"LargeRoomWaterPark": {}}),
+            _obj("park-high", parent="base", pos=(10, 3.5, 0),
+                 components={"LargeRoomWaterPark": {}}),
+            _obj("fish", parent="park-low", class_id="fish-class",
+                 components={"Pickupable": {},
+                             "WaterParkCreature": {}}),
+            _obj("egg", parent="park-low", class_id="egg-class",
+                 components={"Pickupable": {}}),
+            _obj("wild", class_id="fish-class", pos=(50, 0, 0),
+                 components={"Pickupable": {},
+                             "WaterParkCreature": {}}),
+            _obj("seed", parent="filtration", class_id="seed-class",
+                 components={"Pickupable": {}}),
+            _obj("mystery", parent="filtration",
+                 class_id="12345678-1234-1234-1234-123456789abc",
+                 components={"Pickupable": {}}),
+        ]}
+        labels = {
+            "salt-class": {"tech": "Salt", "name": "Salt deposit"},
+            "fish-class": {"tech": "Peeper", "name": "Peeper"},
+            "egg-class": {"tech": "PeeperEgg", "name": "Peeper egg"},
+            "seed-class": {"tech": "MelonSeed",
+                           "name": "Marblemelon seed"},
+        }
+        names = {
+            "EscapePod": "Escape pod",
+            "BaseFiltrationMachine": "Water filtration machine",
+            "BaseWaterPark": "Alien containment",
+        }
+        kinds = {uid: reader.object_kind(o, labels)
+                 for uid, o in objects.items()}
+        _contents, stored = reader.inventory_ownership(
+            objects, kinds, labels)
+        items = reader.extract_inspect_items(
+            objects, labels, kinds, stored, [], None)
+        by_id = {item["id"]: item for item in items}
+        self.assertNotIn("wild", by_id)
+        self.assertEqual(by_id["fish"]["container_id"], "park-low")
+        self.assertEqual(by_id["egg"]["container_id"], "park-low")
+        self.assertEqual(by_id["seed"]["name"], "Marblemelon seed")
+        self.assertEqual(by_id["mystery"]["name"], "Unknown item")
+        containers = {
+            c["id"]: c
+            for c in reader.extract_containers(
+                objects, labels, items, names)
+        }
+        self.assertEqual(containers["pod"]["tech"], "EscapePod")
+        self.assertEqual(containers["pod"]["name"], "Escape pod")
+        self.assertEqual(containers["pod"]["item_ids"], [])
+        self.assertEqual(
+            containers["filtration"]["tech"], "BaseFiltrationMachine")
+        self.assertEqual(
+            containers["filtration"]["name"],
+            "Water filtration machine",
+        )
+        self.assertEqual(
+            containers["park-low"]["item_ids"], ["fish", "egg"])
+        self.assertEqual(containers["park-low"]["capacity"], 20)
+        self.assertEqual(containers["park-high"]["capacity"], 20)
+        ledger = reader.inventory_ledger(objects, kinds, labels, [])
+        self.assertNotIn("fish", {row["id"] for row in ledger})
+
     def test_structure_health_energy_class_and_signal_custom(self):
         objects, labels, _kinds = self._world()
         structures = {s["id"]: s

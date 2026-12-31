@@ -483,6 +483,16 @@ def extract_item_data(context, node):
         "--code", importer.build / "evidence",
         "--output", staging / "tech-info.json",
     )
+    # Serialized container sizes and prefab identities also belong
+    # to this section; the tool fails the section when prefab data
+    # proves no container sizes, rather than publishing grids
+    # Inspect cannot draw.
+    importer.tool(
+        "container_sizes.py",
+        "--tech-info", staging / "tech-info.json",
+        "--prefab-data", _data(context) / "encyclopedia-prefab-data.json",
+        "--identifiers", staging / "entity-identifiers.json",
+    )
     return staging
 
 

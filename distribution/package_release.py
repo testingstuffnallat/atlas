@@ -287,6 +287,7 @@ NATIVE_ALLOWLIST = {
         "build_entity_identifiers.py",
         "build_small_caves.py",
         "cache_key.py",
+        "container_sizes.py",
         "drillable_rules.py",
         "dump_parse.py",
         "evidence_utils.py",
