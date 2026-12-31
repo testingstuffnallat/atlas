@@ -454,6 +454,73 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class ReaderSemanticsTests(unittest.TestCase):
+    def test_duplicate_component_keeps_first(self):
+        data = (
+            record(field(1, 1))
+            + record(field(6, "a"))
+            + record(field(1, 2))
+            + component("Beacon", field(2, "First"))
+            + component("Beacon", field(2, "Second"))
+        )
+        obj = reader.tree(data)[0]
+        self.assertEqual(obj["components"]["Beacon"][2], [b"First"])
+
+    def test_loose_bin_overrides_zip_and_tombstone_suppresses(self):
+        def payload(uid):
+            return record(field(1, 1)) + saved_object(uid, uid + "-class")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            fixture(folder)
+            write_cells(folder, payload("zipped"))
+            cells = folder / "CellsCache"
+            raw = (
+                record(field(1, 10) + field(2, 1))
+                + record(field(3, len(payload("loose"))))
+                + payload("loose")
+            )
+            (cells / "cell.bin").write_bytes(b"CMP\x00" + zlib.compress(raw))
+            ids = {o["id"] for o in reader.read_save(folder)["map_objects"]}
+            self.assertIn("loose", ids)
+            self.assertNotIn("zipped", ids)
+            (cells / "cell.bin").unlink()
+            (cells / "cell.bin.deleted").write_bytes(b"")
+            ids = {o["id"] for o in reader.read_save(folder)["map_objects"]}
+            self.assertNotIn("zipped", ids)
+
+    def test_cmp_wrapped_top_level_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            fixture(folder)
+            for name in ("scene-objects.bin", "global-objects.bin"):
+                path = folder / name
+                path.write_bytes(b"CMP\x00" + zlib.compress(path.read_bytes()))
+            self.assertEqual(reader.read_save(folder)["encyclopedia"], ["Scanner"])
+
+    def test_duplicate_cached_id_is_partial(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            fixture(folder)
+            one = record(field(1, 1)) + saved_object("dup", "dup-class")
+            write_cells(folder, one + one, waiter=True)
+            value = reader.read_save(folder)
+            self.assertEqual(value["coverage"]["duplicate_records"], 1)
+            self.assertTrue(value["coverage"]["partial"])
+
+    def test_base_ping_present_in_save_is_kept(self):
+        base = _obj("base", components={
+            "Base": {}, "PingInstance": _ping("base-guid"),
+        }, pos=(5, -10, 5))
+        signals = reader.extract_signals(
+            {"base": base}, {}, set(),
+            {"localisation": {"PingBase": "Base"}},
+            {"warnings": []},
+        )
+        self.assertEqual([s["ping_type"] for s in signals], ["Base"])
+        self.assertEqual(signals[0]["label"], "Base")
+
+
 class InventoryLedgerTests(unittest.TestCase):
     def test_nearest_container_capsule_exclusion_and_player_deduplication(self):
         def obj(uid, parent="", pickup=False):
@@ -484,6 +551,40 @@ class InventoryLedgerTests(unittest.TestCase):
         )
         self.assertEqual({r["id"] for r in rows}, {"ore", "player-item"})
         self.assertEqual(next(r["owner"] for r in rows if r["id"] == "ore"), "locker")
+
+    def test_equipped_gear_is_not_stock(self):
+        def obj(uid, parent="", pickup=False, components=None):
+            comps = dict(components or {})
+            if pickup:
+                comps["Pickupable"] = {}
+            return dict(id=uid, parent=parent, class_id="ore", components=comps)
+
+        def slot_pair(slot, item):
+            return field(1, slot) + field(2, item)
+
+        objects = {
+            o["id"]: o
+            for o in [
+                obj("vehicle", components={
+                    "Vehicle": {5: [slot_pair("VehicleModule1", "module")]},
+                }),
+                obj("module", "vehicle", True),
+                obj("locker", "vehicle"),
+                obj("ore", "locker", True),
+                obj("charger", components={
+                    "Charger": {2: [slot_pair("Battery1", "battery")]},
+                }),
+                obj("battery", "charger", True),
+                obj("spare", "charger", True),
+            ]
+        }
+        kinds = {"vehicle": "Vehicle", "locker": "Storage",
+                 "charger": "Storage"}
+        rows = reader.inventory_ledger(objects, kinds, {}, [])
+        self.assertEqual({r["id"] for r in rows}, {"ore", "spare"})
+        contents, stored = reader.inventory_ownership(objects, kinds, {})
+        self.assertNotIn("Ore", contents.get("vehicle", []))
+        self.assertIn("module", stored)
 
 
 class CoverageHonestyTests(unittest.TestCase):

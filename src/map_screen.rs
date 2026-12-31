@@ -2456,6 +2456,9 @@ impl Atlas {
                     }
                 });
             crate::ui_polish::heading(ui, &title);
+            if object["active"].as_bool() == Some(false) {
+                crate::ui_polish::badge(ui, "Inactive", crate::ui_polish::GOLD());
+            }
             if object["category"].as_str() != Some("Loaded Slots")
                 && !object["category"]
                     .as_str()
@@ -2482,11 +2485,29 @@ impl Atlas {
                         }
                     }
                 }
+                // Equipped items by their saved slot name
+                // (Head, Tank, Chip1, ...), not a flat list.
+                let equipment = save["equipment"].as_array();
+                if let Some(equipment) = equipment.filter(|items| !items.is_empty()) {
+                    ui.strong("Equipment");
+                    for item in equipment {
+                        ui.label(format!(
+                            "{} – {}",
+                            item["slot"].as_str().unwrap_or("Slot"),
+                            item["name"].as_str().unwrap_or("Unknown item")
+                        ));
+                    }
+                }
                 for (key, title) in [
                     ("Player", "Player Inventory"),
                     ("Equipment", "Equipment"),
                     ("Pending", "Pending Items"),
                 ] {
+                    if key == "Equipment"
+                        && equipment.is_some_and(|items| !items.is_empty())
+                    {
+                        continue;
+                    }
                     if let Some(items) = save["inventories"][key].as_array() {
                         ui.strong(title);
                         inventory_rows(ui, items);

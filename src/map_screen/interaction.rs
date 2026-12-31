@@ -1735,12 +1735,18 @@ impl Atlas {
                                 nearest = Some((d, Pick::SaveObject(i)));
                             }
                         }
-                        let color = kind_color(
+                        let mut color = kind_color(
                             self.save_marker_kinds
                                 .get(i)
                                 .copied()
                                 .unwrap_or(Kind::Other),
                         );
+                        // Inactive saved entities are not live
+                        // in the world; dim them like hidden
+                        // signals instead of plotting them equal.
+                        if object["active"].as_bool() == Some(false) {
+                            color = color.gamma_multiply(0.35);
+                        }
                         // Thin dense saved clouds too, while hit-testing every raw marker above.
                         if self.group_markers
                             && !matches!(semantic_kind, "Player" | "Vehicle")

@@ -302,8 +302,14 @@ def _tree_record(data, pos=0, single=False):
             header = fields(raw)
             name = text(header, 1)
             raw, pos = message(data, pos)
-            components[name] = fields(raw, allow_nonfinite=True)
-            component_enabled[name] = bool(one(header, 2, 0))
+            payload = fields(raw, allow_nonfinite=True)
+            # A GameObject can carry several components of one
+            # type; game consumers use GetComponent, which
+            # returns the first, so later duplicates must not
+            # overwrite it.
+            if name not in components:
+                components[name] = payload
+                component_enabled[name] = bool(one(header, 2, 0))
         transform = components.get("UnityEngine.Transform", {})
         local = None
         if 1 in transform:
@@ -378,6 +384,13 @@ def missing_cells_cache_batch_columns(folder):
         match = pattern.match(archive.name)
         if match:
             present.add(int(match.group(1)))
+    # Loose temp-save bins are the same cells before the deep
+    # storage copy zips them; their column is present too.
+    loose = re.compile(r"^baked-batch-cells-(-?\d+)-(-?\d+)-(-?\d+)\.bin$")
+    for entry in (folder / "CellsCache").glob("*.bin"):
+        match = loose.match(entry.name)
+        if match:
+            present.add(int(match.group(1)))
     if len(present) < 2:
         return []
     return [
@@ -390,63 +403,93 @@ def missing_cells_cache_batch_columns(folder):
 def cached_objects(folder, coverage):
     objects = []
     total = 0
-    for archive in sorted((folder / "CellsCache").glob("*.zip")):
+    cache_dir = folder / "CellsCache"
+    loose = {entry.name: entry for entry in sorted(cache_dir.glob("*.bin"))}
+    # A `<name>.bin.deleted` tombstone marks a cell deleted in
+    # temporary storage; the deep-storage copy removes it from
+    # the row zip. It only applies while the loose bin itself
+    # is absent (SaveLoadManager.SaveToDeepStorageAsync).
+    tombstoned = {
+        entry.name[: -len(".deleted")]
+        for entry in cache_dir.glob("*.bin.deleted")
+    } - set(loose)
+
+    def consume(name, compressed):
+        nonlocal total
+        if len(compressed) > LIMIT:
+            raise ValueError("Cached cell exceeds supported size")
+        raw = unpack_cell(compressed)
+        total += len(raw)
+        if total > 256 * 1024 * 1024:
+            raise ValueError("Decompressed cached cells exceed supported size")
+        header, offset = message(raw, 0)
+        header = fields(header)
+        if one(header, 1) not in (9, 10):
+            coverage["skipped_records"] += 1
+            if len(coverage["warnings"]) < 8:
+                coverage["warnings"].append(
+                    f"{name}: unsupported CellsCache "
+                    f"version {one(header, 1)}; cell skipped"
+                )
+            return
+        count = one(header, 2, 0)
+        if count > 100000:
+            raise ValueError("Too many cached cell records")
+        for _ in range(count):
+            record, offset = message(raw, offset)
+            lengths = fields(record)
+            for field in (3, 4, 5):
+                length = one(lengths, field, 0)
+                if length > LIMIT or offset + length > len(raw):
+                    raise ValueError("Truncated cached object record")
+                if length:
+                    try:
+                        group = (
+                            forest(raw[offset : offset + length])
+                            if field == 5
+                            else tree(raw[offset : offset + length])
+                        )
+                        for obj in group:
+                            obj["source"] = "cache"
+                        objects.extend(group)
+                        if len(objects) > 500000:
+                            raise ValueError(
+                                "Save has too many cached objects for Atlas"
+                            )
+                        coverage["records_read"] += 1
+                    except ValueError as error:
+                        if "too many cached objects" in str(error):
+                            raise
+                        coverage["skipped_records"] += 1
+                        if len(coverage["warnings"]) < 8:
+                            coverage["warnings"].append(f"{name}: {error}")
+                offset += length
+        if offset != len(raw):
+            raise ValueError("Malformed cached cell record")
+
+    for archive in sorted(cache_dir.glob("*.zip")):
         with zipfile.ZipFile(archive) as zf:
             if len(zf.infolist()) > 10000:
                 raise ValueError("Too many cached cell files")
             for entry in zf.infolist():
                 if not entry.filename.endswith(".bin"):
                     continue
+                name = Path(entry.filename).name
+                # The loose temp-save bin is newer than the zip
+                # copy; a tombstone removes the zip entry.
+                if name in loose or name in tombstoned:
+                    continue
                 if entry.file_size > LIMIT:
                     raise ValueError("Cached cell exceeds supported size")
                 with zf.open(entry) as stream:
                     compressed = stream.read(LIMIT + 1)
-                if len(compressed) > LIMIT:
-                    raise ValueError("Cached cell exceeds supported size")
-                raw = unpack_cell(compressed)
-                total += len(raw)
-                if total > 256 * 1024 * 1024:
-                    raise ValueError("Decompressed cached cells exceed supported size")
-                header, offset = message(raw, 0)
-                header = fields(header)
-                if one(header, 1) not in (9, 10):
-                    coverage["skipped_records"] += 1
-                    if len(coverage["warnings"]) < 8:
-                        coverage["warnings"].append(
-                            f"{entry.filename}: unsupported CellsCache "
-                            f"version {one(header, 1)}; cell skipped"
-                        )
-                    continue
-                count = one(header, 2, 0)
-                if count > 100000:
-                    raise ValueError("Too many cached cell records")
-                for _ in range(count):
-                    record, offset = message(raw, offset)
-                    lengths = fields(record)
-                    for field in (3, 4, 5):
-                        length = one(lengths, field, 0)
-                        if length > LIMIT or offset + length > len(raw):
-                            raise ValueError("Truncated cached object record")
-                        if length:
-                            try:
-                                group = (
-                                    forest(raw[offset : offset + length])
-                                    if field == 5
-                                    else tree(raw[offset : offset + length])
-                                )
-                                for obj in group:
-                                    obj["source"] = "cache"
-                                objects.extend(group)
-                                coverage["records_read"] += 1
-                            except ValueError as error:
-                                coverage["skipped_records"] += 1
-                                if len(coverage["warnings"]) < 8:
-                                    coverage["warnings"].append(
-                                        f"{entry.filename}: {error}"
-                                    )
-                        offset += length
-                if offset != len(raw):
-                    raise ValueError("Malformed cached cell record")
+                consume(name, compressed)
+    for name, entry in loose.items():
+        if entry.stat().st_size > LIMIT:
+            raise ValueError("Cached cell exceeds supported size")
+        with entry.open("rb") as stream:
+            compressed = stream.read(LIMIT + 1)
+        consume(name, compressed)
     return objects
 
 
@@ -569,6 +612,30 @@ def object_kind(obj, labels):
     return None
 
 
+# Component -> ProtoMember holding its serialized equipment
+# slot dictionary (slot name -> item object id). Items in
+# these slots are equipped/in use, not crafting stock:
+# Vehicle modules, Cyclops upgrade console, battery/power
+# chargers, nuclear reactor rods and Cyclops decoys.
+EQUIPMENT_SLOT_FIELDS = {
+    "Vehicle": 5,
+    "UpgradeConsole": 3,
+    "Charger": 2,
+    "BaseNuclearReactor": 5,
+    "CyclopsDecoyLoadingTube": 2,
+}
+
+
+def equipped_item_ids(objects):
+    result = set()
+    for obj in objects.values():
+        for component, field in EQUIPMENT_SLOT_FIELDS.items():
+            payload = obj.get("components", {}).get(component)
+            if payload is not None:
+                result.update(_string_dict(payload, field).values())
+    return result
+
+
 def inventory_ownership(objects, kinds, labels):
     """Resolve pickupables through child identifiers to their owning containers.
 
@@ -582,6 +649,7 @@ def inventory_ownership(objects, kinds, labels):
     }
     contents = {uid: [] for uid in owners}
     stored = set()
+    equipped = equipped_item_ids(objects)
     for uid, item in objects.items():
         if "Pickupable" not in item["components"]:
             continue
@@ -592,11 +660,15 @@ def inventory_ownership(objects, kinds, labels):
         ):
             seen.add(current)
             if current in owners:
-                contents[current].append(
-                    labels.get(item["class_id"], {}).get(
-                        "name", item["class_id"] or "Unknown item"
+                # Equipped gear stays "stored" so it does not
+                # plot as a loose world object, but it is not
+                # container contents.
+                if uid not in equipped:
+                    contents[current].append(
+                        labels.get(item["class_id"], {}).get(
+                            "name", item["class_id"] or "Unknown item"
+                        )
                     )
-                )
                 stored.add(uid)
             current = objects[current]["parent"]
     return contents, stored
@@ -610,6 +682,7 @@ def inventory_ledger(objects, kinds, labels, player_groups):
     """
     result = []
     seen = set()
+    equipped = equipped_item_ids(objects)
 
     def add(obj, owner, scope):
         uid = obj.get("id")
@@ -631,6 +704,8 @@ def inventory_ledger(objects, kinds, labels, player_groups):
     for obj in player_groups:
         add(obj, "Player", "player")
     for obj in objects.values():
+        if obj.get("id") in equipped:
+            continue
         current = obj["parent"]
         visited = set()
         while (
@@ -928,6 +1003,8 @@ def _fallback_ping_type(chain, labels):
             return "MapRoomCamera"
         if structure_kind(node, labels) == "Cyclops":
             return "Cyclops"
+        if "Base" in comp:
+            return "Base"
     return None
 
 
@@ -1275,10 +1352,17 @@ def read_save(folder, data_dir=None):
     then retain its previous snapshot and ask the user to refresh later.
     """
     folder = Path(folder).resolve(strict=True)
-    paths = [
-        folder / name
-        for name in ("gameinfo.json", "scene-objects.bin", "global-objects.bin")
-    ] + sorted((folder / "CellsCache").glob("*.zip"))
+
+    def input_paths():
+        cache = folder / "CellsCache"
+        return [
+            folder / name
+            for name in ("gameinfo.json", "scene-objects.bin", "global-objects.bin")
+        ] + sorted(cache.glob("*.zip")) + sorted(cache.glob("*.bin")) + sorted(
+            cache.glob("*.bin.deleted")
+        )
+
+    paths = input_paths()
     before = [(p.stat().st_size, p.stat().st_mtime_ns) for p in paths]
     if sum(size for size, _ in before) > 256 * 1024 * 1024:
         raise ValueError("Save inputs exceed supported total size")
@@ -1293,6 +1377,10 @@ def read_save(folder, data_dir=None):
         return data
 
     inputs = [bounded_read(p) for p in paths]
+    # Scene/global records are read raw in current saves; accept
+    # a CMP-wrapped copy of either instead of failing on it.
+    scene_data = unpack_cell(inputs[1])
+    global_data = unpack_cell(inputs[2])
     info = json.loads(inputs[0].decode("utf-8-sig"))
     if not isinstance(info, dict):
         raise ValueError("Invalid gameinfo document")
@@ -1300,16 +1388,16 @@ def read_save(folder, data_dir=None):
         raise ValueError("The game marks this save as corrupted")
     if info.get("protoBufVersion") != 13:
         raise ValueError("Unsupported save format: expected protobuf version 13")
-    raw, end = message(inputs[1], 0)
-    if end != len(inputs[1]):
+    raw, end = message(scene_data, 0)
+    if end != len(scene_data):
         raise ValueError("Unexpected trailing scene data")
     dataset = fields(raw)
     if one(dataset, 1, 0) != 1:
         raise ValueError("Unsupported scene dataset version")
-    header, _ = message(inputs[2], 0)
+    header, _ = message(global_data, 0)
     if one(fields(header), 1) != 1369164567:
         raise ValueError("Invalid global object stream signature")
-    objects = tree(inputs[2])
+    objects = tree(global_data)
     for pair in dataset.get(2, []):
         scene = fields(one(fields(pair), 2))
         if one(scene, 1, 0) not in (1, 2):
@@ -1363,9 +1451,20 @@ def read_save(folder, data_dir=None):
                 )
         else:
             object_index[obj["id"]] = obj
+    cached_ids = set()
     for obj in cached:
-        if obj["id"]:
-            object_index.setdefault(obj["id"], obj)
+        if not obj["id"]:
+            continue
+        if obj["id"] in cached_ids:
+            coverage["duplicate_records"] += 1
+            if len(coverage["warnings"]) < 8:
+                coverage["warnings"].append(
+                    f"Duplicate cached object id {obj['id']}; "
+                    "later record ignored."
+                )
+            continue
+        cached_ids.add(obj["id"])
+        object_index.setdefault(obj["id"], obj)
     kinds = {uid: object_kind(obj, labels) for uid, obj in object_index.items()}
     contents, stored = inventory_ownership(object_index, kinds, labels)
     result = {
@@ -1407,6 +1506,21 @@ def read_save(folder, data_dir=None):
                 for obj in children
                 if "Pickupable" in obj["components"]
             ]
+    equipment_by_id = {o.get("id"): o for o in equipment_objects if o.get("id")}
+    result["equipment"] = [
+        {
+            "slot": slot,
+            "id": item_id,
+            "tech": labels.get(
+                equipment_by_id[item_id]["class_id"], {}
+            ).get("tech", ""),
+            "name": labels.get(
+                equipment_by_id[item_id]["class_id"], {}
+            ).get("name", equipment_by_id[item_id]["class_id"]),
+        }
+        for slot, item_id in sorted(equipment_slots.items())
+        if item_id in equipment_by_id
+    ]
     result["inventory_items"] = inventory_ledger(
         object_index, kinds, labels, player_items
     )
@@ -1628,10 +1742,7 @@ def read_save(folder, data_dir=None):
     ]
     result.update(save_labels(data_dir, result, labels))
     after = [(p.stat().st_size, p.stat().st_mtime_ns) for p in paths]
-    current_paths = [
-        folder / name
-        for name in ("gameinfo.json", "scene-objects.bin", "global-objects.bin")
-    ] + sorted((folder / "CellsCache").glob("*.zip"))
+    current_paths = input_paths()
     if (
         paths != current_paths
         or before != after

@@ -49,6 +49,11 @@ PING_OWNER_COMPONENTS = (
     "EscapePod", "SeaMoth", "Exosuit", "Rocket", "Beacon",
     "SignalPing", "MapRoomCamera",
 )
+# PingType.Base exists in Subnautica but no scanned structure
+# prefab carries it; collect its metadata if a future prefab
+# does, without failing the import when none does. The save
+# reader falls back to the Base owner component meanwhile.
+OPTIONAL_PING_OWNER_COMPONENTS = ("Base",)
 INTERIOR_COMPONENTS = {
     "Fabricator", "StorageContainer", "MedicalCabinet", "Radio",
     "BatteryCharger", "PowerCellCharger", "UpgradeConsole",
@@ -1100,7 +1105,12 @@ class Extractor:
                     item["name"]
                     for item in view.components_by_go.get(ancestor, [])
                 }
-                found = [name for name in PING_OWNER_COMPONENTS if name in names]
+                found = [
+                    name
+                    for name in PING_OWNER_COMPONENTS
+                    + OPTIONAL_PING_OWNER_COMPONENTS
+                    if name in names
+                ]
                 if found:
                     owner_component = found[0]
                     break

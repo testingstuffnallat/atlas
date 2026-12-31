@@ -148,9 +148,13 @@ impl Scene {
                 {
                     continue;
                 }
+                let mut color = kind_color(a.save_marker_kinds[i]);
+                if object["active"].as_bool() == Some(false) {
+                    color = color.gamma_multiply(0.35);
+                }
                 scene.point(
                     p,
-                    kind_color(a.save_marker_kinds[i]),
+                    color,
                     if matches!(k, "Player" | "Vehicle" | "Lifepod") {
                         -12.0
                     } else {
