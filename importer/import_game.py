@@ -238,7 +238,7 @@ def concise_failure_message(message, label=None):
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     line = next((line for line in lines if not line.startswith(("COMMAND ", "Traceback", 'File "'))), "")
     line = re.sub(r"\s+See\s+(?:[A-Za-z]:\\|/|\\\\)\S+.*$", "", line)
-    line = re.sub(r"(?:[A-Za-z]:\\|\\\\[^\s]+\\|/[^\s]+/)[^\s:'\"]+", "<path>", line)
+    line = re.sub(r"(?<![\w/])(?:[A-Za-z]:\\|\\\\[^\s]+\\|/[^\s]+/)[^\s:'\"]+", "<path>", line)
     line = re.sub(r"Also Required data failed to import:.*", "Required data failed to import", line)
     if len(line) > 240:
         line = line[:237].rstrip() + "..."
@@ -255,7 +255,12 @@ def child_failure_detail(text):
     """
     lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
     if "Traceback (most recent call last):" in lines:
-        lines = lines[lines.index("Traceback (most recent call last):") + 1:]
+        # Shared-log ranges can contain an earlier parallel child's
+        # traceback; the failing child's is the last one in range.
+        last = len(lines) - 1 - lines[::-1].index(
+            "Traceback (most recent call last):"
+        )
+        lines = lines[last + 1:]
     for line in reversed(lines):
         if line.startswith(('File "', "COMMAND ", "[")) or set(line) <= {"^", "~", " "}:
             continue
@@ -1423,6 +1428,7 @@ class Importer:
             else:
                 kw["start_new_session"] = True
             progress_position = self.log.stat().st_size
+            child_log_start = progress_position
             progress_buffer = ""
             process = fs_ops.popen_child([str(v) for v in command], **kw)
 
@@ -1562,9 +1568,15 @@ class Importer:
                     f"(exit {process.returncode}) after "
                     f"{format_duration(time.monotonic() - started)}"
                 )
-                tail = self.log.read_text(errors="replace", encoding="utf-8-sig")[
-                    -5000:
-                ]
+                # Read this child's output range, not the shared log
+                # tail: parallel sections can flood megabytes of
+                # progress after this child's traceback, which used to
+                # push the exception out of a fixed-size tail.
+                with self.log.open("rb") as reader:
+                    reader.seek(child_log_start)
+                    tail = reader.read(16 * 1024 * 1024).decode(
+                        "utf-8-sig", errors="replace"
+                    )
                 # Full output is already in import.log; the raised
                 # message is the concise root cause for summaries.
                 if (

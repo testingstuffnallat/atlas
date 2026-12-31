@@ -186,3 +186,33 @@ class ArtifactValidationTests(unittest.TestCase):
                 folder, "mesh", "full-1m", fingerprint="fp",
                 game_id="subnautica",
             )
+
+
+class ArtifactManifestMetadataTests(unittest.TestCase):
+    def test_os_metadata_ignored_and_added_file_named(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "mesh"
+            make_mesh(folder)
+            (folder / "mesh3d" / "tile-0.bin").write_bytes(b"tile")
+            index_path = folder / "mesh3d" / "index.json"
+            index = json.loads(index_path.read_text())
+            index["tiles"] = [{"file": "tile-0.bin"}]
+            index_path.write_text(json.dumps(index))
+            (folder / ".DS_Store").write_bytes(b"metadata")
+            artifacts.describe(
+                folder, "mesh", "full-1m", fingerprint="fp",
+                game_id="subnautica",
+            )
+            (folder / "mesh3d" / "Thumbs.db").write_bytes(b"metadata")
+            artifacts.validate_artifact_manifest(
+                folder, "mesh", "full-1m",
+                game_id="subnautica", fingerprint="fp",
+            )
+            (folder / "mesh3d" / "extra.bin").write_bytes(b"extra")
+            with self.assertRaisesRegex(
+                ValueError, r"added mesh3d/extra\.bin"
+            ):
+                artifacts.validate_artifact_manifest(
+                    folder, "mesh", "full-1m",
+                    game_id="subnautica", fingerprint="fp",
+                )

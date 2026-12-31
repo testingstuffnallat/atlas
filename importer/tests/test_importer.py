@@ -791,3 +791,17 @@ ModuleNotFoundError: No module named 'fs_utils'
             module.child_failure_detail(tail),
             "ModuleNotFoundError: No module named 'fs_utils'",
         )
+
+    def test_child_failure_detail_survives_parallel_log_noise(self):
+        text = (
+            "Traceback (most recent call last):\n"
+            '  File "tools/extract_save_floorplans.py", line 1080, in decks\n'
+            "ValueError: Expected one Cyclops room trigger BoxCollider "
+            "at FX/FireSpawnPoints/LowerSeamothRoom; found 0\n"
+            + "Importing Full Terrain: 2,058 / 5,416\n" * 5000
+        )
+        self.assertEqual(
+            module.child_failure_detail(text),
+            "ValueError: Expected one Cyclops room trigger BoxCollider "
+            "at FX/FireSpawnPoints/LowerSeamothRoom; found 0",
+        )

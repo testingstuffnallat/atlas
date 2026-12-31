@@ -1072,34 +1072,47 @@ class Extractor:
             room_value = component_scalar(component, "room")
             if not isinstance(room_value, int) or room_value not in self.room_by_value:
                 raise ValueError(f"Unknown Cyclops room {room_value!r}")
-            colliders = [
-                item for item in view.colliders_by_go.get(go, [])
-                if item["kind"] == "BoxCollider"
-            ]
-            if len(colliders) != 1:
+            # Real Cyclops RoomLinks sit on FX/FireSpawnPoints room
+            # nodes; the room trigger BoxCollider is in that node's
+            # descendant hierarchy, not necessarily on the same
+            # GameObject. Union every descendant trigger bound.
+            colliders = []
+            for descendant in view.descendants(go):
+                for item in view.colliders_by_go.get(descendant, []):
+                    if item["kind"] != "BoxCollider":
+                        continue
+                    if not item["document"].get("m_IsTrigger"):
+                        continue
+                    colliders.append((descendant, item["document"]))
+            if not colliders:
                 raise ValueError(
-                    f"Expected one Cyclops room trigger BoxCollider at "
-                    f"{view.node_path(go, root)}; found {len(colliders)}"
+                    f"No Cyclops room trigger BoxCollider under "
+                    f"{view.node_path(go, root)} "
+                    f"({len(view.descendants(go))} descendant nodes)"
                 )
-            document = colliders[0]["document"]
-            def vector(field, default):
-                value = document.get(field) or {}
-                return np.asarray([
-                    float(value.get(axis, value.get(axis.lower(), default[i])))
-                    for i, axis in enumerate("XYZ")
-                ], dtype=np.float64)
-            center = vector("m_Center", (0, 0, 0))
-            size = np.abs(vector("m_Size", (0, 0, 0)))
-            if not np.isfinite(size).all() or (size <= 0).any():
-                raise ValueError("Invalid Cyclops room trigger bounds")
-            transform = view.matrix_relative(go, root)
-            if transform is None:
-                raise ValueError("Unresolved Cyclops room trigger transform")
-            corners = np.asarray([
-                center + np.asarray([x, y, z]) * size / 2
-                for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)
-            ])
-            moved = corners @ transform[:3, :3].T + transform[:3, 3]
+            moved_corners = []
+            for collider_go, document in colliders:
+                def vector(field, default, document=document):
+                    value = document.get(field) or {}
+                    return np.asarray([
+                        float(value.get(axis, value.get(axis.lower(), default[i])))
+                        for i, axis in enumerate("XYZ")
+                    ], dtype=np.float64)
+                center = vector("m_Center", (0, 0, 0))
+                size = np.abs(vector("m_Size", (0, 0, 0)))
+                if not np.isfinite(size).all() or (size <= 0).any():
+                    raise ValueError("Invalid Cyclops room trigger bounds")
+                transform = view.matrix_relative(collider_go, root)
+                if transform is None:
+                    raise ValueError("Unresolved Cyclops room trigger transform")
+                corners = np.asarray([
+                    center + np.asarray([x, y, z]) * size / 2
+                    for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)
+                ])
+                moved_corners.append(
+                    corners @ transform[:3, :3].T + transform[:3, 3]
+                )
+            moved = np.vstack(moved_corners)
             rooms.append({
                 "name": self.room_by_value[room_value],
                 "value": room_value,

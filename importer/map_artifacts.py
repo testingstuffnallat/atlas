@@ -70,6 +70,29 @@ SEED_FILES = ("metadata.json", "biomes.bin", "slots.bin", "cave-batches.json")
 MESH_SEED_FILES = ("metadata.json", "slots.bin", "cave-batches.json")
 
 KINDS = ("grids", "mesh", "palette", "mapping", "mesh-depth")
+OS_METADATA_NAMES = frozenset({
+    ".DS_Store", ".localized", "Icon\r", ".fseventsd",
+    ".Spotlight-V100", ".Trashes", ".TemporaryItems", "Thumbs.db",
+    "ehthumbs.db", "desktop.ini", "$RECYCLE.BIN",
+    "System Volume Information",
+})
+
+
+def _is_os_metadata(path):
+    return (
+        path.name in OS_METADATA_NAMES
+        or path.name.startswith(".atlas-write-check-")
+        or path.name.startswith("._")
+    )
+
+
+def _artifact_file_paths(folder):
+    return sorted(
+        path for path in Path(folder).rglob("*")
+        if path.is_file()
+        and path.name != "artifact.json"
+        and not _is_os_metadata(path)
+    )
 _KIND_FOLDER = {
     "grids": "grids",
     "mesh": "meshes",
@@ -403,10 +426,7 @@ def describe(folder, kind, identity=None, grid_id=None, fingerprint=None,
     validate_artifact_entry(entry, game_id)
     if not folder.is_dir():
         raise ValueError(f"Artifact staging folder is missing: {folder}")
-    paths = sorted(
-        p for p in folder.rglob("*")
-        if p.is_file() and p.name != "artifact.json"
-    )
+    paths = _artifact_file_paths(folder)
 
     def entry(path):
         return {
@@ -562,12 +582,25 @@ def validate_artifact_manifest(folder, kind, identity=None, grid_id=None,
         listed[name] = item
     actual = {
         path.relative_to(folder).as_posix()
-        for path in folder.rglob("*")
-        if path.is_file() and path.name != "artifact.json"
+        for path in _artifact_file_paths(folder)
     }
     total = sum(item["bytes"] for item in files)
     if set(listed) != actual or total <= 0 or doc.get("bytes") != total:
-        raise ValueError(f"Artifact {kind}:{identity} manifest does not match its files")
+        added = sorted(actual - set(listed))
+        missing = sorted(set(listed) - actual)
+        detail = []
+        if added:
+            detail.append("added " + ", ".join(added[:10]))
+        if missing:
+            detail.append("missing " + ", ".join(missing[:10]))
+        if doc.get("bytes") != total:
+            detail.append(
+                f"manifest bytes {doc.get('bytes')} != listed bytes {total}"
+            )
+        suffix = f" ({'; '.join(detail)})" if detail else ""
+        raise ValueError(
+            f"Artifact {kind}:{identity} manifest does not match its files{suffix}"
+        )
     if kind == "grids" and not grids_ready(folder, identity):
         raise ValueError(f"Terrain Grid {identity} staging is incomplete")
     if kind == "mesh":

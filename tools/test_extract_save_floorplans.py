@@ -240,11 +240,15 @@ class SaveFloorplanTests(unittest.TestCase):
                 objects.append((go, f"Room{room}", "GameObject",
                                 game_object(f"Room{room}")))
                 objects.append((transform_id, "", "Transform",
-                                transform(go, parent=11, position=(0, y, 0))))
+                                transform(go, parent=11, position=(0, y, 0), children=(40 + go,))))
                 objects.append((20 + go, "RoomLinks", "MonoBehaviour",
                                 component(go, f"\tSInt32 room = {room}\n")))
+                objects.append((100 + go, "Trigger", "GameObject",
+                                game_object("Trigger")))
+                objects.append((40 + go, "", "Transform",
+                                transform(100 + go, parent=transform_id)))
                 objects.append((30 + go, "", "BoxCollider", {
-                    "m_GameObject": {"m_FileID": 0, "m_PathID": go},
+                    "m_GameObject": {"m_FileID": 0, "m_PathID": 100 + go},
                     "m_Center": {"X": 0, "Y": 0, "Z": 0},
                     "m_Size": {"X": 4, "Y": 2, "Z": 8},
                     "m_IsTrigger": True,
