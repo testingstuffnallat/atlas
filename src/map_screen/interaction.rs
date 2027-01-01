@@ -2975,10 +2975,10 @@ impl Atlas {
                     egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                     colour,
                 );
+            } else {
+                painter.circle_stroke(point, max_size * 0.34, Stroke::new(1.6_f32, colour));
+                painter.circle_filled(point, 2.2 * self.marker_scale, colour);
             }
-            // No imported ping icon (or still decoding): draw
-            // nothing rather than a placeholder shape. The
-            // signal stays hoverable/selectable at its point.
             drawn += 1;
             if let Some(mouse) = mouse {
                 let distance = mouse.distance_sq(point);
