@@ -140,6 +140,7 @@ pub(crate) enum ToggleId {
     UnfinishedBlueprintFragments,
     UnfinishedProgression,
     UnfinishedMeshDepth,
+    UnfinishedMeshDepthGpu,
     UnfinishedObjectFilterList,
     TemperatureFeature,
     McpFeature,
@@ -414,6 +415,7 @@ pub(crate) fn toggle_state(app: &DistributionApp, id: &ToggleId) -> Option<bool>
         UnfinishedBlueprintFragments => app.unfinished.blueprint_fragments,
         UnfinishedProgression => app.unfinished.progression,
         UnfinishedMeshDepth => app.unfinished.mesh_depth,
+        UnfinishedMeshDepthGpu => app.unfinished.mesh_depth_gpu,
         UnfinishedObjectFilterList => app.unfinished.show_object_filter_list,
         TemperatureFeature => app.show_temperature,
         McpFeature => app.unfinished.mcp,
@@ -801,7 +803,23 @@ fn flip_toggle(app: &mut DistributionApp, ctx: &egui::Context, id: &ToggleId) {
                 && let Some(atlas) = &mut app.atlas
             {
                 atlas.mesh_depth_enabled = false;
+                atlas.mesh_depth_gpu_enabled = false;
+                atlas.mesh_depth_gpu_status = crate::map_screen::MeshDepthGpuStatus::Idle;
                 atlas.refresh_mesh_depth();
+            }
+            app.save_preferences();
+        }
+        UnfinishedMeshDepthGpu => {
+            app.unfinished.mesh_depth_gpu = !app.unfinished.mesh_depth_gpu;
+            if let Some(atlas) = &mut app.atlas {
+                // Immediate in both directions, matching the
+                // Settings checkbox; the per-frame sync keeps the
+                // same value afterwards.
+                atlas.mesh_depth_gpu_enabled = app.unfinished.mesh_depth_gpu;
+                if !app.unfinished.mesh_depth_gpu {
+                    atlas.mesh_depth_gpu_status = crate::map_screen::MeshDepthGpuStatus::Idle;
+                }
+                atlas.dirty = true;
             }
             app.save_preferences();
         }
@@ -2354,6 +2372,16 @@ pub(crate) fn action_entries(app: &mut DistributionApp, ctx: &egui::Context) -> 
             &path,
             false,
         );
+        if app.unfinished.mesh_depth {
+            push_toggle(
+                &mut entries,
+                app,
+                T::UnfinishedMeshDepthGpu,
+                "Mesh Depth GPU",
+                &path,
+                false,
+            );
+        }
         push_toggle(
             &mut entries,
             app,

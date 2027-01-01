@@ -539,6 +539,10 @@ pub(crate) struct Unfinished {
     /// still imports with Events while it is hidden.
     pub(crate) progression: bool,
     pub(crate) mesh_depth: bool,
+    /// GPU viewport Mesh Depth prototype under the Mesh Depth
+    /// gate. Off by default; the sidecar stays the fallback and
+    /// the export/web height source.
+    pub(crate) mesh_depth_gpu: bool,
     /// Show the Object Filters panel in Map. Off by default.
     pub(crate) show_object_filter_list: bool,
     pub(crate) mcp: bool,
@@ -2358,8 +2362,30 @@ impl DistributionApp {
                             // while mesh heights are in use.
                             if let Some(atlas) = &mut self.atlas {
                                 atlas.mesh_depth_enabled = false;
+                                atlas.mesh_depth_gpu_enabled = false;
+                                atlas.mesh_depth_gpu_status =
+                                    crate::map_screen::MeshDepthGpuStatus::Idle;
                                 atlas.refresh_mesh_depth();
                             }
+                        }
+                        if ui
+                            .add_enabled(
+                                self.unfinished.mesh_depth,
+                                egui::Checkbox::new(
+                                    &mut self.unfinished.mesh_depth_gpu,
+                                    "Mesh Depth GPU",
+                                ),
+                            )
+                            .hover_text_once("Prototype: shade the desktop 2D surface Depth Map from the terrain mesh on the GPU at viewport resolution, without a sidecar. Falls back to the sidecar, then the height grid. Export and the web map are unchanged.")
+                            .changed()
+                            && !self.unfinished.mesh_depth_gpu
+                            && let Some(atlas) = &mut self.atlas
+                        {
+                            // Immediate fallback: do not wait for
+                            // the per-frame sync to stop GPU shading.
+                            atlas.mesh_depth_gpu_enabled = false;
+                            atlas.mesh_depth_gpu_status =
+                                crate::map_screen::MeshDepthGpuStatus::Idle;
                         }
                         ui.checkbox(
                             &mut self.unfinished.show_object_filter_list,
@@ -3437,6 +3463,7 @@ impl eframe::App for DistributionApp {
             atlas.brine_pools_enabled = self.unfinished.brine_pools
                 && game_profile::active() == game_profile::Game::Subnautica;
             atlas.mesh_depth_enabled = self.unfinished.mesh_depth;
+            atlas.mesh_depth_gpu_enabled = self.unfinished.mesh_depth_gpu;
             atlas.refresh_mesh_depth();
             atlas.show_object_filter_list = self.unfinished.show_object_filter_list;
             // Object-render toggles keep their values while the feature

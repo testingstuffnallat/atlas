@@ -2936,6 +2936,7 @@ impl Job {
                 cursor: None,
                 clicked: false,
                 focus: false,
+                mesh_depth: None,
             },
         );
     }

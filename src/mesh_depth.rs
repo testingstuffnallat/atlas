@@ -1345,7 +1345,7 @@ fn load_rows(sidecar: &Sidecar, row_start: usize, row_end: usize) -> Result<Vec<
 
 /// Averaged biome pigment channels at profile resolution, using the
 /// same 5 × 5 triangular kernel as the height-grid renderer.
-fn pigment_channels(meta: &Metadata, regions: &[u16], workers: usize) -> Vec<[u8; 3]> {
+pub(crate) fn pigment_channels(meta: &Metadata, regions: &[u16], workers: usize) -> Vec<[u8; 3]> {
     let mut out = vec![[128u8; 3]; meta.width * meta.height];
     let band_rows = meta.height.div_ceil(workers.max(1));
     let mut bands: Vec<&mut [[u8; 3]]> = out.chunks_mut(band_rows * meta.width).collect();

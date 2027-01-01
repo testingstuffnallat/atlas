@@ -198,6 +198,17 @@ impl LegendPanel {
         }
     }
 }
+/// Last desktop 2D Mesh Depth GPU attempt, for the Map Options
+/// status note. The viewer reports each frame's outcome; the note
+/// reads the previous frame's value because Options draws before
+/// the map viewport.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MeshDepthGpuStatus {
+    Idle,
+    Active { detail_tiles: usize, loading: bool },
+    Loading,
+    Fallback,
+}
 pub(crate) struct Atlas {
     pub(crate) planning: planning::MapTools,
     pub(crate) placing_site: bool,
@@ -287,6 +298,11 @@ pub(crate) struct Atlas {
     /// Map Options choice; defaults on so a valid sidecar is used
     /// as soon as the feature is enabled.
     pub(crate) mesh_depth_use: bool,
+    /// Settings → Unfinished → Mesh Depth GPU. Prototype viewport
+    /// renderer under the Mesh Depth gate; the sidecar remains the
+    /// fallback and the export/web height source.
+    pub(crate) mesh_depth_gpu_enabled: bool,
+    pub(crate) mesh_depth_gpu_status: MeshDepthGpuStatus,
     pub(crate) mesh_sidecar: Option<std::sync::Arc<crate::mesh_depth::Sidecar>>,
     pub(crate) mesh_status: crate::mesh_depth::Status,
     mesh_discovery_stamp: Option<String>,
@@ -854,6 +870,8 @@ impl Atlas {
             show_object_filter_list: false,
             mesh_depth_enabled: false,
             mesh_depth_use: true,
+            mesh_depth_gpu_enabled: false,
+            mesh_depth_gpu_status: MeshDepthGpuStatus::Idle,
             mesh_sidecar: None,
             mesh_status: crate::mesh_depth::Status::Missing,
             mesh_discovery_stamp: None,
@@ -1403,6 +1421,22 @@ impl Atlas {
             && self.floating_island_enabled()
             && !self.terrain_textures_effective()
     }
+    /// Whether the GPU viewport prototype may shade the surface
+    /// Depth Map right now: `mesh_depth_effective` without the
+    /// sidecar requirement, plus its own Unfinished gate. Desktop
+    /// 2D Surface only; Terrain Textures keeps its own rendering
+    /// and wins over this path.
+    pub(crate) fn mesh_depth_gpu_effective(&self) -> bool {
+        self.mesh_depth_enabled
+            && self.mesh_depth_gpu_enabled
+            && self.mesh_depth_use
+            && self.grids_available
+            && self.mesh_available
+            && self.layer == MapLayer::Surface
+            && self.depth_view
+            && self.floating_island_enabled()
+            && !self.terrain_textures_effective()
+    }
     pub(crate) fn mesh_depth_note(&self) -> String {
         if !self.mesh_depth_enabled {
             return "Mesh Depth Off".into();
@@ -1412,9 +1446,6 @@ impl Atlas {
         }
         if !self.mesh_available {
             return "No Terrain Mesh".into();
-        }
-        if !self.mesh_status.is_available() {
-            return self.mesh_status.note();
         }
         if self.layer != MapLayer::Surface {
             return "Surface Only".into();
@@ -1430,6 +1461,31 @@ impl Atlas {
         }
         if !self.mesh_depth_use {
             return "Mesh Depth Off".into();
+        }
+        if self.mesh_depth_gpu_enabled {
+            // The GPU path needs no sidecar, so its status is
+            // reported before the sidecar availability checks.
+            return match self.mesh_depth_gpu_status {
+                MeshDepthGpuStatus::Active {
+                    detail_tiles,
+                    loading,
+                } => format!(
+                    "Mesh Depth GPU – {detail_tiles} Detail Tiles{}",
+                    if loading { ", Loading…" } else { "" }
+                ),
+                MeshDepthGpuStatus::Loading => "Mesh Depth GPU Loading…".into(),
+                MeshDepthGpuStatus::Fallback => {
+                    if self.mesh_status.is_available() {
+                        "Mesh Depth GPU Fallback – Sidecar".into()
+                    } else {
+                        "Mesh Depth GPU Fallback – Height Grid".into()
+                    }
+                }
+                MeshDepthGpuStatus::Idle => "Mesh Depth GPU".into(),
+            };
+        }
+        if !self.mesh_status.is_available() {
+            return self.mesh_status.note();
         }
         if self.mesh_pending.is_some() {
             return "Mesh Depth Updating…".into();

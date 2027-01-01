@@ -418,6 +418,7 @@ fn local_terrain_gpu_renders_full_map() {
                     cursor: None,
                     clicked: false,
                     focus: false,
+                    mesh_depth: None,
                 },
             );
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(target));
@@ -638,6 +639,7 @@ fn local_terrain_gpu_renders_full_map() {
                         cursor: None,
                         clicked: false,
                         focus: false,
+                        mesh_depth: None,
                     },
                 );
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(target));
@@ -763,6 +765,7 @@ fn local_terrain_gpu_renders_full_map() {
                         cursor: None,
                         clicked: false,
                         focus: false,
+                        mesh_depth: None,
                     },
                 );
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(target));

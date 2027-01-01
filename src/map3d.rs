@@ -47,12 +47,29 @@ mod visibility;
 use visibility::*;
 mod gpu;
 use gpu::*;
+mod mesh_depth_gpu;
+pub(crate) use mesh_depth_gpu::{MeshDepthGpu, MeshDepthRender, MeshDepthUploadKey};
 mod scene;
 pub(crate) use scene::*;
 
 /// Cached terrain choices: grid options first, mesh options second.
 type TerrainChoices = (Vec<String>, Vec<String>);
 
+/// Desktop 2D top-down terrain paint mode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TopDownMode {
+    Textured,
+    MeshDepth,
+}
+/// Result of a top-down paint attempt. Loading keeps the 2D
+/// fallback up while mesh or tiles arrive; Unavailable falls
+/// back immediately.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TopDownOutcome {
+    Painted { detail_tiles: usize, loading: bool },
+    Loading,
+    Unavailable,
+}
 pub struct Viewer {
     export: Option<export::ExportState>,
     export_worker: bool,
@@ -109,6 +126,14 @@ pub struct Viewer {
     terrain_failed: bool,
     logged_status: Option<String>,
     last_paint_decision: Option<&'static str>,
+    /// Cached Mesh Depth relief range and the key it was computed
+    /// for: root, dimensions, floating island, percentile/void
+    /// parameters and a sampled raster checksum.
+    #[allow(clippy::type_complexity)]
+    mesh_depth_range_cache: Option<((PathBuf, usize, usize, bool, u32, u32, bool, u64), [f32; 2])>,
+    /// Upload key whose Mesh Depth GPU setup failed, so a broken
+    /// grid does not retry pigment averaging every frame.
+    mesh_depth_gpu_failed: Option<MeshDepthUploadKey>,
     gpu: Option<Arc<Mutex<Gpu>>>,
     camera: Camera,
     bounds: [f32; 6],
@@ -177,6 +202,8 @@ impl Viewer {
             terrain_failed: false,
             logged_status: None,
             last_paint_decision: None,
+            mesh_depth_range_cache: None,
+            mesh_depth_gpu_failed: None,
             gpu: None,
             camera: Camera::first_person_overview(),
             bounds: [-2048.0, -1800.0, -2048.0, 2048.0, 160.0, 2048.0],
@@ -753,6 +780,8 @@ impl Viewer {
         self.terrain_failed = false;
         self.logged_status = None;
         self.last_paint_decision = None;
+        self.mesh_depth_range_cache = None;
+        self.mesh_depth_gpu_failed = None;
         self.started = false;
         self.status = None;
         self.invalidated = true;
@@ -1248,6 +1277,43 @@ impl Viewer {
             });
         }
     }
+    /// Relief range for Mesh Depth GPU shading, cached because
+    /// terrain_range_with sorts tens of thousands of samples. The
+    /// sampled checksum keeps a same-root reimport from shading
+    /// with the previous grid's range.
+    fn mesh_depth_range(&mut self, atlas: &Atlas, params: crate::maps::DepthParams) -> [f32; 2] {
+        let surface = &atlas.maps[MapLayer::Surface.index()];
+        let stride = (surface.heights.len() / 65536).max(1);
+        let mut checksum = 0u64;
+        for (i, h) in surface.heights.iter().enumerate().step_by(stride) {
+            checksum = checksum.rotate_left(5)
+                ^ (h.to_bits() as u64)
+                ^ (surface.regions.get(i).copied().unwrap_or(0) as u64).rotate_left(17);
+        }
+        let key = (
+            atlas.map_data_root.clone(),
+            atlas.meta.width,
+            atlas.meta.height,
+            atlas.floating_island_enabled(),
+            params.percentile_low.to_bits(),
+            params.percentile_high.to_bits(),
+            params.void_exclusion,
+            checksum,
+        );
+        if let Some((cached_key, range)) = &self.mesh_depth_range_cache
+            && *cached_key == key
+        {
+            return *range;
+        }
+        let range = crate::maps::terrain_range_with(
+            &surface.heights,
+            &surface.regions,
+            &surface.names,
+            params,
+        );
+        self.mesh_depth_range_cache = Some((key, range));
+        range
+    }
     /// Paints only the local terrain. Caller draws existing 2D markers afterwards.
     /// Returns false during loading or if the optional dataset is unavailable.
     // egui supplies the painter/context/frame separately; keep the map coordinates explicit.
@@ -1262,8 +1328,41 @@ impl Viewer {
         scale: f32,
         atlas: &Atlas,
     ) -> bool {
-        if !atlas.mesh_available || !atlas.terrain_textures_available {
-            return false;
+        matches!(
+            self.paint_top_down_mode(
+                ctx,
+                frame,
+                painter,
+                rect,
+                center,
+                scale,
+                atlas,
+                TopDownMode::Textured
+            ),
+            TopDownOutcome::Painted { .. }
+        )
+    }
+    /// Top-down terrain paint in one of two modes. Textured is the
+    /// Terrain Textures rendering and needs the material palette;
+    /// MeshDepth is the GPU viewport prototype, skips the texture
+    /// and palette gates, and shades relief from mesh heights.
+    /// Both stream detail tiles under the Terrain LOD toggle.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paint_top_down_mode(
+        &mut self,
+        ctx: &egui::Context,
+        frame: &eframe::Frame,
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        center: [f32; 2],
+        scale: f32,
+        atlas: &Atlas,
+        mode: TopDownMode,
+    ) -> TopDownOutcome {
+        if !atlas.mesh_available
+            || (mode == TopDownMode::Textured && !atlas.terrain_textures_available)
+        {
+            return TopDownOutcome::Unavailable;
         }
         self.ensure_loaded(ctx, frame, Some(atlas));
         if let Some(gl) = frame.gl() {
@@ -1292,10 +1391,35 @@ impl Viewer {
                 rect.width().max(rect.height()) / scale * 0.6,
             );
         }
-        if !self.terrain_colours_ready() || rect.width() <= 0. || rect.height() <= 0. || scale <= 0.
-        {
+        if rect.width() <= 0. || rect.height() <= 0. || scale <= 0. {
+            return TopDownOutcome::Unavailable;
+        }
+        if mode == TopDownMode::Textured && !self.terrain_colours_ready() {
             self.log_paint_decision("fallback_palette_not_ready", atlas);
-            return false;
+            return TopDownOutcome::Unavailable;
+        }
+        if mode == TopDownMode::MeshDepth && self.gpu.is_none() {
+            // Mesh still decoding is loading; a recorded load
+            // failure or a missing terrain file is unavailable.
+            // The terrain-texture status does not block this mode.
+            let failed = !self.started
+                || self
+                    .status
+                    .as_deref()
+                    .is_some_and(|status| status != "No Terrain Textures");
+            self.log_paint_decision(
+                if failed {
+                    "fallback_mesh_depth_unavailable"
+                } else {
+                    "fallback_mesh_depth_loading"
+                },
+                atlas,
+            );
+            return if failed {
+                TopDownOutcome::Unavailable
+            } else {
+                TopDownOutcome::Loading
+            };
         }
         // Full-detail mode skips the overview draw; until the first tile
         // lands there is nothing to show, so keep the 2D fallback.
@@ -1304,22 +1428,88 @@ impl Viewer {
             g.full_detail && g.tiles.is_empty()
         }) {
             self.log_paint_decision("fallback_full_detail_no_tiles", atlas);
-            return false;
+            return TopDownOutcome::Loading;
         }
         let Some(gl) = frame.gl() else {
             self.log_paint_decision("fallback_no_gl", atlas);
-            return false;
+            return TopDownOutcome::Unavailable;
         };
-        self.log_paint_decision("textured", atlas);
         let gpu = self.gpu.as_ref().unwrap().clone();
-        {
+        let depth_params = crate::maps::depth_params();
+        let mesh_depth = if mode == TopDownMode::MeshDepth {
+            let surface = &atlas.maps[MapLayer::Surface.index()];
+            let key = MeshDepthUploadKey {
+                root: atlas.map_data_root.clone(),
+                width: atlas.meta.width,
+                height: atlas.meta.height,
+                floating_island: atlas.floating_island_enabled(),
+            };
+            if self.mesh_depth_gpu_failed.as_ref() == Some(&key) {
+                self.log_paint_decision("fallback_mesh_depth_failed", atlas);
+                return TopDownOutcome::Unavailable;
+            }
+            let size = [
+                (rect.width() * ctx.pixels_per_point()).round().max(1.0) as i32,
+                (rect.height() * ctx.pixels_per_point()).round().max(1.0) as i32,
+            ];
+            let ready = gpu.lock().unwrap().ensure_mesh_depth(
+                gl,
+                &key,
+                &atlas.meta,
+                &surface.heights,
+                &surface.regions,
+                size,
+            );
+            if let Err(error) = ready {
+                crate::runtime_log::event("map.mesh_depth_gpu.failed", || {
+                    serde_json::json!({
+                        "root": atlas.map_data_root.display().to_string(),
+                        "error": error,
+                    })
+                });
+                self.mesh_depth_gpu_failed = Some(key);
+                self.log_paint_decision("fallback_mesh_depth_failed", atlas);
+                return TopDownOutcome::Unavailable;
+            }
+            // Neutral decision matching the sidecar: Biome Map off,
+            // or a neutral preset outside Depth Colouring.
+            let neutral = !atlas.biome_map_effective()
+                || (depth_params.neutral && !depth_params.depth_colouring);
+            let outside = crate::ui_polish::TEXT_EDIT_FILL();
+            Some(MeshDepthRender {
+                centre: center,
+                scale,
+                neutral,
+                biome_shading: crate::maps::biome_shading(),
+                range: self.mesh_depth_range(atlas, depth_params),
+                grid_origin: [atlas.meta.origin[0], atlas.meta.origin[2]],
+                grid_span: atlas.meta.world_size,
+                outside_background: [
+                    outside.r() as f32 / 255.0,
+                    outside.g() as f32 / 255.0,
+                    outside.b() as f32 / 255.0,
+                ],
+            })
+        } else {
+            None
+        };
+        self.log_paint_decision(
+            if mode == TopDownMode::MeshDepth {
+                "mesh_depth_gpu"
+            } else {
+                "textured"
+            },
+            atlas,
+        );
+        let detail_tiles = {
             let mut g = gpu.lock().unwrap();
             if !g.top_down {
                 g.top_down = true;
                 g.view_key = None;
             }
             g.set_view(gl, atlas);
-        }
+            g.tiles.len()
+        };
         let sx = 2. * scale / rect.width();
         let sz = 2. * scale / rect.height();
         // North is up, high surfaces win the ordinary depth test.
@@ -1345,13 +1535,15 @@ impl Viewer {
         // height slice's marker range. Match the 2D height map rather than cutting
         // away that floor using the object/slot vertical filter.
         let range = [-10000.0, 10000.0];
-        let relief = atlas.depth_view_effective();
-        let biome = if atlas.biome_map_effective() {
+        let relief = mode == TopDownMode::MeshDepth || atlas.depth_view_effective();
+        let biome = if mode == TopDownMode::Textured && atlas.biome_map_effective() {
             crate::maps::biome_shading()
         } else {
             0.0
         };
-        let trim_map_edge = atlas.grids_available && atlas.trim_map_edge;
+        let trim_map_edge =
+            mode == TopDownMode::Textured && atlas.grids_available && atlas.trim_map_edge;
+        let terrain_colours = mode == TopDownMode::Textured;
         painter.add(egui::PaintCallback {
             rect,
             callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
@@ -1367,9 +1559,9 @@ impl Viewer {
                         opening: 0.,
                         biome,
                         relief,
-                        depth_params: crate::maps::depth_params(),
+                        depth_params,
                         terrain: true,
-                        terrain_colours: true,
+                        terrain_colours,
                         trim_map_edge,
                         range,
                         scene: &Scene::default(),
@@ -1377,11 +1569,15 @@ impl Viewer {
                         cursor: None,
                         clicked: false,
                         focus: false,
+                        mesh_depth,
                     },
                 );
             })),
         });
-        true
+        TopDownOutcome::Painted {
+            detail_tiles,
+            loading: self.tile_pending.is_some() || !self.fixed_queued.is_empty(),
+        }
     }
     pub fn ui(
         &mut self,
@@ -1746,6 +1942,7 @@ impl Viewer {
                                 cursor,
                                 clicked,
                                 focus,
+                                mesh_depth: None,
                             },
                         );
                         if cursor.is_some() {

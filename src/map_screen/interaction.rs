@@ -1309,16 +1309,53 @@ impl Atlas {
                 let maxx = minx + self.meta.world_size;
                 let maxz = minz + self.meta.world_size;
                 self.update_floating_island_depth(ctx);
+                // Mesh Depth GPU prototype first: when it paints,
+                // the sidecar is not shaded in the background at
+                // all. Loading or unavailable falls through to the
+                // sidecar, then the height grid, unchanged.
+                // Terrain Textures wins over both Mesh Depth paths
+                // through mesh_depth_gpu_effective.
+                let gpu_depth = if self.mesh_depth_gpu_effective() {
+                    let outcome = terrain_view.as_mut().map(|(viewer, frame)| {
+                        viewer.paint_top_down_mode(
+                            ctx,
+                            frame,
+                            &painter,
+                            rect,
+                            self.center,
+                            scale,
+                            self,
+                            map3d::TopDownMode::MeshDepth,
+                        )
+                    });
+                    self.mesh_depth_gpu_status = match outcome {
+                        Some(map3d::TopDownOutcome::Painted {
+                            detail_tiles,
+                            loading,
+                        }) => super::MeshDepthGpuStatus::Active {
+                            detail_tiles,
+                            loading,
+                        },
+                        Some(map3d::TopDownOutcome::Loading) => super::MeshDepthGpuStatus::Loading,
+                        _ => super::MeshDepthGpuStatus::Fallback,
+                    };
+                    matches!(outcome, Some(map3d::TopDownOutcome::Painted { .. }))
+                } else {
+                    self.mesh_depth_gpu_status = super::MeshDepthGpuStatus::Idle;
+                    false
+                };
                 // With Depth Map on, the base is the depth
                 // shading (height grid or Mesh Depth sidecar),
                 // tinted by Biome Map when that is on and neutral
                 // otherwise; without it, the flat biome raster.
-                let mesh_image =
-                    if self.depth_view_effective() && !self.terrain_textures_effective() {
-                        self.mesh_depth_texture(ctx, !self.biome_map_effective())
-                    } else {
-                        None
-                    };
+                let mesh_image = if !gpu_depth
+                    && self.depth_view_effective()
+                    && !self.terrain_textures_effective()
+                {
+                    self.mesh_depth_texture(ctx, !self.biome_map_effective())
+                } else {
+                    None
+                };
                 let image = if let Some(mesh_image) = mesh_image {
                     Some(mesh_image)
                 } else if self.depth_view_effective() {
@@ -1331,11 +1368,12 @@ impl Atlas {
                     self.biome_map_effective()
                         .then(|| self.maps[self.layer.index()].biome.id())
                 };
-                let textured = self.terrain_textures_effective()
+                let textured = !gpu_depth
+                    && self.terrain_textures_effective()
                     && terrain_view.as_mut().is_some_and(|(viewer, frame)| {
                         viewer.paint_top_down(ctx, frame, &painter, rect, self.center, scale, self)
                     });
-                if let Some(image) = image.filter(|_| !textured) {
+                if let Some(image) = image.filter(|_| !textured && !gpu_depth) {
                     // Flat biome fill (Biome Map without Depth Map)
                     // fades with Biome Shading; depth textures bake
                     // the strength in and draw at full alpha.
@@ -1362,7 +1400,10 @@ impl Atlas {
                 let colour_depth_active = crate::maps::depth_params().depth_colouring
                     && self.depth_view_effective()
                     && !textured;
-                if self.grids_available && self.trim_map_edge && (textured || image.is_some()) {
+                if self.grids_available
+                    && self.trim_map_edge
+                    && (textured || gpu_depth || image.is_some())
+                {
                     let mask = self.trim_mask_texture(ctx);
                     painter.image(
                         mask,

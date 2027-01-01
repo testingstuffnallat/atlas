@@ -17,6 +17,11 @@ pub(crate) struct RenderOptions<'a> {
     pub(crate) cursor: Option<[i32; 2]>,
     pub(crate) clicked: bool,
     pub(crate) focus: bool,
+    /// GPU viewport Mesh Depth prototype (desktop 2D Surface
+    /// only). When set, pass 1 writes mesh heights, the resolve
+    /// is replaced by smoothing plus depth shading, and authored
+    /// scene and marker draws are skipped.
+    pub(crate) mesh_depth: Option<MeshDepthRender>,
 }
 /// Tiny shared shader for depth-tested markers and geographic overlay lines.
 /// Resolve weighted terrain layers before rendering ordinary objects. Equal-depth
@@ -76,6 +81,7 @@ pub(crate) struct AuthoredUniforms {
     pub(crate) premultiply: Option<glow::UniformLocation>,
     pub(crate) textured: Option<glow::UniformLocation>,
     pub(crate) tint: Option<glow::UniformLocation>,
+    pub(crate) mesh_depth: Option<glow::UniformLocation>,
 }
 impl AuthoredUniforms {
     pub(crate) fn new(gl: &glow::Context, program: glow::Program) -> Self {
@@ -94,6 +100,7 @@ impl AuthoredUniforms {
                 premultiply: gl.get_uniform_location(program, "u_premultiply"),
                 textured: gl.get_uniform_location(program, "u_textured"),
                 tint: gl.get_uniform_location(program, "u_tint"),
+                mesh_depth: gl.get_uniform_location(program, "u_mesh_depth"),
             }
         }
     }
@@ -127,6 +134,8 @@ pub(crate) struct ProgramUniforms {
     pub(crate) trim_mask: Option<glow::UniformLocation>,
     pub(crate) trim_edge: Option<glow::UniformLocation>,
     pub(crate) textured: Option<glow::UniformLocation>,
+    pub(crate) mesh_depth: Option<glow::UniformLocation>,
+    pub(crate) surface_grid: Option<glow::UniformLocation>,
 }
 impl ProgramUniforms {
     pub(crate) fn new(gl: &glow::Context, program: glow::Program) -> Self {
@@ -158,6 +167,8 @@ impl ProgramUniforms {
                 trim_mask: gl.get_uniform_location(program, "u_trim_mask"),
                 trim_edge: gl.get_uniform_location(program, "u_trim_edge"),
                 textured: gl.get_uniform_location(program, "u_textured"),
+                mesh_depth: gl.get_uniform_location(program, "u_mesh_depth"),
+                surface_grid: gl.get_uniform_location(program, "u_surface_grid"),
             }
         }
     }
@@ -191,7 +202,7 @@ impl MarkerUniforms {
 /// current draw does not take, so fallbacks are created with an explicit
 /// base/max level of 0, non-mipmap filters and clamp wrapping rather than
 /// relying on texture defaults.
-unsafe fn complete_texture(
+pub(crate) unsafe fn complete_texture(
     gl: &glow::Context,
     internal_format: u32,
     format: u32,
@@ -223,7 +234,7 @@ unsafe fn complete_texture(
 }
 
 /// Pin sampler state that keeps a single-level texture complete.
-unsafe fn complete_sampler_parameters(gl: &glow::Context) {
+pub(crate) unsafe fn complete_sampler_parameters(gl: &glow::Context) {
     // SAFETY: called with a current GL context and a bound 2D texture.
     unsafe {
         for (parameter, value) in [
@@ -329,6 +340,8 @@ pub(crate) struct Gpu {
     /// Complete 1x1 fallback bound to terrain samplers that have no
     /// real texture for the current draw.
     pub(crate) white_texture: glow::Texture,
+    /// Lazily created Mesh Depth GPU prototype resources.
+    pub(crate) mesh_depth: Option<MeshDepthGpu>,
     pub(crate) aurora: [Option<Box<Gpu>>; 2],
     pub(crate) structures: std::collections::HashMap<String, Box<Gpu>>,
     pub(crate) model_textures: std::collections::HashMap<String, glow::Texture>,
@@ -350,6 +363,28 @@ impl Gpu {
         }
         self.view_key = None;
         Ok(())
+    }
+    /// Create Mesh Depth GPU resources on first use, upload the
+    /// surface grid and pigment when their key changes, and size
+    /// the smoothed-height target. Called before the paint
+    /// callback is committed so any failure falls back to the
+    /// sidecar or height grid instead of painting garbage.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ensure_mesh_depth(
+        &mut self,
+        gl: &glow::Context,
+        key: &MeshDepthUploadKey,
+        meta: &Metadata,
+        heights: &[f32],
+        regions: &[u16],
+        size: [i32; 2],
+    ) -> Result<(), String> {
+        if self.mesh_depth.is_none() {
+            self.mesh_depth = Some(MeshDepthGpu::new(gl)?);
+        }
+        let mesh_depth = self.mesh_depth.as_mut().unwrap();
+        mesh_depth.ensure_upload(gl, key, meta, heights, regions)?;
+        mesh_depth.ensure_size(gl, size)
     }
     pub(crate) fn attach_surface(
         &mut self,
@@ -492,7 +527,14 @@ impl Gpu {
             // tint and relief shading: at full strength both washed the
             // albedo out to biome colours over grey relief, especially for
             // pale snow/ice terrain, so textures looked absent.
-            const FRAGMENT_SOURCE: &str = "uniform sampler2D u_trim_mask; uniform float u_trim_edge; uniform sampler2D u_floor_clip; uniform float u_floor_view; uniform vec2 u_floor_origin; uniform float u_floor_span; in float v_material_weight; uniform sampler2D u_cap_texture; uniform vec2 u_has_terrain_tex; uniform vec2 u_side_scale; uniform vec2 u_cap_scale; uniform vec2 u_side_offset; uniform vec2 u_cap_offset; uniform vec4 u_side_color; uniform vec4 u_cap_color; uniform vec2 u_cap_edge; uniform vec3 u_cap_params; in vec2 v_uv; uniform sampler2D u_texture; uniform float u_textured; uniform float u_alpha_mode;uniform float u_alpha_cutoff;uniform float u_premultiply; uniform vec4 u_tint; in vec3 v_pos; in vec3 v_normal; in vec3 v_color; uniform float u_cut; uniform vec3 u_eye; uniform vec3 u_target; uniform float u_opening; uniform float u_biome; uniform float u_relief; uniform vec2 u_range; uniform vec4 u_depth_a; uniform vec3 u_depth_light; uniform vec4 u_depth_b; uniform vec2 u_depth_c; uniform vec4 u_depth_colour; uniform vec2 u_depth_colour_b; out vec4 out_color; vec4 terrain_sample(vec3 n){vec3 an=abs(n);float am=max(max(an.x,an.y),an.z);vec3 w=am>0.0001?pow(an/am,vec3(2.0*u_cap_params.z)):vec3(0.333333);w/=dot(w,vec3(1.0));vec4 sx=u_has_terrain_tex.x>0.5?texture(u_texture,v_pos.yz*u_side_scale+u_side_offset):vec4(1.0);vec4 sz=u_has_terrain_tex.x>0.5?texture(u_texture,v_pos.yx*u_side_scale+u_side_offset):vec4(1.0);vec4 sy=u_has_terrain_tex.x>0.5?texture(u_texture,v_pos.xz*u_side_scale+u_side_offset):vec4(1.0);vec4 side=(sx*w.x+sy*w.y+sz*w.z)*u_side_color;vec4 cap=(u_has_terrain_tex.y>0.5?texture(u_cap_texture,v_pos.xz*u_cap_scale+u_cap_offset):vec4(1.0));float cap_alpha=cap.a;cap*=u_cap_color;float cw=u_cap_params.x< -1.5?0.0:(u_cap_params.x<0.0?smoothstep(u_cap_edge.x-u_cap_edge.y,u_cap_edge.x+u_cap_edge.y,n.y):1.0-clamp((clamp(1.0-(n.y+u_cap_params.y)*u_cap_params.x-cap_alpha,-1.0,1.0)+u_cap_edge.y)/(2.0*u_cap_edge.y),0.0,1.0));side.a=1.0;cap.a=1.0;return mix(side,cap,cw);} void main(){if(u_trim_edge>0.5){vec2 tuv=(v_pos.xz-u_floor_origin)/u_floor_span;if(any(lessThan(tuv,vec2(0.0)))||any(greaterThanEqual(tuv,vec2(1.0)))||texture(u_trim_mask,tuv).r<0.5)discard;}if(u_floor_view>0.5){vec2 uv=(v_pos.xz-u_floor_origin)/u_floor_span;if(any(lessThan(uv,vec2(0.0)))||any(greaterThanEqual(uv,vec2(1.0))))discard;float limit=texture(u_floor_clip,uv).r;if(limit< -9999.0||v_pos.y>limit)discard;}if(v_pos.y>u_cut || v_pos.y<u_range.x || v_pos.y>u_range.y)discard; vec3 axis=normalize(u_eye-u_target); vec3 rel=v_pos-u_target; float along=dot(rel,axis); if(u_opening>0.0 && along>8.0 && along<length(u_eye-u_target) && length(rel-axis*along)<u_opening)discard; vec3 n=v_normal/max(length(v_normal),0.0001);if(!gl_FrontFacing)n=-n;float light=u_depth_a.x+(1.0-u_depth_a.x)*max(dot(n,normalize(u_depth_light)),0.0);vec3 base=mix(vec3(0.68,0.78,0.80),v_color,u_biome);if(u_depth_colour.x>0.5&&u_relief>0.5&&abs(u_textured)<0.5){base=mix(depth_ramp(v_pos.y),v_color,u_biome);}vec4 albedo=u_textured>2.5?vec4(0.0,0.0,0.0,1.0):(u_textured>1.5?terrain_sample(v_normal/max(length(v_normal),0.0001)):(u_textured>0.5?texture(u_texture,v_uv)*u_tint:(u_textured> -0.5?vec4(base,1.0):u_tint)));if(u_textured<1.5){if(u_alpha_mode<0.5)albedo.a=1.0;else if(u_alpha_mode<1.5){if(albedo.a<u_alpha_cutoff)discard;albedo.a=1.0;}else{if(albedo.a<0.001)discard;if(u_premultiply>0.5)albedo.rgb*=albedo.a;}}if(u_textured>1.5&&u_textured<2.5){albedo.rgb=mix(albedo.rgb,albedo.rgb*0.55+v_color*0.45,u_biome*0.25);}vec3 shaded=albedo.rgb*mix(1.0,light,u_relief*u_depth_a.y*(u_textured>1.5&&u_textured<2.5?0.55:1.0));if(u_depth_colour.x>0.5&&u_relief>0.5&&abs(u_textured)<0.5&&u_depth_colour_b.x>0.0){float phase=fract(v_pos.y/max(u_depth_colour.w,0.001));float dist=min(phase,1.0-phase)*u_depth_colour.w;float width=max(u_depth_colour.w*0.08,0.25);shaded*=1.0-u_depth_colour_b.x*exp(-(dist/width)*(dist/width));} shaded=mix(shaded,vec3(dot(shaded,vec3(0.333333))),u_depth_a.z); shaded=clamp((shaded-u_depth_b.x)/max(1.0-u_depth_b.x-u_depth_b.y,0.001),0.0,1.0); shaded=clamp(vec3(0.5)+(shaded-vec3(0.5))*u_depth_b.z,0.0,1.0); shaded=pow(shaded,vec3(u_depth_b.w)); shaded=clamp((shaded-vec3(u_depth_c.x))/max(u_depth_c.y-u_depth_c.x,0.001),0.0,1.0); out_color=vec4(shaded*(u_textured>1.5&&u_textured<2.5?v_material_weight:1.0),u_textured>2.5?0.0:(u_textured>1.5?v_material_weight:albedo.a));}";
+            // Mesh Depth GPU pass 1 (u_mesh_depth) runs before
+            // every other discard: trim, floor clip, cut/range
+            // and opening do not apply, and the fragment writes
+            // its world height when it lies inside the surface
+            // grid 3x3 band expanded by 6 m, mirroring the
+            // sidecar surface selection. A non-finite grid centre
+            // (sentinel) keeps the hit, as KeepNoGrid does.
+            const FRAGMENT_SOURCE: &str = "uniform float u_mesh_depth; uniform sampler2D u_surface_grid; uniform sampler2D u_trim_mask; uniform float u_trim_edge; uniform sampler2D u_floor_clip; uniform float u_floor_view; uniform vec2 u_floor_origin; uniform float u_floor_span; in float v_material_weight; uniform sampler2D u_cap_texture; uniform vec2 u_has_terrain_tex; uniform vec2 u_side_scale; uniform vec2 u_cap_scale; uniform vec2 u_side_offset; uniform vec2 u_cap_offset; uniform vec4 u_side_color; uniform vec4 u_cap_color; uniform vec2 u_cap_edge; uniform vec3 u_cap_params; in vec2 v_uv; uniform sampler2D u_texture; uniform float u_textured; uniform float u_alpha_mode;uniform float u_alpha_cutoff;uniform float u_premultiply; uniform vec4 u_tint; in vec3 v_pos; in vec3 v_normal; in vec3 v_color; uniform float u_cut; uniform vec3 u_eye; uniform vec3 u_target; uniform float u_opening; uniform float u_biome; uniform float u_relief; uniform vec2 u_range; uniform vec4 u_depth_a; uniform vec3 u_depth_light; uniform vec4 u_depth_b; uniform vec2 u_depth_c; uniform vec4 u_depth_colour; uniform vec2 u_depth_colour_b; out vec4 out_color; vec4 terrain_sample(vec3 n){vec3 an=abs(n);float am=max(max(an.x,an.y),an.z);vec3 w=am>0.0001?pow(an/am,vec3(2.0*u_cap_params.z)):vec3(0.333333);w/=dot(w,vec3(1.0));vec4 sx=u_has_terrain_tex.x>0.5?texture(u_texture,v_pos.yz*u_side_scale+u_side_offset):vec4(1.0);vec4 sz=u_has_terrain_tex.x>0.5?texture(u_texture,v_pos.yx*u_side_scale+u_side_offset):vec4(1.0);vec4 sy=u_has_terrain_tex.x>0.5?texture(u_texture,v_pos.xz*u_side_scale+u_side_offset):vec4(1.0);vec4 side=(sx*w.x+sy*w.y+sz*w.z)*u_side_color;vec4 cap=(u_has_terrain_tex.y>0.5?texture(u_cap_texture,v_pos.xz*u_cap_scale+u_cap_offset):vec4(1.0));float cap_alpha=cap.a;cap*=u_cap_color;float cw=u_cap_params.x< -1.5?0.0:(u_cap_params.x<0.0?smoothstep(u_cap_edge.x-u_cap_edge.y,u_cap_edge.x+u_cap_edge.y,n.y):1.0-clamp((clamp(1.0-(n.y+u_cap_params.y)*u_cap_params.x-cap_alpha,-1.0,1.0)+u_cap_edge.y)/(2.0*u_cap_edge.y),0.0,1.0));side.a=1.0;cap.a=1.0;return mix(side,cap,cw);} void main(){if(u_mesh_depth>0.5){ivec2 dims=textureSize(u_surface_grid,0);vec2 guv=(v_pos.xz-u_floor_origin)/u_floor_span;ivec2 cell=clamp(ivec2(floor(guv*vec2(dims))),ivec2(0),dims-ivec2(1));float centre=texelFetch(u_surface_grid,cell,0).r;if(centre>-9999.0){float lo=centre;float hi=centre;for(int dy=-1;dy<=1;dy++){for(int dx=-1;dx<=1;dx++){ivec2 c=clamp(cell+ivec2(dx,dy),ivec2(0),dims-ivec2(1));float h=texelFetch(u_surface_grid,c,0).r;if(h>-9999.0){lo=min(lo,h);hi=max(hi,h);}}}if(v_pos.y<lo-6.0||v_pos.y>hi+6.0)discard;}out_color=vec4(v_pos.y,0.0,0.0,1.0);return;}if(u_trim_edge>0.5){vec2 tuv=(v_pos.xz-u_floor_origin)/u_floor_span;if(any(lessThan(tuv,vec2(0.0)))||any(greaterThanEqual(tuv,vec2(1.0)))||texture(u_trim_mask,tuv).r<0.5)discard;}if(u_floor_view>0.5){vec2 uv=(v_pos.xz-u_floor_origin)/u_floor_span;if(any(lessThan(uv,vec2(0.0)))||any(greaterThanEqual(uv,vec2(1.0))))discard;float limit=texture(u_floor_clip,uv).r;if(limit< -9999.0||v_pos.y>limit)discard;}if(v_pos.y>u_cut || v_pos.y<u_range.x || v_pos.y>u_range.y)discard; vec3 axis=normalize(u_eye-u_target); vec3 rel=v_pos-u_target; float along=dot(rel,axis); if(u_opening>0.0 && along>8.0 && along<length(u_eye-u_target) && length(rel-axis*along)<u_opening)discard; vec3 n=v_normal/max(length(v_normal),0.0001);if(!gl_FrontFacing)n=-n;float light=u_depth_a.x+(1.0-u_depth_a.x)*max(dot(n,normalize(u_depth_light)),0.0);vec3 base=mix(vec3(0.68,0.78,0.80),v_color,u_biome);if(u_depth_colour.x>0.5&&u_relief>0.5&&abs(u_textured)<0.5){base=mix(depth_ramp(v_pos.y),v_color,u_biome);}vec4 albedo=u_textured>2.5?vec4(0.0,0.0,0.0,1.0):(u_textured>1.5?terrain_sample(v_normal/max(length(v_normal),0.0001)):(u_textured>0.5?texture(u_texture,v_uv)*u_tint:(u_textured> -0.5?vec4(base,1.0):u_tint)));if(u_textured<1.5){if(u_alpha_mode<0.5)albedo.a=1.0;else if(u_alpha_mode<1.5){if(albedo.a<u_alpha_cutoff)discard;albedo.a=1.0;}else{if(albedo.a<0.001)discard;if(u_premultiply>0.5)albedo.rgb*=albedo.a;}}if(u_textured>1.5&&u_textured<2.5){albedo.rgb=mix(albedo.rgb,albedo.rgb*0.55+v_color*0.45,u_biome*0.25);}vec3 shaded=albedo.rgb*mix(1.0,light,u_relief*u_depth_a.y*(u_textured>1.5&&u_textured<2.5?0.55:1.0));if(u_depth_colour.x>0.5&&u_relief>0.5&&abs(u_textured)<0.5&&u_depth_colour_b.x>0.0){float phase=fract(v_pos.y/max(u_depth_colour.w,0.001));float dist=min(phase,1.0-phase)*u_depth_colour.w;float width=max(u_depth_colour.w*0.08,0.25);shaded*=1.0-u_depth_colour_b.x*exp(-(dist/width)*(dist/width));} shaded=mix(shaded,vec3(dot(shaded,vec3(0.333333))),u_depth_a.z); shaded=clamp((shaded-u_depth_b.x)/max(1.0-u_depth_b.x-u_depth_b.y,0.001),0.0,1.0); shaded=clamp(vec3(0.5)+(shaded-vec3(0.5))*u_depth_b.z,0.0,1.0); shaded=pow(shaded,vec3(u_depth_b.w)); shaded=clamp((shaded-vec3(u_depth_c.x))/max(u_depth_c.y-u_depth_c.x,0.001),0.0,1.0); out_color=vec4(shaded*(u_textured>1.5&&u_textured<2.5?v_material_weight:1.0),u_textured>2.5?0.0:(u_textured>1.5?v_material_weight:albedo.a));}";
             let fragment_source = FRAGMENT_SOURCE.replace(
                 "out vec4 out_color;",
                 &format!("out vec4 out_color; {}", depth_ramp_glsl()),
@@ -597,6 +639,7 @@ impl Gpu {
             )?;
             let resolve_program = terrain_resolve_program(gl, &header)?;
             Ok(Self {
+                mesh_depth: None,
                 aurora: [None, None],
                 structures: Default::default(),
                 model_textures: Default::default(),
@@ -839,6 +882,9 @@ impl Gpu {
                 (uniforms.trim_edge.as_ref(), 0.),
                 (uniforms.cut.as_ref(), 10000.),
                 (uniforms.opening.as_ref(), 0.),
+                // Authored objects never take the Mesh Depth
+                // height-writing branch.
+                (uniforms.mesh_depth.as_ref(), 0.),
             ] {
                 gl.uniform_1_f32(location, value);
             }
@@ -1020,7 +1066,13 @@ impl Gpu {
             gl.enable(glow::DEPTH_TEST);
             gl.depth_mask(true);
             gl.depth_func(glow::LESS);
-            gl.clear_color(0.02, 0.07, 0.10, 1.0);
+            if options.mesh_depth.is_some() {
+                // No-hit sentinel in R; the shade pass fills it
+                // from the surface grid or background.
+                gl.clear_color(-10000.0, 0.0, 0.0, 1.0);
+            } else {
+                gl.clear_color(0.02, 0.07, 0.10, 1.0);
+            }
             gl.clear_depth_f32(1.0);
             gl.disable(glow::STENCIL_TEST);
             gl.stencil_mask(0xff);
@@ -1131,7 +1183,13 @@ impl Gpu {
             gl.uniform_1_i32(self.uniforms.floor_clip.as_ref(), 2);
             gl.uniform_1_f32(
                 self.uniforms.floor_view.as_ref(),
-                if self.floor_clip_enabled { 1.0 } else { 0.0 },
+                // Mesh Depth pass 1 disables floor clipping; the
+                // shader early-out also bypasses it.
+                if self.floor_clip_enabled && options.mesh_depth.is_none() {
+                    1.0
+                } else {
+                    0.0
+                },
             );
             gl.uniform_2_f32_slice(self.uniforms.floor_origin.as_ref(), &self.floor_origin);
             gl.uniform_1_f32(self.uniforms.floor_span.as_ref(), self.floor_span);
@@ -1140,7 +1198,13 @@ impl Gpu {
             gl.uniform_1_i32(self.uniforms.trim_mask.as_ref(), 3);
             gl.uniform_1_f32(
                 self.uniforms.trim_edge.as_ref(),
-                if (options.trim_map_edge || colour_depth) && self.trim_enabled {
+                // Mesh Depth pass 1 disables the trim discard;
+                // the desktop screen-space trim mask still cuts
+                // the shaded result, as it does the sidecar.
+                if (options.trim_map_edge || colour_depth)
+                    && self.trim_enabled
+                    && options.mesh_depth.is_none()
+                {
                     1.0
                 } else {
                     0.0
@@ -1148,6 +1212,41 @@ impl Gpu {
             );
             gl.active_texture(glow::TEXTURE3);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.trim_mask));
+            // Mesh Depth surface grid on unit 4 and pigment on
+            // unit 5, complete-bound before every draw for the
+            // same macOS reason as units 0-3. Outside the mode
+            // the floor-clip and white fallbacks keep the
+            // samplers complete; inside it the caller has already
+            // ensured the real uploads.
+            gl.uniform_1_f32(
+                self.uniforms.mesh_depth.as_ref(),
+                if options.mesh_depth.is_some() {
+                    1.0
+                } else {
+                    0.0
+                },
+            );
+            gl.uniform_1_i32(self.uniforms.surface_grid.as_ref(), 4);
+            gl.active_texture(glow::TEXTURE4);
+            gl.bind_texture(
+                glow::TEXTURE_2D,
+                Some(
+                    self.mesh_depth
+                        .as_ref()
+                        .map(|mesh_depth| mesh_depth.surface_grid)
+                        .unwrap_or(self.floor_clip),
+                ),
+            );
+            gl.active_texture(glow::TEXTURE5);
+            gl.bind_texture(
+                glow::TEXTURE_2D,
+                Some(
+                    self.mesh_depth
+                        .as_ref()
+                        .map(|mesh_depth| mesh_depth.pigment)
+                        .unwrap_or(self.white_texture),
+                ),
+            );
             gl.active_texture(glow::TEXTURE0);
             let visibility = LoadPriority {
                 focus: options.eye,
@@ -1214,7 +1313,7 @@ impl Gpu {
             // detail tile (none loaded yet, or none textured while textures
             // are requested) the overview is better than a blank map.
             if options.terrain && (!self.full_detail || visible_tiles.is_empty()) {
-                if self.surface.is_some() {
+                if self.surface.is_some() && options.mesh_depth.is_none() {
                     Self::draw_authored(
                         gl,
                         &self.authored_uniforms,
@@ -1281,6 +1380,43 @@ impl Gpu {
                 gl.bind_vertex_array(Some(self.vao));
             }
             if !self.export_pass {
+                if let Some(render) = options.mesh_depth {
+                    // Smoothing plus depth shading replaces the
+                    // resolve. Authored scene, markers and picking
+                    // are skipped: the 2D caller draws its own
+                    // markers over the shaded base.
+                    let accum = self.color;
+                    let resolved = self.resolved;
+                    let size = self.size;
+                    debug_assert!(!self.export_pass);
+                    if let Some(mesh_depth) = &mut self.mesh_depth {
+                        mesh_depth.shade(
+                            gl,
+                            accum,
+                            resolved,
+                            size,
+                            &render,
+                            options.depth_params,
+                            info.pixels_per_point,
+                        );
+                    } else {
+                        // Caller ensures resources before committing
+                        // the callback; clear rather than presenting
+                        // a stale resolved image if that ever breaks.
+                        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(resolved));
+                        gl.viewport(0, 0, size[0], size[1]);
+                        gl.clear_color(6.0 / 255.0, 21.0 / 255.0, 33.0 / 255.0, 1.0);
+                        gl.color_mask(true, true, true, true);
+                        gl.clear(glow::COLOR_BUFFER_BIT);
+                    }
+                    self.hit = Hit {
+                        clicked: options.clicked,
+                        focus: options.focus,
+                        ..Default::default()
+                    };
+                    self.present(gl, destination, &info, w, h);
+                    return;
+                }
                 self.resolve_terrain(gl);
                 gl.use_program(Some(self.program));
                 gl.enable(glow::DEPTH_TEST);
@@ -1476,20 +1612,43 @@ impl Gpu {
             if !egui_glow::ShaderVersion::get(gl).is_embedded() {
                 gl.disable(glow::PROGRAM_POINT_SIZE);
             }
-            gl.bind_vertex_array(None);
-            gl.bind_buffer(glow::ARRAY_BUFFER, None);
-            gl.use_program(None);
-            gl.disable(glow::DEPTH_TEST);
-            gl.depth_mask(false);
             if self.export_pass {
+                gl.bind_vertex_array(None);
+                gl.bind_buffer(glow::ARRAY_BUFFER, None);
+                gl.use_program(None);
+                gl.disable(glow::DEPTH_TEST);
+                gl.depth_mask(false);
                 gl.bind_framebuffer(glow::FRAMEBUFFER, None);
                 gl.front_face(glow::CCW);
                 gl.enable(glow::SCISSOR_TEST);
                 return;
             }
+            self.present(gl, destination, &info, w, h);
+        }
+    }
+    /// Blit the resolved target into the egui destination and
+    /// restore the state egui expects. Shared by the ordinary
+    /// resolve path and Mesh Depth shading.
+    fn present(
+        &self,
+        gl: &glow::Context,
+        destination: Option<glow::Framebuffer>,
+        info: &egui::PaintCallbackInfo,
+        w: i32,
+        h: i32,
+    ) {
+        let viewport = info.viewport_in_pixels();
+        // SAFETY: called with a current GL context from paint;
+        // resolved holds the finished image at w x h.
+        unsafe {
+            gl.bind_vertex_array(None);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            gl.use_program(None);
+            gl.disable(glow::DEPTH_TEST);
+            gl.depth_mask(false);
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.resolved));
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, destination);
-            presentation_scissor(gl, &info);
+            presentation_scissor(gl, info);
             gl.blit_framebuffer(
                 0,
                 0,
@@ -1504,6 +1663,7 @@ impl Gpu {
             );
             gl.bind_framebuffer(glow::FRAMEBUFFER, destination);
             gl.bind_renderbuffer(glow::RENDERBUFFER, None);
+            gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, None);
             gl.front_face(glow::CCW);
         }
@@ -1564,6 +1724,9 @@ impl Gpu {
             }
             if let Some(colours) = self.terrain_colours.take() {
                 colours.destroy(gl);
+            }
+            if let Some(mut mesh_depth) = self.mesh_depth.take() {
+                mesh_depth.destroy(gl);
             }
             for (_, texture) in self.model_textures.drain() {
                 // SAFETY: called with a current GL context (egui_glow paint callback or test harness); handles are owned by this struct and slices are sized to the uploads/draws.
