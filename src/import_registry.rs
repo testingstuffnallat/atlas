@@ -180,12 +180,27 @@ pub fn section_code_fingerprint(key: &str) -> Option<&'static str> {
         .map(|script| script.code_fingerprint.as_str())
 }
 
+// Expected extractor code fingerprints derived by build.rs from
+// `importer/code_fingerprint_files.json`; Python derives the
+// same values at publish time. Neither side stores a maintained
+// copy in the registry, so an extractor fix marks existing
+// sections Out of Date instead of leaving them falsely Imported.
+include!(concat!(env!("OUT_DIR"), "/code_fingerprints.rs"));
+
 pub fn registry() -> &'static Registry {
     static REGISTRY: OnceLock<Registry> = OnceLock::new();
     REGISTRY.get_or_init(|| {
-        let registry: Registry = serde_json::from_str(include_str!("../importer/registry.json"))
-            .expect("Embedded import registry");
+        let mut registry: Registry =
+            serde_json::from_str(include_str!("../importer/registry.json"))
+                .expect("Embedded import registry");
         assert_eq!(registry.format_version, 2, "Import registry format");
+        for script in &mut registry.scripts {
+            script.code_fingerprint = CODE_FINGERPRINTS
+                .iter()
+                .find(|(id, _)| *id == script.id)
+                .map(|(_, fingerprint)| (*fingerprint).to_owned())
+                .unwrap_or_default();
+        }
         validate_registry(&registry).expect("Embedded import registry is consistent");
         registry
     })
@@ -1602,9 +1617,11 @@ fn ready_section_state(
     {
         return state(SectionStatus::FailedImport);
     }
-    let recorded: BTreeMap<&str, &serde_json::Value> = manifest
-        .get("files")
-        .and_then(|value| value.as_array())
+    // The recorded facts must name exactly the section's files:
+    // an extra, duplicated or missing fact is a manifest this
+    // code did not publish, never Imported.
+    let facts = manifest.get("files").and_then(|value| value.as_array());
+    let recorded: BTreeMap<&str, &serde_json::Value> = facts
         .map(|files| {
             files
                 .iter()
@@ -1612,7 +1629,8 @@ fn ready_section_state(
                 .collect()
         })
         .unwrap_or_default();
-    if recorded.len() != part.files.len()
+    if facts.is_none_or(|files| files.len() != part.files.len())
+        || recorded.len() != part.files.len()
         || part
             .files
             .iter()
@@ -1652,8 +1670,10 @@ fn ready_section_state(
     let section_fingerprint = manifest
         .get("source_fingerprint")
         .and_then(|value| value.as_str());
-    if let Some(root) = root_fingerprint
-        && section_fingerprint != Some(root)
+    // A missing root source fingerprint cannot prove this section
+    // came from the current game generation: fail closed.
+    if root_fingerprint.is_none_or(|root| root.is_empty())
+        || section_fingerprint != root_fingerprint
     {
         return state(SectionStatus::Stale);
     }
@@ -1811,5 +1831,115 @@ mod tests {
                 "{card}"
             );
         }
+    }
+
+    #[test]
+    fn derived_code_fingerprints_match_closure_list() {
+        // build.rs hashes importer/code_fingerprint_files.json
+        // live; recomputing here from the same list and algorithm
+        // (mirroring compute_code_fingerprint in registry.py)
+        // proves the embedded expected values are the derived
+        // ones, not a maintained copy.
+        use sha2::Digest;
+        let document: serde_json::Value =
+            serde_json::from_str(include_str!("../importer/code_fingerprint_files.json")).unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let scripts = document["scripts"].as_object().unwrap();
+        assert_eq!(scripts.len(), registry().scripts.len());
+        for script in &registry().scripts {
+            let files = scripts[&script.id].as_array().unwrap();
+            let mut digest = sha2::Sha256::new();
+            digest.update(b"atlas-code-fingerprint-v1\0");
+            digest.update(script.id.as_bytes());
+            for file in files {
+                let relative = file.as_str().unwrap();
+                let bytes = std::fs::read(root.join(relative)).unwrap();
+                let file_digest: String = sha2::Sha256::digest(&bytes)
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
+                digest.update(b"\0");
+                digest.update(relative.as_bytes());
+                digest.update(b"\0");
+                digest.update(file_digest.as_bytes());
+            }
+            let expected: String = digest
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            assert_eq!(script.code_fingerprint, expected, "{}", script.id);
+        }
+    }
+
+    #[test]
+    fn section_status_fails_closed_without_root_fingerprint_or_exact_facts() {
+        let root = std::env::temp_dir().join(format!(
+            "atlas-registry-fail-closed-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let folder = root.join("sections/recipes");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("recipes.json"), b"[]").unwrap();
+        let fact = serde_json::json!({
+            "path": "recipes.json",
+            "bytes": 2,
+            "files": 1,
+            "sha256": owned_file_sha256(&folder.join("recipes.json")),
+        });
+        let write_manifests = |root_manifest: serde_json::Value, facts: serde_json::Value| {
+            std::fs::write(root.join("manifest.json"), root_manifest.to_string()).unwrap();
+            std::fs::write(
+                folder.join("section.json"),
+                serde_json::json!({
+                    "format_version": 2,
+                    "section": "recipes",
+                    "game_id": "subnautica",
+                    "code_fingerprint": section_code_fingerprint("recipes"),
+                    "source_fingerprint": "fp",
+                    "bytes": 2,
+                    "completed_unix": 1,
+                    "files": facts,
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        let status = || section_statuses(&root, atlas_core::Game::Subnautica)["recipes"].status;
+        // Complete and current: Imported.
+        write_manifests(
+            serde_json::json!({
+                "format_version": 2, "game_id": "subnautica",
+                "source_fingerprint": "fp",
+            }),
+            serde_json::json!([fact.clone()]),
+        );
+        assert_eq!(status(), SectionStatus::Imported);
+        // Missing root source fingerprint: Stale, never Imported.
+        write_manifests(
+            serde_json::json!({"format_version": 2, "game_id": "subnautica"}),
+            serde_json::json!([fact.clone()]),
+        );
+        assert_eq!(status(), SectionStatus::Stale);
+        // Extra or duplicated recorded facts: Stale.
+        for facts in [
+            serde_json::json!([fact.clone(), fact.clone()]),
+            serde_json::json!([fact.clone(), {"path": "extra.json"}]),
+            serde_json::json!([]),
+        ] {
+            write_manifests(
+                serde_json::json!({
+                    "format_version": 2, "game_id": "subnautica",
+                    "source_fingerprint": "fp",
+                }),
+                facts,
+            );
+            assert_eq!(status(), SectionStatus::Stale);
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

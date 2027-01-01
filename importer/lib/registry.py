@@ -210,8 +210,11 @@ def validate(registry: dict) -> None:
             <= {
                 "id", "purpose", "kind", "section", "intermediate", "path",
                 "resource", "inputs", "estimate", "progress_phases",
-                "fingerprint_files", "code_fingerprint",
+                "fingerprint_files",
             },
+            # No maintained code_fingerprint: the expected value is
+            # derived from the extractor closure (Python at publish,
+            # build.rs at build), so a stored copy can only go stale.
             f"Script {script['id']} has unknown fields",
         )
         _require(
@@ -253,14 +256,6 @@ def validate(registry: dict) -> None:
                 "section" not in script and "intermediate" not in script,
                 f"Script {script['id']} artifact row is invalid",
             )
-        fingerprint = script.get("code_fingerprint")
-        _require(
-            isinstance(fingerprint, str)
-            and len(fingerprint) == 64
-            and all(char in "0123456789abcdef" for char in fingerprint),
-            f"Script {script['id']} code fingerprint is missing; "
-            "run PYTHONPATH=importer python3 -m lib.registry --write-fingerprints",
-        )
         for name in script.get("fingerprint_files", []):
             _require(
                 isinstance(name, str)
@@ -398,16 +393,30 @@ def _validate_acyclic(graph, label):
 # ---------------------------------------------------------------- code fingerprints
 #
 # A section's published manifest records the code fingerprint of the
-# script that produced it. The expected value lives in the registry
-# (so Rust status can compare without running Python) and is derived
-# from the real extractor closure: the wrapper, the stage plumbing,
-# every tool the stage (and its intermediates) names, those tools'
-# sibling imports/literals, declared fingerprint files and helper
-# sources. Shipping an extractor fix therefore marks existing
-# sections Out of Date instead of leaving wrong data labelled
-# Imported. Regenerate after touching importer/tools code:
-#   PYTHONPATH=importer python3 -m lib.registry --write-fingerprints
-# A test recomputes every fingerprint, so forgetting fails CI.
+# script that produced it. The value is derived, never maintained:
+# Python computes it from the real extractor closure at publish
+# time, and build.rs hashes the same closure at build time so Rust
+# status can compare without running Python. The closure is the
+# wrapper, the stage plumbing, every tool the stage (and its
+# intermediates) names, those tools' sibling imports/literals,
+# declared fingerprint files and helper sources. Shipping an
+# extractor fix therefore marks existing sections Out of Date
+# instead of leaving wrong data labelled Imported, with no stored
+# fingerprint to forget to regenerate.
+#
+# The one generated input is the closure file list itself
+# (importer/code_fingerprint_files.json, read by build.rs and
+# shipped in packages). Content edits need no regeneration for
+# correctness; only a change to which files are in a closure
+# does, plus the recorded per-file digests the packaged importer
+# falls back to for closure files that do not ship (the
+# SchemaProbe source; its helper ships prebuilt):
+#   PYTHONPATH=importer python3 -m lib.registry --write-fingerprint-files
+# A test recomputes the list and the packaging gate recomputes
+# list and digests, so forgetting fails CI or packaging; and if a
+# stale list or digest ever shipped, the Python and Rust hashes
+# would disagree and sections would read Out of Date (fail
+# closed), never falsely Imported.
 
 _CODE_SUFFIXES = {".py", ".cpp", ".h", ".cs"}
 _fingerprint_memo: dict = {}
@@ -541,7 +550,18 @@ def _locate_code_file(root: Path, name: str) -> Path | None:
 
 
 def _tool_closure(root: Path, entry_names) -> set[Path]:
-    """Transitive sibling imports/literals of the named code files."""
+    """Transitive sibling imports/literals of the named code files.
+
+    A path-like name (`SchemaProbe/Program.cs`) is a declared repo
+    file: it stays in the closure even when absent, as in a
+    packaged install where the helper source does not ship, and
+    computing its fingerprint then needs the recorded digest (see
+    ``compute_code_fingerprint``) or fails hard. A bare name that
+    resolves nowhere is a stdlib/third-party import or a generated
+    game-evidence file (`TechType.cs`); the file naming it is
+    itself in the closure, so renaming the reference still
+    changes the fingerprint.
+    """
     memo_key = ("closure", str(root), tuple(sorted(entry_names)))
     if memo_key in _fingerprint_memo:
         return set(_fingerprint_memo[memo_key])
@@ -551,7 +571,10 @@ def _tool_closure(root: Path, entry_names) -> set[Path]:
         name = pending.pop()
         path = _locate_code_file(root, name)
         if path is None:
-            continue
+            if "/" in name:
+                path = root / "importer" / name
+            else:
+                continue
         key = path.relative_to(root).as_posix()
         if key in seen:
             continue
@@ -608,8 +631,11 @@ def code_fingerprint_files(registry: dict, script_id: str, root: Path | None = N
         visited_scripts.add(current_id)
         script = scripts[current_id]
         wrapper = root / script["path"]
-        if wrapper.is_file():
-            files.add(wrapper)
+        if not wrapper.is_file():
+            raise FileNotFoundError(
+                f"Code fingerprint closure for {current_id} is missing {script['path']}"
+            )
+        files.add(wrapper)
         literals, methods = stage_literals.get(current_id, (set(), set()))
         names = set(literals)
         for method in methods:
@@ -617,8 +643,11 @@ def code_fingerprint_files(registry: dict, script_id: str, root: Path | None = N
         files.update(_tool_closure(root, names))
         for name in script.get("fingerprint_files", []):
             candidate = root / name
-            if candidate.is_file():
-                files.add(candidate)
+            if not candidate.is_file():
+                raise FileNotFoundError(
+                    f"Code fingerprint closure for {current_id} is missing {name}"
+                )
+            files.add(candidate)
             files.update(_tool_closure(root, [Path(name).name]))
         # Intermediates are part of the producing code: a fix in a
         # prerequisite extractor changes this section's data too.
@@ -642,40 +671,169 @@ def code_fingerprint_files(registry: dict, script_id: str, root: Path | None = N
         "tools/fs_utils.py",
     ):
         candidate = root / relative
-        if candidate.is_file():
-            files.add(candidate)
+        if not candidate.is_file():
+            raise FileNotFoundError(
+                f"Code fingerprint closure for {script_id} is missing {relative}"
+            )
+        files.add(candidate)
     return sorted(files, key=lambda path: path.relative_to(root).as_posix())
 
 
+FINGERPRINT_FILES_PATH = (
+    fs_ops.normalize_windows_path(Path(__file__).resolve().parents[1])
+    / "code_fingerprint_files.json"
+)
+
+
+def _file_digest(path: Path) -> str:
+    file_key = ("file", str(path))
+    file_digest = _fingerprint_memo.get(file_key)
+    if file_digest is None:
+        inner = hashlib.sha256()
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                inner.update(block)
+        file_digest = inner.hexdigest()
+        _fingerprint_memo[file_key] = file_digest
+    return file_digest
+
+
+def _recorded_file_digests(root: Path) -> dict:
+    """Per-file digests from the generated closure list, if present."""
+    memo_key = ("recorded-digests", str(root))
+    if memo_key not in _fingerprint_memo:
+        path = root / "importer/code_fingerprint_files.json"
+        digests = {}
+        if path.is_file():
+            try:
+                document = json.loads(path.read_text(encoding="utf-8-sig"))
+                recorded = document.get("file_sha256")
+                if isinstance(recorded, dict):
+                    digests = {
+                        name: value
+                        for name, value in recorded.items()
+                        if isinstance(name, str) and isinstance(value, str)
+                    }
+            except (OSError, ValueError):
+                digests = {}
+        _fingerprint_memo[memo_key] = digests
+    return _fingerprint_memo[memo_key]
+
+
 def compute_code_fingerprint(registry: dict, script_id: str, root: Path | None = None) -> str:
+    """Derived fingerprint of one script's extractor closure.
+
+    Present files hash live. A closure file absent from this
+    install (the SchemaProbe source in a packaged release, whose
+    helper ships prebuilt) contributes its recorded digest from
+    the generated closure list; with no recorded digest the
+    computation fails hard rather than silently hashing a smaller
+    closure than build.rs did.
+    """
     root = root or _repo_root()
     digest = hashlib.sha256()
     digest.update(b"atlas-code-fingerprint-v1\0")
     digest.update(script_id.encode())
+    recorded = None
     for path in code_fingerprint_files(registry, script_id, root):
+        relative = path.relative_to(root).as_posix()
         digest.update(b"\0")
-        digest.update(path.relative_to(root).as_posix().encode())
+        digest.update(relative.encode())
         digest.update(b"\0")
-        file_key = ("file", str(path))
-        file_digest = _fingerprint_memo.get(file_key)
-        if file_digest is None:
-            inner = hashlib.sha256()
-            with path.open("rb") as stream:
-                for block in iter(lambda: stream.read(1024 * 1024), b""):
-                    inner.update(block)
-            file_digest = inner.hexdigest()
-            _fingerprint_memo[file_key] = file_digest
+        if path.is_file():
+            file_digest = _file_digest(path)
+        else:
+            if recorded is None:
+                recorded = _recorded_file_digests(root)
+            file_digest = recorded.get(relative)
+            if not file_digest:
+                raise FileNotFoundError(
+                    f"Code fingerprint closure for {script_id} is missing "
+                    f"{relative} and has no recorded digest for it"
+                )
         digest.update(file_digest.encode())
     return digest.hexdigest()
 
 
-def write_code_fingerprints(path: Path | None = None) -> None:
-    path = path or REGISTRY_PATH
-    registry = json.loads(path.read_text(encoding="utf-8"))
+def fingerprint_files_document(registry: dict, root: Path | None = None) -> dict:
+    """The generated closure list: per-script files plus digests.
+
+    Every listed file must exist here (the repository or a source
+    checkout); generating from a packaged install, where the
+    SchemaProbe source is absent, is a hard error.
+    """
+    root = root or _repo_root()
+    scripts = {}
+    digests = {}
     for script in registry["scripts"]:
-        script["code_fingerprint"] = compute_code_fingerprint(registry, script["id"])
-    # Align the one intermediate whose script inputs had drifted.
-    path.write_text(json.dumps(registry, indent=2) + "\n", encoding="utf-8", newline="\n")
+        files = code_fingerprint_files(registry, script["id"], root)
+        scripts[script["id"]] = [
+            path.relative_to(root).as_posix() for path in files
+        ]
+        for path in files:
+            relative = path.relative_to(root).as_posix()
+            if not path.is_file():
+                raise FileNotFoundError(
+                    f"Code fingerprint closure for {script['id']} is missing {relative}"
+                )
+            digests[relative] = _file_digest(path)
+    return {
+        "format_version": 1,
+        "scripts": scripts,
+        "file_sha256": dict(sorted(digests.items())),
+    }
+
+
+def write_fingerprint_files(path: Path | None = None) -> None:
+    path = path or FINGERPRINT_FILES_PATH
+    document = fingerprint_files_document(load())
+    path.write_text(
+        json.dumps(document, indent=2) + "\n", encoding="utf-8", newline="\n"
+    )
+
+
+def check_fingerprint_files(
+    path: Path | None = None, *, digests: bool = True
+) -> list[str]:
+    """Drift between the generated closure list and the real closure.
+
+    With ``digests`` the recorded per-file digests must also match
+    the files on disk (the packaging gate); without it only the
+    file lists are compared (CI, so a content edit alone does not
+    demand regeneration).
+    """
+    path = path or FINGERPRINT_FILES_PATH
+    expected = fingerprint_files_document(load())
+    try:
+        recorded = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return ["code_fingerprint_files.json is missing or unreadable"]
+    problems = []
+    if recorded.get("format_version") != 1:
+        problems.append("code_fingerprint_files.json format is not version 1")
+    recorded_scripts = recorded.get("scripts")
+    if not isinstance(recorded_scripts, dict):
+        problems.append("code_fingerprint_files.json has no script lists")
+        recorded_scripts = {}
+    for script_id, files in expected["scripts"].items():
+        if recorded_scripts.get(script_id) != files:
+            problems.append(f"{script_id} closure list is stale")
+    for script_id in recorded_scripts:
+        if script_id not in expected["scripts"]:
+            problems.append(f"{script_id} is not a registry script")
+    recorded_digests = recorded.get("file_sha256")
+    if not isinstance(recorded_digests, dict):
+        problems.append("code_fingerprint_files.json has no file digests")
+    elif digests and recorded_digests != expected["file_sha256"]:
+        stale = sorted(
+            name
+            for name in set(recorded_digests) | set(expected["file_sha256"])
+            if recorded_digests.get(name) != expected["file_sha256"].get(name)
+        )
+        problems.append("recorded digests are stale for: " + ", ".join(stale))
+    elif set(recorded_digests) != set(expected["file_sha256"]):
+        problems.append("recorded digest file set is stale")
+    return problems
 
 
 # Registry artifact estimates are the measured Full Terrain 1 m
@@ -818,6 +976,15 @@ class Registry:
         self.scripts = {row["id"]: row for row in self.data["scripts"]}
         self.intermediates = {row["id"]: row for row in self.data["intermediates"]}
         self.checkboxes = {row["id"]: row for row in self.data["checkboxes"]}
+        self._code_fingerprints: dict[str, str] = {}
+
+    def code_fingerprint(self, script_id: str) -> str:
+        """Derived fingerprint of one script's extractor closure."""
+        if script_id not in self._code_fingerprints:
+            self._code_fingerprints[script_id] = compute_code_fingerprint(
+                self.data, script_id
+            )
+        return self._code_fingerprints[script_id]
 
     def sections_for_game(self, game_id: str) -> list[dict]:
         return [
@@ -995,9 +1162,9 @@ class Registry:
                     "fingerprint_files": self.scripts[
                         "prepare_terrain_stream"
                     ].get("fingerprint_files", []),
-                    "code_fingerprint": self.scripts[
+                    "code_fingerprint": self.code_fingerprint(
                         "prepare_terrain_stream"
-                    ]["code_fingerprint"],
+                    ),
                 }
             if entry is not None and entry not in nodes[node_id]["artifacts"]:
                 nodes[node_id]["artifacts"].append(entry)
@@ -1030,7 +1197,7 @@ class Registry:
                 "fingerprint_files": self.scripts[row["script"]].get(
                     "fingerprint_files", []
                 ),
-                "code_fingerprint": self.scripts[row["script"]]["code_fingerprint"],
+                "code_fingerprint": self.code_fingerprint(row["script"]),
             }
             return node_id
 
@@ -1055,7 +1222,7 @@ class Registry:
                 "fingerprint_files": self.scripts[section["script"]].get(
                     "fingerprint_files", []
                 ),
-                "code_fingerprint": self.scripts[section["script"]]["code_fingerprint"],
+                "code_fingerprint": self.code_fingerprint(section["script"]),
             }
         artifact_scripts = {
             "palette": "extract_palette",
@@ -1126,9 +1293,9 @@ class Registry:
                     "fingerprint_files": self.scripts[
                         "build_small_caves"
                     ].get("fingerprint_files", []),
-                    "code_fingerprint": self.scripts["build_small_caves"][
-                        "code_fingerprint"
-                    ],
+                    "code_fingerprint": self.code_fingerprint(
+                        "build_small_caves"
+                    ),
                 }
                 dependencies.append(cave_id)
             if entry["kind"] == "mapping":
@@ -1166,7 +1333,7 @@ class Registry:
                 "fingerprint_files": self.scripts[script].get(
                     "fingerprint_files", []
                 ),
-                "code_fingerprint": self.scripts[script]["code_fingerprint"],
+                "code_fingerprint": self.code_fingerprint(script),
             }
         # Explicitly selected intermediates (alone or alongside
         # sections/artifacts) plan after the rest so existing plan
@@ -1296,21 +1463,20 @@ class Registry:
 if __name__ == "__main__":
     import sys
 
-    if sys.argv[1:] == ["--write-fingerprints"]:
-        write_code_fingerprints()
-        print("Code fingerprints updated")
-    elif sys.argv[1:] == ["--check-fingerprints"]:
-        data = load()
-        stale = [
-            script["id"]
-            for script in data["scripts"]
-            if script["code_fingerprint"] != compute_code_fingerprint(data, script["id"])
-        ]
-        if stale:
+    if sys.argv[1:] == ["--write-fingerprint-files"]:
+        write_fingerprint_files()
+        print("Code fingerprint file list updated")
+    elif sys.argv[1:] == ["--check-fingerprint-files"]:
+        problems = check_fingerprint_files()
+        if problems:
             raise SystemExit(
-                "Stale code fingerprints: " + ", ".join(stale)
-                + "; run PYTHONPATH=importer python3 -m lib.registry --write-fingerprints"
+                "Stale code fingerprint file list: " + "; ".join(problems)
+                + "; run PYTHONPATH=importer python3 -m lib.registry "
+                "--write-fingerprint-files"
             )
-        print("Code fingerprints current")
+        print("Code fingerprint file list current")
     else:
-        raise SystemExit("Usage: python3 -m lib.registry --write-fingerprints|--check-fingerprints")
+        raise SystemExit(
+            "Usage: python3 -m lib.registry "
+            "--write-fingerprint-files|--check-fingerprint-files"
+        )

@@ -14,20 +14,30 @@ BASE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BASE))
 
 from lib import dataset
-from lib.registry import Registry, compute_code_fingerprint, validate
+from lib.registry import (
+    Registry,
+    check_fingerprint_files,
+    compute_code_fingerprint,
+    validate,
+)
 
 
 class RegistryAuditTests(unittest.TestCase):
     def setUp(self):
         self.registry = Registry()
 
-    def test_code_fingerprints_match_extractor_closure(self):
+    def test_code_fingerprint_closure_list_is_current(self):
+        # Fingerprints are derived, never stored in the registry;
+        # only the generated closure file list build.rs hashes
+        # must stay current. Content edits alone do not demand
+        # regeneration (digests are the packaging gate's check).
         for script in self.registry.data["scripts"]:
-            self.assertEqual(
-                script["code_fingerprint"],
-                compute_code_fingerprint(self.registry.data, script["id"]),
-                script["id"],
+            self.assertNotIn("code_fingerprint", script, script["id"])
+            fingerprint = compute_code_fingerprint(
+                self.registry.data, script["id"]
             )
+            self.assertEqual(len(fingerprint), 64, script["id"])
+        self.assertEqual(check_fingerprint_files(digests=False), [])
 
     def test_fingerprint_paths_are_posix_on_every_platform(self):
         # Windows str(Path) uses backslashes; hashing that made every
@@ -211,7 +221,7 @@ class PublishStatusE2ETests(unittest.TestCase):
         dataset.publish_section(
             root, section, staging, game_id="subnautica",
             source_fingerprint="fp", script_id=section["script"],
-            fingerprint="x", code_fingerprint=script["code_fingerprint"],
+            fingerprint="x", code_fingerprint=registry.code_fingerprint(script["id"]),
         )
 
     def test_publish_status_tamper_cycle(self):

@@ -360,7 +360,7 @@ def publish(root, registry, key, payloads=None, fingerprint="fp"):
         root, section, staging, game_id="subnautica",
         source_fingerprint=fingerprint, script_id=section["script"],
         fingerprint="script-" + key,
-        code_fingerprint=registry.scripts[section["script"]]["code_fingerprint"],
+        code_fingerprint=registry.code_fingerprint(section["script"]),
     )
 
 
@@ -414,6 +414,15 @@ class DatasetTests(unittest.TestCase):
     def ready(self):
         dataset.ensure_root_manifest(self.root, "subnautica", "fp", "/game")
 
+    def section(self, key):
+        section = self.registry.sections[key]
+        return {
+            **section,
+            "code_fingerprint": self.registry.code_fingerprint(
+                section["script"]
+            ),
+        }
+
     def test_manifest_fsync_uses_writable_handle(self):
         # Windows FlushFileBuffers rejects read-only handles.
         real_fsync = dataset.os.fsync
@@ -462,7 +471,7 @@ class DatasetTests(unittest.TestCase):
         self.assertEqual((self.root / "recipes.json").read_bytes(),
                          b"recipes.json")
         status = dataset.section_status(
-            self.root, self.registry.sections["recipes"],
+            self.root, self.section("recipes"),
             game_id="subnautica", source_fingerprint="fp",
         )
         self.assertEqual(status["status"], "imported")
@@ -518,7 +527,7 @@ class DatasetTests(unittest.TestCase):
     def test_status_partial_stale_and_failed(self):
         self.ready()
         publish(self.root, self.registry, "recipes")
-        section = self.registry.sections["recipes"]
+        section = self.section("recipes")
 
         def status(**kwargs):
             return dataset.section_status(
@@ -535,6 +544,42 @@ class DatasetTests(unittest.TestCase):
         self.assertEqual(status()["status"], "stale")
         target.unlink()
         self.assertEqual(status()["status"], "partial")
+
+    def test_status_fails_closed_on_unverifiable_manifest(self):
+        self.ready()
+        publish(self.root, self.registry, "recipes")
+        # No expected code fingerprint: unverifiable, never Imported.
+        status = dataset.section_status(
+            self.root, self.registry.sections["recipes"],
+            game_id="subnautica", source_fingerprint="fp",
+        )
+        self.assertEqual(status["status"], "stale")
+        self.assertEqual(status["reason"], "script-updated")
+        # No root source fingerprint: same.
+        status = dataset.section_status(
+            self.root, self.section("recipes"),
+            game_id="subnautica", source_fingerprint=None,
+        )
+        self.assertEqual(status["status"], "stale")
+        self.assertEqual(status["reason"], "game-updated")
+        # Recorded facts must name exactly the section's files.
+        manifest_path = self.root / "sections/recipes/section.json"
+        manifest = json.loads(manifest_path.read_text())
+        for facts in (
+            [],
+            manifest["files"] + manifest["files"],
+            manifest["files"] + [{"path": "extra.json"}],
+            [{"path": "other.json"}],
+            ["recipes.json"],
+        ):
+            broken = {**manifest, "files": facts}
+            manifest_path.write_text(json.dumps(broken))
+            status = dataset.section_status(
+                self.root, self.section("recipes"),
+                game_id="subnautica", source_fingerprint="fp",
+            )
+            self.assertEqual(status["status"], "stale", facts)
+            self.assertEqual(status["reason"], "manifest-mismatch", facts)
 
     def test_legacy_dataset_reports_stale_never_imported(self):
         (self.root / "recipes.json").write_text("[]")
@@ -567,7 +612,7 @@ class DatasetTests(unittest.TestCase):
         dataset.compose_view(self.root, self.registry)
         self.assertFalse((self.root / "recipes.json").exists())
         status = dataset.section_status(
-            self.root, self.registry.sections["recipes"],
+            self.root, self.section("recipes"),
             game_id="subnautica", source_fingerprint="fp",
         )
         self.assertEqual(status["status"], "partial")

@@ -428,6 +428,28 @@ class PackagingTests(unittest.TestCase):
                     unclassified.append(folder + "/" + rel)
         self.assertEqual(unclassified, [])
 
+    def test_packaging_gates_on_code_fingerprint_drift(self):
+        # The generated closure list and its recorded digests must
+        # match the real extractor closure, and the binary must
+        # embed the derived fingerprints: packaging either stale
+        # side beside the other is refused.
+        import_registry = p.check_code_fingerprint_files()
+        registry = import_registry.load()
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "atlas"
+            binary.write_bytes(b"stale binary")
+            with self.assertRaisesRegex(p.SetupError, "Rebuild the binary"):
+                p.check_binary_code_fingerprints(binary, import_registry)
+            binary.write_bytes(
+                b"\0".join(
+                    import_registry.compute_code_fingerprint(
+                        registry, script["id"]
+                    ).encode()
+                    for script in registry["scripts"]
+                )
+            )
+            p.check_binary_code_fingerprints(binary, import_registry)
+
     def test_packaged_python_imports_are_packaged(self):
         # Guardrail: every local module imported by a packaged
         # Python file must itself be packaged. Classification alone

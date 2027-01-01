@@ -321,13 +321,21 @@ struct Fallback {
     files: Option<u64>,
     /// Something is actually on disk for this script.
     present: bool,
+    /// The fallback state is a verified status (section or
+    /// artifact engine), not merely presence on disk. Only an
+    /// authoritative non-Imported state overrides an entry
+    /// claiming Imported; an intermediate's present-but-unverified
+    /// Partial must not demote a verified entry.
+    authoritative: bool,
 }
 
 /// Derive one row's state and actual size from its status entry
 /// and the disk fallback. Rules, in order: a code fingerprint
-/// mismatch or a recorded stale reason makes imported data Stale;
-/// measured absence overrides an entry claiming imported data;
-/// with no entry the fallback decides.
+/// mismatch, a missing entry fingerprint on present data, or a
+/// recorded stale reason makes imported data Stale; an
+/// authoritative non-Imported fallback overrides an entry
+/// claiming Imported; measured absence overrides an entry
+/// claiming imported data; with no entry the fallback decides.
 fn derive(
     script: &crate::import_registry::Script,
     entry: Option<&serde_json::Value>,
@@ -359,21 +367,31 @@ fn derive(
         );
     };
     if matches!(state, ScriptState::Imported | ScriptState::Partial) {
-        let fingerprint_mismatch = entry
+        let recorded_fingerprint = entry
             .and_then(|entry| entry.get("code_fingerprint"))
             .and_then(serde_json::Value::as_str)
-            .is_some_and(|recorded| {
-                !recorded.is_empty()
-                    && !script.code_fingerprint.is_empty()
-                    && recorded != script.code_fingerprint
-            });
+            .filter(|recorded| !recorded.is_empty());
+        // Present data with no recorded fingerprint (or a
+        // mismatched one) is unverifiable: Stale, never Imported.
+        let fingerprint_unverified = (fallback.present || bytes > 0)
+            && recorded_fingerprint != Some(script.code_fingerprint.as_str());
         let stale_reason = entry
             .and_then(|entry| entry.get("stale_reason"))
             .and_then(serde_json::Value::as_str)
             .is_some_and(|reason| !reason.trim().is_empty());
-        if fingerprint_mismatch || stale_reason {
+        if fingerprint_unverified || stale_reason {
             state = ScriptState::Stale;
         }
+    }
+    if state == ScriptState::Imported
+        && fallback.authoritative
+        && let Some(fallback_state) = fallback.state
+        && fallback_state != ScriptState::Imported
+    {
+        // The section/artifact engine verified this data is not
+        // current; a status entry claiming Imported must not
+        // override it.
+        state = fallback_state;
     }
     if !fallback.present && fallback.state == Some(ScriptState::NotImported) {
         // The output is gone (deleted here or elsewhere); a status
@@ -519,11 +537,7 @@ fn row_matches(row: &Row, query: &str) -> bool {
     if query.is_empty() {
         return true;
     }
-    let mut haystack = vec![
-        row.label.clone(),
-        row.script_id.clone(),
-        row.group.clone(),
-    ];
+    let mut haystack = vec![row.label.clone(), row.script_id.clone(), row.group.clone()];
     if let Some(key) = &row.section_key {
         haystack.push(key.clone());
     }
@@ -532,9 +546,7 @@ fn row_matches(row: &Row, query: &str) -> bool {
     }
     haystack.extend(row.aliases.iter().cloned());
     let haystack = normalise_search(&haystack.join(" "));
-    query
-        .split_whitespace()
-        .all(|term| haystack.contains(term))
+    query.split_whitespace().all(|term| haystack.contains(term))
 }
 
 /// Group names in display order for one game: Shared Dependencies,
@@ -624,6 +636,7 @@ fn small_caves_fallback(root: &Path) -> Fallback {
         bytes,
         files: Some(files),
         present: files > 0,
+        authoritative: true,
     }
 }
 
@@ -676,6 +689,7 @@ fn build_snapshot(
                         bytes,
                         files: Some(files),
                         present: files > 0,
+                        authoritative: false,
                     },
                 )
             }
@@ -712,6 +726,7 @@ fn build_snapshot(
                         bytes: state.bytes,
                         files: None,
                         present: state.status != crate::data_manager::SectionStatus::NotImported,
+                        authoritative: true,
                     })
                     .unwrap_or_default();
                 (
@@ -751,6 +766,7 @@ fn build_snapshot(
                             },
                             files: None,
                             present: status.present,
+                            authoritative: true,
                         })
                         .unwrap_or_default()
                 };
@@ -986,20 +1002,12 @@ impl DebugImportMenu {
                 // Searching forces matching groups open below, so
                 // Expand/Collapse All is disabled until it clears.
                 let searching = !self.search.trim().is_empty();
-                crate::ui_polish::expand_collapse_all_enabled(
-                    ui,
-                    &mut open_override,
-                    !searching,
-                );
+                crate::ui_polish::expand_collapse_all_enabled(ui, &mut open_override, !searching);
                 ui.allocate_ui_with_layout(
                     egui::vec2(300.0, crate::ui_polish::row_height(ui)),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
-                        crate::ui_polish::search_field(
-                            ui,
-                            &mut self.search,
-                            "Search scripts…",
-                        );
+                        crate::ui_polish::search_field(ui, &mut self.search, "Search scripts…");
                     },
                 );
                 if searching {
@@ -1028,11 +1036,7 @@ impl DebugImportMenu {
                 .collect();
             let groups = sorted_rows(&visible_rows, &group_names, self.sort);
             // Matches are never hidden behind a collapsed group.
-            let open_override = if searching {
-                Some(true)
-            } else {
-                open_override
-            };
+            let open_override = if searching { Some(true) } else { open_override };
             if let Some(message) = self.message.clone().or(snapshot_message) {
                 ui.colored_label(crate::ui_polish::GOLD(), message);
             }
@@ -1330,6 +1334,7 @@ mod tests {
             bytes: 100,
             files: Some(3),
             present: true,
+            authoritative: true,
         };
         // No entry: the fallback decides, with measured bytes.
         assert_eq!(
@@ -1362,6 +1367,7 @@ mod tests {
             bytes: 0,
             files: Some(0),
             present: false,
+            authoritative: true,
         };
         let entry = serde_json::json!({"state": "imported", "bytes": 90, "files": 2});
         assert_eq!(
@@ -1375,8 +1381,40 @@ mod tests {
             derive(script, Some(&entry), unknown).0,
             ScriptState::NotImported
         );
+        // Missing entry fingerprint on present data: Stale.
+        let entry = serde_json::json!({"state": "imported", "bytes": 90, "files": 2});
+        assert_eq!(derive(script, Some(&entry), present).0, ScriptState::Stale);
+        // An authoritative non-Imported fallback overrides an
+        // entry claiming Imported, even with a matching
+        // fingerprint.
+        let stale_fallback = Fallback {
+            state: Some(ScriptState::Stale),
+            ..present
+        };
+        let entry = serde_json::json!({
+            "state": "imported", "bytes": 90, "files": 2,
+            "code_fingerprint": script.code_fingerprint,
+        });
+        assert_eq!(
+            derive(script, Some(&entry), stale_fallback).0,
+            ScriptState::Stale
+        );
+        // A presence-only Partial fallback (intermediates) does
+        // not demote a verified entry.
+        let presence_only = Fallback {
+            state: Some(ScriptState::Partial),
+            authoritative: false,
+            ..present
+        };
+        assert_eq!(
+            derive(script, Some(&entry), presence_only).0,
+            ScriptState::Imported
+        );
         // Entry bytes are used when nothing was measured.
-        let entry = serde_json::json!({"state": "partial", "bytes": 42, "files": 1});
+        let entry = serde_json::json!({
+            "state": "partial", "bytes": 42, "files": 1,
+            "code_fingerprint": script.code_fingerprint,
+        });
         assert_eq!(
             derive(script, Some(&entry), unknown),
             (ScriptState::Partial, 42, Some(1))

@@ -189,9 +189,7 @@ class ImportContext:
                     manifest = dataset.section_manifest(self.output, section["key"])
                     if not manifest:
                         continue
-                    expected_code = registry.scripts[section["script"]].get(
-                        "code_fingerprint"
-                    )
+                    expected_code = registry.code_fingerprint(section["script"])
                     if (
                         manifest.get("game_id") != self.game_id
                         or manifest.get("source_fingerprint") != self.source_fingerprint

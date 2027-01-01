@@ -101,7 +101,7 @@ class IntermediatesSelectionTests(unittest.TestCase):
         self.assertEqual(stream["artifacts"], [])
         self.assertEqual(
             stream["code_fingerprint"],
-            self.registry.scripts["prepare_terrain_stream"]["code_fingerprint"],
+            self.registry.code_fingerprint("prepare_terrain_stream"),
         )
         # Grid plans carry code fingerprints for stream and caves too.
         grid = self.registry.expand_selection(
@@ -217,7 +217,7 @@ class ScriptStatusImportTests(unittest.TestCase):
             self.assertEqual(record["source_fingerprint"], "fp")
             self.assertEqual(
                 record["code_fingerprint"],
-                self.registry.scripts[script_id]["code_fingerprint"],
+                self.registry.code_fingerprint(script_id),
             )
             self.assertIsNotNone(record["started_unix"])
             self.assertIsNotNone(record["completed_unix"])
@@ -570,9 +570,7 @@ class ScriptStatusDeleteTests(unittest.TestCase):
             self.root, section, staging, game_id="subnautica",
             source_fingerprint="fp", script_id=section["script"],
             fingerprint="script-" + key,
-            code_fingerprint=self.registry.scripts[section["script"]][
-                "code_fingerprint"
-            ],
+            code_fingerprint=self.registry.code_fingerprint(section["script"]),
         )
 
     def run_delete(self, plan):

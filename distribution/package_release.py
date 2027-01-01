@@ -345,6 +345,11 @@ NATIVE_ALLOWLIST = {
         "warper_info.py",
     },
     "importer": {
+        # Derived code-fingerprint closure list: build.rs hashes
+        # it into the binary, and the packaged importer reads its
+        # recorded digests for closure files that do not ship
+        # (the SchemaProbe source).
+        "code_fingerprint_files.json",
         "fs_ops.py",
         "import_game.py",
         "map_artifacts.py",
@@ -935,7 +940,60 @@ def archive(root, destination):
             raise SetupError("Archive integrity check failed.")
 
 
+def check_code_fingerprint_files():
+    """Fail packaging on closure-list or digest drift.
+
+    Expected code fingerprints are derived (build.rs hashes the
+    closure list live; the importer computes the same hash at
+    publish), so a stale list or recorded digest cannot make old
+    data read Imported. It can make fresh data read Out of Date
+    in the package, though: the packaged importer falls back to
+    the recorded digest for the SchemaProbe source, which does
+    not ship. Packaging therefore requires the generated list to
+    match the real closure exactly, digests included. This gates
+    the local package path too, which is this same script.
+    """
+    importer = str(ROOT / "importer")
+    if importer not in sys.path:
+        sys.path.insert(0, importer)
+    from lib import registry as import_registry
+
+    problems = import_registry.check_fingerprint_files()
+    if problems:
+        raise SetupError(
+            "Code fingerprint closure list is stale: "
+            + "; ".join(problems)
+            + ". Run PYTHONPATH=importer python3 -m lib.registry "
+            "--write-fingerprint-files, rebuild, and package again."
+        )
+    return import_registry
+
+
+def check_binary_code_fingerprints(binary, import_registry):
+    """The binary must embed the fingerprints derived from the
+    current closure: packaging a binary built before an extractor
+    edit beside the new importer would mark fresh data Out of
+    Date (fail closed, but a broken package)."""
+    registry = import_registry.load()
+    contents = Path(binary).read_bytes()
+    missing = [
+        script["id"]
+        for script in registry["scripts"]
+        if import_registry.compute_code_fingerprint(
+            registry, script["id"]
+        ).encode()
+        not in contents
+    ]
+    if missing:
+        raise SetupError(
+            "Binary does not embed current code fingerprints for: "
+            + ", ".join(missing)
+            + ". Rebuild the binary and package again."
+        )
+
+
 def build(args):
+    import_registry = check_code_fingerprint_files()
     platform_id = args.platform or rid()
     host = rid()
     if platform_id != host:
@@ -964,6 +1022,7 @@ def build(args):
         raise SetupError(
             "The executable still contains a game dataset; refusing to package it."
         )
+    check_binary_code_fingerprints(binary, import_registry)
     schema = prepare_schema(args.schema_probe_dir, args.assetstudio)
     terrain = prepare_terrain(
         getattr(args, "terrain_probe_dir", None),

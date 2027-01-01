@@ -1109,7 +1109,7 @@ def _synthesized_status_record(
         "completed_unix": now,
         "duration_seconds": 0.0,
         "updated_unix": now,
-        "code_fingerprint": script.get("code_fingerprint"),
+        "code_fingerprint": registry.code_fingerprint(script_id),
         "depends_on": depends_on,
         "external_depends_on": [],
         "depends_on_scripts": depends_on_scripts,
@@ -1301,7 +1301,7 @@ def _external_dependency_error(context: ImportContext, registry: Registry, depen
         manifest = dataset.section_manifest(context.output, key)
         if manifest is None:
             return f"Required data is not imported: {registry.sections[key]['label']}; import it first"
-        expected_code = registry.scripts[registry.sections[key]["script"]].get("code_fingerprint")
+        expected_code = registry.code_fingerprint(registry.sections[key]["script"])
         if manifest.get("code_fingerprint") != expected_code:
             return f"Required data is out of date: {registry.sections[key]['label']}; reimport it first"
         if context.source_fingerprint and manifest.get("source_fingerprint") != context.source_fingerprint:
@@ -1329,8 +1329,8 @@ def _external_dependency_error(context: ImportContext, registry: Registry, depen
         if context.source_fingerprint and doc.get("source_fingerprint") != context.source_fingerprint:
             return f"{label} {identity} is from a previous game version; reimport it first"
         script_id = {"palette": "extract_palette", "grids": "build_grid", "mesh": "build_mesh", "mapping": "sample_mapping"}.get(kind)
-        expected_code = registry.scripts[script_id].get("code_fingerprint") if script_id in registry.scripts else None
-        if expected_code and doc.get("code_fingerprint") != expected_code:
+        expected_code = registry.code_fingerprint(script_id) if script_id in registry.scripts else None
+        if not expected_code or doc.get("code_fingerprint") != expected_code:
             return f"{label} {identity} is out of date; reimport it first"
         return None
     return f"Unknown import dependency: {dependency}"
@@ -1484,8 +1484,10 @@ def run_import(plan: dict, registry: Registry) -> dict:
                 registry, node.get("external_depends_on")
             ),
             code_fingerprint=node.get("code_fingerprint")
-            or (registry.scripts.get(node.get("script")) or {}).get(
-                "code_fingerprint"
+            or (
+                registry.code_fingerprint(node["script"])
+                if node.get("script") in registry.scripts
+                else None
             ),
             source_fingerprint=context.source_fingerprint
             or plan.get("source_fingerprint"),
@@ -1567,7 +1569,11 @@ def run_import(plan: dict, registry: Registry) -> dict:
             "duration_seconds": entry.get("duration_seconds"),
             "updated_unix": now,
             "code_fingerprint": node.get("code_fingerprint")
-            or (registry.scripts.get(script_id) or {}).get("code_fingerprint"),
+            or (
+                registry.code_fingerprint(script_id)
+                if script_id in registry.scripts
+                else None
+            ),
             "depends_on": list(node.get("depends_on") or []),
             "external_depends_on": list(node.get("external_depends_on") or []),
             "depends_on_scripts": _node_dependency_scripts(

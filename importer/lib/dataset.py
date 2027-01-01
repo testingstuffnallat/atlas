@@ -559,7 +559,27 @@ def section_status(
         }
     missing = []
     mismatched = []
-    recorded = {fact["path"]: fact for fact in manifest.get("files", [])}
+    # The recorded facts must name exactly the section's files:
+    # an extra, duplicated or missing fact is a manifest this
+    # code did not publish, never Imported.
+    facts = manifest.get("files")
+    if (
+        not isinstance(facts, list)
+        or len(facts) != len(section["files"])
+        or any(
+            not isinstance(fact, dict) or not isinstance(fact.get("path"), str)
+            for fact in facts
+        )
+        or {fact["path"] for fact in facts} != set(section["files"])
+    ):
+        return {
+            "key": key,
+            "status": "stale",
+            "bytes": manifest.get("bytes", 0),
+            "reason": "manifest-mismatch",
+            "generation": manifest.get("generation"),
+        }
+    recorded = {fact["path"]: fact for fact in facts}
     for name in section["files"]:
         path = folder / name
         if not path.exists():
@@ -592,19 +612,22 @@ def section_status(
         }
     if manifest.get("game_id") != game_id or manifest.get("format_version") != FORMAT_VERSION or manifest.get("section") != key:
         return {"key": key, "status": "stale", "bytes": manifest.get("bytes", 0), "reason": "manifest-mismatch", "generation": manifest.get("generation")}
-    # Expected code fingerprint comes from the registry script row
-    # (section dicts carry it via all_statuses); the legacy
+    # Expected code fingerprint is derived from the extractor
+    # closure (section dicts carry it via all_statuses); the legacy
     # __fingerprints__ side-channel is still honoured for callers
-    # that pass one. A manifest with no code fingerprint predates
-    # extractor fingerprinting and is Out of Date, never Imported.
+    # that pass one. A missing expected value, or a manifest with
+    # no code fingerprint, fails closed: Out of Date, never
+    # Imported on an unverifiable comparison.
     expected_code = section.get("code_fingerprint") or (
         (failures or {}).get("__fingerprints__", {}).get(key) if failures else None
     )
-    if expected_code and manifest.get("code_fingerprint") != expected_code:
+    if not expected_code or manifest.get("code_fingerprint") != expected_code:
         return {"key": key, "status": "stale", "bytes": manifest.get("bytes", 0), "reason": "script-updated", "generation": manifest.get("generation")}
+    # Likewise a missing root source fingerprint cannot prove
+    # this section came from the current game generation.
     if (
-        source_fingerprint
-        and manifest.get("source_fingerprint") != source_fingerprint
+        not source_fingerprint
+        or manifest.get("source_fingerprint") != source_fingerprint
     ):
         return {
             "key": key,
@@ -630,9 +653,7 @@ def all_statuses(root: Path, registry, game_id: str, failures=None, source_finge
             root,
             {
                 **section,
-                "code_fingerprint": registry.scripts[section["script"]].get(
-                    "code_fingerprint"
-                ),
+                "code_fingerprint": registry.code_fingerprint(section["script"]),
             },
             game_id=game_id,
             source_fingerprint=source,
