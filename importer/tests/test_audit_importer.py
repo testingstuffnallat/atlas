@@ -1,6 +1,8 @@
 """Audit regression tests: registry, fingerprints, publish edges."""
 
+import ast
 import copy
+import re
 import json
 import sys
 import tempfile
@@ -33,6 +35,30 @@ class RegistryAuditTests(unittest.TestCase):
         source = (BASE / "lib/registry.py").read_text(encoding="utf-8")
         self.assertNotIn("str(path.relative_to(root))", source)
         self.assertIn("path.relative_to(root).as_posix()", source)
+
+    def test_stage_tool_flags_are_accepted_by_tools(self):
+        # A literal --flag stages passes that the tool's argparse
+        # rejects kills the section with exit 2 in packaged imports.
+        stages = ast.parse((BASE / "lib/stages.py").read_text(encoding="utf-8"))
+        calls = {}
+        for node in ast.walk(stages):
+            if not isinstance(node, ast.Call) or not node.args:
+                continue
+            first = node.args[0]
+            if not (isinstance(first, ast.Constant) and isinstance(first.value, str)
+                    and first.value.endswith(".py")):
+                continue
+            flags = calls.setdefault(first.value, set())
+            for arg in node.args[1:]:
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str) \
+                        and arg.value.startswith("--"):
+                    flags.add(arg.value)
+        self.assertTrue(calls)
+        for tool, flags in sorted(calls.items()):
+            source = (BASE.parent / "tools" / tool).read_text(encoding="utf-8")
+            accepted = set(re.findall(r"--[a-z][a-z0-9-]*", source))
+            accepted |= {"--" + name for name in re.findall(r'"([a-z][a-z0-9-]*)"', source)}
+            self.assertLessEqual(flags, accepted, f"{tool}: {flags - accepted}")
 
     def test_validation_rejects_registry_typos(self):
         mutations = [
