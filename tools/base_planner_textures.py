@@ -27,8 +27,10 @@ def planner_material(material):
     preview does not execute reflection/refraction or mask-shader code, so retain
     the original policy and use tint opacity for actual glass panes only. Decals,
     gratings, holograms and other non-glass material policies remain unchanged.
-    Authored cull mode and tint alpha are preserved exactly; only the
-    blend equation is approximated, with the source policy retained.
+    Glass is two-sided in preview with tint alpha clamped into a
+    visible range (authored culling hid single-shell domes and
+    aquariums from outside; authored alpha 0 or 1 is not preview
+    opacity), with the source policy retained.
     """
     name = str(material.get("material_name", "")).lower()
     shader = str(material.get("shader_name", "")).lower()
@@ -57,12 +59,24 @@ def planner_material(material):
     result["source_policy"] = {
         field: result[field] for field in fields if field in result
     }
+    color = list(result.get("color", [1.0, 1.0, 1.0, 1.0]))
+    if len(color) == 4:
+        try:
+            alpha = float(color[3])
+        except (TypeError, ValueError):
+            alpha = 0.25
+        if alpha != alpha or alpha in (float("inf"), float("-inf")):
+            alpha = 0.25
+        result["source_policy"]["color_alpha"] = color[3]
+        color[3] = min(0.4, max(0.1, alpha))
+        result["color"] = color
     result.update(
         alpha_mode=2,
         blend_src=5,
         blend_dst=10,
         depth_write=False,
         premultiply=False,
+        cull_mode=0,
         preview_policy="Tint-opacity glass; native reflection/refraction shader not executed",
     )
     return result

@@ -5,7 +5,7 @@
 //! converts each instance rotation to the equivalent glTF rotation. Unique
 //! meshes, materials and PNG textures are shared between instances.
 
-use super::planner::{Instance, planner_material_policy, preview_glass};
+use super::planner::{Instance, glass_preview_alpha, planner_material_policy, preview_glass};
 use super::*;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -233,7 +233,10 @@ pub(crate) fn write_glb(
             &material.shader_name,
             policy.hidden,
         );
-        let color = material.color;
+        let mut color = material.color;
+        if glass {
+            color[3] = glass_preview_alpha(color[3]);
+        }
         let texture_name = if glass {
             None
         } else {

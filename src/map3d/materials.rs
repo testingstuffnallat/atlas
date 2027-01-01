@@ -96,9 +96,9 @@ pub(crate) fn blend_factor(value: u32) -> u32 {
     }
 }
 /// Authored render state recorded by the importer before any
-/// preview approximation. Restored at load so older descriptors
-/// that capped glass tint alpha or forced two-sided culling do
-/// not override the game's authored values.
+/// preview approximation. Restored at load; the glass preview
+/// then re-applies its two-sided, visible-alpha approximation,
+/// so no descriptor generation can hide glass.
 #[derive(Clone, Copy, Default, serde::Deserialize)]
 #[serde(default)]
 pub(crate) struct SourcePolicy {
@@ -388,7 +388,7 @@ fn model_surface_folder_inner(
         return Err("Incomplete material ranges".into());
     }
     // Authored cull/tint recorded before preview approximations
-    // wins over the descriptor's approximated values.
+    // is the starting point; glass preview overrides follow.
     for material in &mut surface.materials {
         if let Some(source) = material.source_policy {
             if let Some(cull) = source.cull_mode.filter(|cull| *cull <= 2) {
