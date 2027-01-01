@@ -291,6 +291,8 @@ pub(crate) struct Atlas {
     /// Settings → Unfinished → Biome Mesh. The Map Options
     /// Biome Mesh toggle is only shown while this is on.
     pub(crate) biome_mesh_enabled: bool,
+    /// Settings → Unfinished → Show Object Filter List.
+    pub(crate) show_object_filter_list: bool,
     /// Map Options choice; defaults on so the reconstructed
     /// polygons are used as soon as the feature is enabled.
     pub(crate) biome_mesh_use: bool,
@@ -868,6 +870,7 @@ impl Atlas {
             alternate_surface: None,
             surface_has_island: true,
             biome_mesh_enabled: false,
+            show_object_filter_list: false,
             biome_mesh_use: true,
             biome_mesh: None,
             biome_mesh_key: None,

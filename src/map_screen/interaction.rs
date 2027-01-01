@@ -864,7 +864,9 @@ impl Atlas {
                                 }
                             },
                         );
-                        self.filter_panel(ui);
+                        if self.show_object_filter_list {
+                            self.filter_panel(ui);
+                        }
                         crate::ui_polish::resizable_section_state(
                             ui, "map-objects", "Objects", crate::ui_polish::SECTION_HEIGHT_XL, crate::ui_polish::SECTION_MIN_HEIGHT, true, None, |ui| {
                                 self.dirty |= ui

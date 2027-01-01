@@ -142,6 +142,7 @@ pub(crate) enum ToggleId {
     UnfinishedProgression,
     UnfinishedMeshDepth,
     UnfinishedBiomeMesh,
+    UnfinishedObjectFilterList,
     TemperatureFeature,
     McpFeature,
     McpEnabled,
@@ -417,6 +418,7 @@ pub(crate) fn toggle_state(app: &DistributionApp, id: &ToggleId) -> Option<bool>
         UnfinishedProgression => app.unfinished.progression,
         UnfinishedMeshDepth => app.unfinished.mesh_depth,
         UnfinishedBiomeMesh => app.unfinished.biome_mesh,
+        UnfinishedObjectFilterList => app.unfinished.show_object_filter_list,
         TemperatureFeature => app.show_temperature,
         McpFeature => app.unfinished.mcp,
         McpEnabled => app.ai_control.enabled,
@@ -816,6 +818,13 @@ fn flip_toggle(app: &mut DistributionApp, ctx: &egui::Context, id: &ToggleId) {
                 && let Some(atlas) = &mut app.atlas
             {
                 atlas.biome_mesh_enabled = false;
+            }
+            app.save_preferences();
+        }
+        UnfinishedObjectFilterList => {
+            app.unfinished.show_object_filter_list = !app.unfinished.show_object_filter_list;
+            if let Some(atlas) = &mut app.atlas {
+                atlas.show_object_filter_list = app.unfinished.show_object_filter_list;
             }
             app.save_preferences();
         }
@@ -2376,6 +2385,14 @@ pub(crate) fn action_entries(app: &mut DistributionApp, ctx: &egui::Context) -> 
             app,
             T::UnfinishedBiomeMesh,
             "Biome Mesh",
+            &path,
+            false,
+        );
+        push_toggle(
+            &mut entries,
+            app,
+            T::UnfinishedObjectFilterList,
+            "Show Object Filter List",
             &path,
             false,
         );
