@@ -255,6 +255,7 @@ def audit_tree(root, executable=None):
 #   docs/command-broken.json, tools/read_save.py,
 #   tools/save_base_plans.py,
 #   assets/base-plan-floor-plan-test.json,
+   assets/settings-gear.png, assets/terminal.png,
 #   assets/biome-legend.png, assets/marker-colours.png,
 #   assets/atlas-icon.rgba) are not
 #   duplicated beside it;

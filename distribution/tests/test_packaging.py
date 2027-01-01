@@ -328,6 +328,8 @@ class PackagingTests(unittest.TestCase):
                 "docs/command-descriptions.json",
                 "docs/command-broken.json",
                 "assets/base-plan-floor-plan-test.json",
+                "assets/settings-gear.png",
+                "assets/terminal.png",
                 "assets/atlas-icon.rgba",
                 "assets/README.md",
                 "tools/read_save.py",
@@ -387,6 +389,8 @@ class PackagingTests(unittest.TestCase):
                 "biome-legend.png",
                 "marker-colours.png",
                 "base-plan-floor-plan-test.json",
+                "settings-gear.png",
+                "terminal.png",
             },
             "docs": lambda rel: rel.startswith("screenshots/")
             or rel
