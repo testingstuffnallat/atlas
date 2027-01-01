@@ -1,8 +1,11 @@
 //! Base-plan overlays on the Map: frozen snapshots of the current
 //! Base Planning plan (added with its Add to Map button), placed
 //! at world scale, movable and rotatable (never resized),
-//! persistent across sessions. Interior pieces always show. No
-//! selection box is drawn around a placed plan.
+//! persistent across sessions. Interior pieces always show. The
+//! selected placed plan gets a selection box rotated with it, a
+//! rotate handle outside its top edge and a red X outside the
+//! box's top-right corner. Save-loaded floor plans are a
+//! separate path and never get this box.
 use super::*;
 use crate::base_planner_rules::{
     Attachment, FloorplanClass, FreePlacement, PieceCatalog, Placement,
@@ -85,6 +88,94 @@ pub(crate) fn snap_rotation(degrees: f32, shift: bool) -> f32 {
     } else {
         normalized
     }
+}
+
+/// Screen-space padding between a placed plan's footprint and
+/// its selection box, applied along the plan's own axes so the
+/// box stays a constant few pixels out at any zoom (paint has
+/// no scale, and none is needed).
+const SELECTION_PAD_PX: f32 = 6.0;
+/// Distance from the selection box's top edge to the rotate
+/// handle centre, and from its top-right corner to the red X
+/// centre, in screen pixels.
+const ROTATE_HANDLE_OFFSET_PX: f32 = 20.0;
+const DELETE_HANDLE_OFFSET_PX: f32 = 16.0;
+
+/// Selection box and handle positions for the selected placed
+/// plan, in screen space. One shared geometry for painting and
+/// pointer hit-testing, so the handles are clickable exactly
+/// where they are drawn.
+struct SelectionGeometry {
+    /// Padded box corners in local order: top-left, top-right,
+    /// bottom-right, bottom-left, where top is the plan's local
+    /// +Z edge. The box rotates with the plan.
+    corners: [egui::Pos2; 4],
+    /// Outside the midpoint of the local top edge, along the
+    /// plan's local +Z direction, so it follows the pointer
+    /// while rotating.
+    rotate: egui::Pos2,
+    /// Outside the box corner that is topmost on screen (the
+    /// rightmost of those), along that corner's outward
+    /// diagonal, so the X stays at the top, right-aligned,
+    /// whatever the plan's rotation.
+    delete: egui::Pos2,
+}
+
+fn selection_geometry(
+    placement: &MapPlanPlacement,
+    local_bounds: [f32; 4],
+    screen: &impl Fn(f32, f32) -> egui::Pos2,
+) -> SelectionGeometry {
+    // Screen directions of the plan's local axes: local +X and
+    // +Z rotated into world X/Z, with world +Z pointing up on
+    // screen. Both are unit vectors, so padding and handle
+    // offsets below are exact screen pixels.
+    let (sin, cos) = placement.rotation_deg.to_radians().sin_cos();
+    let right = egui::vec2(cos, -sin);
+    let up = egui::vec2(-sin, -cos);
+    let local_corners = [
+        [local_bounds[0], local_bounds[3]],
+        [local_bounds[2], local_bounds[3]],
+        [local_bounds[2], local_bounds[1]],
+        [local_bounds[0], local_bounds[1]],
+    ];
+    let signs = [(-1.0, 1.0), (1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)];
+    let mut corners = [egui::Pos2::ZERO; 4];
+    for (corner, (local, (sign_x, sign_z))) in
+        corners.iter_mut().zip(local_corners.iter().zip(signs))
+    {
+        let world = placement.local_to_world(*local);
+        *corner = screen(world[0], world[1]) + (right * sign_x + up * sign_z) * SELECTION_PAD_PX;
+    }
+    let top_midpoint = corners[0] + (corners[1] - corners[0]) * 0.5;
+    let rotate = top_midpoint + up * ROTATE_HANDLE_OFFSET_PX;
+    // Topmost corner on screen, rightmost among near-ties (the
+    // two top corners share a screen Y at axis-aligned
+    // rotations, up to float error in sin/cos).
+    let mut delete_index = 0;
+    for index in 1..corners.len() {
+        let (candidate, best) = (corners[index], corners[delete_index]);
+        if candidate.y < best.y - 0.01
+            || ((candidate.y - best.y).abs() <= 0.01 && candidate.x > best.x)
+        {
+            delete_index = index;
+        }
+    }
+    let (sign_x, sign_z) = signs[delete_index];
+    let delete = corners[delete_index]
+        + (right * sign_x + up * sign_z).normalized() * DELETE_HANDLE_OFFSET_PX;
+    SelectionGeometry {
+        corners,
+        rotate,
+        delete,
+    }
+}
+
+/// Plan rotation that points its local +Z axis (and so the
+/// rotate handle) along a world X/Z offset from the plan
+/// centre to the pointer.
+fn rotation_for_handle_pointer(offset: [f32; 2]) -> f32 {
+    offset[1].atan2(offset[0]).to_degrees() - 90.0
 }
 
 impl MapPlanPlacement {
@@ -519,28 +610,20 @@ impl MapPlanner {
         false
     }
 
-    fn handle_screen_pos(
+    fn selection_geometry(
         &mut self,
         index: usize,
         screen: &impl Fn(f32, f32) -> egui::Pos2,
-    ) -> (egui::Pos2, egui::Pos2) {
-        let bounds = self.bounds_world(index);
-        let top_left = screen(bounds[0], bounds[3]);
-        let bottom_right = screen(bounds[2], bounds[1]);
-        let rect = egui::Rect::from_min_max(
-            egui::pos2(
-                top_left.x.min(bottom_right.x),
-                top_left.y.min(bottom_right.y),
-            ),
-            egui::pos2(
-                top_left.x.max(bottom_right.x),
-                top_left.y.max(bottom_right.y),
-            ),
-        );
-        (
-            egui::pos2(rect.center().x, rect.top() - 24.0),
-            egui::pos2(rect.right() + 14.0, rect.top() - 14.0),
-        )
+    ) -> SelectionGeometry {
+        let local_bounds = self.cached(index).map(|cached| cached.bounds);
+        let placement = &self.placements[index];
+        let local_bounds = local_bounds.unwrap_or([
+            placement.origin[0] - 5.0,
+            placement.origin[1] - 5.0,
+            placement.origin[0] + 5.0,
+            placement.origin[1] + 5.0,
+        ]);
+        selection_geometry(placement, local_bounds, screen)
     }
 
     /// Pointer handling before map pan/pick. Returns true when
@@ -565,12 +648,12 @@ impl MapPlanner {
             && let Some(index) = self.selected
             && index < self.placements.len()
         {
-            let (rotate, delete) = self.handle_screen_pos(index, screen);
-            if mouse.distance(delete) <= 12.0 {
+            let geometry = self.selection_geometry(index, screen);
+            if mouse.distance(geometry.delete) <= 12.0 {
                 self.delete_selected();
                 return true;
             }
-            if mouse.distance(rotate) <= 12.0 {
+            if mouse.distance(geometry.rotate) <= 12.0 {
                 self.dragging = Some(DragKind::Rotate);
                 return true;
             }
@@ -595,10 +678,10 @@ impl MapPlanner {
                 }
                 DragKind::Rotate => {
                     let position = self.placements[index].position;
-                    let angle = (world[1] - position[1])
-                        .atan2(world[0] - position[0])
-                        .to_degrees()
-                        + 90.0;
+                    let angle = rotation_for_handle_pointer([
+                        world[0] - position[0],
+                        world[1] - position[1],
+                    ]);
                     let shift = ctx.input(|input| input.modifiers.shift);
                     self.placements[index].rotation_deg = snap_rotation(angle, shift);
                 }
@@ -614,8 +697,8 @@ impl MapPlanner {
             if let Some(index) = self.selected
                 && index < self.placements.len()
             {
-                let (_, delete) = self.handle_screen_pos(index, screen);
-                if mouse.distance(delete) <= 12.0 {
+                let geometry = self.selection_geometry(index, screen);
+                if mouse.distance(geometry.delete) <= 12.0 {
                     self.delete_selected();
                     self.save();
                     return true;
@@ -703,26 +786,42 @@ impl MapPlanner {
                 }
             }
             if selected {
-                // Rotate handle and red X; no selection box.
-                let (rotate, delete) = self.handle_screen_pos(index, screen);
-                let centre = screen(placement.position[0], placement.position[1]);
+                // Selection box rotated with the plan, rotate
+                // handle outside its top edge, red X outside
+                // the box's top-right corner. Placed plans
+                // only; save-loaded floor plans never reach
+                // this path.
+                let geometry = self.selection_geometry(index, screen);
+                for (a, b) in geometry
+                    .corners
+                    .iter()
+                    .zip(geometry.corners.iter().cycle().skip(1))
+                {
+                    painter
+                        .line_segment([*a, *b], Stroke::new(1.6_f32, crate::ui_polish::ACCENT()));
+                }
+                let top_midpoint =
+                    geometry.corners[0] + (geometry.corners[1] - geometry.corners[0]) * 0.5;
                 painter.line_segment(
-                    [centre, rotate],
+                    [top_midpoint, geometry.rotate],
                     Stroke::new(1.2_f32, crate::ui_polish::ACCENT()),
                 );
-                painter.circle_filled(rotate, 7.0, crate::ui_polish::WIDGET_FILL());
+                painter.circle_filled(geometry.rotate, 7.0, crate::ui_polish::WIDGET_FILL());
                 painter.circle_stroke(
-                    rotate,
+                    geometry.rotate,
                     7.0,
                     Stroke::new(1.6_f32, crate::ui_polish::ACCENT()),
                 );
                 let red = Color32::from_rgb(235, 80, 80);
-                painter.circle_filled(delete, 10.0, crate::ui_polish::WIDGET_FILL());
+                painter.circle_filled(geometry.delete, 10.0, crate::ui_polish::WIDGET_FILL());
                 for (a, b) in [
                     (egui::vec2(-4.0, -4.0), egui::vec2(4.0, 4.0)),
                     (egui::vec2(-4.0, 4.0), egui::vec2(4.0, -4.0)),
                 ] {
-                    painter.line_segment([delete + a, delete + b], Stroke::new(2.2_f32, red));
+                    painter.line_segment(
+                        [geometry.delete + a, geometry.delete + b],
+                        Stroke::new(2.2_f32, red),
+                    );
                 }
             }
             // Label over the terrain: name, depth, coordinates
@@ -783,6 +882,67 @@ mod tests {
         assert_eq!(snap_rotation(23.0, true), 30.0);
         assert_eq!(snap_rotation(23.0, false), 23.0);
         assert_eq!(snap_rotation(-8.0, true), 345.0);
+    }
+
+    #[test]
+    fn selection_box_and_handles_at_0_and_90_degrees() {
+        // 20 m by 10 m footprint centred on the placement, one
+        // screen pixel per metre, world +Z up on screen.
+        let screen = |x: f32, z: f32| egui::pos2(x, -z);
+        let bounds = [0.0, 0.0, 20.0, 10.0];
+        let close = |actual: egui::Pos2, expected: egui::Pos2| {
+            assert!(
+                actual.distance(expected) < 0.01,
+                "{actual:?} != {expected:?}"
+            );
+        };
+
+        let mut placed = placement();
+        placed.origin = [10.0, 5.0];
+        placed.rotation_deg = 0.0;
+        let geometry = selection_geometry(&placed, bounds, &screen);
+        // Corners padded 6 px out from the footprint corners
+        // (90..110, -205..-195 on screen), in local order.
+        close(geometry.corners[0], egui::pos2(84.0, -211.0));
+        close(geometry.corners[1], egui::pos2(116.0, -211.0));
+        close(geometry.corners[2], egui::pos2(116.0, -189.0));
+        close(geometry.corners[3], egui::pos2(84.0, -189.0));
+        // Rotate handle above the top-edge midpoint; red X
+        // outside the top-right corner.
+        let top_midpoint = egui::pos2(100.0, -211.0);
+        close(geometry.rotate, top_midpoint + egui::vec2(0.0, -20.0));
+        assert!(geometry.delete.x > geometry.corners[1].x);
+        assert!(geometry.delete.y < geometry.corners[1].y);
+        close(
+            geometry.delete,
+            geometry.corners[1] + egui::vec2(11.31, -11.31),
+        );
+
+        placed.rotation_deg = 90.0;
+        let geometry = selection_geometry(&placed, bounds, &screen);
+        // The box rotates with the plan: footprint dimensions
+        // swap on screen (89..111 by -216..-184).
+        close(geometry.corners[0], egui::pos2(89.0, -184.0));
+        close(geometry.corners[1], egui::pos2(89.0, -216.0));
+        close(geometry.corners[2], egui::pos2(111.0, -216.0));
+        close(geometry.corners[3], egui::pos2(111.0, -184.0));
+        // The local top edge is now the screen left edge, so
+        // its rotate handle sits outside that edge's midpoint,
+        // while the red X stays outside the screen top-right
+        // corner.
+        let top_midpoint = egui::pos2(89.0, -200.0);
+        close(geometry.rotate, top_midpoint + egui::vec2(-20.0, 0.0));
+        assert!(geometry.delete.x > geometry.corners[2].x);
+        assert!(geometry.delete.y < geometry.corners[2].y);
+        close(
+            geometry.delete,
+            geometry.corners[2] + egui::vec2(11.31, -11.31),
+        );
+
+        // Dragging the handle points the local top edge at the
+        // pointer: up keeps 0 degrees, right is -90 (270).
+        assert_eq!(rotation_for_handle_pointer([0.0, 1.0]), 0.0);
+        assert_eq!(rotation_for_handle_pointer([1.0, 0.0]), -90.0);
     }
 
     #[test]
