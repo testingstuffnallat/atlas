@@ -614,7 +614,7 @@
         "seconds": 60,
         "basis": "estimated"
       },
-      "code_fingerprint": "418be6d0fc86a598b5ad7cfd204fd7b1768a7385dc142a1538e4fe1e5d423133"
+      "code_fingerprint": "581ea92d10033ee21d805045cf9290ed53c7e0a83f2bebc6cb1e3343af1ef506"
     },
     {
       "id": "extract_pda_signal_icons",

@@ -915,6 +915,13 @@ class Extractor:
 
     def candidate_tech(self, view, go):
         for component in view.components_by_go.get(go, []):
+            # Built-in Cyclops lockers carry no TechTag; the
+            # CyclopsLocker component is their identity, matching
+            # the save reader's host tech and imported size key.
+            # Empty lockers serialize no container host in a save,
+            # so Inspect lists them from these authored entries.
+            if component["name"] == "CyclopsLocker":
+                return "CyclopsLocker"
             if component["name"] == "TechTag":
                 value = component_scalar(component, "type")
                 if isinstance(value, int):

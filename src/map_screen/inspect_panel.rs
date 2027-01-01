@@ -269,6 +269,34 @@ fn disambiguated_title(
     }
 }
 
+/// Authored built-in locker positions with no serialized
+/// container host covering them (within 3 m, the same match the
+/// deck-entry locker check uses). Each covered position covers
+/// at most one authored locker.
+fn unmatched_authored_lockers(authored: &[[f32; 3]], covered: &[[f32; 3]]) -> Vec<[f32; 3]> {
+    let mut remaining: Vec<[f32; 3]> = covered.to_vec();
+    authored
+        .iter()
+        .filter(|position| {
+            let matched = remaining.iter().position(|host| {
+                ((host[0] - position[0]).powi(2)
+                    + (host[1] - position[1]).powi(2)
+                    + (host[2] - position[2]).powi(2))
+                .sqrt()
+                    < 3.0
+            });
+            match matched {
+                Some(index) => {
+                    remaining.remove(index);
+                    false
+                }
+                None => true,
+            }
+        })
+        .copied()
+        .collect()
+}
+
 /// (id, tech, name, order) for one inspect item.
 type ItemRef = (String, String, String, usize);
 
@@ -1524,6 +1552,56 @@ impl Atlas {
     /// entry stays listed below the group rather than hidden.
     fn cyclops_storage(&mut self, ui: &mut egui::Ui, structure_index: usize, id: &str) {
         let mut sections = self.storage_section_data(id, true, None);
+        // Empty built-in lockers serialize no container host in
+        // the save (slot0003 proof: every Cyclops container host
+        // is a player-built Constructable), so authored locker
+        // entries from the imported floor plan list them, empty,
+        // unless a serialized host already covers that position.
+        let authored: Vec<[f32; 3]> = self
+            .save_map
+            .structures
+            .get(structure_index)
+            .map(|structure| {
+                structure
+                    .entries
+                    .iter()
+                    .filter(|entry| {
+                        entry.class == crate::save_map::EntryClass::Interior
+                            && entry.tech == "CyclopsLocker"
+                    })
+                    .map(|entry| entry.position)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let covered: Vec<[f32; 3]> = sections
+            .iter()
+            .filter(|section| {
+                section.tech == "CyclopsLocker"
+                    || !self
+                        .save_map
+                        .objects
+                        .iter()
+                        .find(|object| object.id == section.host_id)
+                        .is_some_and(|object| is_constructable(&object.components))
+            })
+            .filter_map(|section| section.position)
+            .collect();
+        for (index, position) in unmatched_authored_lockers(&authored, &covered)
+            .into_iter()
+            .enumerate()
+        {
+            sections.push(StorageSection {
+                title: "Storage".to_owned(),
+                salt: format!("{id}:authored-locker:{index}"),
+                items: Vec::new(),
+                size: resolve_container_size(&self.tech_info, "CyclopsLocker", None),
+                host_id: format!("{id}:authored-locker:{index}"),
+                tech: "CyclopsLocker".to_owned(),
+                position: Some(position),
+                capacity: None,
+                planter: false,
+            });
+        }
         if sections.is_empty() {
             return;
         }
@@ -2633,6 +2711,22 @@ mod tests {
             None
         );
         assert_eq!(freshness_age(&serde_json::json!({}), Some(&save)), None);
+    }
+
+    #[test]
+    fn authored_lockers_list_unless_a_host_covers_them() {
+        // slot0003 shape: authored lockers, no serialized hosts.
+        let authored = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]];
+        assert_eq!(unmatched_authored_lockers(&authored, &[]), authored);
+        assert_eq!(
+            unmatched_authored_lockers(&authored, &[[0.5, 0.0, 0.0]]),
+            vec![[10.0, 0.0, 0.0]]
+        );
+        // One host covers at most one authored locker.
+        assert_eq!(
+            unmatched_authored_lockers(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], &[[0.0, 0.0, 0.0]]),
+            vec![[1.0, 0.0, 0.0]]
+        );
     }
 
     #[test]

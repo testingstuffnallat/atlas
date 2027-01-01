@@ -421,6 +421,18 @@ class SaveFloorplanTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "PingBeacon"):
                 extractor.localisation()
 
+    def test_cyclops_locker_entry_tech_from_component(self):
+        # Built-in lockers have no TechTag; their authored
+        # interior entries carry the CyclopsLocker identity so
+        # Inspect can list empty lockers a save never serializes.
+        extractor = bare_extractor()
+        view = SimpleNamespace(components_by_go={
+            7: [{"name": "CyclopsLocker"}, {"name": "StorageContainer"}],
+            8: [{"name": "StorageContainer"}],
+        })
+        self.assertEqual(extractor.candidate_tech(view, 7), "CyclopsLocker")
+        self.assertIsNone(extractor.candidate_tech(view, 8))
+
     def test_component_parsers(self):
         item = {"text": (
             "\tVector3 rendevouzLocation\n"
