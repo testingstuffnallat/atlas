@@ -856,7 +856,7 @@ impl Dashboard {
                     for item in group {
                         card(ui, |ui| {
                             ui.horizontal_top(|ui| {
-                                self.item_icon(ui, data, root, item.tech, item.primary);
+                                self.item_icon(ui, data, root, item.tech);
                                 let reserved =
                                     crate::ui_polish::small_button_width(ui, "Find on Map")
                                         + ui.spacing().item_spacing.x;

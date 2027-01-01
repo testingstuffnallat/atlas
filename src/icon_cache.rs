@@ -32,8 +32,8 @@ impl Cache {
         self.entries.is_empty() && self.pending.is_empty()
     }
     /// True once decoding this file has finished and failed, so
-    /// callers can show a placeholder instead of a blank slot
-    /// while still distinguishing a pending decode.
+    /// callers can tell a missing file from a pending decode
+    /// instead of leaving the slot blank indefinitely.
     pub fn is_failed(&self, root: &Path, name: &str) -> bool {
         self.entries
             .get(&root.join(name))

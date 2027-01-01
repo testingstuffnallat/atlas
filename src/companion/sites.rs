@@ -1957,7 +1957,7 @@ impl Dashboard {
             ui.painter()
                 .rect_filled(row, 4., ACCENT().gamma_multiply(0.14));
         }
-        // No inventory icon means no placeholder symbol: the name
+        // No inventory icon means no icon slot: the name
         // starts at the left edge (standard padding only) and
         // takes the icon slot's width.
         let icon_tech = tech.strip_prefix("prefab:").unwrap_or(tech);
@@ -1979,7 +1979,7 @@ impl Dashboard {
                     .max_rect(icon_rect)
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
                 |ui| {
-                    self.item_icon(ui, data, root, icon_tech, "");
+                    self.item_icon(ui, data, root, icon_tech);
                 },
             );
         }
