@@ -100,9 +100,22 @@ def parse_breakable_resource(text):
     )
 
 
+def _require_parsed(parsed, caller):
+    # A component list or other non-mapping here is a caller bug
+    # (extract_tech_info once passed its component tuples, which
+    # surfaced only as "list indices must be integers"); name the
+    # expected shape instead of failing on a subscript.
+    if parsed is not None and not isinstance(parsed, dict):
+        raise TypeError(
+            f"{caller} expects a parse_breakable_resource result or None, "
+            f"got {type(parsed).__name__}"
+        )
+    return parsed
+
+
 def breakable_yield_ids(parsed):
     """All possible yield tech ids: list entries in order, then default."""
-    if not parsed:
+    if not _require_parsed(parsed, "breakable_yield_ids"):
         return []
     ids = [tech for tech, _chance in parsed["drops"] if tech]
     if parsed.get("default"):
@@ -112,7 +125,7 @@ def breakable_yield_ids(parsed):
 
 def breakable_signature(parsed):
     """Identity tuple for matching a nested chunk to its prefab tech."""
-    if not parsed:
+    if not _require_parsed(parsed, "breakable_signature"):
         return None
     return (
         tuple(parsed["drops"]),

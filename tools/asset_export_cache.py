@@ -39,6 +39,13 @@ volumes): consumers may add new files, but must unlink before rewriting
 an existing exported file so the shared cache entry is never mutated
 through the link. Split folders hard-link for the same reason; the
 batched output tree is deleted after storing, which only unlinks.
+
+Unsupported dump types (transform, meshFilter, ...) are produced by
+PathID chunks merged into one folder and asset list.  AssetStudio's
+same-name file disambiguation (``Capsule.txt``, ``Capsule (2).txt``)
+restarts per chunk, so the merge renumbers colliding files and their
+asset-list entries together, keeping ``Name`` unique and
+``Name + ".txt"`` pointing at that entry's own file.
 """
 
 import concurrent.futures
@@ -387,6 +394,217 @@ def _info_options(options):
     if "--export-asset-list" not in result:
         result += ["--export-asset-list", "xml"]
     return result
+
+
+def _filename_format(options):
+    """The ``-f`` filename format in ``options``, or None for default.
+
+    With no ``-f`` AssetStudio names dump files after the asset and
+    disambiguates same-named assets within one run (``Capsule.txt``,
+    ``Capsule (2).txt``, ...), with the asset list's ``Name``
+    carrying the same disambiguated stem: consumers such as the
+    Aurora scene loader open ``Name + ".txt"`` and assert the
+    PathID inside.  ``pathID`` and ``assetName_pathID`` naming
+    instead keep ``Name`` as the authored name, duplicates included.
+    """
+    result = None
+    for index, option in enumerate(options):
+        if option == "-f" and index + 1 < len(options):
+            result = options[index + 1]
+    return result
+
+
+def _entry_key(entry):
+    return (
+        entry.findtext("Source"),
+        entry.findtext("PathID"),
+        entry.findtext("Type"),
+        entry.findtext("Name"),
+    )
+
+
+def _set_entry_name(entry, name):
+    element = entry.find("Name")
+    if element is None:
+        element = ET.SubElement(entry, "Name")
+    element.text = name
+
+
+class _ChunkMerge:
+    """Merge PathID dump chunks into one folder and asset list.
+
+    AssetStudio's same-name disambiguation is chunk-local: the
+    second ``Capsule`` of one chunk and the first ``Capsule`` of
+    the next both land as ``Capsule.txt``/``Capsule (2).txt`` with
+    matching asset-list names, so a naive merge either overwrites
+    or (previously) raised on conflicting files, failing fresh
+    Aurora shape/hazards imports.  Renumber instead: a file whose
+    name is already taken by different content, or whose asset
+    name duplicates an earlier chunk's, is copied under the next
+    free ``Name (n)`` stem and its asset-list entry renamed to
+    match, restoring the single-run invariant that ``Name`` is
+    unique and ``Name + ".txt"`` is that asset's file.  Identical
+    re-exports of the same asset still dedupe.  Under ``pathID``
+    naming a conflicting file cannot be renamed without breaking
+    PathID resolution, so that still raises.
+    """
+
+    def __init__(self, produced, options, source_name):
+        self.produced = produced
+        self.source_name = source_name
+        self.filename_format = _filename_format(options)
+        # Only default naming makes Name the file stem; other
+        # formats keep authored duplicate names legitimately.
+        self.name_is_stem = self.filename_format is None
+        self.entries = []
+        self.seen_entries = set()
+        self.merged_names = set()
+        self.reserved_names = set()
+        self.taken_stems = set()
+
+    def _unique_name(self, base, stem, name, parent, chunk_names):
+        """Next free ``Root (n)`` name and file stem for a rename."""
+        root = re.sub(r" \(\d+\)$", "", base)
+        number = 2
+        while True:
+            candidate = f"{root} ({number})"
+            number += 1
+            if candidate == base:
+                continue
+            if (
+                candidate in self.merged_names
+                or candidate in self.reserved_names
+                or candidate in chunk_names
+                or candidate in self.taken_stems
+            ):
+                continue
+            if name and stem.startswith(name):
+                new_stem = candidate + stem[len(name):]
+            else:
+                new_stem = candidate
+            if new_stem in self.taken_stems:
+                continue
+            if (self.produced / parent / new_stem).exists():
+                continue
+            return candidate, new_stem
+
+    def merge(self, folder):
+        chunk_entries = []
+        listing = folder / "assets.xml"
+        if listing.is_file():
+            chunk_entries = list(ET.parse(listing).getroot())
+        chunk_names = {
+            entry.findtext("Name")
+            for entry in chunk_entries
+            if entry.findtext("Name")
+        }
+        claimed = set()
+        unclaimed_stems = []
+
+        def claim(stem):
+            # The chunk entry whose file this is: its name is the
+            # stem (default naming) or a name-bearing variant such
+            # as "Name @PathID".  A bare PathID stem is not claimed:
+            # renaming its entry would not move PathID resolution.
+            for entry in chunk_entries:
+                if id(entry) in claimed:
+                    continue
+                name = entry.findtext("Name")
+                if not name:
+                    continue
+                if stem == name or stem in asset_file_stems(
+                    name, entry.findtext("PathID")
+                )[1:]:
+                    claimed.add(id(entry))
+                    return entry
+            return None
+
+        for path in sorted(folder.rglob("*")):
+            if not path.is_file():
+                continue
+            relative = path.relative_to(folder)
+            if relative == Path("assets.xml"):
+                continue
+            stem, suffix = path.stem, path.suffix
+            parent = relative.parent
+            entry = claim(stem)
+            name = entry.findtext("Name") if entry is not None else None
+            same_asset = (
+                entry is not None
+                and _entry_key(entry) in self.seen_entries
+            )
+            duplicate_name = (
+                self.name_is_stem
+                and name is not None
+                and name in self.merged_names
+                and not same_asset
+            )
+            target = self.produced / relative
+            identical = (
+                target.is_file()
+                and target.read_bytes() == path.read_bytes()
+            )
+            if identical and not duplicate_name:
+                # Same asset (or same bytes) already merged.
+                self.taken_stems.add(stem)
+                continue
+            if target.is_file() or duplicate_name:
+                if self.filename_format == "pathID":
+                    raise RuntimeError(
+                        "PathID dump chunks produced conflicting "
+                        f"{relative} for {self.source_name}"
+                    )
+                candidate, new_stem = self._unique_name(
+                    name or stem, stem, name, parent, chunk_names
+                )
+                target = self.produced / parent / (new_stem + suffix)
+                if entry is not None:
+                    _set_entry_name(entry, candidate)
+                    self.reserved_names.add(candidate)
+                landed = new_stem
+            else:
+                landed = stem
+            ensure_dir(target.parent, parents=True, exist_ok=True)
+            shutil.copy2(path, target)
+            self.taken_stems.add(landed)
+            if entry is None:
+                unclaimed_stems.append(landed)
+
+        for entry in chunk_entries:
+            if _entry_key(entry) in self.seen_entries:
+                continue
+            name = entry.findtext("Name")
+            if self.name_is_stem and name and name in self.merged_names:
+                # Duplicate name with no renamed file above: the
+                # asset was listed but not exported, or its file
+                # is an unclaimed suffixed stem from this chunk.
+                # Renumber the entry so the merged list keeps
+                # single-run name uniqueness either way.
+                assigned = next(
+                    (
+                        stem
+                        for stem in unclaimed_stems
+                        if re.fullmatch(
+                            re.escape(name) + r" \(\d+\)", stem
+                        )
+                        and stem not in self.merged_names
+                    ),
+                    None,
+                )
+                if assigned is not None:
+                    unclaimed_stems.remove(assigned)
+                    candidate = assigned
+                else:
+                    candidate, _ = self._unique_name(
+                        name, name, name, Path("."), chunk_names
+                    )
+                _set_entry_name(entry, candidate)
+                self.reserved_names.add(candidate)
+                name = candidate
+            self.seen_entries.add(_entry_key(entry))
+            self.entries.append(entry)
+            if name:
+                self.merged_names.add(name)
 
 
 _LOAD_ALL_UNSET = object()
@@ -873,8 +1091,11 @@ class ExportCache:
             # MeshFilters and Transforms that were on disk but
             # unlisted.  Separate folders also keep a transient
             # retry's partial-clear from wiping earlier chunks.
-            entries = []
-            seen_entries = set()
+            # Same-name disambiguation (Capsule.txt, Capsule
+            # (2).txt, ...) is chunk-local, so the merge renumbers
+            # colliding files and their asset-list entries rather
+            # than treating them as conflicts; see _ChunkMerge.
+            merge = _ChunkMerge(produced, options, source.name)
             for start in range(0, len(ids), 700):
                 chunk = [
                     *base,
@@ -884,36 +1105,10 @@ class ExportCache:
                 folder = _unique_dir(self.root, ".chunk-")
                 try:
                     self._run(self._command(source, folder, chunk), log)
-                    for path in sorted(folder.rglob("*")):
-                        if not path.is_file():
-                            continue
-                        relative = path.relative_to(folder)
-                        if relative == Path("assets.xml"):
-                            for entry in ET.parse(path).getroot():
-                                key = (
-                                    entry.findtext("Source"),
-                                    entry.findtext("PathID"),
-                                    entry.findtext("Type"),
-                                    entry.findtext("Name"),
-                                )
-                                if key not in seen_entries:
-                                    seen_entries.add(key)
-                                    entries.append(entry)
-                            continue
-                        target = produced / relative
-                        if target.is_file():
-                            if target.read_bytes() != path.read_bytes():
-                                raise RuntimeError(
-                                    "PathID dump chunks produced "
-                                    f"conflicting {relative} for "
-                                    + source.name
-                                )
-                            continue
-                        ensure_dir(target.parent, parents=True,
-                                   exist_ok=True)
-                        shutil.copy2(path, target)
+                    merge.merge(folder)
                 finally:
                     shutil.rmtree(folder, ignore_errors=True)
+            entries = merge.entries
             if entries:
                 document = ET.Element("Assets")
                 for entry in entries:

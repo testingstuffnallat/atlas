@@ -76,6 +76,14 @@ class BreakableResourceTests(unittest.TestCase):
         self.assertEqual(parsed["drops"], [(0, 1.5)])
         self.assertEqual(parsed["default"], 0)
 
+    def test_non_mapping_argument_fails_loudly(self):
+        # Passing a component list (the extract_tech_info bug) must
+        # name the expected shape, not die on a string subscript.
+        with self.assertRaisesRegex(TypeError, "parse_breakable_resource"):
+            breakable_yield_ids([("BreakableResource", "100", "x", "y")])
+        with self.assertRaisesRegex(TypeError, "parse_breakable_resource"):
+            breakable_signature([("BreakableResource", "100", "x", "y")])
+
     def test_signature_distinguishes_middle_entries(self):
         other = parse_breakable_resource(
             SHALE_LIKE.replace("prefabTechType = 11", "prefabTechType = 13")

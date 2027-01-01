@@ -268,6 +268,185 @@ class ExportCacheTests(unittest.TestCase):
                 (root / "work" / "alpha" / f"{total}.txt").is_file()
             )
 
+    def test_pathid_chunks_renumber_chunk_local_name_collisions(self):
+        # Regression: fresh Aurora shape/hazards imports failed with
+        # "PathID dump chunks produced conflicting Capsule.txt".
+        # AssetStudio disambiguates same-named assets within one run
+        # (Capsule.txt, Capsule (2).txt, ... with matching asset-list
+        # names), but numbering restarts per 700-id chunk, so the
+        # next chunk's Capsules collide with the previous chunk's.
+        # The merge must renumber file and entry together so every
+        # merged Name still resolves to its own PathID's file, the
+        # contract extract_aurora_shape.load_scene asserts.
+        import json
+
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            bundles, cache = self.make(root, [])
+            total = 702
+            capsules = {1, 2, 701, 702}
+
+            def authored(ident):
+                return "Capsule" if ident in capsules else f"asset{ident}"
+
+            def runner(command):
+                destination = Path(command[command.index("-o") + 1])
+                destination.mkdir(parents=True, exist_ok=True)
+                if "info" in command:
+                    ids = range(1, total + 1)
+                else:
+                    ids = [
+                        int(value)
+                        for value in command[
+                            command.index("--filter-by-pathid") + 1
+                        ].split(",")
+                    ]
+                document = ET.Element("Assets")
+                counts = {}
+                for ident in ids:
+                    # Chunk-local disambiguation, as AssetStudio
+                    # does within a single run.
+                    counts[authored(ident)] = (
+                        counts.get(authored(ident), 0) + 1
+                    )
+                    count = counts[authored(ident)]
+                    name = authored(ident)
+                    if count > 1:
+                        name = f"{name} ({count})"
+                    entry = ET.SubElement(document, "Asset")
+                    for tag, value in [
+                        ("Name", name),
+                        ("Type", "Transform"),
+                        ("PathID", str(ident)),
+                        ("Source", "CAB-alpha"),
+                    ]:
+                        ET.SubElement(entry, tag).text = value
+                    if "info" not in command:
+                        (destination / f"{name}.txt").write_text(
+                            json.dumps(
+                                {"type": "Transform", "m_PathID": ident}
+                            ),
+                            encoding="utf-8",
+                        )
+                ET.ElementTree(document).write(
+                    destination / "assets.xml", encoding="utf-8"
+                )
+
+            cache.runner = runner
+            cache.export(
+                bundles / "alpha.prefab_abc.bundle",
+                root / "work" / "alpha",
+                ["-m", "dump", "--load-all", "-t",
+                 "gameObject,monoBehaviour,transform,meshFilter",
+                 "--export-asset-list", "xml", "-g", "none"],
+            )
+            dump = root / "work" / "alpha"
+            entries = list(ET.parse(dump / "assets.xml").getroot())
+            self.assertEqual(len(entries), total)
+            names = [entry.findtext("Name") for entry in entries]
+            self.assertEqual(len(set(names)), total)
+            for entry in entries:
+                content = json.loads(
+                    (dump / (entry.findtext("Name") + ".txt")).read_text(
+                        encoding="utf-8"
+                    )
+                )
+                self.assertEqual(
+                    content["m_PathID"], int(entry.findtext("PathID"))
+                )
+            capsule_names = sorted(
+                entry.findtext("Name")
+                for entry in entries
+                if int(entry.findtext("PathID")) in capsules
+            )
+            self.assertEqual(
+                capsule_names,
+                ["Capsule", "Capsule (2)", "Capsule (3)", "Capsule (4)"],
+            )
+
+    def test_pathid_chunk_duplicate_names_without_file_conflict(self):
+        # Duplicate asset names across chunks must not alias even
+        # when no file bytes conflict: a listed-but-unexported asset
+        # still gets a unique merged name, identical bytes for a
+        # distinct asset are copied under its renumbered name
+        # instead of deduped away, and an unlisted conflicting file
+        # (a MonoScript descriptor beside its component) is kept
+        # under a suffixed name rather than failing the merge.
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            bundles, cache = self.make(root, [])
+            total = 702
+            authored = {1: "Foo", 2: "Bar", 701: "Foo", 702: "Bar"}
+
+            def runner(command):
+                destination = Path(command[command.index("-o") + 1])
+                destination.mkdir(parents=True, exist_ok=True)
+                if "info" in command:
+                    ids = range(1, total + 1)
+                else:
+                    ids = [
+                        int(value)
+                        for value in command[
+                            command.index("--filter-by-pathid") + 1
+                        ].split(",")
+                    ]
+                document = ET.Element("Assets")
+                for ident in ids:
+                    name = authored.get(ident, f"asset{ident}")
+                    entry = ET.SubElement(document, "Asset")
+                    for tag, value in [
+                        ("Name", name),
+                        ("Type", "Transform"),
+                        ("PathID", str(ident)),
+                        ("Source", "CAB-alpha"),
+                    ]:
+                        ET.SubElement(entry, tag).text = value
+                    if "info" in command or ident == 701:
+                        # 701 is listed but never exported.
+                        continue
+                    text = "identical" if name == "Bar" else str(ident)
+                    (destination / f"{name}.txt").write_text(
+                        text, encoding="utf-8"
+                    )
+                if "info" not in command:
+                    (destination / "LeakingRadiation.txt").write_text(
+                        "descriptor" if 1 in ids else "component",
+                        encoding="utf-8",
+                    )
+                ET.ElementTree(document).write(
+                    destination / "assets.xml", encoding="utf-8"
+                )
+
+            cache.runner = runner
+            cache.export(
+                bundles / "alpha.prefab_abc.bundle",
+                root / "work" / "alpha",
+                ["-m", "dump", "--load-all", "-t", "transform",
+                 "--export-asset-list", "xml", "-g", "none"],
+            )
+            dump = root / "work" / "alpha"
+            entries = {
+                entry.findtext("PathID"): entry.findtext("Name")
+                for entry in ET.parse(dump / "assets.xml").getroot()
+            }
+            self.assertEqual(len(entries), total)
+            self.assertEqual(len(set(entries.values())), total)
+            self.assertEqual(entries["1"], "Foo")
+            self.assertEqual(entries["701"], "Foo (2)")
+            self.assertEqual(entries["2"], "Bar")
+            self.assertEqual(entries["702"], "Bar (2)")
+            self.assertEqual(
+                (dump / "Bar (2).txt").read_text(encoding="utf-8"),
+                "identical",
+            )
+            self.assertEqual(
+                {
+                    path.read_text(encoding="utf-8")
+                    for path in dump.glob("LeakingRadiation*.txt")
+                },
+                {"descriptor", "component"},
+            )
+
     def test_empty_export_without_asset_list_keeps_listing(self):
         # Zero-file export with no --export-asset-list requested
         # still stores the info listing, so legitimately empty

@@ -421,7 +421,7 @@ for entity in META["types"]:
                     or breakable["default"] == 0
                     or any(c is None for _t, c in drops)
                 )
-                possible = [name(t) for t in breakable_yield_ids(parsed)]
+                possible = [name(t) for t in breakable_yield_ids(breakable)]
                 if unknown:
                     possible.append("Unknown")
                 add(info, "Possible drops", ", ".join(possible))
