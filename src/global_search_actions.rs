@@ -23,7 +23,6 @@ pub(crate) enum ToggleId {
     DepthMap,
     ColourDepth,
     MeshDepthUse,
-    BiomeMeshUse,
     TerrainTextures,
     TerrainLod,
     GroupDenseObjects,
@@ -141,7 +140,6 @@ pub(crate) enum ToggleId {
     UnfinishedBlueprintFragments,
     UnfinishedProgression,
     UnfinishedMeshDepth,
-    UnfinishedBiomeMesh,
     UnfinishedObjectFilterList,
     TemperatureFeature,
     McpFeature,
@@ -308,7 +306,6 @@ pub(crate) fn toggle_state(app: &DistributionApp, id: &ToggleId) -> Option<bool>
         DepthMap => map(&|a| a.depth_view)?,
         ColourDepth => map(&|a| a.colour_depth())?,
         MeshDepthUse => map(&|a| a.mesh_depth_use)?,
-        BiomeMeshUse => map(&|a| a.biome_mesh_use)?,
         TerrainTextures => map(&|a| a.terrain_colours)?,
         TerrainLod => map(&|a| a.terrain_lod)?,
         GroupDenseObjects => map(&|a| a.group_markers)?,
@@ -417,7 +414,6 @@ pub(crate) fn toggle_state(app: &DistributionApp, id: &ToggleId) -> Option<bool>
         UnfinishedBlueprintFragments => app.unfinished.blueprint_fragments,
         UnfinishedProgression => app.unfinished.progression,
         UnfinishedMeshDepth => app.unfinished.mesh_depth,
-        UnfinishedBiomeMesh => app.unfinished.biome_mesh,
         UnfinishedObjectFilterList => app.unfinished.show_object_filter_list,
         TemperatureFeature => app.show_temperature,
         McpFeature => app.unfinished.mcp,
@@ -460,9 +456,6 @@ fn flip_toggle(app: &mut DistributionApp, ctx: &egui::Context, id: &ToggleId) {
         }),
         MeshDepthUse => {
             map_flip!(|a: &mut crate::map_screen::Atlas| a.mesh_depth_use = !a.mesh_depth_use)
-        }
-        BiomeMeshUse => {
-            map_flip!(|a: &mut crate::map_screen::Atlas| a.biome_mesh_use = !a.biome_mesh_use)
         }
         TerrainTextures => {
             map_flip!(|a: &mut crate::map_screen::Atlas| a.terrain_colours = !a.terrain_colours)
@@ -809,15 +802,6 @@ fn flip_toggle(app: &mut DistributionApp, ctx: &egui::Context, id: &ToggleId) {
             {
                 atlas.mesh_depth_enabled = false;
                 atlas.refresh_mesh_depth();
-            }
-            app.save_preferences();
-        }
-        UnfinishedBiomeMesh => {
-            app.unfinished.biome_mesh = !app.unfinished.biome_mesh;
-            if !app.unfinished.biome_mesh
-                && let Some(atlas) = &mut app.atlas
-            {
-                atlas.biome_mesh_enabled = false;
             }
             app.save_preferences();
         }
@@ -1312,16 +1296,6 @@ pub(crate) fn action_entries(app: &mut DistributionApp, ctx: &egui::Context) -> 
                 app,
                 T::MeshDepthUse,
                 "Mesh Depth",
-                &options,
-                false,
-            );
-        }
-        if app.unfinished.biome_mesh {
-            push_toggle(
-                &mut entries,
-                app,
-                T::BiomeMeshUse,
-                "Biome Mesh",
                 &options,
                 false,
             );
@@ -2377,14 +2351,6 @@ pub(crate) fn action_entries(app: &mut DistributionApp, ctx: &egui::Context) -> 
             app,
             T::UnfinishedMeshDepth,
             "Mesh Depth",
-            &path,
-            false,
-        );
-        push_toggle(
-            &mut entries,
-            app,
-            T::UnfinishedBiomeMesh,
-            "Biome Mesh",
             &path,
             false,
         );

@@ -11,7 +11,7 @@
 //! Web parity exclusions (desktop-only, by design): themes,
 //! terrain textures/models and Object Renders, save data, Small
 //! Caves, brine pools, temperature, alien
-//! arches, export, Mesh Depth, Biome Mesh and Depth Map Settings
+//! arches, export, Mesh Depth and Depth Map Settings
 //! controls (the shared applied depth state still renders here).
 //! Trim Map Edge and Terrain LOD are not exclusions: both mirror
 //! the desktop controls and defaults (Trim off, LOD on).
@@ -1164,10 +1164,10 @@ impl Data {
             crate::maps::depth_params()
         };
         let version = crate::maps::depth_version();
-        // Mesh Depth and Biome Mesh are desktop-only exclusions.
-        // The web map always shades from the height grid and draws
-        // the biome raster, even when those desktop features are
-        // enabled for this profile.
+        // Mesh Depth is a desktop-only exclusion. The web map
+        // always shades from the height grid and draws the biome
+        // raster, even when that desktop feature is enabled for
+        // this profile.
         // Biome Shading changes every mode's bake (flat biome
         // included), so it is part of every key; the shared
         // version also bumps, which is what the page polls.

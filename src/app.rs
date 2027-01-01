@@ -539,7 +539,6 @@ pub(crate) struct Unfinished {
     /// still imports with Events while it is hidden.
     pub(crate) progression: bool,
     pub(crate) mesh_depth: bool,
-    pub(crate) biome_mesh: bool,
     /// Show the Object Filters panel in Map. Off by default.
     pub(crate) show_object_filter_list: bool,
     pub(crate) mcp: bool,
@@ -2362,20 +2361,6 @@ impl DistributionApp {
                                 atlas.refresh_mesh_depth();
                             }
                         }
-                        if ui
-                            .checkbox(&mut self.unfinished.biome_mesh, "Biome Mesh")
-                            .hover_text_once("Show Biome Mesh in Map Options. Surface biome fill, borders, highlights and picking use reconstructed biome polygons instead of the raster. No reimport needed.")
-                            .changed()
-                            && !self.unfinished.biome_mesh
-                        {
-                            // Turning the feature off returns the
-                            // surface map to the biome raster
-                            // immediately; the cached polygons stay
-                            // for if it is turned back on.
-                            if let Some(atlas) = &mut self.atlas {
-                                atlas.biome_mesh_enabled = false;
-                            }
-                        }
                         ui.checkbox(
                             &mut self.unfinished.show_object_filter_list,
                             "Show Object Filter List",
@@ -3453,7 +3438,6 @@ impl eframe::App for DistributionApp {
                 && game_profile::active() == game_profile::Game::Subnautica;
             atlas.mesh_depth_enabled = self.unfinished.mesh_depth;
             atlas.refresh_mesh_depth();
-            atlas.biome_mesh_enabled = self.unfinished.biome_mesh;
             atlas.show_object_filter_list = self.unfinished.show_object_filter_list;
             // Object-render toggles keep their values while the feature
             // is off; consumption sites gate on object_renders_enabled

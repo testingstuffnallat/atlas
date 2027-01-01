@@ -16,7 +16,6 @@ mod base_planner;
 mod base_planner_collision;
 mod base_planner_energy;
 mod base_planner_rules;
-mod biome_mesh;
 mod common;
 mod companion;
 mod companion_data;

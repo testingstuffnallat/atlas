@@ -9,7 +9,6 @@ This guide describes how Atlas is divided up and the contracts that keep importe
 - [ARCHITECTURE.md](ARCHITECTURE.md) – source layout, background jobs, persistence, performance caches.
 - [BASE_BUILDING_RULES.md](BASE_BUILDING_RULES.md) and [BASE_PLACEMENT_RULES.md](BASE_PLACEMENT_RULES.md) – base planner integrity, power and placement evidence and limits.
 - [BELOW_ZERO_SUPPORT.md](BELOW_ZERO_SUPPORT.md) – historical Below Zero investigation and design evidence.
-- [BIOME_MESH.md](BIOME_MESH.md) – unfinished Biome Mesh behaviour, limits and authored-volume evidence.
 - [GUI_CONSISTENCY.md](GUI_CONSISTENCY.md) – shared chrome, layout rules and on-touch conventions.
 - [MCP.md](MCP.md) – MCP tools, limits and safety rules.
 - [MESH_DEPTH.md](MESH_DEPTH.md) and [MESH_DEPTH_PROTOTYPE.md](MESH_DEPTH_PROTOTYPE.md) – Mesh Depth feature and its prototype CLI.

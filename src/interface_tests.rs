@@ -1,23 +1,5 @@
 use super::*;
 #[test]
-fn biome_mesh_controls_are_gated_by_biome_mesh() {
-    // Settings carries the Unfinished gate and desktop Map Options
-    // shows the Biome Mesh toggle only inside the enabled branch.
-    // Biome Mesh is desktop surface only for now, so the web map
-    // has no row or payload handling for it.
-    let app = include_str!("app.rs");
-    assert!(app.contains("\"Biome Mesh\""));
-    let interaction = include_str!("map_screen/interaction.rs");
-    let gate = interaction.find("if self.biome_mesh_enabled {").unwrap();
-    let toggle = interaction[gate..].find("\"Biome Mesh\"").unwrap() + gate;
-    assert!(gate < toggle, "Biome Mesh toggle must sit inside the gate");
-    let web = include_str!("../web-map/index.html");
-    assert!(!web.contains("Biome Mesh"));
-    let script = include_str!("../web-map/app.js");
-    assert!(!script.contains("biomeMesh"));
-    assert!(!script.contains("biome_mesh"));
-}
-#[test]
 #[cfg_attr(
     not(feature = "game-data-tests"),
     ignore = "requires ATLAS_TEST_DATA game data"
@@ -806,12 +788,11 @@ fn unfinished_features_default_off_and_preferences_roundtrip() {
             && !flags.blueprint_fragments
             && !flags.progression
             && !flags.mesh_depth
-            && !flags.biome_mesh
             && !flags.mcp
     );
     // Preferences saved before Mesh Depth existed leave it off.
     let legacy: Unfinished = serde_json::from_str(r#"{"map_3d":true}"#).unwrap();
-    assert!(legacy.map_3d && !legacy.mesh_depth && !legacy.biome_mesh);
+    assert!(legacy.map_3d && !legacy.mesh_depth);
     let flags = Unfinished {
         map_3d: true,
         object_renders: true,
@@ -820,7 +801,6 @@ fn unfinished_features_default_off_and_preferences_roundtrip() {
         blueprint_fragments: true,
         progression: true,
         mesh_depth: true,
-        biome_mesh: true,
         show_object_filter_list: false,
         mcp: true,
     };
@@ -834,7 +814,6 @@ fn unfinished_features_default_off_and_preferences_roundtrip() {
             && loaded.blueprint_fragments
             && loaded.progression
             && loaded.mesh_depth
-            && loaded.biome_mesh
             && loaded.mcp
     );
 }
@@ -842,7 +821,7 @@ fn unfinished_features_default_off_and_preferences_roundtrip() {
 #[test]
 fn temperature_map_controls_are_gated_by_unfinished_temperature() {
     // The checkbox now lives in Settings → Unfinished, labelled
-    // Temperature, after Biome Mesh, rather
+    // Temperature, after Show Object Filter List, rather
     // than Appearance. Its existing per-game `show_temperature`
     // preference key and false default are unchanged, so an enabled
     // game stays enabled across the move.
@@ -870,11 +849,11 @@ fn temperature_map_controls_are_gated_by_unfinished_temperature() {
         .split("\"settings-debug\"")
         .next()
         .unwrap();
-    let biome_mesh = unfinished.find("\"Biome Mesh\"").unwrap();
+    let object_filter = unfinished.find("\"Show Object Filter List\"").unwrap();
     let temperature = unfinished.find("\"Temperature\"").unwrap();
     assert!(
-        biome_mesh < temperature,
-        "Temperature sits after Biome Mesh"
+        object_filter < temperature,
+        "Temperature sits after Show Object Filter List"
     );
     // MCP moved out of Unfinished into Debug, grouped with the
     // Debug checkboxes, with its collapsible list below them.

@@ -152,7 +152,6 @@ impl Atlas {
         if view.is_none() {
             self.ensure_save_map_imported();
         }
-        self.refresh_biome_mesh(ctx);
         if self.object_renders_enabled
             && self.aurora_visible
             && self.aurora_texture
@@ -597,15 +596,6 @@ impl Atlas {
                                             toggles_changed = true;
                                         }
                                         ui.weak(self.mesh_depth_note());
-                                    }
-                                    if self.biome_mesh_enabled {
-                                        if ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut self.biome_mesh_use, "Biome Mesh"))
-                                            .hover_text_once("Reconstruct surface biomes as polygons from the imported grid, with no reimport. Fill, borders, highlights and picking use the polygons. Surface only for now; other layers, the web map, the 3D map and exports still use the raster.")
-                                            .changed()
-                                        {
-                                            toggles_changed = true;
-                                        }
-                                        ui.weak(self.biome_mesh_note());
                                     }
                                     let available = self.terrain_textures_available;
                                     // Short badge in the same wrapped row;
@@ -1307,8 +1297,7 @@ impl Atlas {
                 if hovered != self.hover_biome {
                     self.hover_biome = hovered;
                     let existing = self.hover_highlight.take();
-                    self.hover_highlight = if self.biome_mesh_effective() || !self.biome_highlights
-                    {
+                    self.hover_highlight = if !self.biome_highlights {
                         None
                     } else {
                         self.highlight_texture(ctx, hovered, 22, existing)
@@ -1320,31 +1309,24 @@ impl Atlas {
                 let maxx = minx + self.meta.world_size;
                 let maxz = minz + self.meta.world_size;
                 self.update_floating_island_depth(ctx);
-                // Biome Mesh mode: polygon fill replaces the biome
-                // raster. With Depth Map on, the base becomes the
-                // neutral depth shading (height grid or Mesh Depth
-                // sidecar) and the fill is translucent over it, so
-                // biome colour is not tinted twice. Terrain
-                // Textures keeps its own rendering with no mesh
-                // fill, matching Biome Map there; mesh borders and
-                // highlights still draw over it.
-                let biome_mesh = self.biome_mesh_effective();
+                // With Depth Map on, the base is the depth
+                // shading (height grid or Mesh Depth sidecar),
+                // tinted by Biome Map when that is on and neutral
+                // otherwise; without it, the flat biome raster.
                 let mesh_image =
                     if self.depth_view_effective() && !self.terrain_textures_effective() {
-                        self.mesh_depth_texture(ctx, !self.biome_map_effective() || biome_mesh)
+                        self.mesh_depth_texture(ctx, !self.biome_map_effective())
                     } else {
                         None
                     };
                 let image = if let Some(mesh_image) = mesh_image {
                     Some(mesh_image)
                 } else if self.depth_view_effective() {
-                    Some(if self.biome_map_effective() && !biome_mesh {
+                    Some(if self.biome_map_effective() {
                         self.maps[self.layer.index()].depth_texture(ctx, &self.meta)
                     } else {
                         self.maps[self.layer.index()].neutral_depth(ctx, &self.meta)
                     })
-                } else if biome_mesh {
-                    None
                 } else {
                     self.biome_map_effective()
                         .then(|| self.maps[self.layer.index()].biome.id())
@@ -1357,7 +1339,7 @@ impl Atlas {
                     // Flat biome fill (Biome Map without Depth Map)
                     // fades with Biome Shading; depth textures bake
                     // the strength in and draw at full alpha.
-                    let flat_biome = !self.depth_view_effective() && !biome_mesh;
+                    let flat_biome = !self.depth_view_effective();
                     let tint = if flat_biome {
                         Color32::from_white_alpha(
                             (255.0 * crate::maps::biome_shading()).round() as u8
@@ -1380,32 +1362,7 @@ impl Atlas {
                 let colour_depth_active = crate::maps::depth_params().depth_colouring
                     && self.depth_view_effective()
                     && !textured;
-                let mesh_fill = biome_mesh && self.biome_map_effective() && !textured;
-                if mesh_fill {
-                    self.paint_biome_mesh(
-                        &painter,
-                        rect,
-                        screen,
-                        // Colour Depth: biome fill blends over the
-                        // ramp by the full Biome Shading strength
-                        // (0% pure ramp, 100% full tint), as in the
-                        // raster blend.
-                        ((if colour_depth_active {
-                            255.0
-                        } else if self.depth_view_effective() {
-                            160.0
-                        } else {
-                            255.0
-                        }) * crate::maps::biome_shading())
-                        .round() as u8,
-                        None,
-                        None,
-                    );
-                }
-                if self.grids_available
-                    && self.trim_map_edge
-                    && (textured || image.is_some() || mesh_fill)
-                {
+                if self.grids_available && self.trim_map_edge && (textured || image.is_some()) {
                     let mask = self.trim_mask_texture(ctx);
                     painter.image(
                         mask,
@@ -1428,17 +1385,7 @@ impl Atlas {
                     );
                 }
                 if self.grids_available && self.biome_borders {
-                    // Mesh borders are the same shared branch
-                    // polylines the fill faces are built from, so
-                    // border and fill edges coincide exactly.
-                    let segments: &[[[f32; 2]; 2]] = if biome_mesh {
-                        self.biome_mesh
-                            .as_ref()
-                            .map(|mesh| mesh.borders.as_slice())
-                            .unwrap_or_default()
-                    } else {
-                        self.biome_border_segments()
-                    };
+                    let segments: &[[[f32; 2]; 2]] = self.biome_border_segments();
                     for segment in segments {
                         let point = |p: [f32; 2]| {
                             let world = maps::contour_world(&self.meta, p);
@@ -1462,31 +1409,9 @@ impl Atlas {
                         }
                     }
                 }
-                if self.grids_available && self.biome_highlights && biome_mesh {
-                    if let Some(region) = self.hover_biome {
-                        self.paint_biome_mesh(
-                            &painter,
-                            rect,
-                            screen,
-                            22,
-                            Some(region),
-                            Some(Color32::from_rgba_unmultiplied(248, 226, 160, 22)),
-                        );
-                    }
-                    if let Some(region) = self.selected_biome {
-                        self.paint_biome_mesh(
-                            &painter,
-                            rect,
-                            screen,
-                            55,
-                            Some(region),
-                            Some(Color32::from_rgba_unmultiplied(248, 226, 160, 55)),
-                        );
-                    }
-                } else if self.grids_available && self.biome_highlights {
-                    // Rebuild raster highlight textures that mesh
-                    // mode skipped, so turning Biome Mesh off
-                    // restores hover and selected highlights at once.
+                if self.grids_available && self.biome_highlights {
+                    // Rebuild any missing raster highlight textures
+                    // so hover and selected highlights show at once.
                     if self.hover_highlight.is_none()
                         && let Some(region) = self.hover_biome
                     {
