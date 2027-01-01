@@ -2882,6 +2882,22 @@ impl Atlas {
                         painter.add(egui::Shape::mesh(outline));
                     }
                 }
+                // Every drawn piece carries its marker dot, not
+                // only pieces without a floor-plan shape: an
+                // observatory outline with no marker was the
+                // reported gap. Deck geometry is the exception;
+                // it is the surface pieces stand on, not a piece.
+                if entry.class != crate::save_map::EntryClass::Deck {
+                    let point = screen(entry.position[0], entry.position[2]);
+                    if rect.expand(12.0).contains(point) {
+                        painter.circle_filled(point, 3.2 * self.marker_scale, fill);
+                        painter.circle_stroke(
+                            point,
+                            5.0 * self.marker_scale,
+                            Stroke::new(1.2_f32, stroke),
+                        );
+                    }
+                }
                 if let Some(mouse) = mouse
                     && rect.contains(mouse)
                 {
