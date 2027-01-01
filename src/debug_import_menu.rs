@@ -393,6 +393,10 @@ pub(crate) struct Row {
     pub(crate) script_id: String,
     pub(crate) label: String,
     pub(crate) group: String,
+    /// Import Data names that reach this row (checkbox and card
+    /// labels from the registry), so searching the name shown in
+    /// Import Data finds the script behind it.
+    pub(crate) aliases: Vec<String>,
     pub(crate) section_key: Option<String>,
     pub(crate) intermediate_id: Option<String>,
     pub(crate) artifact: Option<atlas_core::map_artifacts::ArtifactRef>,
@@ -416,6 +420,121 @@ impl Row {
     fn deletable(&self) -> bool {
         self.state != ScriptState::NotImported || self.bytes > 0
     }
+}
+
+/// Title Case card name for a Basic card id (`base-planning`
+/// reads Base Planning, as the card itself is titled).
+fn card_title(card_id: &str) -> String {
+    card_id
+        .split('-')
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Import Data aliases for one section: every registry checkbox
+/// naming it and every Basic card naming it. The Map checkboxes
+/// sit inside the Map Features card in Import Data, so that card
+/// name reaches their sections too.
+fn section_aliases(section_key: &str) -> Vec<String> {
+    let registry = crate::import_registry::registry();
+    let mut aliases: Vec<String> = Vec::new();
+    let mut push = |alias: String| {
+        if !aliases.contains(&alias) {
+            aliases.push(alias);
+        }
+    };
+    for checkbox in &registry.checkboxes {
+        if checkbox.sections.iter().any(|key| key == section_key) {
+            push(checkbox.label.clone());
+            push(checkbox.id.clone());
+            if checkbox.id.starts_with("map-") {
+                push("Map Features".into());
+            }
+        }
+    }
+    for (card, sections) in &registry.basic_cards {
+        if sections.iter().any(|key| key == section_key) {
+            push(card_title(card));
+            push(card.clone());
+        }
+    }
+    aliases
+}
+
+/// Import Data aliases for one map artifact script, from the
+/// registry checkboxes naming its default artifact.
+fn artifact_aliases(artifact: &atlas_core::map_artifacts::ArtifactRef) -> Vec<String> {
+    let registry = crate::import_registry::registry();
+    let mut aliases: Vec<String> = Vec::new();
+    for checkbox in &registry.checkboxes {
+        let named = checkbox.artifacts.iter().any(|entry| {
+            // Registry artifact kinds spell the grid kind `grids`.
+            let kind = if entry.kind == "grids" {
+                "grid"
+            } else {
+                entry.kind.as_str()
+            };
+            kind == artifact.kind.as_str()
+                && entry.id == artifact.id
+                && entry.grid_id == artifact.grid_id
+        });
+        if named {
+            for alias in [checkbox.label.clone(), checkbox.id.clone()] {
+                if !aliases.contains(&alias) {
+                    aliases.push(alias);
+                }
+            }
+            if checkbox.id.starts_with("map-") && !aliases.iter().any(|a| a == "Map Features") {
+                aliases.push("Map Features".into());
+            }
+        }
+    }
+    aliases
+}
+
+/// Search normalisation: case and separator variants read alike,
+/// so `item-data`, `item_data` and `Item Data` are one query.
+fn normalise_search(text: &str) -> String {
+    text.to_lowercase()
+        .chars()
+        .map(|ch| if ch == '_' || ch == '-' { ' ' } else { ch })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// One row matches when every query term appears in its label,
+/// script id, section or intermediate key, group or Import Data
+/// aliases. An empty query matches every row.
+fn row_matches(row: &Row, query: &str) -> bool {
+    let query = normalise_search(query);
+    if query.is_empty() {
+        return true;
+    }
+    let mut haystack = vec![
+        row.label.clone(),
+        row.script_id.clone(),
+        row.group.clone(),
+    ];
+    if let Some(key) = &row.section_key {
+        haystack.push(key.clone());
+    }
+    if let Some(id) = &row.intermediate_id {
+        haystack.push(id.clone());
+    }
+    haystack.extend(row.aliases.iter().cloned());
+    let haystack = normalise_search(&haystack.join(" "));
+    query
+        .split_whitespace()
+        .all(|term| haystack.contains(term))
 }
 
 /// Group names in display order for one game: Shared Dependencies,
@@ -662,10 +781,28 @@ fn build_snapshot(
                     })
             })
             .map(str::to_owned);
+        let mut aliases = vec![script.purpose.clone()];
+        if let Some(key) = &section_key {
+            aliases.extend(section_aliases(key));
+        }
+        if let Some(artifact) = &artifact {
+            aliases.extend(artifact_aliases(artifact));
+        }
+        if let Some(id) = &intermediate_id
+            && let Some(intermediate) = registry
+                .intermediates
+                .iter()
+                .find(|intermediate| &intermediate.id == id)
+        {
+            aliases.push(intermediate.label.clone());
+        }
+        aliases.sort();
+        aliases.dedup();
         rows.push(Row {
             script_id: script.id.clone(),
             label,
             group,
+            aliases,
             section_key,
             intermediate_id,
             artifact,
@@ -712,6 +849,7 @@ pub(crate) enum Action {
 #[derive(Default)]
 pub(crate) struct DebugImportMenu {
     sort: Sort,
+    search: String,
     snapshot: Option<Snapshot>,
     confirm_delete: Option<String>,
     message: Option<String>,
@@ -815,7 +953,8 @@ impl DebugImportMenu {
         let mut action = None;
         let snapshot = self.snapshot.as_ref().expect("snapshot built above");
         let total_bytes = snapshot.total_bytes;
-        let groups = sorted_rows(&snapshot.rows, &snapshot.groups, self.sort);
+        let all_rows = snapshot.rows.clone();
+        let group_names = snapshot.groups.clone();
         let snapshot_message = snapshot.message.clone();
         let refreshing = snapshot.refreshing;
         if refreshing {
@@ -844,7 +983,36 @@ impl DebugImportMenu {
                             "Groups in fixed order, largest actual size first inside each group.",
                         );
                 });
-                crate::ui_polish::expand_collapse_all(ui, &mut open_override);
+                // Searching forces matching groups open below, so
+                // Expand/Collapse All is disabled until it clears.
+                let searching = !self.search.trim().is_empty();
+                crate::ui_polish::expand_collapse_all_enabled(
+                    ui,
+                    &mut open_override,
+                    !searching,
+                );
+                ui.allocate_ui_with_layout(
+                    egui::vec2(300.0, crate::ui_polish::row_height(ui)),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        crate::ui_polish::search_field(
+                            ui,
+                            &mut self.search,
+                            "Search scripts…",
+                        );
+                    },
+                );
+                if searching {
+                    let matches = all_rows
+                        .iter()
+                        .filter(|row| row_matches(row, &self.search))
+                        .count();
+                    ui.weak(if matches == 1 {
+                        "1 Match".to_owned()
+                    } else {
+                        format!("{matches} Matches")
+                    });
+                }
                 ui.strong(format!(
                     "Total Size: {}",
                     crate::format::size_bytes(total_bytes)
@@ -852,11 +1020,27 @@ impl DebugImportMenu {
                 .hover_text_once(format!("{total_bytes} bytes across every script row."));
                 ui.weak(game.label());
             });
+            let searching = !self.search.trim().is_empty();
+            let visible_rows: Vec<Row> = all_rows
+                .iter()
+                .filter(|row| row_matches(row, &self.search))
+                .cloned()
+                .collect();
+            let groups = sorted_rows(&visible_rows, &group_names, self.sort);
+            // Matches are never hidden behind a collapsed group.
+            let open_override = if searching {
+                Some(true)
+            } else {
+                open_override
+            };
             if let Some(message) = self.message.clone().or(snapshot_message) {
                 ui.colored_label(crate::ui_polish::GOLD(), message);
             }
             ui.add_space(crate::ui_polish::SPACE_SM);
             crate::ui_polish::central_scroll(ui, "debug-import-menu-scroll", |ui| {
+                if groups.is_empty() {
+                    crate::ui_polish::empty_state(ui, "No Matches");
+                }
                 for (group, rows) in &groups {
                     let group_bytes: u64 = rows.iter().map(|row| row.bytes).sum();
                     let title = format!("{group} ({})", crate::format::size_bytes(group_bytes));
@@ -1204,6 +1388,7 @@ mod tests {
             script_id: script_id.into(),
             label: script_id.into(),
             group: group.into(),
+            aliases: Vec::new(),
             section_key: None,
             intermediate_id: None,
             artifact: None,
@@ -1246,6 +1431,83 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["a", "d", "b"]
         );
+    }
+
+    #[test]
+    fn rows_are_complete_for_both_games_and_search_finds_item_data() {
+        for game in [atlas_core::Game::Subnautica, atlas_core::Game::BelowZero] {
+            let dir = temp_dir(game.id());
+            let snapshot = build_snapshot(game, &dir, &dir, &dir);
+            // Every supported section has exactly one row.
+            let mut section_keys: Vec<&str> = snapshot
+                .rows
+                .iter()
+                .filter_map(|row| row.section_key.as_deref())
+                .collect();
+            section_keys.sort_unstable();
+            let mut supported: Vec<&str> = crate::data_manager::parts_for(game)
+                .iter()
+                .map(|part| part.key.as_str())
+                .collect();
+            supported.sort_unstable();
+            assert_eq!(section_keys, supported, "{}", game.id());
+            // All fifteen intermediates and every artifact script.
+            assert_eq!(
+                snapshot
+                    .rows
+                    .iter()
+                    .filter(|row| row.intermediate_id.is_some())
+                    .count(),
+                15,
+                "{}",
+                game.id()
+            );
+            let artifact_scripts = crate::import_registry::registry()
+                .scripts
+                .iter()
+                .filter(|script| script.kind == "artifact")
+                .count();
+            assert_eq!(
+                snapshot
+                    .rows
+                    .iter()
+                    .filter(|row| row.artifact.is_some())
+                    .count(),
+                artifact_scripts,
+                "{}",
+                game.id()
+            );
+            // Subnautica-only sections are absent for Below Zero.
+            let has_lifepod = snapshot
+                .rows
+                .iter()
+                .any(|row| row.section_key.as_deref() == Some("lifepod"));
+            assert_eq!(
+                has_lifepod,
+                game == atlas_core::Game::Subnautica,
+                "{}",
+                game.id()
+            );
+            // Item Properties and Filters is findable by its
+            // label, section key, script id and Import Data names.
+            let item_data = snapshot
+                .rows
+                .iter()
+                .find(|row| row.script_id == "extract_item_data")
+                .unwrap();
+            assert_eq!(item_data.group, "Map");
+            for query in [
+                "Item Properties and Filters",
+                "item-data",
+                "extract_item_data",
+                "Map Objects",
+                "Map Features",
+            ] {
+                assert!(row_matches(item_data, query), "{query} for {}", game.id());
+            }
+            assert!(!row_matches(item_data, "Crafting"));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
