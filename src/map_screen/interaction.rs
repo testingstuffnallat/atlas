@@ -2308,8 +2308,6 @@ impl Atlas {
     }
 
     fn biome_legend_content(&self, ui: &mut egui::Ui) {
-        crate::ui_polish::badge(ui, "2D + Batch Biome", crate::ui_polish::MUTED())
-            .hover_text_once("Atmosphere volumes are not modelled.");
         if !self.grids_available {
             ui.weak("No Terrain Grid");
         }
@@ -2469,14 +2467,16 @@ impl Atlas {
         let Some(panel) = self.legend_panel else {
             return;
         };
+        // Fixed legend size for both panels: never auto-resize
+        // to content and stay stuck at that size.
         let width = 260.0_f32.min((rect.width() - MARGIN * 2.0).max(120.0));
         let max_height = (rect.height() - size.y - MARGIN * 3.0).max(80.0);
-        let height = self.legend_panel_height.clamp(80.0, max_height);
+        let height = 420.0_f32.min(max_height);
         let pos = egui::pos2(
             (rect.right() - MARGIN - width).max(rect.left() + MARGIN),
             (outer.top() - GAP - height).max(rect.top() + MARGIN),
         );
-        let response = egui::Area::new(egui::Id::new("map-legend-panel"))
+        egui::Area::new(egui::Id::new("map-legend-panel"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .default_size(Vec2::new(width, height))
@@ -2498,15 +2498,14 @@ impl Atlas {
                         ui.set_width(width - crate::ui_polish::CARD_MARGIN * 2.0);
                         ui.strong(panel.title());
                         crate::ui_polish::vertical_scroll_area()
-                            .max_height(max_height - 40.0)
-                            .auto_shrink([false, true])
+                            .max_height((height - 40.0).max(40.0))
+                            .auto_shrink([false, false])
                             .show(ui, |ui| match panel {
                                 LegendPanel::BiomeLegend => self.biome_legend_content(ui),
                                 LegendPanel::MarkerColours => self.marker_colours_content(ui),
                             });
                     });
             });
-        self.legend_panel_height = response.response.rect.height();
     }
 
     fn paint_save_floor_plans(

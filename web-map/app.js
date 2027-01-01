@@ -2267,9 +2267,6 @@ function renderLegendAndColours() {
 function renderBiomeLegend() {
   const legend = $("biome-legend");
   legend.textContent = "";
-  const badge = element("span", "2D + Batch Biome", "badge");
-  badge.title = "Atmosphere volumes are not modelled.";
-  legend.append(badge);
   const layer = state.meta.layers[layerIndex()];
   layer.regions.forEach((name, index) => {
     const row = element("div", biomeLabel(name, index), "legend-row");

@@ -373,7 +373,6 @@ pub(crate) struct Atlas {
     /// Colours), toggled by the bottom-right map buttons.
     pub(crate) legend_panel: Option<LegendPanel>,
     pub(crate) legend_icons: Option<[egui::TextureHandle; 2]>,
-    pub(crate) legend_panel_height: f32,
     pub(crate) left_panel: crate::ui_polish::HideablePanel,
     pub(crate) right_panel: crate::ui_polish::HideablePanel,
     pub(crate) small_caves: bool,
@@ -944,7 +943,6 @@ impl Atlas {
             // buttons fit on one line without wrapping.
             legend_panel: None,
             legend_icons: None,
-            legend_panel_height: 240.0,
             left_panel: crate::ui_polish::HideablePanel::new(360.0),
             right_panel: crate::ui_polish::HideablePanel::new(
                 crate::ui_polish::INSPECTOR_SIDEBAR.default,
