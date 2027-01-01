@@ -307,7 +307,11 @@ impl Atlas {
         let can_forward = self.inspect_history.can_forward();
         let mut go_back = false;
         let mut go_forward = false;
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        // Align::Min, never Center: a centred right-to-left row
+        // expands to the full available height, which pushed the
+        // empty-state arrows to the vertical middle of a huge
+        // card and the "Select a marker" text below the fold.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
             // Right-to-left: Forward first, so Back sits left of
             // Forward with the pair pinned to the right edge.
             go_forward = arrow_button(ui, true, can_forward, "Forward");
