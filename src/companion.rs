@@ -871,10 +871,18 @@ impl Dashboard {
                             // Each item is its own collapsible
                             // card, collapsed by default, with
                             // the shared header/animation. The
-                            // icon, name and Find on Map stay in
-                            // the header; searching force-opens
-                            // matching items without touching the
-                            // remembered open set.
+                            // icon, name, badges and Find on Map
+                            // stay in the header; searching
+                            // force-opens matching items without
+                            // touching the remembered open set.
+                            // One badge per distinct state, in
+                            // catalogue order.
+                            let mut categories: Vec<&str> = Vec::new();
+                            for (_, r) in &item.records {
+                                if !categories.contains(&r.category.as_str()) {
+                                    categories.push(&r.category);
+                                }
+                            }
                             let mut item_header =
                                 crate::ui_polish::CollapsingCustomHeader::with_open(
                                     ui,
@@ -910,23 +918,9 @@ impl Dashboard {
                                         });
                                     }
                                 });
-                                toggle
-                            });
-                            if item_header.toggled()
-                                && !self.resource_open_items.remove(item.tech)
-                            {
-                                self.resource_open_items.insert(item.tech.to_owned());
-                            }
-                            item_header.body(ui, |ui| {
-                                // One badge per distinct state, in
-                                // catalogue order, wrapping instead of
-                                // widening the card.
-                                let mut categories: Vec<&str> = Vec::new();
-                                for (_, r) in &item.records {
-                                    if !categories.contains(&r.category.as_str()) {
-                                        categories.push(&r.category);
-                                    }
-                                }
+                                // Badges stay visible while the
+                                // item is collapsed, wrapping
+                                // instead of widening the card.
                                 ui.horizontal_wrapped(|ui| {
                                     for category in &categories {
                                         badge(
@@ -943,6 +937,14 @@ impl Dashboard {
                                         );
                                     }
                                 });
+                                toggle
+                            });
+                            if item_header.toggled()
+                                && !self.resource_open_items.remove(item.tech)
+                            {
+                                self.resource_open_items.insert(item.tech.to_owned());
+                            }
+                            item_header.body(ui, |ui| {
                                 let renewable = categories
                                     .iter()
                                     .any(|c| !matches!(*c, "unknown" | "consumed"));

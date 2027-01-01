@@ -239,9 +239,10 @@ fn renewables_items_start_collapsed_and_expand_from_their_header() {
     d.view = View::Resources;
     frame(&mut d, &ctx, &root, vec![]);
     let (out, _) = frame(&mut d, &ctx, &root, vec![]);
-    // Header (icon slot, name, Find on Map) shows; the body
-    // rule stays hidden until the item is expanded.
+    // Header (icon slot, name, badges, Find on Map) shows;
+    // the body rule stays hidden until the item is expanded.
     let header = position(&out, "Test seed");
+    position(&out, "Grow");
     position(&out, "Find on Map");
     assert!(
         !out.shapes.iter().any(|s| matches!(
@@ -255,6 +256,19 @@ fn renewables_items_start_collapsed_and_expand_from_their_header() {
     assert!(d.resource_open_items.contains("Seed"));
     let (out, _) = frame(&mut d, &ctx, &root, vec![]);
     position(&out, "Can be planted.");
+    // The badge lives in the header only, not repeated in
+    // the expanded body.
+    assert_eq!(
+        out.shapes
+            .iter()
+            .filter(|s| matches!(
+                &s.shape,
+                egui::Shape::Text(t) if t.galley.text() == "Grow"
+            ))
+            .count(),
+        1,
+        "expanded renewables item repeats its header badge in the body"
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 #[test]
