@@ -1022,12 +1022,14 @@ impl Planner {
         if saves::component_count(&plan) > saves::MAX_PLAN_COMPONENTS {
             return Err("Base design contains too many pieces.".into());
         }
+        // Free placements are arbitrary placed items (a doll,
+        // a dropped tool), not builder catalogue pieces, so
+        // they never block loading a saved base.
         for tech in plan
             .placements
             .iter()
             .map(|p| &p.tech)
             .chain(plan.attachments.iter().map(|p| &p.tech))
-            .chain(plan.free_placements.iter().map(|p| &p.tech))
         {
             if rules::find_piece(&self.data.pieces, tech).is_none() {
                 return Err(format!(

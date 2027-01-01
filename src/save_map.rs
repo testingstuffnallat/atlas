@@ -870,7 +870,33 @@ impl Cache {
                 // containment) over the authored variant shape.
                 let mut represented_by_plan: HashSet<usize> = owned
                     .iter()
-                    .filter(|object| is_subhost(object, &object_by_id))
+                    .filter(|object| {
+                        is_subhost(object, &object_by_id)
+                            // The planter host's serialized parent
+                            // can be the base root, not the
+                            // containment, so the ancestor check
+                            // misses it. A storage object with no
+                            // Constructable whose tech a plan
+                            // entry already draws at that spot is
+                            // that entry's sub-host.
+                            || (object.is_storage()
+                                && !object.components.iter().any(|component| {
+                                    component == "Constructable"
+                                        || component == "ConstructableBase"
+                                })
+                                && plan_counts
+                                    .keys()
+                                    .any(|tech| tech_matches(tech, &object.tech))
+                                && owned.iter().any(|host| {
+                                    host.index != object.index
+                                        && host.components.iter().any(|component| {
+                                            component == "Constructable"
+                                                || component == "ConstructableBase"
+                                        })
+                                        && tech_matches(&host.tech, &object.tech)
+                                        && distance(host.position, object.position) < 5.0
+                                }))
+                    })
                     .map(|object| object.index)
                     .collect();
                 if structure.is_base() {
@@ -2383,7 +2409,7 @@ mod tests {
                 // TechType derived from its ancestor, Storage kind,
                 // no Constructable. Represented by the host entry,
                 // never an excess entry of its own.
-                {"id":"c","parent_id":"a","owner_id":"base-1","tech":"Chair","name":"Chair","category":"Storage","object_kind":"Storage","position":[0,0,0],"rotation":[0,0,0,1],"scale":[1,1,1],"active":true,"stored":false,"attached":false,"components":[]}
+                {"id":"c","parent_id":"base-1","owner_id":"base-1","tech":"Chair","name":"Chair","category":"Storage","object_kind":"Storage","position":[0,0,0],"rotation":[0,0,0,1],"scale":[1,1,1],"active":true,"stored":false,"attached":false,"components":[]}
             ],
             "signals": []
         });

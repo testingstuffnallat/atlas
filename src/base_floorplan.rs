@@ -2248,22 +2248,8 @@ fn floorplan_geometry(
                     continue;
                 }
                 if entry.polygons.is_empty() {
-                    let point = project([entry.position[0], entry.position[2]]);
-                    let radius = (scale * 1.1).clamp(3.0, 9.0);
-                    builder.add_disc(point, radius, alpha(base, fill_alpha));
-                    let ring: Vec<Pos2> = (0..24)
-                        .map(|step| {
-                            let angle = step as f32 / 24.0 * std::f32::consts::TAU;
-                            point + egui::vec2(angle.cos(), angle.sin()) * radius
-                        })
-                        .collect();
-                    builder.add_ring(&ring, 1.2, alpha(base, 255));
-                    builder.add_segment(
-                        point + egui::vec2(-radius * 0.55, -radius * 0.55),
-                        point + egui::vec2(radius * 0.55, radius * 0.55),
-                        1.2,
-                        alpha(Color32::WHITE, fill_alpha),
-                    );
+                    // No placeholder marker for unknown or
+                    // shapeless entries.
                     continue;
                 }
                 for (exterior, holes) in &entry.polygons {

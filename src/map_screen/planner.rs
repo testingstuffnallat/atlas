@@ -619,19 +619,20 @@ impl MapPlanner {
         }
         bounds
     }
-    fn hit(&mut self, world: [f32; 2]) -> Option<usize> {
+    fn hit(&mut self, world: [f32; 2], scale: f32) -> Option<usize> {
+        // Screen-space tolerance: at far zoom a whole plan can
+        // be a few pixels wide, so exact polygon picking made
+        // moving/rotating effectively close-zoom only. Ten
+        // screen pixels of slack around the footprint bounds
+        // keeps the same feel at any zoom.
+        let tolerance = if scale > 0.0 { 10.0 / scale } else { 0.0 };
         for index in (0..self.placements.len()).rev() {
             let local = self.placements[index].world_to_local(world);
             let hit = self.cached(index).is_some_and(|cached| {
-                cached
-                    .polygons
-                    .iter()
-                    .any(|(ring, _, _)| point_in_ring(local, ring))
-                    || (cached.polygons.is_empty()
-                        && local[0] >= cached.bounds[0]
-                        && local[0] <= cached.bounds[2]
-                        && local[1] >= cached.bounds[1]
-                        && local[1] <= cached.bounds[3])
+                local[0] >= cached.bounds[0] - tolerance
+                    && local[0] <= cached.bounds[2] + tolerance
+                    && local[1] >= cached.bounds[1] - tolerance
+                    && local[1] <= cached.bounds[3] + tolerance
             });
             if hit {
                 return Some(index);
@@ -802,9 +803,11 @@ impl MapPlanner {
                     }
                 });
             }
-            ui.weak(
-                "Drag or WASD to move (Shift 10 m), ↑/↓ depth (Shift 10 m), drag the handle to rotate (Shift snaps 15°).",
-            );
+            if self.selected.is_some() {
+                ui.weak(
+                    "Drag or WASD to move (Shift 10 m), Up/Down depth (Shift 10 m), Left/Right or drag the handle to rotate (Shift snaps 15°).",
+                );
+            }
         }
     }
 
@@ -813,7 +816,13 @@ impl MapPlanner {
     /// depth (1 m, Shift 10 m), copy/cut/paste use the command
     /// modifier. Returns true when a key was consumed.
     pub(crate) fn keys(&mut self, ctx: &egui::Context, centre: [f32; 2]) -> bool {
-        if ctx.memory(|memory| memory.focused().is_some()) {
+        // Only a focused text field blocks these keys; a
+        // focused button (e.g. after clicking Copy) must not.
+        let text_editing = ctx
+            .memory(|memory| memory.focused())
+            .and_then(|id| egui::TextEdit::load_state(ctx, id))
+            .is_some();
+        if text_editing {
             return false;
         }
         if self.selected.is_some()
@@ -840,19 +849,32 @@ impl MapPlanner {
                 1.0
             };
             let mut moved = false;
-            for (key, delta) in [
-                (egui::Key::W, [0.0, step]),
-                (egui::Key::S, [0.0, -step]),
-                (egui::Key::A, [-step, 0.0]),
-                (egui::Key::D, [step, 0.0]),
-            ] {
-                if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, key))
-                    || ctx.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, key))
-                {
-                    self.placements[index].position[0] += delta[0];
-                    self.placements[index].position[1] += delta[1];
-                    moved = true;
+            // Held-key movement like the 3D planner camera:
+            // simultaneous keys combine, so diagonals work.
+            // 10 m/s, Shift 100 m/s, diagonal normalised.
+            let direction = ctx.input(|input| {
+                let mut direction = [0.0_f32; 2];
+                for (key, delta) in [
+                    (egui::Key::W, [0.0, 1.0]),
+                    (egui::Key::S, [0.0, -1.0]),
+                    (egui::Key::A, [-1.0, 0.0]),
+                    (egui::Key::D, [1.0, 0.0]),
+                ] {
+                    if input.key_down(key) {
+                        direction[0] += delta[0];
+                        direction[1] += delta[1];
+                    }
                 }
+                direction
+            });
+            if direction != [0.0, 0.0] {
+                let length = (direction[0] * direction[0] + direction[1] * direction[1]).sqrt();
+                let speed = if step > 1.0 { 100.0 } else { 10.0 };
+                let dt = ctx.input(|input| input.stable_dt).min(0.1);
+                self.placements[index].position[0] += direction[0] / length * speed * dt;
+                self.placements[index].position[1] += direction[1] / length * speed * dt;
+                moved = true;
+                ctx.request_repaint();
             }
             // Depth is signed Y: Up raises the plan toward (or
             // above) the surface, Down lowers it.
@@ -864,22 +886,67 @@ impl MapPlanner {
                     moved = true;
                 }
             }
+            // Left/Right rotate 1 degree; Shift snaps to the
+            // next 15 degree step in that direction.
+            let shift = ctx.input(|input| input.modifiers.shift);
+            for (key, direction) in [(egui::Key::ArrowLeft, -1.0), (egui::Key::ArrowRight, 1.0)] {
+                if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, key))
+                    || ctx.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, key))
+                {
+                    let current = self.placements[index].rotation_deg;
+                    self.placements[index].rotation_deg = if shift {
+                        let snapped = if direction > 0.0 {
+                            ((current / 15.0).floor() + 1.0) * 15.0
+                        } else {
+                            ((current / 15.0).ceil() - 1.0) * 15.0
+                        };
+                        snapped.rem_euclid(360.0)
+                    } else {
+                        (current + direction).rem_euclid(360.0)
+                    };
+                    moved = true;
+                }
+            }
             if moved {
                 self.dirty = true;
                 self.save();
                 return true;
             }
         }
-        let command = egui::Modifiers::COMMAND;
-        if ctx.input_mut(|input| input.consume_key(command, egui::Key::C)) {
+        // Cmd/Ctrl+C/X/V arrive as native Copy/Cut/Paste
+        // events on some platforms, not as key events.
+        let (copy, cut, paste) = ctx.input_mut(|input| {
+            let (mut copy, mut cut, mut paste) = (false, false, false);
+            input.events.retain(|event| match event {
+                egui::Event::Copy => {
+                    copy = true;
+                    false
+                }
+                egui::Event::Cut => {
+                    cut = true;
+                    false
+                }
+                egui::Event::Paste(_) => {
+                    paste = true;
+                    false
+                }
+                _ => true,
+            });
+            let command = egui::Modifiers::COMMAND;
+            copy |= input.consume_key(command, egui::Key::C);
+            cut |= input.consume_key(command, egui::Key::X);
+            paste |= input.consume_key(command, egui::Key::V);
+            (copy, cut, paste)
+        });
+        if copy {
             self.copy_selected(false);
             return true;
         }
-        if ctx.input_mut(|input| input.consume_key(command, egui::Key::X)) {
+        if cut {
             self.copy_selected(true);
             return true;
         }
-        if ctx.input_mut(|input| input.consume_key(command, egui::Key::V)) {
+        if paste {
             self.paste(centre);
             return true;
         }
@@ -920,6 +987,13 @@ impl MapPlanner {
             return false;
         };
         let world = unproject([(mouse - mid).x, (mouse - mid).y], centre, scale);
+        // Pick where the press began, not where the drag
+        // threshold was crossed: at far zoom that offset can
+        // be wider than the whole plan.
+        let press = ctx
+            .input(|input| input.pointer.press_origin())
+            .unwrap_or(mouse);
+        let press_world = unproject([(press - mid).x, (press - mid).y], centre, scale);
         if response.drag_started()
             && let Some(index) = self.selected
             && index < self.placements.len()
@@ -935,7 +1009,7 @@ impl MapPlanner {
             }
         }
         if response.drag_started()
-            && let Some(index) = self.hit(world)
+            && let Some(index) = self.hit(press_world, scale)
         {
             self.selected = Some(index);
             self.dragging = Some(DragKind::Move);
@@ -980,7 +1054,7 @@ impl MapPlanner {
                     return true;
                 }
             }
-            if let Some(index) = self.hit(world) {
+            if let Some(index) = self.hit(press_world, scale) {
                 // Reselect by clicking any placed plan.
                 self.selected = Some(index);
                 return true;
@@ -1194,8 +1268,11 @@ impl MapPlanner {
                     );
                 }
             }
+            if !selected {
+                continue;
+            }
             // Label over the terrain: name, depth, coordinates
-            // and rotation for every placed plan.
+            // and rotation, selected plan only.
             let bounds = self.bounds_world(index);
             let label_pos = screen((bounds[0] + bounds[2]) * 0.5, bounds[3])
                 - egui::vec2(0.0, if selected { 42.0 } else { 8.0 });
@@ -1316,7 +1393,26 @@ mod tests {
     }
 
     #[test]
-    fn wasd_moves_one_metre_and_shift_ten() {
+    fn hit_tolerance_is_screen_space_at_far_zoom() {
+        let mut planner = MapPlanner {
+            placements: vec![placement()],
+            ..Default::default()
+        };
+        planner.cache = vec![Some(CachedPlan {
+            polygons: Vec::new(),
+            bounds: [0.0, 0.0, 20.0, 10.0],
+        })];
+        // Placement centre (100,200), origin (10,20), rotated
+        // 90 degrees: local (30,20) is 10 m past the bounds.
+        let world = planner.placements[0].local_to_world([30.0, 20.0]);
+        // At 0.1 px/m, 10 px tolerance is 100 m: hit.
+        assert_eq!(planner.hit(world, 0.1), Some(0));
+        // At 10 px/m, tolerance is 1 m: miss.
+        assert_eq!(planner.hit(world, 10.0), None);
+    }
+
+    #[test]
+    fn wasd_held_keys_move_diagonally() {
         let mut planner = MapPlanner {
             placements: vec![placement()],
             selected: Some(0),
@@ -1342,9 +1438,10 @@ mod tests {
             );
         };
         run(&mut planner, egui::Key::W, egui::Modifiers::NONE);
-        assert_eq!(planner.placements[0].position, [100.0, 201.0]);
+        let after_w = planner.placements[0].position;
+        assert!(after_w[1] > 200.0 && after_w[0] == 100.0);
         run(&mut planner, egui::Key::D, egui::Modifiers::SHIFT);
-        assert_eq!(planner.placements[0].position, [110.0, 201.0]);
+        assert!(planner.placements[0].position[0] > 100.0);
         assert_eq!(planner.placements[0].depth, -42.0);
     }
 
@@ -1386,6 +1483,63 @@ mod tests {
         planner.selected = None;
         run(&mut planner, egui::Key::ArrowUp, egui::Modifiers::NONE);
         assert_eq!(planner.placements[0].depth, -41.0);
+    }
+
+    #[test]
+    fn native_clipboard_events_and_arrow_rotation() {
+        let mut planner = MapPlanner {
+            placements: vec![placement()],
+            selected: Some(0),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let run_event = |planner: &mut MapPlanner, event: egui::Event| {
+            let modifiers = match &event {
+                egui::Event::Key { modifiers, .. } => *modifiers,
+                _ => egui::Modifiers::NONE,
+            };
+            let _ = ctx.run(
+                egui::RawInput {
+                    events: vec![event],
+                    modifiers,
+                    ..Default::default()
+                },
+                |ctx| {
+                    planner.keys(ctx, [0.0, 0.0]);
+                },
+            );
+        };
+        run_event(&mut planner, egui::Event::Copy);
+        run_event(&mut planner, egui::Event::Paste("x".into()));
+        assert_eq!(planner.placements.len(), 2);
+        assert_eq!(planner.selected, Some(1));
+        run_event(&mut planner, egui::Event::Cut);
+        assert_eq!(planner.placements.len(), 1);
+        // Arrow rotation: 1 degree, Shift to next 15.
+        planner.selected = Some(0);
+        planner.placements[0].rotation_deg = 10.0;
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        run_event(
+            &mut planner,
+            key(egui::Key::ArrowRight, egui::Modifiers::NONE),
+        );
+        assert_eq!(planner.placements[0].rotation_deg, 11.0);
+        run_event(
+            &mut planner,
+            key(egui::Key::ArrowRight, egui::Modifiers::SHIFT),
+        );
+        assert_eq!(planner.placements[0].rotation_deg, 15.0);
+        run_event(
+            &mut planner,
+            key(egui::Key::ArrowLeft, egui::Modifiers::SHIFT),
+        );
+        assert_eq!(planner.placements[0].rotation_deg, 0.0);
     }
 
     #[test]
