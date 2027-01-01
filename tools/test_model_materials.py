@@ -22,6 +22,29 @@ class MaterialTests(unittest.TestCase):
         self.assertEqual(glass["alpha_mode"], 2)
         self.assertFalse(glass["depth_write"])
         self.assertEqual(render_state(doc(_EnableCutOff=1, _Cutoff=0.3))["cutoff"], 0.3)
+        # _Mode wins over stale flags/factors from an earlier mode.
+        self.assertEqual(
+            render_state(doc(_Mode=0, _EnableCutOff=1, _SrcBlend=5, _DstBlend=10))[
+                "alpha_mode"
+            ],
+            0,
+        )
+        self.assertEqual(
+            render_state(doc(_Mode=1, _SrcBlend=5, _DstBlend=10))["alpha_mode"], 1
+        )
+        self.assertEqual(
+            render_state(doc(_Mode=2, _EnableCutOff=1))["alpha_mode"], 2
+        )
+        self.assertEqual(
+            render_state(doc(_Mode=3, _EnableCutOff=1, _ZWrite=0))["alpha_mode"], 2
+        )
+        # Without _Mode the cutout flag, then blend factors, classify.
+        self.assertEqual(render_state(doc(_EnableCutOff=1))["alpha_mode"], 1)
+        self.assertEqual(
+            render_state(doc(_SrcBlend=5, _DstBlend=10))["alpha_mode"], 2
+        )
+        self.assertEqual(render_state(doc())["alpha_mode"], 0)
+        self.assertEqual(render_state(doc(_Mode=0))["material_version"], 4)
         # Cull mode must reach planner sidecars: reverse interior
         # polygons drawn two-sided plug window openings.
         self.assertEqual(render_state(doc(_Cull=1))["cull_mode"], 1)
