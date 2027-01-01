@@ -33,38 +33,42 @@ from fs_utils import ensure_dir, normalize_command, normalize_env, run_child
 
 
 def prepare_skin(args, folder: Path, root_override, links=None):
-    """Return renderer-ID -> posed root-local vertices; leave rigid meshes alone."""
+    """Return posed root-local vertices per skinned renderer instance.
+
+    Keys are ``source|renderer PathID|instance_key`` so a skinned
+    prefab spawned twice poses per instance; build_model looks the
+    same key up. Plain PrefabSpawn separate roots are walked like
+    authored children, so an optimized skin inside a spawned prefab
+    (or under an Animator above the spawn edge) is baked instead of
+    falling back to rigid bind-pose geometry. Rigid meshes are left
+    alone.
+    """
+    from extract_encyclopedia_prefabs import PrefabHierarchy
+
     root, source = root_override
-    rows = [row for row in index(folder) if row[3] == source and row[4]]
-    transforms = {}
-    go_transform = {}
+    assets = index(folder)
+    rows = [row for row in assets if row[3] == source and row[4]]
+    state_path = folder / "render-state.json"
+    state = json_file(state_path) if state_path.is_file() else {}
+    hierarchy = PrefabHierarchy(
+        assets,
+        links,
+        kinds=("Transform", "RectTransform", "GameObject", "SkinnedMeshRenderer"),
+        mono_behaviours="spawn",
+        state=state if isinstance(state, dict) else {},
+        root_source=source,
+    )
+    hierarchy.load_source(source)
+    if (source, root) not in hierarchy.go_transform:
+        return {}
+    # (renderer document, node) per reachable optimized-skin instance.
     skinned = []
-    for ident, _name, kind, _src, path in rows:
-        if kind not in ("Transform", "SkinnedMeshRenderer"):
-            continue
-        doc = json_file(path)
-        if kind == "Transform":
-            transforms[ident] = doc
-            go_transform[int(doc["m_GameObject"]["m_PathID"])] = ident
-        elif not doc.get("m_Bones"):
-            skinned.append(doc)
-    if not skinned:
-        return {}
-    root_tid = go_transform.get(root)
-    if root_tid is None:
-        return {}
-
-    def descendant(renderer):
-        tid = go_transform.get(int(renderer["m_GameObject"]["m_PathID"]))
-        seen = set()
-        while tid in transforms and tid not in seen:
-            if tid == root_tid:
-                return True
-            seen.add(tid)
-            tid = int(transforms[tid]["m_Father"]["m_PathID"])
-        return False
-
-    skinned = [renderer for renderer in skinned if descendant(renderer)]
+    for node in hierarchy.walk((source, root), np.eye(4).tolist()):
+        for _asset_index, kind, document in hierarchy.components.get(
+            node["go"], []
+        ):
+            if kind == "SkinnedMeshRenderer" and not document.get("m_Bones"):
+                skinned.append((document, node))
     if not skinned:
         return {}
     # The view references the shared model batch's original source dump. Its
@@ -106,70 +110,67 @@ def prepare_skin(args, folder: Path, root_override, links=None):
                 stdout=log,
                 stderr=log,
             )
-    records = json_file(output).get(source, {})
-    animators = {
-        int(row["game_object"]): row
-        for row in records.values()
-        if row.get("kind") == "Animator"
-        and row.get("avatar")
-        and row.get("game_object")
+    # One staged bundle can hold several serialized sources, including
+    # a spawned prefab's; records are source-qualified like every
+    # other identity. A spawned source in another bundle has no
+    # records here and its skin stays rigid rather than guessed.
+    document = json_file(output)
+    records_by_source = {
+        loaded: document.get(loaded, {})
+        for loaded in hierarchy.loaded_sources
+        if isinstance(document, dict)
     }
-    worlds = {root_tid: np.eye(4)}
-
-    def world(tid, seen=None):
-        if tid in worlds:
-            return worlds[tid]
-        seen = set() if seen is None else seen
-        if tid not in transforms or tid in seen:
-            return None
-        seen.add(tid)
-        doc = transforms[tid]
-        if doc["m_Father"].get("m_FileID", 0):
-            return None
-        parent = world(int(doc["m_Father"]["m_PathID"]), seen)
-        if parent is None:
-            return None
-        worlds[tid] = parent @ np.asarray(
-            matrix(doc["m_LocalPosition"], doc["m_LocalRotation"], doc["m_LocalScale"])
-        )
-        return worlds[tid]
+    animators = {}
+    for animator_source, records in records_by_source.items():
+        for row in records.values():
+            if (
+                row.get("kind") == "Animator"
+                and row.get("avatar")
+                and row.get("game_object")
+            ):
+                animators[(animator_source, int(row["game_object"]))] = row
 
     mesh_index = json_file(folder / "mesh-index.json")
     result = {}
     avatar_cache = {}
     palette_cache = {}
-    for renderer in skinned:
+    for renderer, node in skinned:
+        go = node["go"]
         rid = str(renderer["m_PathID"])
         pointer = renderer["m_Mesh"]
         target = (
-            source
+            go[0]
             if not pointer.get("m_FileID", 0)
-            else (links or {}).get((source, pointer["m_FileID"]))
+            else (links or {}).get((go[0], pointer["m_FileID"]))
         )
-        # This source reader intentionally does not guess cross-bundle avatars.
-        if target != source:
-            continue
-        mesh = records.get(str(pointer["m_PathID"]), {})
+        mesh = records_by_source.get(target, {}).get(
+            str(pointer["m_PathID"]), {}
+        )
         if not mesh.get("bind_pose") or not mesh.get("skin"):
             continue
-        tid = go_transform.get(int(renderer["m_GameObject"]["m_PathID"]))
-        renderer_tid = tid
         animator = None
-        while tid in transforms:
-            go = int(transforms[tid]["m_GameObject"]["m_PathID"])
-            if go in animators:
-                animator = animators[go]
+        animator_world = None
+        for ancestor, ancestor_world in zip(
+            reversed(node["family"]), reversed(node["family_worlds"])
+        ):
+            if ancestor in animators:
+                animator = animators[ancestor]
+                animator_source = ancestor[0]
+                animator_world = np.asarray(ancestor_world, dtype=float)
                 break
-            tid = int(transforms[tid]["m_Father"]["m_PathID"])
         if animator is None:
             continue
         avatar_pointer = animator["avatar"]
         if avatar_pointer.get("file_id", 0):
             raise ValueError("Cross-bundle optimized Avatar is unsupported")
-        avatar_key = avatar_pointer["path_id"]
+        avatar_key = (animator_source, avatar_pointer["path_id"])
         by_hash = avatar_cache.get(avatar_key)
         if by_hash is None:
-            avatar = records.get(avatar_key, {}).get("skeleton")
+            avatar = (
+                records_by_source.get(animator_source, {})
+                .get(avatar_pointer["path_id"], {})
+                .get("skeleton")
+            )
             if not avatar:
                 raise ValueError("Optimized skin Avatar skeleton is missing")
             nodes = avatar["m_AvatarSkeleton"]["m_Node"]
@@ -178,9 +179,9 @@ def prepare_skin(args, folder: Path, root_override, links=None):
             if not (len(nodes) == len(ids) == len(poses)):
                 raise ValueError("Invalid optimized Avatar hierarchy")
             pose_world = []
-            for i, (node, pose) in enumerate(zip(nodes, poses)):
+            for i, (avatar_node, pose) in enumerate(zip(nodes, poses)):
                 local = np.asarray(matrix(pose["t"], pose["q"], pose["s"]))
-                parent = node["m_ParentId"]
+                parent = avatar_node["m_ParentId"]
                 if parent >= i or parent < -1:
                     raise ValueError("Unsupported optimized Avatar parent ordering")
                 pose_world.append(
@@ -224,17 +225,14 @@ def prepare_skin(args, folder: Path, root_override, links=None):
             posed += weights[:, slot, None] * np.einsum(
                 "nij,nj->ni", palette[bones[:, slot]], vertices
             )
-        animator_world = world(tid)
-        if animator_world is None:
-            raise ValueError("Optimized skin Animator is outside imported root")
         posed = posed @ animator_world.T
         empty = np.abs(weights.sum(axis=1)) < 1e-8
         if empty.any():
-            rigid = world(renderer_tid)
-            if rigid is None:
-                raise ValueError("Optimized renderer transform is outside root")
+            rigid = np.asarray(node["world"], dtype=float)
             posed[empty] = vertices[empty] @ rigid.T
         if not np.isfinite(posed).all() or np.abs(posed[:, :3]).max() > 10000:
             raise ValueError("Invalid optimized skin geometry")
-        result[rid] = posed[:, :3].tolist()
+        result[f"{go[0]}|{rid}|{node['instance_key']!r}"] = posed[
+            :, :3
+        ].tolist()
     return result

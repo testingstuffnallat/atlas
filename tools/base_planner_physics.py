@@ -9,7 +9,7 @@ from __future__ import annotations
 import math, re
 from pathlib import Path
 import numpy as np
-from extract_encyclopedia_prefabs import index, json_file, matrix, text_file
+from extract_encyclopedia_prefabs import index, json_file, matrix
 
 COLLIDER_TYPES = {"BoxCollider", "SphereCollider", "CapsuleCollider", "MeshCollider"}
 _VECTOR_PATTERNS = {
@@ -131,7 +131,13 @@ def physics(folder, root_override=None, links=None, hierarchy=None):
 
     The returned fields can be flattened onto a Piece. A missing/incomplete
     native sidecar is reported rather than treated as proof of empty space.
+    Plain PrefabSpawn targets are separate roots instantiated under the
+    spawner/attach transform, so their colliders and bounds are read in
+    the same instance walk as the authored hierarchy; sources merged
+    into the view that no spawn reaches are never read.
     """
+    from extract_encyclopedia_prefabs import PrefabHierarchy
+
     folder = Path(folder)
     rows = index(folder)
     links = links or {}
@@ -141,129 +147,80 @@ def physics(folder, root_override=None, links=None, hierarchy=None):
         if (folder / "primary-source").is_file()
         else None
     )
-    objects = {}
-    transforms = {}
-    go_transform = {}
-    component_names = {}
-    components = []
-    # pose() only follows same-source parents, so when the root source is
-    # known, other sources merged into this view can never contribute to
-    # the hierarchy.  (The render-state loop below stays unfiltered: its
-    # unsupported-collider reporting fires before context() is consulted.)
-    root_source = str(root_override[1]) if root_override is not None else primary
-    for ident, name, kind, source, path in rows:
-        if not path or (root_source is not None and source != root_source):
-            continue
-        if kind in ("GameObject", "Transform"):
-            data = json_file(path)
-            if kind == "GameObject":
-                objects[(source, ident)] = data
-            else:
-                transforms[(source, ident)] = data
-                go_transform[(source, int(data["m_GameObject"]["m_PathID"]))] = (
-                    source,
-                    ident,
-                )
-        elif kind == "MonoBehaviour":
-            text = text_file(path)
-            found = re.search(
-                r"PPtr<GameObject> m_GameObject\s+int m_FileID = 0\s+SInt64 m_PathID = (-?\d+)",
-                text,
-            )
-            if found:
-                owner = (source, int(found[1]))
-                component_names.setdefault(owner, []).append(name)
-                if name == "ConstructableBounds":
-                    components.append((ident, owner, text))
+    # Render state carries the primary and spawn-reachable sources;
+    # physics state carries collider records for view sources. Merge
+    # per source so spawned-source colliders resolve either way.
+    states = {}
+    for name in ("render-state.json", "physics-state.json"):
+        path = folder / name
+        if path.is_file():
+            document = json_file(path)
+            if isinstance(document, dict):
+                for source, records in document.items():
+                    if isinstance(records, dict):
+                        states.setdefault(source, {}).update(records)
     root = root_override
     if root is not None:
         root = (str(root[1]), int(root[0]))
+        root_source = root[0]
     else:
-        choices = [
-            go
-            for go, tid in go_transform.items()
-            if (primary is None or go[0] == primary)
-            and int(transforms[tid]["m_Father"]["m_PathID"]) == 0
-        ]
-        root = choices[0] if len(choices) == 1 else None
+        root_source = primary
+    prefab = PrefabHierarchy(
+        rows,
+        links,
+        kinds=("GameObject", "Transform", "RectTransform"),
+        mono_behaviours="all",
+        state=states,
+        root_source=root_source,
+    )
     result = {
         "collision_queries": [],
         "physical_colliders": [],
         "physics_complete": True,
         "physics_unsupported": [],
     }
-    if root not in go_transform:
+    if root is None:
+        prefab.load_source(primary)
+        choices = [
+            go
+            for go, tid in prefab.go_transform.items()
+            if (primary is None or go[0] == primary)
+            and prefab.parents.get(tid) is None
+        ]
+        root = choices[0] if len(choices) == 1 else None
+    if root is not None:
+        prefab.load_source(root[0])
+    if root is None or root not in prefab.go_transform:
         result.update(
             physics_complete=False,
             physics_unsupported=["Cannot resolve physics prefab root"],
         )
         return result
-    root_tid = go_transform[root]
-    poses = {root_tid: np.eye(4)}
-    ancestors = {root_tid: [root]}
-
-    def pose(tid, seen=None):
-        if tid in poses:
-            return poses[tid]
-        seen = set() if seen is None else seen
-        if tid not in transforms or tid in seen:
-            return None
-        seen.add(tid)
-        data = transforms[tid]
-        parent = data["m_Father"]
-        if parent.get("m_FileID", 0):
-            return None
-        parent_tid = (tid[0], int(parent["m_PathID"]))
-        p = pose(parent_tid, seen)
-        if p is None:
-            return None
-        local = np.asarray(
-            matrix(
-                data["m_LocalPosition"], data["m_LocalRotation"], data["m_LocalScale"]
-            )
-        )
-        poses[tid] = p @ local
-        go = (tid[0], int(data["m_GameObject"]["m_PathID"]))
-        ancestors[tid] = ancestors[parent_tid] + [go]
-        return poses[tid]
-
-    states = (
-        json_file(folder / "render-state.json")
-        if (folder / "render-state.json").is_file()
-        else {}
-    )
     constructable_names = set(hierarchy.get("Constructable", []))
     obstacle_names = set(hierarchy.get("IObstacle", []))
 
+    # One context per GameObject instance: a spawned prefab under two
+    # spawners has two collider sets at two transforms.
     contexts = {}
-
-    def context(owner):
-        if owner in contexts:
-            transform, ctx = contexts[owner]
-            return transform, dict(ctx) if ctx is not None else None
-        result = _context(owner)
-        contexts[owner] = result
-        transform, ctx = result
-        return transform, dict(ctx) if ctx is not None else None
-
-    def _context(owner):
-        tid = go_transform.get(owner)
-        transform = pose(tid) if tid else None
-        if transform is None:
-            return None, None
-        family = ancestors[tid]
-        state = states.get(owner[0], {}).get(str(owner[1]), {})
-        active = all(
-            states.get(go[0], {}).get(str(go[1]), {}).get("active") is not False
-            for go in family[1:]
-        )
-        names = [name for go in family for name in component_names.get(go, [])]
-        return transform, dict(
-            owner_game_object=str(owner[1]),
-            owner_name=objects.get(owner, {}).get("m_Name", ""),
+    for node in prefab.walk(root, np.eye(4).tolist()):
+        go = node["go"]
+        family = node["family"]
+        names = [
+            name
+            for ancestor in family
+            for _ident, name, _text in prefab.mono_components.get(ancestor, [])
+        ]
+        state = states.get(go[0], {}).get(str(go[1]), {})
+        context = dict(
+            owner_game_object=str(go[1]),
+            owner_name=prefab.names.get(go, ""),
             ancestor_components=names,
-            active=active,
-            layer=state.get("layer"),
+            active=node["active"],
+            layer=(
+                node["layer_override"]
+                if node["layer_override"] is not None
+                else state.get("layer")
+            ),
             tag_id=state.get("tag_id"),
             constructable=any(name in constructable_names for name in names)
             if "Constructable" in hierarchy
@@ -272,34 +229,47 @@ def physics(folder, root_override=None, links=None, hierarchy=None):
             if "IObstacle" in hierarchy
             else None,
         )
+        contexts.setdefault(go, []).append(
+            (np.asarray(node["world"], dtype=float), context, node["instance_key"])
+        )
 
-    for ident, owner, text in components:
-        transform, ctx = context(owner)
-        if transform is None:
-            continue
-        center = _vector(text, "position")
-        half = _vector(text, "extents")
-        rotation = _vector(text, "rotation", 4)
-        try:
-            if center is None or half is None:
-                raise ValueError("Missing ConstructableBounds fields")
-            # A zero quaternion is Unity's distinguished identity, not NaN.
-            if rotation and sum(v * v for v in rotation) < 1e-8:
-                rotation = [0, 0, 0, 1]
-            volume = _obb(transform, center, half, rotation)
-            volume.update(
-                id=owner[0] + "|" + str(ident), source="ConstructableBounds", **ctx
-            )
-            result["collision_queries"].append(volume)
-        except ValueError as error:
-            result["physics_complete"] = False
-            result["physics_unsupported"].append(str(error))
+    def instance_id(base, instance_key):
+        return base if not instance_key else f"{base}@{instance_key!r}"
+
+    for owner, instances in contexts.items():
+        for ident, name, text in prefab.mono_components.get(owner, []):
+            if name != "ConstructableBounds":
+                continue
+            center = _vector(text, "position")
+            half = _vector(text, "extents")
+            rotation = _vector(text, "rotation", 4)
+            for transform, ctx, instance_key in instances:
+                try:
+                    if center is None or half is None:
+                        raise ValueError("Missing ConstructableBounds fields")
+                    # A zero quaternion is Unity's distinguished identity, not NaN.
+                    if rotation and sum(v * v for v in rotation) < 1e-8:
+                        rotation = [0, 0, 0, 1]
+                    volume = _obb(transform, center, half, rotation)
+                    volume.update(
+                        id=instance_id(owner[0] + "|" + str(ident), instance_key),
+                        source="ConstructableBounds",
+                        **ctx,
+                    )
+                    result["collision_queries"].append(volume)
+                except ValueError as error:
+                    result["physics_complete"] = False
+                    result["physics_unsupported"].append(str(error))
     mesh_index = (
         json_file(folder / "mesh-index.json")
         if (folder / "mesh-index.json").is_file()
         else {}
     )
     for source, records in states.items():
+        if source not in prefab.loaded_sources:
+            # State for dependency sources no spawn reaches is not
+            # this model's physics, supported or otherwise.
+            continue
         for ident, data in records.items():
             if data.get("kind") not in COLLIDER_TYPES:
                 continue
@@ -310,96 +280,97 @@ def physics(folder, root_override=None, links=None, hierarchy=None):
                 )
                 continue
             owner = (source, int(data["game_object"]))
-            transform, ctx = context(owner)
-            if transform is None:
+            instances = contexts.get(owner)
+            if not instances:
                 continue
-            record = dict(
-                id=source + "|" + str(ident),
-                source=data["kind"],
-                enabled=data.get("enabled", False),
-                trigger=data.get("trigger", False),
-                **ctx,
-            )
-            if not data.get("supported"):
-                if record["active"] and record["enabled"]:
+            for transform, ctx, instance_key in instances:
+                record = dict(
+                    id=instance_id(source + "|" + str(ident), instance_key),
+                    source=data["kind"],
+                    enabled=data.get("enabled", False),
+                    trigger=data.get("trigger", False),
+                    **ctx,
+                )
+                if not data.get("supported"):
+                    if record["active"] and record["enabled"]:
+                        result["physics_complete"] = False
+                        result["physics_unsupported"].append(
+                            data.get("reason", "Unknown native collider layout")
+                        )
+                    continue
+                try:
+                    kind = data["kind"]
+                    record["supported"] = True
+                    if kind == "BoxCollider":
+                        record.update(
+                            kind="box",
+                            **_obb(
+                                transform, data["center"], [v / 2 for v in data["size"]]
+                            ),
+                        )
+                    elif kind == "SphereCollider":
+                        _, scale = _basis(transform)
+                        record.update(
+                            kind="sphere",
+                            center=_point(transform, data["center"]),
+                            radius=float(data["radius"]) * float(max(scale)),
+                        )
+                    elif kind == "CapsuleCollider":
+                        axes, scale = _basis(transform)
+                        direction = int(data["direction"])
+                        radius = float(data["radius"]) * float(
+                            max(scale[i] for i in range(3) if i != direction)
+                        )
+                        half = max(
+                            0, float(data["height"]) * float(scale[direction]) / 2 - radius
+                        )
+                        center = np.asarray(_point(transform, data["center"]))
+                        axis = np.asarray(axes[direction])
+                        record.update(
+                            kind="capsule",
+                            center=center.tolist(),
+                            radius=radius,
+                            segment=[
+                                (center - axis * half).tolist(),
+                                (center + axis * half).tolist(),
+                            ],
+                        )
+                    else:
+                        pointer = data["mesh"]
+                        target = (
+                            source
+                            if not pointer["file_id"]
+                            else links.get((source, pointer["file_id"]))
+                        )
+                        path = mesh_index.get(str(target) + "|" + str(pointer["path_id"]))
+                        if not path:
+                            raise ValueError("MeshCollider mesh was not exported")
+                        points = []
+                        triangles = []
+                        for line in Path(path).read_text(encoding="utf-8-sig").splitlines():
+                            if line.startswith("v "):
+                                p = [float(v) for v in line.split()[1:4]]
+                                p[0] *= -1
+                                points.append(_point(transform, p))
+                            elif line.startswith("f "):
+                                ids = [int(v.split("/")[0]) - 1 for v in line.split()[1:]]
+                                for j in range(1, len(ids) - 1):
+                                    triangles.append(
+                                        [points[ids[0]], points[ids[j + 1]], points[ids[j]]]
+                                    )
+                        if len(triangles) > 200_000:
+                            raise ValueError("MeshCollider exceeds bounded triangle budget")
+                        if data.get("convex"):
+                            triangles = convex_hull(points)
+                        record.update(
+                            kind="convex" if data.get("convex") else "mesh",
+                            triangles=triangles,
+                            center=np.mean(np.asarray(points), axis=0).tolist(),
+                        )
+                    result["physical_colliders"].append(record)
+                except (ValueError, IndexError, KeyError) as error:
                     result["physics_complete"] = False
-                    result["physics_unsupported"].append(
-                        data.get("reason", "Unknown native collider layout")
-                    )
-                continue
-            try:
-                kind = data["kind"]
-                record["supported"] = True
-                if kind == "BoxCollider":
-                    record.update(
-                        kind="box",
-                        **_obb(
-                            transform, data["center"], [v / 2 for v in data["size"]]
-                        ),
-                    )
-                elif kind == "SphereCollider":
-                    _, scale = _basis(transform)
-                    record.update(
-                        kind="sphere",
-                        center=_point(transform, data["center"]),
-                        radius=float(data["radius"]) * float(max(scale)),
-                    )
-                elif kind == "CapsuleCollider":
-                    axes, scale = _basis(transform)
-                    direction = int(data["direction"])
-                    radius = float(data["radius"]) * float(
-                        max(scale[i] for i in range(3) if i != direction)
-                    )
-                    half = max(
-                        0, float(data["height"]) * float(scale[direction]) / 2 - radius
-                    )
-                    center = np.asarray(_point(transform, data["center"]))
-                    axis = np.asarray(axes[direction])
-                    record.update(
-                        kind="capsule",
-                        center=center.tolist(),
-                        radius=radius,
-                        segment=[
-                            (center - axis * half).tolist(),
-                            (center + axis * half).tolist(),
-                        ],
-                    )
-                else:
-                    pointer = data["mesh"]
-                    target = (
-                        source
-                        if not pointer["file_id"]
-                        else links.get((source, pointer["file_id"]))
-                    )
-                    path = mesh_index.get(str(target) + "|" + str(pointer["path_id"]))
-                    if not path:
-                        raise ValueError("MeshCollider mesh was not exported")
-                    points = []
-                    triangles = []
-                    for line in Path(path).read_text(encoding="utf-8-sig").splitlines():
-                        if line.startswith("v "):
-                            p = [float(v) for v in line.split()[1:4]]
-                            p[0] *= -1
-                            points.append(_point(transform, p))
-                        elif line.startswith("f "):
-                            ids = [int(v.split("/")[0]) - 1 for v in line.split()[1:]]
-                            for j in range(1, len(ids) - 1):
-                                triangles.append(
-                                    [points[ids[0]], points[ids[j + 1]], points[ids[j]]]
-                                )
-                    if len(triangles) > 200_000:
-                        raise ValueError("MeshCollider exceeds bounded triangle budget")
-                    if data.get("convex"):
-                        triangles = convex_hull(points)
-                    record.update(
-                        kind="convex" if data.get("convex") else "mesh",
-                        triangles=triangles,
-                        center=np.mean(np.asarray(points), axis=0).tolist(),
-                    )
-                result["physical_colliders"].append(record)
-            except (ValueError, IndexError, KeyError) as error:
-                result["physics_complete"] = False
-                result["physics_unsupported"].append(str(error))
+                    result["physics_unsupported"].append(str(error))
     result["physics_unsupported"] = sorted(set(result["physics_unsupported"]))
     return result
 

@@ -1230,8 +1230,8 @@ class PrefabHierarchy:
         if attach_tid not in self.transforms:
             return False
         if attach_tid in context:
-            world, active, family = context[attach_tid]
-            return world, active, family, attach_tid
+            world, active, family, family_worlds = context[attach_tid]
+            return world, active, family, family_worlds, attach_tid
         chain = []
         tid = attach_tid
         seen = set()
@@ -1243,7 +1243,7 @@ class PrefabHierarchy:
             tid = self.parents.get(tid)
             if tid is None:
                 return False
-        world, active, family = context[tid]
+        world, active, family, family_worlds = context[tid]
         for node_tid in reversed(chain):
             world = multiply(world, self._local_matrix(node_tid))
             go = self.owner(node_tid)
@@ -1253,7 +1253,8 @@ class PrefabHierarchy:
                 and not self._null_spawn_deactivates(go)
             )
             family = family + (go,)
-        return world, active, family, attach_tid
+            family_worlds = family_worlds + (world,)
+        return world, active, family, family_worlds, attach_tid
 
     def walk(self, root_go, root_world):
         """Yield instance nodes below (and including) root_go.
@@ -1275,11 +1276,12 @@ class PrefabHierarchy:
             root_world,
             True,
             (root_go,),
+            (root_world,),
             (),
             (),
             (root_go,),
             None,
-            {root_tid: (root_world, True, (root_go,))},
+            {root_tid: (root_world, True, (root_go,), (root_world,))},
             False,
         )
 
@@ -1289,6 +1291,7 @@ class PrefabHierarchy:
         world,
         active,
         family,
+        family_worlds,
         lod_chain,
         instance_key,
         ancestry,
@@ -1304,22 +1307,25 @@ class PrefabHierarchy:
             "world": world,
             "active": active,
             "family": family,
+            "family_worlds": family_worlds,
             "lod_chain": lod_chain,
             "instance_key": instance_key,
             "layer_override": layer_override,
             "spawned_root": spawned_root,
         }
         child_context = dict(context)
-        child_context[tid] = (world, active, family)
+        child_context[tid] = (world, active, family, family_worlds)
         for child_tid in self.children.get(tid, []):
             if child_tid not in self.transforms:
                 continue
             child_go = self.owner(child_tid)
+            child_world = multiply(world, self._local_matrix(child_tid))
             yield from self._walk(
                 child_tid,
-                multiply(world, self._local_matrix(child_tid)),
+                child_world,
                 active and self.authored_active(child_go),
                 family + (child_go,),
+                family_worlds + (child_world,),
                 lod_chain + (self.names.get(child_go, ""),),
                 instance_key,
                 ancestry,
@@ -1351,14 +1357,22 @@ class PrefabHierarchy:
                 continue
             if attach is None:
                 parent_world, parent_active, parent_family = world, active, family
+                parent_family_worlds = family_worlds
                 spawn_context = child_context
             else:
-                parent_world, parent_active, parent_family, attach_tid = attach
+                (
+                    parent_world,
+                    parent_active,
+                    parent_family,
+                    parent_family_worlds,
+                    attach_tid,
+                ) = attach
                 spawn_context = dict(child_context)
                 spawn_context[attach_tid] = (
                     parent_world,
                     parent_active,
                     parent_family,
+                    parent_family_worlds,
                 )
             self.spawn_instances += 1
             if self.spawn_instances > MAX_SPAWN_INSTANCES:
@@ -1392,6 +1406,7 @@ class PrefabHierarchy:
                 and self.authored_active(target_go)
                 and not spawn["deactivate_on_spawn"],
                 parent_family + (target_go,),
+                parent_family_worlds + (spawned_world,),
                 lod_chain + (self.names.get(target_go, ""),),
                 instance_key + (edge,),
                 ancestry + (target_go,),
