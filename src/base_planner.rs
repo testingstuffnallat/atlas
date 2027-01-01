@@ -3205,6 +3205,15 @@ impl Planner {
     /// Planner shortcuts remain active after catalog/control clicks. Text
     /// fields keep their editing keys; Escape always cancels the current tool.
     fn shortcuts(&mut self, ctx: &egui::Context) {
+        // Escape minimises an expanded floor plan first, before
+        // cancelling the current tool.
+        if self.floorplan_state.expanded
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.floorplan_state.toggle_expanded();
+            self.dirty = true;
+            return;
+        }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             self.selected_piece = None;
             self.selected = None;
@@ -3564,16 +3573,25 @@ impl Planner {
             self.view.controls(ui);
             let instances = self.instances();
             let mut ghost_instances: Vec<Instance> = Vec::new();
+            if !self.show_floor_plan {
+                self.floorplan_state.expanded = false;
+            }
             let floorplan_rect = (self.show_floor_plan
                 && (!self.plan.placements.is_empty() || !self.plan.free_placements.is_empty()))
             .then(|| {
                 let available = ui.available_rect_before_wrap();
-                let width = 300.0_f32.min((available.width() - 24.0).max(120.0));
-                let height = 272.0_f32.min((available.height() - 24.0).max(120.0));
-                egui::Rect::from_min_size(
-                    egui::pos2(available.right() - width - 12.0, available.top() + 12.0),
-                    egui::vec2(width, height),
-                )
+                if self.floorplan_state.expanded {
+                    // Fill the planner viewport; pan/zoom and the
+                    // Level/Show Interior controls stay inside.
+                    available
+                } else {
+                    let width = 300.0_f32.min((available.width() - 24.0).max(120.0));
+                    let height = 272.0_f32.min((available.height() - 24.0).max(120.0));
+                    egui::Rect::from_min_size(
+                        egui::pos2(available.right() - width - 12.0, available.top() + 12.0),
+                        egui::vec2(width, height),
+                    )
+                }
             });
             let input = self.view.interact_excluding(
                 ui,
@@ -4015,7 +4033,7 @@ impl Planner {
                 let inner = rect.shrink(8.0);
                 ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
                     ui.set_clip_rect(inner);
-                    crate::base_floorplan::show(
+                    crate::base_floorplan::show_expandable(
                         ui,
                         &self.data.pieces,
                         &self.plan.placements,

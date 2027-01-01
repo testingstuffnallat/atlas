@@ -17,7 +17,7 @@ use crate::ui_polish::HoverTextOnce as _;
 use eframe::egui::{self, Color32, Pos2, Rect};
 use std::collections::{BTreeSet, HashMap};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FloorplanState {
     /// Selected level by value; `None` is Overall. Storing the value
     /// (not an index) keeps the selection stable when editing or
@@ -26,6 +26,35 @@ pub struct FloorplanState {
     /// Session-only experiment toggle; each surface owns its state
     /// and it is never persisted.
     pub show_interior: bool,
+    /// Expanded to fill the caller's viewport (Base Planner floating
+    /// preview only; other surfaces never set it).
+    pub expanded: bool,
+    /// Pan offset in points from the fitted centre, expanded only.
+    pub pan: [f32; 2],
+    /// Zoom multiplier over the fitted scale, expanded only.
+    pub zoom: f32,
+}
+
+impl Default for FloorplanState {
+    fn default() -> Self {
+        Self {
+            selected_level: None,
+            show_interior: false,
+            expanded: false,
+            pan: [0.0, 0.0],
+            zoom: 1.0,
+        }
+    }
+}
+
+impl FloorplanState {
+    /// Toggle expanded, refitting pan/zoom so the plan fills the
+    /// new viewport instead of keeping the old offset.
+    pub fn toggle_expanded(&mut self) {
+        self.expanded = !self.expanded;
+        self.pan = [0.0, 0.0];
+        self.zoom = 1.0;
+    }
 }
 
 pub(crate) type Polygons = Vec<(Vec<[f32; 2]>, Vec<Vec<[f32; 2]>>)>;
@@ -2036,6 +2065,8 @@ fn clip_polygon(points: &[Pos2], clip: Rect) -> Vec<Pos2> {
 struct FloorplanGeometry {
     mesh: egui::Mesh,
     center: [f32; 2],
+    /// Screen position of `center` (rect centre plus pan).
+    origin: Pos2,
     scale: f32,
     entry_alphas: Vec<u8>,
     draw_order: Vec<usize>,
@@ -2066,6 +2097,8 @@ fn floorplan_geometry(
     composed: &Composed,
     rect: Rect,
     selected_level: Option<i32>,
+    pan: [f32; 2],
+    zoom: f32,
 ) -> FloorplanGeometry {
     let mut min = [f32::INFINITY; 2];
     let mut max = [f32::NEG_INFINITY; 2];
@@ -2112,12 +2145,12 @@ fn floorplan_geometry(
         max = [2.5, 2.5];
     }
     let span = [(max[0] - min[0]).max(5.0), (max[1] - min[1]).max(5.0)];
-    let scale = ((rect.width() - 24.0) / span[0])
-        .min((rect.height() - 24.0) / span[1])
-        .max(0.01);
+    let scale = (((rect.width() - 24.0) / span[0]).min((rect.height() - 24.0) / span[1])).max(0.01)
+        * zoom.clamp(0.1, 40.0);
     let center = [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5];
     let project = |point: [f32; 2]| {
         rect.center()
+            + egui::vec2(pan[0], pan[1])
             + egui::vec2(
                 (point[0] - center[0]) * scale,
                 -(point[1] - center[1]) * scale,
@@ -2333,6 +2366,7 @@ fn floorplan_geometry(
     FloorplanGeometry {
         mesh: builder.mesh,
         center,
+        origin: rect.center() + egui::vec2(pan[0], pan[1]),
         scale,
         entry_alphas,
         draw_order,
@@ -2450,6 +2484,7 @@ struct ShowLayout {
     plan: Rect,
     controls: Rect,
     checkbox: Rect,
+    expand_button: Rect,
 }
 impl Default for ShowLayout {
     fn default() -> Self {
@@ -2458,6 +2493,7 @@ impl Default for ShowLayout {
             plan: Rect::NOTHING,
             controls: Rect::NOTHING,
             checkbox: Rect::NOTHING,
+            expand_button: Rect::NOTHING,
         }
     }
 }
@@ -2490,6 +2526,36 @@ pub fn show(
         height,
         floorplan_version,
         extra_omitted,
+        false,
+    );
+}
+
+/// `show` with a top-right Expand/Minimise button. Expanded, the
+/// plan drag-pans and scroll-zooms; the caller sizes the allocated
+/// rect to its viewport while `state.expanded` and handles Escape.
+#[allow(clippy::too_many_arguments)] // see show
+pub fn show_expandable(
+    ui: &mut egui::Ui,
+    pieces: &(impl PieceLookup + ?Sized),
+    placements: &[Placement],
+    attachments: &[Attachment],
+    free_placements: &[FreePlacement],
+    state: &mut FloorplanState,
+    height: f32,
+    floorplan_version: u64,
+    extra_omitted: usize,
+) {
+    show_with_layout(
+        ui,
+        pieces,
+        placements,
+        attachments,
+        free_placements,
+        state,
+        height,
+        floorplan_version,
+        extra_omitted,
+        true,
     );
 }
 
@@ -2504,6 +2570,7 @@ fn show_with_layout(
     height: f32,
     floorplan_version: u64,
     extra_omitted: usize,
+    expandable: bool,
 ) -> ShowLayout {
     let composed = compose(
         pieces,
@@ -2536,7 +2603,33 @@ fn show_with_layout(
         egui::pos2(total_rect.left(), rect.bottom() + gap),
         egui::vec2(width, controls.height),
     );
-    let response = ui.interact(rect, ui.id().with("floorplan-plan"), egui::Sense::hover());
+    let sense = if expandable && state.expanded {
+        egui::Sense::click_and_drag()
+    } else {
+        egui::Sense::hover()
+    };
+    let response = ui.interact(rect, ui.id().with("floorplan-plan"), sense);
+    if expandable && state.expanded {
+        if response.dragged() {
+            let delta = response.drag_delta();
+            state.pan[0] += delta.x;
+            state.pan[1] += delta.y;
+        }
+        if response.hovered() {
+            let scroll = ui.ctx().input(|input| input.smooth_scroll_delta.y);
+            if scroll != 0.0
+                && let Some(pointer) = response.hover_pos()
+            {
+                let old_zoom = state.zoom;
+                state.zoom = (state.zoom * (scroll * 0.002).exp()).clamp(0.25, 20.0);
+                let factor = state.zoom / old_zoom;
+                // Keep the world point under the pointer fixed.
+                let offset = pointer - rect.center();
+                state.pan[0] = offset.x - (offset.x - state.pan[0]) * factor;
+                state.pan[1] = offset.y - (offset.y - state.pan[1]) * factor;
+            }
+        }
+    }
     let painter = ui.painter_at(rect);
     painter.rect_filled(
         rect,
@@ -2547,11 +2640,26 @@ fn show_with_layout(
     let FloorplanGeometry {
         mesh,
         center,
+        origin,
         scale,
         entry_alphas,
         draw_order,
         ..
-    } = floorplan_geometry(&composed, rect, selected_level);
+    } = floorplan_geometry(
+        &composed,
+        rect,
+        selected_level,
+        if expandable && state.expanded {
+            state.pan
+        } else {
+            [0.0, 0.0]
+        },
+        if expandable && state.expanded {
+            state.zoom
+        } else {
+            1.0
+        },
+    );
     if !mesh.indices.is_empty() {
         painter.add(egui::Shape::mesh(mesh));
     }
@@ -2583,8 +2691,8 @@ fn show_with_layout(
         && let Some(pointer) = response.hover_pos()
     {
         let world = [
-            center[0] + (pointer.x - rect.center().x) / scale,
-            center[1] - (pointer.y - rect.center().y) / scale,
+            center[0] + (pointer.x - origin.x) / scale,
+            center[1] - (pointer.y - origin.y) / scale,
         ];
         // Hover follows reverse draw order, including hatch,
         // bulkhead and ladder entries.
@@ -2600,6 +2708,51 @@ fn show_with_layout(
                 .then_some(entry)
         }) {
             response.clone().hover_text_once(entry.name.clone());
+        }
+    }
+
+    let mut expand_button = Rect::NOTHING;
+    if expandable {
+        expand_button = Rect::from_min_size(
+            egui::pos2(rect.right() - 36.0, rect.top() + 8.0),
+            egui::vec2(28.0, 28.0),
+        );
+        let button = ui
+            .interact(
+                expand_button,
+                ui.id().with("floorplan-expand"),
+                egui::Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(if state.expanded { "Minimise" } else { "Expand" });
+        let fill = if button.hovered() {
+            crate::ui_polish::WIDGET_HOVER_FILL()
+        } else {
+            crate::ui_polish::WIDGET_FILL()
+        };
+        painter.rect(
+            expand_button,
+            crate::ui_polish::CARD_RADIUS,
+            fill,
+            egui::Stroke::new(1.0_f32, crate::ui_polish::CARD_STROKE()),
+            egui::StrokeKind::Inside,
+        );
+        // Drawn corner brackets: outward to expand, inward to
+        // minimise. No font glyph is guaranteed for either.
+        let c = expand_button.center();
+        let stroke = egui::Stroke::new(1.8_f32, crate::ui_polish::TEXT());
+        for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+            let (outer, inner) = if state.expanded {
+                (4.0, 8.0)
+            } else {
+                (8.0, 4.0)
+            };
+            let corner = c + egui::vec2(sx * outer, sy * outer);
+            painter.line_segment([corner, c + egui::vec2(sx * inner, sy * outer)], stroke);
+            painter.line_segment([corner, c + egui::vec2(sx * outer, sy * inner)], stroke);
+        }
+        if button.clicked() {
+            state.toggle_expanded();
         }
     }
 
@@ -2663,6 +2816,7 @@ fn show_with_layout(
         plan: rect,
         controls: controls_rect,
         checkbox: checkbox_rect,
+        expand_button,
     }
 }
 
@@ -2813,6 +2967,8 @@ mod tests {
             &hidden,
             Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0)),
             None,
+            [0.0, 0.0],
+            1.0,
         );
         assert!(!geometry.mesh.indices.is_empty());
 
@@ -3430,7 +3586,7 @@ mod tests {
         // Small card forces clipping as well as bounded strokes.
         let rect = Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(360.0, 240.0));
         for selected in [None, Some(0), Some(1), Some(2)] {
-            let geometry = floorplan_geometry(&composed, rect, selected);
+            let geometry = floorplan_geometry(&composed, rect, selected, [0.0, 0.0], 1.0);
             assert_mesh_inside(&geometry.mesh, rect);
         }
     }
@@ -3463,7 +3619,7 @@ mod tests {
                 &[],
                 false,
             );
-            let geometry = floorplan_geometry(&composed, rect, None);
+            let geometry = floorplan_geometry(&composed, rect, None, [0.0, 0.0], 1.0);
             assert_mesh_inside(&geometry.mesh, rect);
             let project = |point: [f32; 2]| {
                 rect.center()
@@ -3516,7 +3672,7 @@ mod tests {
         let composed = compose_current(&prepared.pieces, &placements, &[], true);
         let small = Rect::from_min_size(egui::pos2(4.0, 8.0), egui::vec2(360.0, 240.0));
         for selected in [None, Some(0), Some(1), Some(2)] {
-            let geometry = floorplan_geometry(&composed, small, selected);
+            let geometry = floorplan_geometry(&composed, small, selected, [0.0, 0.0], 1.0);
             assert_mesh_inside(&geometry.mesh, small);
         }
     }
@@ -3576,6 +3732,7 @@ mod tests {
                                         height,
                                         FLOORPLAN_VERSION,
                                         0,
+                                        false,
                                     );
                                 },
                             );
@@ -3597,6 +3754,80 @@ mod tests {
             assert!(layout.plan.bottom() <= layout.controls.top());
             assert!(layout.controls.bottom() <= layout.total.bottom() + 0.5);
         }
+    }
+
+    #[test]
+    fn expand_button_toggles_and_pan_zoom_transform_geometry() {
+        let pieces = vec![piece("BaseRoom", "BasePieces", "base_cell")];
+        let placements = vec![placed(1, "BaseRoom", [0.0, 0.0, 0.0], 0)];
+        let ctx = egui::Context::default();
+        crate::apply_atlas_theme(&ctx, 16.0);
+        let mut state = FloorplanState::default();
+        let mut layout = ShowLayout::default();
+        let run = |state: &mut FloorplanState, layout: &mut ShowLayout, events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            *layout = show_with_layout(
+                                ui,
+                                &pieces,
+                                &placements,
+                                &[],
+                                &[],
+                                state,
+                                300.0,
+                                FLOORPLAN_VERSION,
+                                0,
+                                true,
+                            );
+                        });
+                },
+            );
+        };
+        run(&mut state, &mut layout, Vec::new());
+        assert!(layout.expand_button.width() > 0.0, "{layout:?}");
+        assert_eq!(layout.expand_button.right(), layout.plan.right() - 8.0);
+        let click = layout.expand_button.center();
+        for pressed in [true, false] {
+            run(
+                &mut state,
+                &mut layout,
+                vec![
+                    egui::Event::PointerMoved(click),
+                    egui::Event::PointerButton {
+                        pos: click,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert!(state.expanded);
+        assert_eq!(state.zoom, 1.0);
+        // Pan/zoom transform: doubled zoom doubles scale, pan shifts
+        // every vertex by the offset.
+        let composed = compose_current(&pieces, &placements, &[], false);
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
+        let fitted = floorplan_geometry(&composed, rect, None, [0.0, 0.0], 1.0);
+        let moved = floorplan_geometry(&composed, rect, None, [30.0, -12.0], 2.0);
+        assert!((moved.scale - fitted.scale * 2.0).abs() < 0.001);
+        assert_eq!(moved.origin, rect.center() + egui::vec2(30.0, -12.0));
+        assert_eq!(fitted.origin, rect.center());
+        state.pan = [30.0, -12.0];
+        state.zoom = 2.0;
+        state.toggle_expanded();
+        assert!(!state.expanded && state.pan == [0.0, 0.0] && state.zoom == 1.0);
     }
 
     #[test]
@@ -4009,6 +4240,8 @@ mod tests {
             &composed,
             Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 240.0)),
             None,
+            [0.0, 0.0],
+            1.0,
         );
         assert!(geometry.join_alphas.iter().all(|alpha| *alpha == 55));
         assert!(geometry.entry_alphas[..8].iter().all(|alpha| *alpha == 55));
@@ -4278,6 +4511,7 @@ mod tests {
         let mut state = FloorplanState {
             selected_level: Some(2),
             show_interior: false,
+            ..Default::default()
         };
         assert_eq!(state.selected_level, Some(2));
         state.selected_level = Some(2);
@@ -4314,6 +4548,7 @@ mod tests {
                             260.0,
                             FLOORPLAN_VERSION,
                             0,
+                            false,
                         );
                     });
             },
@@ -4400,7 +4635,7 @@ mod tests {
         let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(720.0, 480.0));
         for composed in [&hidden, &shown] {
             for selected in [None, Some(-1), Some(0), Some(2), Some(4)] {
-                let geometry = floorplan_geometry(composed, rect, selected);
+                let geometry = floorplan_geometry(composed, rect, selected, [0.0, 0.0], 1.0);
                 assert_mesh_inside(&geometry.mesh, rect);
             }
         }
@@ -4616,6 +4851,8 @@ mod tests {
             &composed,
             Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 300.0)),
             None,
+            [0.0, 0.0],
+            1.0,
         );
         let alphas: BTreeSet<u8> = geometry
             .mesh
