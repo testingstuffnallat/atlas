@@ -252,7 +252,8 @@ fn drop_opaque_glass_duplicates(mesh: &mut Mesh, surface: &mut ModelSurface) -> 
     let mut kept_uv = Vec::with_capacity(surface.uv.len());
     let mut batches: Vec<SurfaceBatch> = Vec::new();
     let mut dropped = 0;
-    for batch in std::mem::take(&mut surface.batches) {
+    let original_batches = std::mem::take(&mut surface.batches);
+    for batch in &original_batches {
         let material = &surface.materials[batch.material];
         let opaque =
             !is_glass(batch.material) && material.policy.alpha_mode == 0 && !material.policy.hidden;
@@ -286,12 +287,18 @@ fn drop_opaque_glass_duplicates(mesh: &mut Mesh, surface: &mut ModelSurface) -> 
                 start: batch_start as i32,
                 count: count as i32,
                 material: batch.material,
-                center: [0.; 3],
-                bounds: [0.; 6],
+                center: batch.center,
+                bounds: batch.bounds,
             });
         }
     }
     if dropped == 0 {
+        // Nothing dropped: restore the original batches exactly.
+        // Returning with the taken list still empty left every
+        // glass-bearing mesh with no material batches at all, so
+        // domes, observatories, scanner rooms and aquariums (no
+        // opaque duplicate to drop) rendered invisible.
+        surface.batches = original_batches;
         return 0;
     }
     mesh.count = kept_indices.len() as i32;
@@ -585,5 +592,74 @@ mod glass_duplicate_tests {
         assert_eq!(surface.uv.len(), 6);
         assert_eq!(surface.batches.len(), 2);
         assert_eq!((surface.batches[1].start, surface.batches[1].count), (3, 3));
+    }
+
+    #[test]
+    fn glass_without_opaque_duplicate_keeps_every_batch() {
+        // Dome/aquarium shape: glass plus opaque frame, no
+        // duplicate pane. Batches must survive untouched, or the
+        // whole piece renders with no materials.
+        let positions: [[f32; 3]; 6] = [
+            [0., 0., 0.],
+            [0., 1., 0.],
+            [0., 0., 1.],
+            [5., 0., 0.],
+            [5., 1., 0.],
+            [5., 0., 1.],
+        ];
+        let mut vertices = Vec::new();
+        for position in positions {
+            for value in position {
+                vertices.extend_from_slice(&value.to_le_bytes());
+            }
+            vertices.extend_from_slice(&[0u8; 12]);
+        }
+        let indices: Vec<u32> = (0..6).collect();
+        let mut mesh = Mesh {
+            signature: String::new(),
+            original_indices: 6,
+            vertices,
+            indices: indices.iter().flat_map(|i| i.to_le_bytes()).collect(),
+            count: 6,
+            bounds: [0.; 6],
+        };
+        let mut surface = ModelSurface {
+            uv: vec![[0., 0.]; 6],
+            uv_file: None,
+            uv_bytes: Vec::new(),
+            materials: vec![
+                material("Base_glass_dome", 2),
+                material("Base_dome_frame", 0),
+            ],
+            batches: vec![
+                SurfaceBatch {
+                    start: 0,
+                    count: 3,
+                    material: 0,
+                    center: [1.; 3],
+                    bounds: [2.; 6],
+                },
+                SurfaceBatch {
+                    start: 3,
+                    count: 3,
+                    material: 1,
+                    center: [3.; 3],
+                    bounds: [4.; 6],
+                },
+            ],
+        };
+        assert_eq!(drop_opaque_glass_duplicates(&mut mesh, &mut surface), 0);
+        assert_eq!(mesh.count, 6);
+        assert_eq!(surface.batches.len(), 2);
+        assert_eq!(
+            (surface.batches[0].start, surface.batches[0].count),
+            (0, 3)
+        );
+        assert_eq!(
+            (surface.batches[1].start, surface.batches[1].count),
+            (3, 3)
+        );
+        assert_eq!(surface.batches[0].center, [1.; 3]);
+        assert_eq!(surface.batches[1].bounds, [4.; 6]);
     }
 }
