@@ -12,8 +12,7 @@ pub(crate) fn north_mask_point(meta: &Metadata, side: usize, x: usize, z: usize)
 pub(crate) struct ViewKey {
     pub(crate) floating_island: bool,
     pub(crate) trim_map_edge: bool,
-    /// Depth Colouring needs the trim mask uploaded for its void
-    /// mask even with Trim Map Edge off.
+    /// Depth Colouring state, so toggling it rebuilds the view.
     pub(crate) depth_colouring: bool,
     pub(crate) layer: MapLayer,
     pub(crate) cave: usize,

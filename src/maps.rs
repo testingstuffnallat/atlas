@@ -1556,9 +1556,10 @@ pub(crate) const DEPTH_COLOUR_STOPS: [(f32, [u8; 3]); 11] = [
     (-1200.0, [126, 3, 123]),
     (-1500.0, [84, 4, 125]),
 ];
-/// Flat colour for void/world-edge cells while Depth Colouring is
-/// displayed. Deliberately unshaded and distinct from the ramp's
-/// deep purple stops.
+/// Flat colour for empty/non-finite-height cells while Depth
+/// Colouring is displayed. Finite terrain always takes the ramp
+/// and shading, whatever its biome label. Deliberately unshaded
+/// and distinct from the ramp's deep purple stops.
 pub(crate) const DEPTH_COLOUR_VOID: [u8; 3] = [0, 0, 127];
 
 /// Ramp colour (0..=255 channels) at a Coord Y height. Custom
@@ -2070,7 +2071,15 @@ fn depth_pixels(
             let i = y * meta.width + x;
             let h = heights[i];
             if !h.is_finite() {
-                depth.push(Color32::from_rgb(6, 21, 33));
+                depth.push(if params.depth_colouring {
+                    Color32::from_rgb(
+                        DEPTH_COLOUR_VOID[0],
+                        DEPTH_COLOUR_VOID[1],
+                        DEPTH_COLOUR_VOID[2],
+                    )
+                } else {
+                    Color32::from_rgb(6, 21, 33)
+                });
                 continue;
             }
             // A void-biome label is not a geometry mask. Imported
@@ -2081,22 +2090,10 @@ fn depth_pixels(
             // default even with the toggle off. Void Exclusion
             // still controls only the relief range above, so the
             // outer abyss does not flatten crater contrast.
-            // Depth Colouring is the exception: void cells are
-            // flat DEPTH_COLOUR_VOID in that mode, and the map
-            // also applies its trim-style mask over this texture
-            // without flipping the Trim Map Edge toggle.
-            if params.depth_colouring
-                && names
-                    .get(regions[i] as usize)
-                    .is_some_and(|name| void_biome(name))
-            {
-                depth.push(Color32::from_rgb(
-                    DEPTH_COLOUR_VOID[0],
-                    DEPTH_COLOUR_VOID[1],
-                    DEPTH_COLOUR_VOID[2],
-                ));
-                continue;
-            }
+            // Depth Colouring follows the same rule: finite
+            // height always takes ramp and shading regardless of
+            // void biome; flat void fill is only for the
+            // non-finite cells handled above.
             let light = shader.value(heights, meta, x, y);
             if !biome_map {
                 depth.push(depth_colour(h, light, [128.0; 3], params, true, 0.0));

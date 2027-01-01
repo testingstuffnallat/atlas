@@ -1557,12 +1557,12 @@ fn colour_legend_active(options: &Options) -> bool {
     colour_depth_active(options) && maps::depth_legend_active(options.depth_params)
 }
 
-/// Fill void/world-edge cells flat DEPTH_COLOUR_VOID in one export
-/// block. `pixels` is GL row order; the block sits at (`origin_x`,
-/// `origin_y`) in north-up output pixels of a `size` square, and
-/// `trim_inside` is the surface raster mask. This is the
-/// trim-style mask Depth Colouring applies without flipping the
-/// export's Trim Map Edge option.
+/// Fill empty/non-finite-height cells flat DEPTH_COLOUR_VOID in
+/// one export block. Finite terrain keeps ramp and shading
+/// whatever its biome. `pixels` is GL row order; the block sits
+/// at (`origin_x`, `origin_y`) in north-up output pixels of a
+/// `size` square. With Trim Map Edge on, trimmed cells are left
+/// to the trim cut instead of painted void.
 #[allow(clippy::too_many_arguments)]
 fn paint_export_void(
     pixels: &mut [u8],
@@ -1573,7 +1573,9 @@ fn paint_export_void(
     size: usize,
     meta_width: usize,
     meta_height: usize,
-    trim_inside: &[bool],
+    heights: &[f32],
+    trim_inside: Option<&[bool]>,
+    trim_map_edge: bool,
 ) {
     if size == 0 || meta_width == 0 || meta_height == 0 {
         return;
@@ -1582,10 +1584,14 @@ fn paint_export_void(
         let gy = (meta_height - 1) - ((origin_y + top) * meta_height / size).min(meta_height - 1);
         for x in 0..width {
             let gx = ((origin_x + x) * meta_width / size).min(meta_width - 1);
-            if trim_inside
-                .get(gy * meta_width + gx)
-                .copied()
-                .unwrap_or(true)
+            let cell = gy * meta_width + gx;
+            if heights.get(cell).copied().unwrap_or(f32::NAN).is_finite() {
+                continue;
+            }
+            if trim_map_edge
+                && trim_inside
+                    .and_then(|inside| inside.get(cell).copied())
+                    .is_some_and(|inside| !inside)
             {
                 continue;
             }
@@ -2830,9 +2836,8 @@ impl Job {
         } else {
             [0., 0.]
         };
-        // Raster Trim Map Edge cuts through this mask; Depth
-        // Colouring also needs it (raster and mesh) for its flat
-        // void fill, without flipping the Trim option.
+        // Trim Map Edge cuts through this mask. Depth Colouring
+        // also reads it so trimmed cells are not painted void.
         let trim_inside = if atlas.grids_available
             && ((raster && options.trim_map_edge) || colour_depth_active(&options))
         {
@@ -2920,12 +2925,9 @@ impl Job {
     /// Composite in output pixel coordinates, retaining matching line widths across
     /// streamed blocks. Scanline polygon filling avoids per-pixel polygon tests.
     fn decorate(&self, pixels: &mut [u8], atlas: &Atlas) {
-        // Colour Depth void first, under grids/borders/objects as
-        // the desktop trim mask sits under its overlays; the
-        // legend bar goes on last, below.
-        if colour_depth_active(&self.options)
-            && let Some(trim_inside) = &self.trim_inside
-        {
+        // Colour Depth empty-cell void first, under
+        // grids/borders/objects; the legend bar goes on last.
+        if colour_depth_active(&self.options) {
             paint_export_void(
                 pixels,
                 self.width,
@@ -2935,7 +2937,9 @@ impl Job {
                 self.size,
                 atlas.meta.width,
                 atlas.meta.height,
-                trim_inside,
+                &atlas.maps[atlas.layer.index()].heights,
+                self.trim_inside.as_deref(),
+                self.options.trim_map_edge,
             );
         }
         let step = atlas.meta.world_size / self.size as f32;
@@ -3195,10 +3199,11 @@ impl Job {
             for x in 0..self.width {
                 let gx = ((self.x + x) * meta.width / self.size).min(meta.width - 1);
                 let i = gy * meta.width + gx;
-                if self
-                    .trim_inside
-                    .as_ref()
-                    .is_some_and(|inside| !inside.get(i).copied().unwrap_or(false))
+                if self.options.trim_map_edge
+                    && self
+                        .trim_inside
+                        .as_ref()
+                        .is_some_and(|inside| !inside.get(i).copied().unwrap_or(false))
                 {
                     continue;
                 }
@@ -3210,19 +3215,15 @@ impl Job {
                 let height = view.heights.get(i).copied().unwrap_or(f32::NAN);
                 let colour = if self.options.depth {
                     if !height.is_finite() {
-                        egui::Color32::from_rgb(6, 21, 33)
-                    } else if self.options.depth_params.depth_colouring
-                        && view
-                            .names
-                            .get(region as usize)
-                            .is_some_and(|name| maps::void_biome(name))
-                    {
-                        // Flat void colour in Depth Colouring mode.
-                        egui::Color32::from_rgb(
-                            maps::DEPTH_COLOUR_VOID[0],
-                            maps::DEPTH_COLOUR_VOID[1],
-                            maps::DEPTH_COLOUR_VOID[2],
-                        )
+                        if self.options.depth_params.depth_colouring {
+                            egui::Color32::from_rgb(
+                                maps::DEPTH_COLOUR_VOID[0],
+                                maps::DEPTH_COLOUR_VOID[1],
+                                maps::DEPTH_COLOUR_VOID[2],
+                            )
+                        } else {
+                            egui::Color32::from_rgb(6, 21, 33)
+                        }
                     } else {
                         let light = shader.value(&view.heights, meta, gx, gy);
                         if !self.options.biome {
@@ -3806,9 +3807,10 @@ mod tests {
             depth_params: no_legend,
             ..options.clone()
         }));
-        // Void fill: 4x4 output over a 2x2 mask whose northern
-        // row is outside. GL row order is bottom first, so the
-        // void lands in the last row of the buffer.
+        // Void fill: 4x4 output over 2x2 heights whose northern
+        // row is non-finite and southern row finite (void biome
+        // or not, finite keeps its shading). GL row order is
+        // bottom first, so the void lands in the last row.
         let mut pixels = vec![9u8; 4 * 4 * 4];
         paint_export_void(
             &mut pixels,
@@ -3819,10 +3821,28 @@ mod tests {
             4,
             2,
             2,
-            &[true, true, false, false],
+            &[-100.0, -100.0, f32::NAN, f32::NAN],
+            Some(&[true, true, false, false]),
+            false,
         );
-        assert_eq!(&pixels[0..4], &[9, 9, 9, 9], "south inside untouched");
-        assert_eq!(&pixels[48..52], &[0, 0, 127, 255], "north void flat");
+        assert_eq!(&pixels[0..4], &[9, 9, 9, 9], "south finite untouched");
+        assert_eq!(&pixels[48..52], &[0, 0, 127, 255], "north empty void flat");
+        // Trim on: trimmed empty cells are left to the trim cut.
+        let mut trimmed = vec![9u8; 4 * 4 * 4];
+        paint_export_void(
+            &mut trimmed,
+            4,
+            4,
+            0,
+            0,
+            4,
+            2,
+            2,
+            &[-100.0, -100.0, f32::NAN, f32::NAN],
+            Some(&[true, true, false, false]),
+            true,
+        );
+        assert_eq!(&trimmed[48..52], &[9, 9, 9, 9], "trimmed cell not void");
         // Legend bar: gradient ends are the ramp endpoint colours
         // and the panel/labels paint above the bar.
         let size = 512usize;

@@ -1493,6 +1493,16 @@ pub(crate) fn shade_block(
                             }
                             let h = heights[(centre_row - ext_start) * resolution + centre_col];
                             if !h.is_finite() {
+                                // Flat void fill only where there
+                                // is no finite height, unless the
+                                // caller wants transparent empty.
+                                if params.depth_colouring && !request.background_alpha {
+                                    *pixel_out = Color32::from_rgb(
+                                        maps::DEPTH_COLOUR_VOID[0],
+                                        maps::DEPTH_COLOUR_VOID[1],
+                                        maps::DEPTH_COLOUR_VOID[2],
+                                    );
+                                }
                                 continue;
                             }
                             let sample = |dx: f32, dy: f32| {
@@ -1515,26 +1525,8 @@ pub(crate) fn shade_block(
                                 top * (1.0 - ty) + bottom * ty
                             };
                             let profile_x = out_x * meta.width / request.output_side;
-                            // Depth Colouring void cells are flat,
-                            // matching the height-grid raster; the
-                            // trim-style mask is applied by the
-                            // desktop/web/export caller as well.
-                            if params.depth_colouring
-                                && request
-                                    .names
-                                    .get(
-                                        request.regions[profile_y * meta.width + profile_x]
-                                            as usize,
-                                    )
-                                    .is_some_and(|name| maps::void_biome(name))
-                            {
-                                *pixel_out = Color32::from_rgb(
-                                    maps::DEPTH_COLOUR_VOID[0],
-                                    maps::DEPTH_COLOUR_VOID[1],
-                                    maps::DEPTH_COLOUR_VOID[2],
-                                );
-                                continue;
-                            }
+                            // Finite height always takes ramp and
+                            // shading, void biome or not.
                             let light = shader.value_with_sampler(h, sample);
                             if request.neutral {
                                 *pixel_out = maps::depth_colour(

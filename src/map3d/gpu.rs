@@ -670,9 +670,9 @@ impl Gpu {
         if self.view_key == Some(key) {
             return;
         }
-        // Depth Colouring applies the trim-style void mask without
-        // flipping Trim Map Edge, so its mask must upload too.
-        self.trim_enabled = atlas.trim_map_edge || crate::maps::depth_params().depth_colouring;
+        // Only Trim Map Edge cuts the edge; Depth Colouring keeps
+        // finite void-biome terrain on the ramp.
+        self.trim_enabled = atlas.trim_map_edge;
         self.floor_clip_enabled = self.top_down && !atlas.layer.is_surface_or_land();
         self.floor_origin = [atlas.meta.origin[0], atlas.meta.origin[2]];
         self.floor_span = atlas.meta.world_size;

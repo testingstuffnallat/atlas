@@ -1693,24 +1693,11 @@ fn bake_png_with(
             let index = y * meta.width + x;
             let out = out_x * 4;
             // Trim Map Edge mirrors desktop: the surface void-biome
-            // mask cuts every mode to the map background. Off (the
-            // desktop default) keeps finite void terrain visible.
-            // Depth Colouring in a depth mode applies the same
-            // trim-style mask without flipping the toggle, with
-            // the flat void colour outside instead of background.
-            let colour_depth = params.depth_colouring && mode != "biome";
-            if !trim_inside[index] && (trim || colour_depth) {
-                let outside = if colour_depth {
-                    [
-                        crate::maps::DEPTH_COLOUR_VOID[0],
-                        crate::maps::DEPTH_COLOUR_VOID[1],
-                        crate::maps::DEPTH_COLOUR_VOID[2],
-                        255,
-                    ]
-                } else {
-                    [6, 21, 33, 255]
-                };
-                row[out..out + 4].copy_from_slice(&outside);
+            // mask cuts every mode to the map background only when
+            // the toggle is on. Depth Colouring never cuts finite
+            // terrain by biome.
+            if !trim_inside[index] && trim {
+                row[out..out + 4].copy_from_slice(&[6, 21, 33, 255]);
                 continue;
             }
             let region = relief_regions[index];
@@ -1728,29 +1715,24 @@ fn bake_png_with(
             if mode == "depth" || mode == "neutral" {
                 let h = height_at(index);
                 if !h.is_finite() {
-                    row[out..out + 4].copy_from_slice(&[6, 21, 33, 255]);
+                    // Flat void fill only for empty/non-finite
+                    // height in Depth Colouring.
+                    let empty = if params.depth_colouring {
+                        [
+                            crate::maps::DEPTH_COLOUR_VOID[0],
+                            crate::maps::DEPTH_COLOUR_VOID[1],
+                            crate::maps::DEPTH_COLOUR_VOID[2],
+                            255,
+                        ]
+                    } else {
+                        [6, 21, 33, 255]
+                    };
+                    row[out..out + 4].copy_from_slice(&empty);
                     continue;
                 }
-                // Match the desktop depth raster: a void-biome
-                // label does not mask finite imported terrain by
-                // itself. Trim Map Edge above is the opt-in cut;
-                // Void Exclusion still applies to the relief
-                // range, not to pixel visibility. Depth Colouring
-                // is the exception: void cells are flat void
-                // colour, as on the desktop.
-                if params.depth_colouring
-                    && names
-                        .get(region)
-                        .is_some_and(|name| crate::maps::void_biome(name))
-                {
-                    row[out..out + 4].copy_from_slice(&[
-                        crate::maps::DEPTH_COLOUR_VOID[0],
-                        crate::maps::DEPTH_COLOUR_VOID[1],
-                        crate::maps::DEPTH_COLOUR_VOID[2],
-                        255,
-                    ]);
-                    continue;
-                }
+                // Finite height always takes ramp and shading,
+                // void biome or not; Trim Map Edge above is the
+                // only biome cut.
                 let light = shader.value(relief_heights, meta, x, y);
                 // Shared colour formula: grey/biome pigment
                 // normally, ramp x shade with biome pigment

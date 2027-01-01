@@ -1371,10 +1371,10 @@ impl Atlas {
                     );
                 }
                 // Depth Colouring displayed as depth shading (not
-                // covered by Terrain Textures): void cells take
-                // the flat void colour through the trim-style mask
-                // even with Trim Map Edge off, and the legend bar
-                // shows below. The toggle itself is not flipped.
+                // covered by Terrain Textures): finite terrain
+                // keeps ramp and shading even in void biomes, the
+                // legend bar shows below, and only Trim Map Edge
+                // cuts the edge.
                 let colour_depth_active = crate::maps::depth_params().depth_colouring
                     && self.depth_view_effective()
                     && !textured;
@@ -1401,10 +1401,10 @@ impl Atlas {
                     );
                 }
                 if self.grids_available
-                    && (self.trim_map_edge || colour_depth_active)
+                    && self.trim_map_edge
                     && (textured || image.is_some() || mesh_fill)
                 {
-                    let mask = self.trim_mask_texture(ctx, colour_depth_active);
+                    let mask = self.trim_mask_texture(ctx);
                     painter.image(
                         mask,
                         Rect::from_min_max(screen(minx, maxz), screen(maxx, minz)),

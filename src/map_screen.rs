@@ -2084,24 +2084,9 @@ impl Atlas {
     }
     /// Opaque map-background outside the world edge, transparent
     /// inside: drawn over the terrain raster/textures for Trim Map
-    /// Edge, under borders and markers. With `void_colour` the
-    /// outside is the flat Colour Depth void colour instead; that
-    /// mode applies this trim-style mask without flipping the
-    /// Trim Map Edge toggle.
-    pub(crate) fn trim_mask_texture(
-        &mut self,
-        ctx: &egui::Context,
-        void_colour: bool,
-    ) -> egui::TextureId {
-        let background = if void_colour {
-            Color32::from_rgb(
-                maps::DEPTH_COLOUR_VOID[0],
-                maps::DEPTH_COLOUR_VOID[1],
-                maps::DEPTH_COLOUR_VOID[2],
-            )
-        } else {
-            crate::ui_polish::TEXT_EDIT_FILL()
-        };
+    /// Edge only, under borders and markers.
+    pub(crate) fn trim_mask_texture(&mut self, ctx: &egui::Context) -> egui::TextureId {
+        let background = crate::ui_polish::TEXT_EDIT_FILL();
         if self
             .trim_texture
             .as_ref()
