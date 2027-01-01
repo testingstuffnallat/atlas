@@ -2621,7 +2621,6 @@ pub fn group_header_height(ui: &egui::Ui, title: &str, count: usize, width: f32)
 /// animation survives rows shifting as groups open and close.
 /// Returns true when clicked; the caller owns the open state and
 /// indents the rows below by `COLLAPSING_INDENT`.
-
 /// Animated openness for a virtualised group, sharing the
 /// header triangle's animation identity so triangle rotation
 /// and body shrink stay in step.
@@ -2631,10 +2630,11 @@ pub fn group_openness(ui: &egui::Ui, id_salt: impl std::hash::Hash, open: bool) 
 }
 
 /// Row height while its group animates: the row and the spacing
-/// after it shrink together, reaching exactly -spacing when
-/// closed so the virtual list extent cancels the spacing too.
+/// after it shrink together to zero when closed. Never negative:
+/// virtual-list extents and allocations panic on negative heights.
 pub fn animated_group_row_height(base: f32, openness: f32, spacing_y: f32) -> f32 {
-    (base + spacing_y) * openness.clamp(0.0, 1.0) - spacing_y
+    ((base.max(0.0) + spacing_y.max(0.0)) * openness.clamp(0.0, 1.0) - spacing_y.max(0.0))
+        .max(0.0)
 }
 pub fn group_header_row(
     ui: &mut egui::Ui,
@@ -4436,6 +4436,13 @@ pub fn bounded_variable_virtual_list_scroll_offset<R>(
 ) -> R {
     let viewport_width = ui.available_width();
     let spacing_y = ui.spacing().item_spacing.y;
+    // No caller may hand the extent math a negative or non-finite
+    // height; closed animated rows reach zero, never below.
+    let sanitized: Vec<f32> = row_heights
+        .iter()
+        .map(|h| if h.is_finite() { h.max(0.0) } else { 0.0 })
+        .collect();
+    let row_heights = &sanitized[..];
     let total_height = if row_heights.is_empty() {
         0.0
     } else {
