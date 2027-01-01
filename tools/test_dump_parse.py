@@ -5,6 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from dump_parse import dump_scalar, jsonc, numeric_scalar
+from tech_fragment import dump_components
 
 
 class DumpParseTests(unittest.TestCase):
@@ -43,6 +44,54 @@ class DumpParseTests(unittest.TestCase):
         self.assertEqual(
             dump_scalar(details, "mode", indent=r"\s*", json_values=True), 1
         )
+
+
+class DumpComponentsTests(unittest.TestCase):
+    def test_batched_nested_naming_resolves_components(self):
+        # Batched dumps nest files and name them
+        # "<name> @<pathID>.txt"; resolving only flat numeric
+        # names dropped nearly every component.
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            nested = folder / "source"
+            nested.mkdir()
+            (nested / "TechFragment @42.txt").write_text("fragment dump")
+            (folder / "7.txt").write_text("tag dump")
+            (folder / "assets.xml").write_text(
+                "<Assets>"
+                "<Asset><Name>TechFragment</Name><Type>MonoBehaviour</Type>"
+                "<PathID>42</PathID><Source>s</Source></Asset>"
+                "<Asset><Name>TechTag</Name><Type>MonoBehaviour</Type>"
+                "<PathID>7</PathID><Source>s</Source></Asset>"
+                "<Asset><Name>Missing</Name><Type>MonoBehaviour</Type>"
+                "<PathID>9</PathID><Source>s</Source></Asset>"
+                "</Assets>"
+            )
+            components, unresolved, indexed = dump_components(folder)
+            self.assertTrue(indexed)
+            self.assertEqual(
+                [(name, text) for name, _id, _p, text in components],
+                [("TechFragment", "fragment dump"), ("TechTag", "tag dump")],
+            )
+            self.assertEqual(unresolved, ["Missing"])
+
+    def test_virtual_asset_index_and_missing_index(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            component = folder / "c.txt"
+            component.write_text("body")
+            (folder / "asset-index.json").write_text(
+                '[["42", "TechFragment", "MonoBehaviour", "s", "'
+                + str(component)
+                + '"]]'
+            )
+            components, unresolved, indexed = dump_components(folder)
+            self.assertTrue(indexed)
+            self.assertEqual(components[0][0], "TechFragment")
+            self.assertEqual(unresolved, [])
+            empty = folder / "empty"
+            empty.mkdir()
+            self.assertEqual(dump_components(empty), ([], [], False))
 
 
 if __name__ == "__main__":
