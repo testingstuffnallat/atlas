@@ -1,7 +1,7 @@
 "use strict";
 // Atlas web map: 2D biome/depth map served locally by the desktop app
 // from already-imported data. Terrain textures, object models, save
-// data, themes, Small Caves, Height Slice, brine pools, temperature,
+// data, themes, Small Caves, brine pools, temperature,
 // alien arches and export are excluded; everything else mirrors the
 // desktop Map panel, Object Filters, Objects grouping and inspector.
 const $ = (id) => document.getElementById(id);

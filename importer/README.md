@@ -4,8 +4,7 @@ Atlas ships authored extraction tools, not game data. Import reads the player's 
 
 ## Entry point
 
-There is one entry point, `importer/orchestrator.py`, driven by one
-JSON plan:
+There is one entry point, `importer/orchestrator.py`, driven by one JSON plan:
 
 ```sh
 /path/to/private/python importer/orchestrator.py --plan-file PLAN.json

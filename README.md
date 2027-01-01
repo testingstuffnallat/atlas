@@ -11,7 +11,7 @@
 Atlas contains a map, encyclopedia, crafting calculator, base planner and a few smaller tools, all built from data imported out of your own game installation. The program download does not include any assets so it all must be imported on first launch. All game and save data is read only.
 
 > [!NOTE]
-> Below Zero support lacks the extensive testing of the regular Subnautica side so there may be more inaccuracies and issues, but it does support most of the features Subnautica does, except certain unfinished features. 
+> Below Zero support lacks the extensive testing of the regular Subnautica side so there may be more inaccuracies and issues, but it does support most of the features Subnautica does, except certain unfinished features.
 
 <p align="center">
   <img src="docs/screenshots/Map-Object.png" alt="Atlas map coloured by biome, with Data Box locations shown and one selected" width="100%"><br>
@@ -42,7 +42,7 @@ Atlas contains a map, encyclopedia, crafting calculator, base planner and a few 
   </tr>
 </table>
 
-- **Map** – Biome and depth layers, smaller caves, terrain textures and overlays. Show locations for objects, items and resources, including possible spawn slots, and inspect object details such as object data and statistics. 
+- **Map** – Biome and depth layers, smaller caves, terrain textures and overlays. Show locations for objects, items and resources, including possible spawn slots, and inspect object details such as object data and statistics.
 - **Crafting** – Add any number of any item to tally up the total resources at every stage of crafting all the way down to the total raw resources.
 - **Base Planning** – Create a base in 3D and check required materials, structural integrity and power requirements. Bases can be saved, shared, and exported as textured `.glb` 3D models. Interior placements may be a little buggy.
 - **Tools** – Food/Water, Garden, Completion, Base Locations, Progression (Unfinished, off by default), Renewables, Saved Bases, Base Sharing, Blueprints, Power Generation and Commands (console commands extracted from your game, with parameters, allowed values, and Broken/Unregistered tags; descriptions and Broken tags are verified for Subnautica, Below Zero commands are extracted but not yet verified).
@@ -67,7 +67,7 @@ You do not need to install Python: Atlas bundles it, and can fetch its pinned pr
 
 1. Extract the whole ZIP and keep the files together. Open **Atlas.app** (macOS), **Atlas.exe** (Windows) or **Atlas** (Linux).
 2. Point Atlas at your game installation. On macOS, select the folder containing **Subnautica.app** or **SubnauticaZero.app**.
-3. In Basic Setup, choose a map preset (Low, Standard, or High) and which features to include, or open Advanced Setup for more detailed choices. The default selection is recommended for almost every use case. Setup may download extraction tools, pinned by version and checksum. Anything not selected on startup can be imported later from Import Data. 
+3. In Basic Setup, choose a map preset (Low, Standard, or High) and which features to include, or open Advanced Setup for more detailed choices. The default selection is recommended for almost every use case. Setup may download extraction tools, pinned by version and checksum. Anything not selected on startup can be imported later from Import Data.
 4. Import runs in the background allowing you to use any imported features while others finish, with progress at the bottom of the window. First setup needs internet, disk space and can take some time. After that, Atlas works offline.
 
 > [!WARNING]
@@ -87,7 +87,7 @@ Most screens work the same for both games, using that game's data. Certain unfin
 
 **Map** contains several overlays and options for displaying essentially anything from the game that you require. All placed objects and spawn slots are loaded into the program from game data and can be used to find things such as PDAs, Data Boxes, Fragments, Resources, and Fauna among other things. Object and slot data also contain technical details including the chance of each resource spawning in any given slot, providing very precise details if you require it.
 
-**Base Planning** imports base pieces and placement rules directly from your game installation, and hence is by design as accurate as possible, providing detailed power generation and integrity rules. Floor plans of individual base pieces and their connectors, alongside interior and exterior pieces, are rendered from game assets as well, and hence provides a realistic base footprint visible in both the Base Planner and on the map. Bases can be shared via an .atlasplan file, or can be exported as 3D models. 
+**Base Planning** imports base pieces and placement rules directly from your game installation, and hence is by design as accurate as possible, providing detailed power generation and integrity rules. Floor plans of individual base pieces and their connectors, alongside interior and exterior pieces, are rendered from game assets as well, and hence provides a realistic base footprint visible in both the Base Planner and on the map. Bases can be shared via an .atlasplan file, or can be exported as 3D models.
 
 **Global Search** can be shown with Ctrl/Cmd+K and can be used to search across every screen for essentially every item, bringing you to the correct location for what you select. You can use keywords such as Craft, Inspect, Show, Enable, Place, and more, alongside parameters where supported, allowing combinations such as "Craft 20 Cyclops" if you'd ever want to do that for any reason. Global Search can also toggle any Atlas settings and perform actions through switching to the secondary results via tab. Can take a few secs to index on first use but after that it is instant.
 
@@ -113,7 +113,7 @@ Off by default under **Settings → Unfinished**: **3D Map**, **Object Renders**
 ### Debug Settings
 
 There are a variety of debug settings used for testing features, some users may find these useful. These include:
-- A locally hosted web map which can allow using Atlas' Map on any device with a web browser and is on the same network.
+- A locally hosted web map which can allow using Atlas' Map on any device with a web browser on the same network.
 - Fine control of the depth map appearance with a number of presets
 - MCP for AI control of Atlas
 

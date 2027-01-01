@@ -10,7 +10,7 @@
 //!
 //! Web parity exclusions (desktop-only, by design): themes,
 //! terrain textures/models and Object Renders, save data, Small
-//! Caves and Height Slice, brine pools, temperature, alien
+//! Caves, brine pools, temperature, alien
 //! arches, export, Mesh Depth, Biome Mesh and Depth Map Settings
 //! controls (the shared applied depth state still renders here).
 //! Trim Map Edge and Terrain LOD are not exclusions: both mirror

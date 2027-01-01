@@ -41,11 +41,7 @@ Game-derived investigation outputs and geometry belong outside the distribution 
 
 ### Manual raster diagnostic
 
-TerrainProbe has a `--validate-raster` mode that no import path calls. It is
-kept as a manual diagnostic for the voxel rasterizer, not deleted, because
-deleting it would change the hash-pinned TerrainProbe source and force a
-helper republish for no behaviour change. Run it by hand against an installed
-game when rasterized type/density values are suspect:
+TerrainProbe has a `--validate-raster` mode that no import path calls. It is kept as a manual diagnostic for the voxel rasterizer, not deleted, because deleting it would change the hash-pinned TerrainProbe source and force a helper republish for no behaviour change. Run it by hand against an installed game when rasterized type/density values are suspect:
 
 ```sh
 dotnet importer/TerrainProbe/published/TerrainProbe.dll \
@@ -53,13 +49,7 @@ dotnet importer/TerrainProbe/published/TerrainProbe.dll \
   --validate-raster <batch-x,batch-y,batch-z>
 ```
 
-The batch coordinates are `compiled-batch-x-y-z` coordinates. For each of the
-batch's 125 roots it rasterizes the root with its three-voxel halo and
-compares every type and density value against direct octree lookup, throwing
-on the first mismatch and otherwise printing `{"validated_voxels": N}`. Like
-full-terrain import it loads game assemblies, so only run it against an
-installation you trust. The output folder is created but nothing is written
-to it in this mode.
+The batch coordinates are `compiled-batch-x-y-z` coordinates. For each of the batch's 125 roots it rasterizes the root with its three-voxel halo and compares every type and density value against direct octree lookup, throwing on the first mismatch and otherwise printing `{"validated_voxels": N}`. Like full-terrain import it loads game assemblies, so only run it against an installation you trust. The output folder is created but nothing is written to it in this mode.
 
 ## Interactive 3D cache
 
@@ -71,28 +61,13 @@ The 3D-only import avoids resizing or replacing 2D maps. Importing all terrain u
 
 ## Import speed and local reuse
 
-Scanner Terrain readers parse ASCII numeric fields directly rather than creating a stream
-and token strings for each OBJ line. Full terrain readers use bounded binary
-blocks rather than one I/O call per triangle. The viewing-mesh builder uses flat
-cell/face lookup tables, preserving insertion IDs and the original accumulation
-order. Scanner Terrain depth, cave and viewing-mesh processors run concurrently. The managed
-mesher writes each eight-triangle face in one buffered operation.
+Scanner Terrain readers parse ASCII numeric fields directly rather than creating a stream and token strings for each OBJ line. Full terrain readers use bounded binary blocks rather than one I/O call per triangle. The viewing-mesh builder uses flat cell/face lookup tables, preserving insertion IDs and the original accumulation order. Scanner Terrain depth, cave and viewing-mesh processors run concurrently. The managed mesher writes each eight-triangle face in one buffered operation.
 
-Terrain material sampling runs the overview and detail tiles concurrently
-(each thread with its own octree batch cache, results kept in index order),
-and the importer logs sampled vertices, tiles, unmapped vertices and probe
-stages for attribution.
+Terrain material sampling runs the overview and detail tiles concurrently (each thread with its own octree batch cache, results kept in index order), and the importer logs sampled vertices, tiles, unmapped vertices and probe stages for attribution.
 
 Completed terrain results are retained under
 `data.import-work/build/work/terrain-cache/`, with at most four variants. Cache keys
-include source file contents (hashed, not size and modification time, so a
-same-size game update cannot reuse stale terrain), processor contents,
-exporter/mesher identity,
-quality, geometry origin, cave slots and labels. Every restored file is checked
-against its size and SHA-256 before being copied into staging. Quality/source or
-input changes invalidate reuse. Cached and active files do not share writable
-inodes. An optional cache-write failure does not fail an otherwise valid import.
-Deleting that private cache forces a fresh import and frees its disk space.
+include source file contents (hashed, not size and modification time, so a same-size game update cannot reuse stale terrain), processor contents, exporter/mesher identity, quality, geometry origin, cave slots and labels. Every restored file is checked against its size and SHA-256 before being copied into staging. Quality/source or input changes invalidate reuse. Cached and active files do not share writable inodes. An optional cache-write failure does not fail an otherwise valid import. Deleting that private cache forces a fresh import and frees its disk space.
 
 Local checks on the inspected installation (timings vary by machine):
 
@@ -103,50 +78,22 @@ Local checks on the inspected installation (timings vary by machine):
 | Scanner Terrain cave rasterization | 28.97 s | 7.56 s |
 | Full LOD0 pipeline sample, 27 batches / 5,155,832 triangles | 4.38 s | 2.33 s |
 
-All generated binary outputs and processing statistics were byte-identical for
-those comparisons. The full-resolution figure covers the stated sample, not an
-entire-world timing. A complete new Scanner Terrain terrain import, including export,
-processing, cave grouping, validation and activation, took 32.40 seconds; its next
-validated cached import took 3.68 seconds. The individual processor timings above
-are sequential measurements; the actual import runs those processors together.
+All generated binary outputs and processing statistics were byte-identical for those comparisons. The full-resolution figure covers the stated sample, not an entire-world timing. A complete new Scanner Terrain terrain import, including export, processing, cave grouping, validation and activation, took 32.40 seconds; its next validated cached import took 3.68 seconds. The individual processor timings above are sequential measurements; the actual import runs those processors together.
 
 ## Cave floors and roof clipping
 
-Raw major-cave rasters are upper-surface candidates within coarse game biome
-batches. An upward-facing roof top can therefore appear in those rasters. At
-load time, `maps::load` resolves each candidate against the actual enclosed
-floor/ceiling intervals and biome membership. It selects the lower boundary of
-the matching chamber with the greatest open clearance beneath that candidate,
-rather than a thin crack above the roof. Small-cave views use the same clearance
-preference within their authored cave group. Open cave floors remain supported.
+Raw major-cave rasters are upper-surface candidates within coarse game biome batches. An upward-facing roof top can therefore appear in those rasters. At load time, `maps::load` resolves each candidate against the actual enclosed floor/ceiling intervals and biome membership. It selects the lower boundary of the matching chamber with the greatest open clearance beneath that candidate, rather than a thin crack above the roof. Small-cave views use the same clearance preference within their authored cave group. Open cave floors remain supported.
 
-The 2D terrain-texture renderer uploads a nearest-sampled float cut field for
-the selected floor. Its cut lies inside that floor's enclosed air space, so both
-the ceiling underside and the rock surface above it are rejected per fragment.
-The 2D floor remains visible even when it lies below a height slice's marker-height range. A coarse vertex prefilter only removes distant geometry; the fragment cut closes
-the previous leaks at triangle edges and in caves narrower than eight metres.
-Free-camera 3D views retain the matching chamber's floor, walls and ceiling for
-the existing cave-opening controls. This correction uses existing imported
-intervals and does not require a mesh or texture reimport.
+The 2D terrain-texture renderer uploads a nearest-sampled float cut field for the selected floor. Its cut lies inside that floor's enclosed air space, so both the ceiling underside and the rock surface above it are rejected per fragment. The 2D floor remains visible even when it lies below a height slice's marker-height range. A coarse vertex prefilter only removes distant geometry; the fragment cut closes the previous leaks at triangle edges and in caves narrower than eight metres. Free-camera 3D views retain the matching chamber's floor, walls and ceiling for the existing cave-opening controls. This correction uses existing imported intervals and does not require a mesh or texture reimport.
 
-Regression tests include stacked chambers and roof cracks. The opt-in macOS GPU
-check renders the major caves, named small caves and a height slice, then checks
-rendered depth against the selected cut field (allowing only adjacent texels at
-floating-point grid boundaries). Set `ATLAS_TEST_DATA`, `ATLAS_TERRAIN_GPU_DATA`
-and `ATLAS_TERRAIN_GPU_OUTPUT`, and run the ignored
+Regression tests include stacked chambers and roof cracks. The opt-in macOS GPU check renders the major caves, named small caves and a height slice, then checks rendered depth against the selected cut field (allowing only adjacent texels at floating-point grid boundaries). Set `ATLAS_TEST_DATA`, `ATLAS_TERRAIN_GPU_DATA` and `ATLAS_TERRAIN_GPU_OUTPUT`, and run the ignored
 `local_terrain_gpu_renders_full_map` test with `game-data-tests`.
 
 Fixed-resolution loading uses a bounded prefetch queue that is reprioritized from the latest camera snapshot: frustum-visible chunks first, then distance to the view centre. Chunk draws are frustum-culled and ordered front-to-back. Ground textures remain shared across chunks. Distance-based LOD replacement uses a depth-tested stencil coverage pass rather than world-space bounding-box removal; the overview fills uncovered pixels, while a depth-only 16 m transition tolerance accommodates the 8 m overview without exposing deeply buried surfaces. The displayed mesh, picking depth and PNG export are unbiased.
 
 ### Shared mesh boundaries
 
-The viewer and PNG exporter weld matching clustering cells from neighbouring
-imported sections when loading detailed meshes. Independently simplified sections
-can assign different centroids to the same cell, causing cracks even with
-distance-based LOD disabled. Positions and normals use a deterministic average
-from the original neighbour data. A bounded boundary-only cache avoids keeping
-neighbour meshes resident. Imported files, vertex ordering, and material bindings
-are preserved; existing imports do not need rebuilding for this correction.
+The viewer and PNG exporter weld matching clustering cells from neighbouring imported sections when loading detailed meshes. Independently simplified sections can assign different centroids to the same cell, causing cracks even with distance-based LOD disabled. Positions and normals use a deterministic average from the original neighbour data. A bounded boundary-only cache avoids keeping neighbour meshes resident. Imported files, vertex ordering, and material bindings are preserved; existing imports do not need rebuilding for this correction.
 
 
 ## PNG export throughput
