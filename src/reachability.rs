@@ -2413,6 +2413,29 @@ mod tests {
         ]);
         let evidence = evidence_from(&values);
         assert!(evidence.complete);
+        // Complete marker and legs: no reimport badge, and the
+        // four cut rows that stay visible on incomplete evidence
+        // (scan-route crafted, legacy crafted, and the raw
+        // materials only they consume) all hide. No name rules:
+        // each hides by its route shape alone.
+        assert!(evidence.reimport_notice().is_none());
+        for (tech, legacy, has_ingredients) in [
+            ("Transfuser", false, true),
+            ("HullReinforcementModule", true, true),
+            ("ReefbackDNA", false, false),
+            ("ReefbackShell", false, false),
+        ] {
+            assert!(
+                evidence.recipe_is_unused(tech, legacy, has_ingredients),
+                "{tech}"
+            );
+            assert!(
+                evidence.recipe_groups_as_legacy(tech, legacy, has_ingredients),
+                "{tech}"
+            );
+            assert!(evidence.tech_is_unused(tech), "{tech}");
+            assert!(evidence.material_is_unused(tech), "{tech}");
+        }
         assert!(evidence.recipe_is_unused("CraftedOre", false, true));
 
         let mut placed = values.clone();
@@ -3139,6 +3162,7 @@ mod tests {
         }
         for (id, tech) in [
             ("reefback_shell", "ReefbackShell"),
+            ("reefback_dna", "ReefbackDNA"),
             ("reefback_advanced_structure", "ReefbackAdvancedStructure"),
         ] {
             recipes.push(serde_json::json!({
@@ -3158,6 +3182,11 @@ mod tests {
                 "HullReinforcementModule3",
                 "reefback_advanced_structure",
             ),
+            (
+                "hull_reinforcement_module",
+                "HullReinforcementModule",
+                "reefback_dna",
+            ),
         ] {
             recipes.push(serde_json::json!({
                 "id": id, "name": tech, "tech_type": tech,
@@ -3172,9 +3201,12 @@ mod tests {
         }
         for (next_id, tech) in (100..).zip(crafted.iter().map(|(_, tech, _)| *tech).chain([
             "ReefbackShell",
+            "ReefbackDNA",
             "ReefbackAdvancedStructure",
             "HullReinforcementModule2",
             "HullReinforcementModule3",
+            "HullReinforcementModule",
+            "HullReinforcementModuleFragment",
             "TransfuserFragment",
         ])) {
             values[4]["tech_ids"][tech] = serde_json::json!(next_id);
@@ -3182,6 +3214,10 @@ mod tests {
         }
         values[4]["blueprints"]["Transfuser"] = serde_json::json!([
             {"kind": "scan", "tech": "TransfuserFragment",
+             "is_fragment": true, "encyclopedia": null}
+        ]);
+        values[4]["blueprints"]["HullReinforcementModule"] = serde_json::json!([
+            {"kind": "scan", "tech": "HullReinforcementModuleFragment",
              "is_fragment": true, "encyclopedia": null}
         ]);
         for tech in [
@@ -3218,7 +3254,7 @@ mod tests {
             assert!(evidence.tech_is_unused(tech), "{tech}");
             assert!(evidence.material_is_unused(tech), "{tech}");
         }
-        for tech in ["ReefbackShell", "ReefbackAdvancedStructure"] {
+        for tech in ["ReefbackShell", "ReefbackDNA", "ReefbackAdvancedStructure"] {
             assert!(evidence.recipe_is_unused(tech, false, false), "{tech}");
             assert!(evidence.tech_is_unused(tech), "{tech}");
             assert!(evidence.material_is_unused(tech), "{tech}");
@@ -3274,11 +3310,23 @@ mod tests {
             assert!(evidence.material_is_unused(tech), "{tech}");
         }
         // Scan record: its fragment may be roll-placed in the
-        // evidence the old import never recorded.
-        assert!(!evidence.recipe_is_unused("Transfuser", false, true));
-        assert!(!evidence.recipe_groups_as_legacy("Transfuser", false, true));
-        assert!(!evidence.tech_is_unused("Transfuser"));
-        for tech in ["ReefbackShell", "ReefbackAdvancedStructure"] {
+        // evidence the old import never recorded. The badge
+        // names the remedying Import Data row.
+        assert!(
+            evidence
+                .reimport_notice()
+                .unwrap()
+                .contains("Map Features → Map Objects (Item Properties and Filters)")
+        );
+        for (tech, legacy) in [("Transfuser", false), ("HullReinforcementModule", true)] {
+            assert!(!evidence.recipe_is_unused(tech, legacy, true), "{tech}");
+            assert!(
+                !evidence.recipe_groups_as_legacy(tech, legacy, true),
+                "{tech}"
+            );
+            assert!(!evidence.tech_is_unused(tech), "{tech}");
+        }
+        for tech in ["ReefbackShell", "ReefbackDNA", "ReefbackAdvancedStructure"] {
             assert!(!evidence.recipe_is_unused(tech, false, false), "{tech}");
             assert!(!evidence.tech_is_unused(tech), "{tech}");
         }
