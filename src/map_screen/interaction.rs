@@ -1557,7 +1557,30 @@ impl Atlas {
                 let (floor_candidate, label_obstacles, labelled_ids) =
                     self.paint_save_floor_plans(&painter, rect, screen, scale, mouse);
                 let planner_root = self.map_data_root.clone();
-                self.map_planner.paint(&painter, &planner_root, &screen);
+                // Terrain repaint over buried placed plans: the
+                // base raster when there is one, else the flat
+                // biome raster, so a buried plan is covered even
+                // with Depth Map and Biome Map off. On the
+                // textured/GPU terrain paths this still repaints
+                // the depth/biome raster, not the textured
+                // terrain. No grids, no occlusion.
+                let terrain_occlusion =
+                    self.grids_available
+                        .then(|| super::planner::TerrainOcclusion {
+                            texture: image
+                                .unwrap_or_else(|| self.maps[self.layer.index()].biome.id()),
+                            min: [minx, minz],
+                            size: self.meta.world_size,
+                            heights: &self.maps[self.layer.index()].heights,
+                            grid: [self.meta.width, self.meta.height],
+                            layer: self.layer.index(),
+                        });
+                self.map_planner.paint(
+                    &painter,
+                    &planner_root,
+                    &screen,
+                    terrain_occlusion.as_ref(),
+                );
                 let (site_nearest, site_count, site_objects) = self.overlays.paint_sites(
                     &painter,
                     screen,

@@ -5,7 +5,10 @@
 //! selected placed plan gets a selection box rotated with it, a
 //! rotate handle outside its top edge and a red X outside the
 //! box's top-right corner. Save-loaded floor plans are a
-//! separate path and never get this box.
+//! separate path and never get this box. Up/Down arrows change
+//! the selected plan's depth, and terrain is repainted over
+//! any part of a placed plan beneath it, so a buried plan is
+//! covered by the terrain rather than hidden or drawn on top.
 use super::*;
 use crate::base_planner_rules::{
     Attachment, FloorplanClass, FreePlacement, PieceCatalog, Placement,
@@ -62,6 +65,62 @@ struct CachedPlan {
     bounds: [f32; 4],
 }
 
+/// Terrain raster the Map is showing, handed to `paint` so
+/// buried parts of placed plans can be repainted with the
+/// terrain over them. `min` is the world X/Z of the raster's
+/// minimum corner and `size` its world extent, matching the
+/// `painter.image` rect from `screen(min_x, max_z)` to
+/// `screen(max_x, min_z)`. `heights` is the current layer's
+/// height grid (`grid` cells across/down, row 0 at `min_z`),
+/// sampled like `map_index`. This is always the depth/biome
+/// raster texture, even when the textured or GPU terrain
+/// paths painted the base map.
+pub(crate) struct TerrainOcclusion<'a> {
+    pub(crate) texture: egui::TextureId,
+    pub(crate) min: [f32; 2],
+    pub(crate) size: f32,
+    pub(crate) heights: &'a [f32],
+    pub(crate) grid: [usize; 2],
+    pub(crate) layer: usize,
+}
+
+/// One terrain-repaint cell over a placed plan's world bounds:
+/// world X/Z corners, their UVs into the terrain texture and
+/// a per-vertex alpha (255 where the terrain is above the
+/// plan's depth, 0 where it is not), so the repaint fades
+/// across cells the terrain edge crosses.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct OcclusionCell {
+    corners: [[f32; 2]; 4],
+    uv: [[f32; 2]; 4],
+    alpha: [u8; 4],
+}
+
+/// Everything the cached occlusion cells for one placement
+/// depend on, so a stale entry is never reused after the plan
+/// moves, rotates, changes depth or footprint, or the layer's
+/// heights are replaced.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct OcclusionKey {
+    position: [u32; 2],
+    rotation: u32,
+    depth: u32,
+    origin: [u32; 2],
+    bounds: [u32; 4],
+    footprint: u64,
+    layer: usize,
+    heights_ptr: usize,
+    heights_len: usize,
+    terrain_min: [u32; 2],
+    terrain_size: u32,
+    grid: [usize; 2],
+}
+
+struct CachedOcclusion {
+    key: OcclusionKey,
+    cells: Vec<OcclusionCell>,
+}
+
 #[derive(Default)]
 pub(crate) struct MapPlanner {
     pub(crate) placements: Vec<MapPlanPlacement>,
@@ -71,6 +130,7 @@ pub(crate) struct MapPlanner {
     floorplan_version: u64,
     catalogue_stamp: Option<(std::path::PathBuf, Option<std::time::SystemTime>, u64)>,
     cache: Vec<Option<CachedPlan>>,
+    occlusion_cache: Vec<Option<CachedOcclusion>>,
     dragging: Option<DragKind>,
     pub(crate) dirty: bool,
 }
@@ -207,6 +267,211 @@ fn point_in_ring(point: [f32; 2], ring: &[[f32; 2]]) -> bool {
         }
     }
     inside
+}
+
+fn segments_intersect(a: [f32; 2], b: [f32; 2], c: [f32; 2], d: [f32; 2]) -> bool {
+    let cross = |p: [f32; 2], q: [f32; 2], r: [f32; 2]| {
+        (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+    };
+    let on_segment = |p: [f32; 2], q: [f32; 2], r: [f32; 2]| {
+        q[0] >= p[0].min(r[0])
+            && q[0] <= p[0].max(r[0])
+            && q[1] >= p[1].min(r[1])
+            && q[1] <= p[1].max(r[1])
+    };
+    let (d1, d2) = (cross(c, d, a), cross(c, d, b));
+    let (d3, d4) = (cross(a, b, c), cross(a, b, d));
+    if ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0))
+        && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
+    {
+        return true;
+    }
+    (d1 == 0.0 && on_segment(c, a, d))
+        || (d2 == 0.0 && on_segment(c, b, d))
+        || (d3 == 0.0 && on_segment(a, c, b))
+        || (d4 == 0.0 && on_segment(a, d, b))
+}
+
+/// Whether an axis-aligned world rect touches a footprint ring
+/// at all: a ring vertex inside it, a rect corner inside the
+/// ring, or an edge crossing. Occlusion cells outside the
+/// footprint are dropped, so the terrain repaint never covers
+/// markers or other plans drawn earlier inside the bounds
+/// rectangle but outside the plan itself.
+fn rect_intersects_ring(rect: [f32; 4], ring: &[[f32; 2]]) -> bool {
+    if ring.iter().any(|point| {
+        point[0] >= rect[0] && point[0] <= rect[2] && point[1] >= rect[1] && point[1] <= rect[3]
+    }) {
+        return true;
+    }
+    let corners = [
+        [rect[0], rect[1]],
+        [rect[2], rect[1]],
+        [rect[2], rect[3]],
+        [rect[0], rect[3]],
+    ];
+    if corners.iter().any(|corner| point_in_ring(*corner, ring)) {
+        return true;
+    }
+    ring.iter().zip(ring.iter().cycle().skip(1)).any(|(a, b)| {
+        corners
+            .iter()
+            .zip(corners.iter().cycle().skip(1))
+            .any(|(c, d)| segments_intersect(*a, *b, *c, *d))
+    })
+}
+
+/// Terrain-repaint cells over a placed plan's world `bounds`
+/// (min X, min Z, max X, max Z) at signed depth `depth`
+/// (negative below the surface). The grid is about one cell
+/// per metre, capped at 128 by 128 cells. A vertex is opaque
+/// where the layer's terrain height there is above `depth`
+/// and transparent elsewhere; only cells with a buried corner
+/// that touch the footprint `rings` (world X/Z) are emitted.
+/// Heights are sampled by nearest grid cell, the same cell
+/// `map_index` picks, and points outside the raster or with
+/// no finite height count as exposed. Note the height grid is
+/// the layer's topmost surface, so a plan under a cave roof
+/// or overhang is covered even where the cave is open below.
+fn occlusion_cells(
+    bounds: [f32; 4],
+    depth: f32,
+    terrain_min: [f32; 2],
+    terrain_size: f32,
+    heights: &[f32],
+    grid: [usize; 2],
+    rings: &[Vec<[f32; 2]>],
+) -> Vec<OcclusionCell> {
+    if !terrain_size.is_finite()
+        || terrain_size <= 0.0
+        || grid[0] == 0
+        || grid[1] == 0
+        || rings.is_empty()
+        || !bounds.iter().all(|value| value.is_finite())
+        || bounds[2] <= bounds[0]
+        || bounds[3] <= bounds[1]
+    {
+        return Vec::new();
+    }
+    let divisions = |extent: f32| (extent.ceil() as usize).clamp(1, 128);
+    let (nx, nz) = (
+        divisions(bounds[2] - bounds[0]),
+        divisions(bounds[3] - bounds[1]),
+    );
+    let alpha_at = |x: f32, z: f32| -> u8 {
+        let u = (x - terrain_min[0]) / terrain_size;
+        let v = (z - terrain_min[1]) / terrain_size;
+        if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+            return 0;
+        }
+        let index = (v * grid[1] as f32) as usize * grid[0] + (u * grid[0] as f32) as usize;
+        match heights.get(index) {
+            Some(height) if *height > depth => 255,
+            _ => 0,
+        }
+    };
+    // Vertex grid shared by neighbouring cells.
+    let mut vertices = Vec::with_capacity((nx + 1) * (nz + 1));
+    for iz in 0..=nz {
+        let z = bounds[1] + (bounds[3] - bounds[1]) * iz as f32 / nz as f32;
+        for ix in 0..=nx {
+            let x = bounds[0] + (bounds[2] - bounds[0]) * ix as f32 / nx as f32;
+            vertices.push((
+                [x, z],
+                [
+                    (x - terrain_min[0]) / terrain_size,
+                    (terrain_min[1] + terrain_size - z) / terrain_size,
+                ],
+                alpha_at(x, z),
+            ));
+        }
+    }
+    let ring_bounds: Vec<[f32; 4]> = rings
+        .iter()
+        .map(|ring| {
+            ring.iter().fold(
+                [
+                    f32::INFINITY,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                ],
+                |mut bounds, point| {
+                    bounds[0] = bounds[0].min(point[0]);
+                    bounds[1] = bounds[1].min(point[1]);
+                    bounds[2] = bounds[2].max(point[0]);
+                    bounds[3] = bounds[3].max(point[1]);
+                    bounds
+                },
+            )
+        })
+        .collect();
+    let mut cells = Vec::new();
+    for iz in 0..nz {
+        for ix in 0..nx {
+            let corner_indices = [
+                iz * (nx + 1) + ix,
+                iz * (nx + 1) + ix + 1,
+                (iz + 1) * (nx + 1) + ix + 1,
+                (iz + 1) * (nx + 1) + ix,
+            ];
+            let alpha = corner_indices.map(|index| vertices[index].2);
+            if alpha.iter().all(|alpha| *alpha == 0) {
+                continue;
+            }
+            let rect = [
+                vertices[corner_indices[0]].0[0],
+                vertices[corner_indices[0]].0[1],
+                vertices[corner_indices[2]].0[0],
+                vertices[corner_indices[2]].0[1],
+            ];
+            // Inset by a hair so a cell merely touching the
+            // footprint edge is not repainted whole.
+            let inset = (rect[2] - rect[0]).min(rect[3] - rect[1]) * 0.001;
+            let inner = [
+                rect[0] + inset,
+                rect[1] + inset,
+                rect[2] - inset,
+                rect[3] - inset,
+            ];
+            let touches_footprint = rings.iter().zip(&ring_bounds).any(|(ring, ring_bounds)| {
+                ring_bounds[0] <= rect[2]
+                    && ring_bounds[2] >= rect[0]
+                    && ring_bounds[1] <= rect[3]
+                    && ring_bounds[3] >= rect[1]
+                    && rect_intersects_ring(inner, ring)
+            });
+            if !touches_footprint {
+                continue;
+            }
+            cells.push(OcclusionCell {
+                corners: corner_indices.map(|index| vertices[index].0),
+                uv: corner_indices.map(|index| vertices[index].1),
+                alpha,
+            });
+        }
+    }
+    cells
+}
+
+/// Cheap fingerprint of the local footprint polygons, part of
+/// the occlusion cache key so a catalogue change that reshapes
+/// a plan cannot reuse cells sampled for the old shape.
+fn footprint_fingerprint(polygons: &[(Vec<[f32; 2]>, bool, bool)]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut mix = |value: u64| {
+        hash ^= value;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for (ring, interior, exterior) in polygons {
+        mix(ring.len() as u64);
+        mix(u64::from(*interior) | (u64::from(*exterior) << 1));
+        for point in ring {
+            mix(u64::from(point[0].to_bits()));
+            mix(u64::from(point[1].to_bits()));
+        }
+    }
+    hash
 }
 
 impl MapPlanner {
@@ -538,14 +803,15 @@ impl MapPlanner {
                 });
             }
             ui.weak(
-                "Drag or WASD to move (Shift 10 m), drag the handle to rotate (Shift snaps 15°).",
+                "Drag or WASD to move (Shift 10 m), ↑/↓ depth (Shift 10 m), drag the handle to rotate (Shift snaps 15°).",
             );
         }
     }
 
     /// Keyboard: Esc deselects, Backspace/Delete removes the
-    /// selected plan, copy/cut/paste use the command modifier.
-    /// Returns true when a key was consumed.
+    /// selected plan, WASD moves it and Up/Down change its
+    /// depth (1 m, Shift 10 m), copy/cut/paste use the command
+    /// modifier. Returns true when a key was consumed.
     pub(crate) fn keys(&mut self, ctx: &egui::Context, centre: [f32; 2]) -> bool {
         if ctx.memory(|memory| memory.focused().is_some()) {
             return false;
@@ -585,6 +851,16 @@ impl MapPlanner {
                 {
                     self.placements[index].position[0] += delta[0];
                     self.placements[index].position[1] += delta[1];
+                    moved = true;
+                }
+            }
+            // Depth is signed Y: Up raises the plan toward (or
+            // above) the surface, Down lowers it.
+            for (key, delta) in [(egui::Key::ArrowUp, step), (egui::Key::ArrowDown, -step)] {
+                if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, key))
+                    || ctx.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, key))
+                {
+                    self.placements[index].depth += delta;
                     moved = true;
                 }
             }
@@ -717,26 +993,43 @@ impl MapPlanner {
         false
     }
 
+    /// Paint every placed plan, then repaint the terrain over
+    /// the parts beneath it (when `terrain` is given), then
+    /// the selection box, handles and label, which always stay
+    /// visible above the terrain.
     pub(crate) fn paint(
         &mut self,
         painter: &egui::Painter,
         root: &std::path::Path,
         screen: &impl Fn(f32, f32) -> egui::Pos2,
+        terrain: Option<&TerrainOcclusion<'_>>,
     ) {
         self.ensure_catalogue(root);
         for index in 0..self.placements.len() {
             let selected = self.selected == Some(index);
             let placement = self.placements[index].clone();
-            let Some(cached) = self.cached(index).map(|cached| {
-                cached
-                    .polygons
-                    .iter()
-                    .map(|(ring, interior, exterior)| (ring.clone(), *interior, *exterior))
-                    .collect::<Vec<_>>()
+            let Some((cached, local_bounds)) = self.cached(index).map(|cached| {
+                (
+                    cached
+                        .polygons
+                        .iter()
+                        .map(|(ring, interior, exterior)| (ring.clone(), *interior, *exterior))
+                        .collect::<Vec<_>>(),
+                    cached.bounds,
+                )
             }) else {
                 continue;
             };
-            for (ring, interior, exterior) in cached {
+            let world_rings: Vec<Vec<[f32; 2]>> = cached
+                .iter()
+                .map(|(ring, _, _)| {
+                    ring.iter()
+                        .map(|point| placement.local_to_world(*point))
+                        .collect()
+                })
+                .collect();
+            for ((_, interior, exterior), ring) in cached.iter().zip(&world_rings) {
+                let (interior, exterior) = (*interior, *exterior);
                 let base = if interior {
                     crate::ui_polish::PINK()
                 } else if exterior {
@@ -748,20 +1041,11 @@ impl MapPlanner {
                 let fill = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha);
                 let points: Vec<egui::Pos2> = ring
                     .iter()
-                    .map(|point| {
-                        let world = placement.local_to_world(*point);
-                        screen(world[0], world[1])
-                    })
+                    .map(|point| screen(point[0], point[1]))
                     .collect();
                 if points.len() >= 3 {
-                    let triangles = crate::aurora::triangulate_checked(&[ring
-                        .iter()
-                        .map(|point| {
-                            let world = placement.local_to_world(*point);
-                            [world[0], world[1]]
-                        })
-                        .collect::<Vec<_>>()])
-                    .0;
+                    let triangles =
+                        crate::aurora::triangulate_checked(std::slice::from_ref(ring)).0;
                     let mut mesh = egui::Mesh::default();
                     for triangle in triangles {
                         let base_index = mesh.vertices.len() as u32;
@@ -783,6 +1067,92 @@ impl MapPlanner {
                             ),
                         );
                     }
+                }
+            }
+            if let Some(terrain) = terrain {
+                // Repaint the terrain over the buried parts of
+                // this plan, per cell, so the plan shows only
+                // where it is above the terrain. Cells are
+                // cached in world space and resampled only when
+                // the plan or the layer's heights change.
+                let world_bounds = {
+                    let corners = [
+                        [local_bounds[0], local_bounds[1]],
+                        [local_bounds[2], local_bounds[1]],
+                        [local_bounds[2], local_bounds[3]],
+                        [local_bounds[0], local_bounds[3]],
+                    ];
+                    let mut bounds = [
+                        f32::INFINITY,
+                        f32::INFINITY,
+                        f32::NEG_INFINITY,
+                        f32::NEG_INFINITY,
+                    ];
+                    for corner in corners {
+                        let world = placement.local_to_world(corner);
+                        bounds[0] = bounds[0].min(world[0]);
+                        bounds[1] = bounds[1].min(world[1]);
+                        bounds[2] = bounds[2].max(world[0]);
+                        bounds[3] = bounds[3].max(world[1]);
+                    }
+                    bounds
+                };
+                let key = OcclusionKey {
+                    position: placement.position.map(f32::to_bits),
+                    rotation: placement.rotation_deg.to_bits(),
+                    depth: placement.depth.to_bits(),
+                    origin: placement.origin.map(f32::to_bits),
+                    bounds: world_bounds.map(f32::to_bits),
+                    footprint: footprint_fingerprint(&cached),
+                    layer: terrain.layer,
+                    heights_ptr: terrain.heights.as_ptr() as usize,
+                    heights_len: terrain.heights.len(),
+                    terrain_min: terrain.min.map(f32::to_bits),
+                    terrain_size: terrain.size.to_bits(),
+                    grid: terrain.grid,
+                };
+                if self.occlusion_cache.len() != self.placements.len() {
+                    self.occlusion_cache
+                        .resize_with(self.placements.len(), || None);
+                }
+                if self.occlusion_cache[index]
+                    .as_ref()
+                    .is_none_or(|cached| cached.key != key)
+                {
+                    let cells = occlusion_cells(
+                        world_bounds,
+                        placement.depth,
+                        terrain.min,
+                        terrain.size,
+                        terrain.heights,
+                        terrain.grid,
+                        &world_rings,
+                    );
+                    self.occlusion_cache[index] = Some(CachedOcclusion { key, cells });
+                }
+                if let Some(cached) = &self.occlusion_cache[index]
+                    && !cached.cells.is_empty()
+                {
+                    let mut mesh = egui::Mesh::with_texture(terrain.texture);
+                    for cell in &cached.cells {
+                        let base_index = mesh.vertices.len() as u32;
+                        for corner in 0..4 {
+                            mesh.vertices.push(egui::epaint::Vertex {
+                                pos: screen(cell.corners[corner][0], cell.corners[corner][1]),
+                                uv: egui::pos2(cell.uv[corner][0], cell.uv[corner][1]),
+                                color: Color32::from_white_alpha(cell.alpha[corner]),
+                            });
+                        }
+                        mesh.indices.extend([
+                            base_index,
+                            base_index + 1,
+                            base_index + 2,
+                            base_index,
+                            base_index + 2,
+                            base_index + 3,
+                        ]);
+                    }
+                    painter.add(egui::Shape::mesh(mesh));
                 }
             }
             if selected {
@@ -976,6 +1346,157 @@ mod tests {
         run(&mut planner, egui::Key::D, egui::Modifiers::SHIFT);
         assert_eq!(planner.placements[0].position, [110.0, 201.0]);
         assert_eq!(planner.placements[0].depth, -42.0);
+    }
+
+    #[test]
+    fn arrows_change_depth_one_metre_and_shift_ten() {
+        let mut planner = MapPlanner {
+            placements: vec![placement()],
+            selected: Some(0),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let run = |planner: &mut MapPlanner, key: egui::Key, modifiers: egui::Modifiers| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    events: vec![egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    }],
+                    modifiers,
+                    ..Default::default()
+                },
+                |ctx| {
+                    planner.keys(ctx, [0.0, 0.0]);
+                },
+            );
+        };
+        // Depth is signed Y: Up raises toward the surface.
+        run(&mut planner, egui::Key::ArrowUp, egui::Modifiers::NONE);
+        assert_eq!(planner.placements[0].depth, -41.0);
+        run(&mut planner, egui::Key::ArrowDown, egui::Modifiers::SHIFT);
+        assert_eq!(planner.placements[0].depth, -51.0);
+        run(&mut planner, egui::Key::ArrowUp, egui::Modifiers::SHIFT);
+        assert_eq!(planner.placements[0].depth, -41.0);
+        assert_eq!(planner.placements[0].position, [100.0, 200.0]);
+        // No selection, no depth change.
+        planner.selected = None;
+        run(&mut planner, egui::Key::ArrowUp, egui::Modifiers::NONE);
+        assert_eq!(planner.placements[0].depth, -41.0);
+    }
+
+    #[test]
+    fn occlusion_cells_buried_exposed_and_mixed() {
+        // 100 m raster at the origin, 10 by 10 height cells.
+        let ring = vec![vec![[10.0, 10.0], [30.0, 10.0], [30.0, 30.0], [10.0, 30.0]]];
+        let bounds = [10.0, 10.0, 30.0, 30.0];
+        // Buried: terrain at 0 over a plan at -10 repaints
+        // every 1 m cell opaque, UVs mapping x east and z
+        // north into the texture (v flipped).
+        let cells = occlusion_cells(
+            bounds,
+            -10.0,
+            [0.0, 0.0],
+            100.0,
+            &[0.0; 100],
+            [10, 10],
+            &ring,
+        );
+        assert_eq!(cells.len(), 400);
+        assert!(cells.iter().all(|cell| cell.alpha == [255; 4]));
+        assert_eq!(
+            cells[0].corners,
+            [[10.0, 10.0], [11.0, 10.0], [11.0, 11.0], [10.0, 11.0]]
+        );
+        for (uv, expected) in
+            cells[0]
+                .uv
+                .iter()
+                .zip([[0.1, 0.9], [0.11, 0.9], [0.11, 0.89], [0.1, 0.89]])
+        {
+            assert!(
+                (uv[0] - expected[0]).abs() < 0.0001,
+                "{uv:?} != {expected:?}"
+            );
+            assert!(
+                (uv[1] - expected[1]).abs() < 0.0001,
+                "{uv:?} != {expected:?}"
+            );
+        }
+        // Exposed: terrain below the plan, terrain exactly at
+        // the plan's depth, and no finite height all emit
+        // nothing.
+        for heights in [[-50.0; 100], [-10.0; 100], [f32::NAN; 100]] {
+            assert!(
+                occlusion_cells(bounds, -10.0, [0.0, 0.0], 100.0, &heights, [10, 10], &ring)
+                    .is_empty()
+            );
+        }
+        // Mixed west/east: only the west half is buried, and
+        // the boundary column fades across the cell.
+        let mut heights = [-50.0; 100];
+        for row in 0..10 {
+            for column in 0..5 {
+                heights[row * 10 + column] = 0.0;
+            }
+        }
+        let ring = vec![vec![[40.0, 40.0], [60.0, 40.0], [60.0, 60.0], [40.0, 60.0]]];
+        let cells = occlusion_cells(
+            [40.0, 40.0, 60.0, 60.0],
+            -10.0,
+            [0.0, 0.0],
+            100.0,
+            &heights,
+            [10, 10],
+            &ring,
+        );
+        assert_eq!(cells.len(), 200);
+        assert!(cells.iter().all(|cell| cell.corners[0][0] < 50.0));
+        let boundary: Vec<_> = cells
+            .iter()
+            .filter(|cell| cell.corners[0][0] == 49.0)
+            .collect();
+        assert_eq!(boundary.len(), 20);
+        assert!(boundary.iter().all(|cell| cell.alpha == [255, 0, 0, 255]));
+        // Height rows run from min Z (row 0 is the southern
+        // strip), unlike the flipped texture V.
+        let mut heights = [-50.0; 100];
+        heights[..10].fill(0.0);
+        let ring = vec![vec![[10.0, 0.0], [30.0, 0.0], [30.0, 20.0], [10.0, 20.0]]];
+        let cells = occlusion_cells(
+            [10.0, 0.0, 30.0, 20.0],
+            -10.0,
+            [0.0, 0.0],
+            100.0,
+            &heights,
+            [10, 10],
+            &ring,
+        );
+        assert_eq!(cells.len(), 200);
+        assert!(cells.iter().all(|cell| cell.corners[0][1] < 10.0));
+        assert!(
+            cells
+                .iter()
+                .filter(|cell| cell.corners[0][1] == 9.0)
+                .all(|cell| cell.alpha == [255, 255, 0, 0])
+        );
+        // Cells outside the footprint are not repainted, even
+        // inside the bounds rectangle.
+        let ring = vec![vec![[40.0, 40.0], [45.0, 40.0], [45.0, 60.0], [40.0, 60.0]]];
+        let cells = occlusion_cells(
+            [40.0, 40.0, 60.0, 60.0],
+            -10.0,
+            [0.0, 0.0],
+            100.0,
+            &[0.0; 100],
+            [10, 10],
+            &ring,
+        );
+        assert_eq!(cells.len(), 100);
+        assert!(cells.iter().all(|cell| cell.corners[1][0] <= 45.0));
     }
 
     #[test]
