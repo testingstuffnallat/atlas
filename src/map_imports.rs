@@ -1217,7 +1217,7 @@ mod tests {
         present.push(ArtifactRef::mesh_depth("full-1m", "full-1m"));
         assert_eq!(
             section_artifacts(
-                "map",
+                "terrain",
                 crate::game_profile::Game::Subnautica,
                 &statuses(present.clone()),
                 true,

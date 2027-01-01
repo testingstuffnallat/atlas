@@ -528,7 +528,7 @@ impl Dashboard {
                     ] {
                         crate::ui_polish::collapsing_header(ui, title)
                             .id_salt(("resizable-section", id))
-                                        .show(ui, |ui| {
+                            .show(ui, |ui| {
                                 for &view in views.iter().filter(|view| {
                                     view.available(crate::game_profile::capabilities())
                                         && (**view != View::Timeline || self.progression_enabled)
