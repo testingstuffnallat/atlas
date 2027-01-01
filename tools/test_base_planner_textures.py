@@ -109,6 +109,29 @@ class PlannerTextureTests(unittest.TestCase):
         self.assertFalse(preview["depth_write"])
         self.assertEqual(preview["source_policy"]["alpha_mode"], 1)
 
+    def test_additive_alpha_blend_uses_ordinary_compositing(self):
+        hologram = dict(
+            material_name="hologram",
+            alpha_mode=2,
+            blend_src=1,
+            blend_dst=1,
+            depth_write=True,
+            color=[0.2, 0.8, 1.0, 0.4],
+        )
+        preview = planner_material(hologram)
+        self.assertEqual((preview["blend_src"], preview["blend_dst"]), (5, 10))
+        self.assertTrue(preview["depth_write"])
+        self.assertEqual(preview["color"], hologram["color"])
+        self.assertEqual(preview["source_policy"]["blend_src"], 1)
+        self.assertNotIn("source_policy", hologram)
+        # Other alpha-blend equations and non-blended modes are exact.
+        premultiplied = dict(hologram, blend_dst=10, premultiply=True)
+        self.assertEqual(planner_material(premultiplied), premultiplied)
+        cutout = dict(hologram, alpha_mode=1)
+        self.assertEqual(planner_material(cutout), cutout)
+        opaque = dict(hologram, alpha_mode=0)
+        self.assertEqual(planner_material(opaque), opaque)
+
     def test_decal_cutout_policy_is_preserved(self):
         decal = dict(
             material_name="submarine_decal_02",

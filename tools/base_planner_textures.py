@@ -25,10 +25,12 @@ def planner_material(material):
     lit-albedo shader adds full white even when the authored tint alpha is .1.
     Some newer glass also keeps a cutout flag while enabling alpha blend. This
     preview does not execute reflection/refraction or mask-shader code, so retain
-    the original policy and use tint opacity for actual glass panes only. Decals,
-    gratings, holograms and other non-glass material policies remain unchanged.
-    Authored cull mode and tint alpha are preserved exactly; only the
-    blend equation is approximated, with the source policy retained.
+    the original policy and use tint opacity for actual glass panes only. The
+    same ONE/ONE blow-out applies to every alpha-blended material, so any
+    alpha_mode 2 material authored additive is approximated the same way;
+    other non-glass policies (decals, gratings, premultiplied blends) remain
+    unchanged. Authored cull mode and tint alpha are preserved exactly; only
+    the blend equation is approximated, with the source policy retained.
     """
     name = str(material.get("material_name", "")).lower()
     shader = str(material.get("shader_name", "")).lower()
@@ -42,7 +44,12 @@ def planner_material(material):
         )
         or name.endswith("hatch_cover_02_alpha")
     ) and not material.get("hidden", False)
-    if not glass:
+    additive = (
+        material.get("alpha_mode") == 2
+        and material.get("blend_src") == 1
+        and material.get("blend_dst") == 1
+    )
+    if not glass and not additive:
         return material
     result = copy.deepcopy(material)
     fields = (
@@ -57,6 +64,14 @@ def planner_material(material):
     result["source_policy"] = {
         field: result[field] for field in fields if field in result
     }
+    if not glass:
+        result.update(
+            blend_src=5,
+            blend_dst=10,
+            premultiply=False,
+            preview_policy="Additive blend approximated as ordinary alpha compositing; native shader not executed",
+        )
+        return result
     result.update(
         alpha_mode=2,
         blend_src=5,
