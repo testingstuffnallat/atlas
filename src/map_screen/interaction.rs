@@ -2390,6 +2390,7 @@ impl Atlas {
         let mut clicked = None;
         egui::Area::new(egui::Id::new("map-legend-buttons"))
             .order(egui::Order::Foreground)
+            .movable(false)
             .fixed_pos(outer_min)
             .default_size(size)
             .fade_in(false)
@@ -2479,8 +2480,12 @@ impl Atlas {
             (rect.right() - MARGIN - width).max(rect.left() + MARGIN),
             (outer.top() - GAP - height).max(rect.top() + MARGIN),
         );
+        // Anchored directly above the pill, recomputed from the
+        // viewport rect every frame; immovable so drags and
+        // window resizes can never detach it mid-map.
         egui::Area::new(egui::Id::new("map-legend-panel"))
             .order(egui::Order::Foreground)
+            .movable(false)
             .fixed_pos(pos)
             .default_size(Vec2::new(width, height))
             .fade_in(false)
@@ -2499,6 +2504,7 @@ impl Atlas {
                     })
                     .show(ui, |ui| {
                         ui.set_width(width - crate::ui_polish::CARD_MARGIN * 2.0);
+                        ui.set_height(height - crate::ui_polish::CARD_MARGIN * 2.0);
                         ui.strong(panel.title());
                         crate::ui_polish::vertical_scroll_area()
                             .max_height((height - 40.0).max(40.0))
