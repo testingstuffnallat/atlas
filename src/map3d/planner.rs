@@ -2230,6 +2230,7 @@ mod native_tests {
                                 1,
                                 image::Rgba([64, 192, 128, 128]),
                             ))),
+                            source_policy: None,
                             policy: MaterialPolicy {
                                 alpha_mode: 2,
                                 blend_src: 5,
