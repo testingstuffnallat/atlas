@@ -113,7 +113,7 @@ Off by default under **Settings → Unfinished**: **3D Map**, **Object Renders**
 ### Debug Settings
 
 There are a variety of debug settings used for testing features, some users may find these useful. These include:
-- A locally hosted web map for viewing Atlas' Map in a web browser on the same computer.
+- A locally hosted web map which can allow using Atlas' Map on any device with a web browser on the same network.
 - Fine control of the depth map appearance with a number of presets
 - MCP for AI control of Atlas
 
