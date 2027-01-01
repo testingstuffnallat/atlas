@@ -4741,7 +4741,7 @@ impl MapTools {
         self.enabled = false;
         self.placing = false;
     }
-    pub fn scanner_controls(&mut self, ui: &mut egui::Ui, meta: &atlas_core::Metadata) {
+    pub fn scanner_controls(&mut self, ui: &mut egui::Ui, _meta: &atlas_core::Metadata) {
         let data = load(&crate::storage::data_dir(), ui.ctx());
         crate::ui_polish::collapsing_header(ui, "Scanner Room Coverage").show(ui, |ui| {
             if data.scan_rules(0, 0).is_none() {
