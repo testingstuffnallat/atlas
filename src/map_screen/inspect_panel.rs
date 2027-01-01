@@ -1835,7 +1835,7 @@ impl Atlas {
             ui.strong("Equipment");
             let mut clicked = None;
             for item in &equipment {
-                let label = format!("{} – {}", text(item, "slot"), {
+                let label = format!("{} – {}", equipment_slot_label(&text(item, "slot")), {
                     let name = text(item, "name");
                     if name.is_empty() {
                         text(item, "tech")
@@ -1962,7 +1962,7 @@ impl Atlas {
             .map(|entry| text(&entry, "slot"))
             .filter(|slot| !slot.is_empty())
         {
-            ui.label(format!("Equipment Slot: {slot}"));
+            ui.label(format!("Equipment Slot: {}", equipment_slot_label(&slot)));
         }
         // Parent item link (a battery in a tool).
         if let Some(parent) = &parent {
@@ -2313,5 +2313,22 @@ mod tests {
                 ("Slot Type".into(), "7".into()),
             ]
         );
+    }
+}
+
+/// Human equipment slot label: game slot names are Chip1/Chip2
+/// and Foots; display Chip 1/Chip 2 and Feet.
+fn equipment_slot_label(slot: &str) -> String {
+    match slot {
+        "Foots" => "Feet".to_owned(),
+        _ => {
+            let split = slot.find(|c: char| c.is_ascii_digit());
+            match split {
+                Some(index) if index > 0 => {
+                    format!("{} {}", &slot[..index], &slot[index..])
+                }
+                _ => slot.to_owned(),
+            }
+        }
     }
 }

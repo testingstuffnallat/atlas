@@ -87,11 +87,30 @@ pub(crate) fn repack_order(items: &[GridItem]) -> Vec<usize> {
     ordered_groups.into_iter().flatten().collect()
 }
 
-/// Row-major first-fit packing, no rotation.
+/// Row-major first-fit packing, no rotation. Exact game repack
+/// order first; if that fragments and overflows, saved order is
+/// tried and the layout with fewer overflow items wins, so a
+/// container the game held never lists items outside its grid
+/// when a fitting layout exists.
 pub(crate) fn pack(items: &[GridItem], width: u32, height: u32) -> Packed {
+    let exact = pack_in_order(items, width, height, repack_order(items));
+    if exact.overflow.is_empty() {
+        return exact;
+    }
+    let mut saved: Vec<usize> = (0..items.len()).collect();
+    saved.sort_by_key(|index| (items[*index].order, *index));
+    let fallback = pack_in_order(items, width, height, saved);
+    if fallback.overflow.len() < exact.overflow.len() {
+        fallback
+    } else {
+        exact
+    }
+}
+
+fn pack_in_order(items: &[GridItem], width: u32, height: u32, order: Vec<usize>) -> Packed {
     let mut occupied = vec![false; (width.saturating_mul(height)) as usize];
     let mut packed = Packed::default();
-    for index in repack_order(items) {
+    for index in order {
         let [w, h] = items[index].size;
         let mut placed = None;
         if w >= 1 && h >= 1 && w <= width && h <= height {
@@ -152,14 +171,16 @@ fn parse_size(value: &Value) -> Option<[u32; 2]> {
     Some(size)
 }
 
-/// tech-info `item_size` for one TechType. `None` when the tech
-/// has no tech-info entry: an invented 1x1 would misstate the
-/// footprint, so callers fall back to a list.
+/// tech-info `item_size` for one TechType. A tech with no
+/// tech-info entry (NutrientBlock, other non-TechData items)
+/// takes the game's own 1x1 default, exactly as the extractor
+/// normalises TechData entries per axis; only an unknown tech
+/// name has no size.
 pub(crate) fn item_size(tech_info: &Value, tech: &str) -> Option<[u32; 2]> {
     if tech.is_empty() {
         return None;
     }
-    parse_size(&tech_info["by_tech"][tech]["item_size"])
+    Some(parse_size(&tech_info["by_tech"][tech]["item_size"]).unwrap_or([1, 1]))
 }
 
 /// tech-info container size for one TechType. A prefab family
@@ -388,7 +409,8 @@ mod tests {
             "Single": {"container_sizes": [[4, 4]]},
         }});
         assert_eq!(item_size(&tech_info, "Locker"), Some([2, 2]));
-        assert_eq!(item_size(&tech_info, "Missing"), None);
+        assert_eq!(item_size(&tech_info, "Missing"), Some([1, 1]));
+        assert_eq!(item_size(&tech_info, ""), None);
         assert_eq!(container_size(&tech_info, "Locker"), Some([6, 8]));
         assert_eq!(container_size(&tech_info, "Single"), Some([4, 4]));
         // Several distinct sizes for one tech is ambiguous.
