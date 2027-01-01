@@ -1,6 +1,6 @@
 # Atlas assets
 
-The Atlas logo was supplied by the project owner. `atlas-icon.png` is the original supplied PNG, unchanged.
+`atlas-icon.png` is used for the application icon.
 
 - `Atlas.icns`: macOS icon, generated with Apple's `sips` and `iconutil`, including standard 16–1024 pixel representations.
 - `Atlas.ico`: Windows icon container using the same artwork at standard icon sizes.
@@ -8,4 +8,4 @@ The Atlas logo was supplied by the project owner. `atlas-icon.png` is the origin
 
 Windows and Linux use the supplied artwork; only the file format and required icon sizes differ. The macOS conversion uses a standard `.iconset` folder with `icon_NxN.png` and `icon_NxN@2x.png` representations, then `iconutil -c icns Atlas.iconset -o Atlas.icns`.
 
-- `biome-legend.png` and `marker-colours.png`: white-on-transparent map legend button icons supplied by the project owner, colour-masked to the theme at draw time.
+- `biome-legend.png` and `marker-colours.png`: white-on-transparent map legend button icons colour-masked to the theme at draw time.
