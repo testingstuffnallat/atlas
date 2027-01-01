@@ -3506,24 +3506,24 @@ mod tests {
         assert_eq!(full, Color32::from_rgb(tint(255.0), tint(0.0), tint(0.0)));
         let half = depth_colour(-60.0, 0.5, pigment, params, false, 0.5);
         assert!(half.r() > pure.r() && half.r() < full.r());
-        // Raster: void cells are flat void colour, subject cells
-        // are ramp-shaded, in both Biome Map states. Biome
-        // Shading is shared state; this test only checks the
-        // void/subject distinction, not the blend amount.
+        // Raster: finite void-biome cells are ramp-shaded like
+        // subject cells; only non-finite height is flat void.
         let meta = relief_metadata(4);
         let names = vec!["safeShallows".into(), "void".into()];
         let regions = vec![0u16, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1];
         let heights = vec![-60.0; 16];
         for biome_map in [false, true] {
             let pixels = depth_pixels(&meta, &heights, &regions, &names, params, biome_map);
-            // North-first output: raster (1, 3) void is pixel 1.
-            assert_eq!(
+            assert_ne!(
                 pixels[1],
                 Color32::from_rgb(0, 0, 127),
-                "biome_map={biome_map}"
+                "finite void biome ramp-shaded biome_map={biome_map}"
             );
-            assert_ne!(pixels[0], Color32::from_rgb(0, 0, 127));
             assert_ne!(pixels[0], Color32::from_rgb(6, 21, 33));
+            let mut empty = heights.clone();
+            empty[13] = f32::NAN;
+            let pixels = depth_pixels(&meta, &empty, &regions, &names, params, biome_map);
+            assert_eq!(pixels[1], Color32::from_rgb(0, 0, 127), "empty flat void");
         }
         // Older saved objects without the new fields fill colour
         // off and keep matching their preset.

@@ -3259,8 +3259,7 @@ mod tests {
             buffer
         };
         for mode in ["depth", "neutral"] {
-            // Trim off: colour mode still masks void flat, without
-            // flipping the Trim Map Edge toggle.
+            // Trim off: finite void-biome terrain ramp-shades.
             let buffer = decode(
                 &bake_png_with(
                     &meta,
@@ -3278,7 +3277,7 @@ mod tests {
                 )
                 .unwrap(),
             );
-            assert_eq!(&buffer[0..4], &[0, 0, 127, 255], "{mode} void");
+            assert_ne!(&buffer[0..4], &[0, 0, 127, 255], "{mode} finite void ramp");
             // Subject at Biome Shading 0% is the pure ramp x shade:
             // blue-dominant cyan, not grey and not background.
             let subject = &buffer[48..52];

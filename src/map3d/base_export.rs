@@ -289,7 +289,7 @@ pub(crate) fn write_glb(
         }
         let mut value = json!({
             "pbrMetallicRoughness": pbr,
-            "doubleSided": policy.cull_mode == 0,
+            "doubleSided": glass || policy.cull_mode == 0,
         });
         if !material.material_name.is_empty() {
             value["name"] = json!(material.material_name);

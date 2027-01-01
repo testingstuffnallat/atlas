@@ -3485,10 +3485,19 @@ pub fn stat_rows(ui: &mut egui::Ui, rows: &[(String, Option<&str>, String)]) {
         .iter()
         .map(|(_, _, value)| text_width(ui, value))
         .fold(0.0_f32, f32::max);
-    let value_width = (longest_value + TEXT_PAD)
+    let longest_label = rows
+        .iter()
+        .map(|(label, _, _)| text_width(ui, label))
+        .fold(0.0_f32, f32::max);
+    let mut value_width = (longest_value + TEXT_PAD)
         .clamp(36.0, (usable * 0.45).max(36.0))
         .min(usable - 48.0)
         .max(24.0);
+    // Labels keep one line where the panel allows: shrink the
+    // value column (truncating only an over-long value) first.
+    if usable - value_width < longest_label {
+        value_width = (usable - longest_label).max(24.0);
+    }
     let label_width = (usable - value_width).max(48.0);
     for (index, (label, badge_text, value)) in rows.iter().enumerate() {
         let label_text_width = text_width(ui, label);
