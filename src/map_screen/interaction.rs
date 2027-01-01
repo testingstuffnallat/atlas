@@ -1846,6 +1846,9 @@ impl Atlas {
                 // Suppress the hover caption when the hovered entity
                 // already carries its permanent label on the map.
                 let hover_labelled = match &hover_candidate {
+                    // Custom markers always draw their name beside
+                    // the pin, so a hover caption only duplicates it.
+                    Some((_, _, Pick::Pin(_), _)) => true,
                     Some((_, _, Pick::SaveStructure(index), _))
                     | Some((
                         _,
