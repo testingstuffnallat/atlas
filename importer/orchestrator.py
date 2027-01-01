@@ -14,8 +14,16 @@ Plan shape::
      "output": dataset path, "scratch": work path,
      "cancel_file": path, "tools": {...},
      "sections": [...], "artifacts": [{"kind","id"}],
+     "intermediates": [intermediate ids, alone or alongside],
      "checkboxes": [...], "basic_preset": "low|standard|ultra",
-     "basic_cards": {"crafting": true, ...}}
+     "basic_cards": {"crafting": true, ...},
+     "verbose": bool, "script_status_file": path,
+     "delete_scripts": [script ids, delete action only]}
+
+Every import records per-script status for every node (see the
+script-status section below).  Verbose plans additionally emit
+detailed job-plan/node-start/node-finish/script-status events;
+non-verbose events are unchanged apart from that status file.
 """
 
 from __future__ import annotations
@@ -604,12 +612,13 @@ def _claim_failure_lock(lock_path: Path, expected: str) -> bool:
 
 
 @contextlib.contextmanager
-def _failure_file_lock(path: Path):
-    """The Rust .import-failures.lock protocol: exclusive create
-    with a unique token, removed only by its owner; a lock that
-    stayed unchanged for the whole 10s wait may be claimed."""
+def _sidecar_file_lock(path: Path, lock_name: str, label: str):
+    """Exclusive-create sidecar lock with a unique token, removed
+    only by its owner; a lock that stayed unchanged for the whole
+    10s wait may be claimed.  This is the Rust
+    .import-failures.lock protocol, reused for script status."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = path.parent / ".import-failures.lock"
+    lock_path = path.parent / lock_name
     token = f"{os.getpid()}-{uuid.uuid4().hex}"
     started = time.monotonic()
     observed = None
@@ -636,14 +645,14 @@ def _failure_file_lock(path: Path):
                     emit(
                         "warning",
                         message=(
-                            "Broke a stale failed-import lock at "
+                            f"Broke a stale {label} lock at "
                             f"{lock_path} after it stayed unchanged for 10 seconds."
                         ),
                     )
                     continue
             if now - started > 30:
                 raise RuntimeError(
-                    "Could not lock the failed-import record in "
+                    f"Could not lock the {label} record in "
                     f"{path.parent}: another Atlas process is holding {lock_path}"
                 )
             time.sleep(0.025)
@@ -657,6 +666,10 @@ def _failure_file_lock(path: Path):
         yield
     finally:
         _claim_failure_lock(lock_path, token)
+
+
+def _failure_file_lock(path: Path):
+    return _sidecar_file_lock(path, ".import-failures.lock", "failed-import")
 
 
 _failure_lock = threading.Lock()
@@ -708,6 +721,417 @@ def _record_failure_locked(plan: dict, output: Path, key: str, message: str | No
         dataset.replace_with_retry(temporary, path)
 
 
+
+# ---------------------------------------------------------- script status
+#
+# Per-script status for every node of every import, merged atomically
+# into script_status_file (default: import-script-status.json beside
+# the failure file).  Format:
+#   {"format_version": 1, "scripts": {script_id: record}}
+# where record always carries state/node/kind/section/intermediate/
+# bytes/files/started_unix/completed_unix/duration_seconds/
+# code_fingerprint/depends_on/external_depends_on/message/detail/
+# game_id/source_fingerprint/stale_reason, plus extra evidence
+# (label, artifact, resource, estimate, staging/output paths and
+# sizes, depends_on_scripts, and a per-node "nodes" map so a script
+# that ran as several nodes - two grids, full+mini2 terrain stream -
+# keeps every node's record, not just the latest).  States are
+# imported/failed/dependency-failed/cancelled/stale/not-imported.
+# Recording must never crash an import: a corrupt file is backed up
+# beside the original and state starts empty, and any recording
+# failure is reported loudly in the log while the import continues.
+
+SCRIPT_STATUS_FORMAT_VERSION = 1
+SCRIPT_STATUS_STATES = {
+    "imported", "failed", "dependency-failed",
+    "cancelled", "stale", "not-imported",
+}
+MAX_SCRIPT_STATUS_DETAIL_CHARS = 32768
+_script_status_lock = threading.Lock()
+
+_ARTIFACT_SCRIPTS = {
+    "palette": "extract_palette",
+    "grids": "build_grid",
+    "mesh": "build_mesh",
+    "mapping": "sample_mapping",
+    "mesh-depth": "build_mesh_depth",
+    "small-caves": "build_small_caves",
+}
+
+
+def _script_status_file(plan: dict, output: Path) -> Path:
+    named = plan.get("script_status_file")
+    if named:
+        return fs_ops.normalize_windows_path(Path(named).expanduser())
+    return _failure_file(plan, output).parent / "import-script-status.json"
+
+
+def _bounded_status_detail(detail) -> str | None:
+    if detail is None:
+        return None
+    text = str(detail)
+    if len(text) <= MAX_SCRIPT_STATUS_DETAIL_CHARS:
+        return text
+    return (
+        text[:MAX_SCRIPT_STATUS_DETAIL_CHARS]
+        + f"\n[detail truncated at {MAX_SCRIPT_STATUS_DETAIL_CHARS} characters]"
+    )
+
+
+def _measure_path(path) -> tuple[int | None, int, str | None]:
+    """(bytes, files, note) for a staging/output path.
+
+    Symlinked directories are never followed.  An unavailable path
+    measures (None, 0) with the reason as the note; a partially
+    readable tree measures what could be read and says so.
+    """
+    if path is None:
+        return None, 0, "no staging/output path was available to measure"
+    path = Path(path)
+    try:
+        stat = path.lstat()
+    except OSError as error:
+        return None, 0, f"staging/output {path} could not be measured ({error})"
+    if path.is_symlink() or not path.is_dir():
+        return stat.st_size, 1, None
+    total = 0
+    files = 0
+    errors = 0
+    stack = [path]
+    while stack:
+        folder = stack.pop()
+        try:
+            entries = list(os.scandir(folder))
+        except OSError:
+            errors += 1
+            continue
+        for entry in entries:
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(Path(entry.path))
+                elif entry.is_file(follow_symlinks=False) or entry.is_symlink():
+                    total += entry.stat(follow_symlinks=False).st_size
+                    files += 1
+            except OSError:
+                errors += 1
+    note = None
+    if errors:
+        note = f"{errors} entries under {path} could not be measured"
+    elif files == 0:
+        note = (
+            f"{path} is empty; this script's output is retained "
+            "elsewhere (build tree/cache) and was not measured"
+        )
+    return total, files, note
+
+
+def _node_dependency_scripts(registry: Registry, node_ids) -> list[str]:
+    """Resolve plan node ids to the script ids that produce them."""
+    scripts: list[str] = []
+    for node_id in node_ids or []:
+        script_id = None
+        if node_id.startswith("intermediate:"):
+            intermediate = node_id.removeprefix("intermediate:").split(":")[0]
+            row = registry.intermediates.get(intermediate)
+            script_id = row["script"] if row else None
+        elif node_id.startswith("section:"):
+            row = registry.sections.get(node_id.removeprefix("section:"))
+            script_id = row["script"] if row else None
+        elif node_id.startswith("artifact:"):
+            kind = node_id.split(":")[1] if ":" in node_id[9:] else ""
+            script_id = _ARTIFACT_SCRIPTS.get(kind)
+        elif node_id.startswith("script:"):
+            script_id = node_id.removeprefix("script:")
+        if script_id and script_id not in scripts:
+            scripts.append(script_id)
+    return scripts
+
+
+def _parse_script_status(raw: bytes) -> dict:
+    """Parse the script-status file or raise ValueError (corrupt)."""
+    value = json.loads(raw.decode("utf-8-sig"))
+    if not isinstance(value, dict):
+        raise ValueError("not a JSON object")
+    version = value.get("format_version")
+    if isinstance(version, int) and not isinstance(version, bool) and version > SCRIPT_STATUS_FORMAT_VERSION:
+        raise ValueError("written by a newer Atlas")
+    scripts = value.get("scripts")
+    if not isinstance(scripts, dict):
+        raise ValueError("scripts is not a JSON object")
+    for script_id, record in scripts.items():
+        if not isinstance(script_id, str) or not isinstance(record, dict):
+            raise ValueError("contains invalid script status entries")
+    return value
+
+
+def _preserve_corrupt_script_status(path: Path, error: Exception) -> Path:
+    stamp = int(time.time())
+    for suffix in range(100):
+        backup = path.with_name(
+            path.name + f".corrupt-{stamp}" + (f"-{suffix}" if suffix else "")
+        )
+        if backup.exists():
+            continue
+        try:
+            os.rename(path, backup)
+        except OSError:
+            shutil.copyfile(path, backup)
+            path.unlink()
+        message = (
+            f"WARNING: the script-status record {path} could not be read "
+            f"({error}). It was kept as {backup} and script-status state "
+            "starts empty; the import itself continues."
+        )
+        print(message, flush=True)
+        emit("warning", message=message)
+        return backup
+    raise RuntimeError(f"Could not preserve the corrupt script-status record {path}")
+
+
+def _merge_script_status(path: Path, records: list[dict]) -> dict:
+    """Atomically merge records into the status file; returns the
+    merged document.  Caller holds _script_status_lock; the sidecar
+    lock serialises against other Atlas processes."""
+    with _sidecar_file_lock(
+        path, ".import-script-status.lock", "script-status"
+    ):
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            document = {"format_version": SCRIPT_STATUS_FORMAT_VERSION, "scripts": {}}
+        else:
+            try:
+                document = _parse_script_status(raw)
+            except (ValueError, UnicodeDecodeError) as error:
+                _preserve_corrupt_script_status(path, error)
+                document = {
+                    "format_version": SCRIPT_STATUS_FORMAT_VERSION,
+                    "scripts": {},
+                }
+        document["format_version"] = SCRIPT_STATUS_FORMAT_VERSION
+        scripts = document.setdefault("scripts", {})
+        for record in records:
+            script_id = record["script"]
+            previous = scripts.get(script_id) or {}
+            nodes = dict(previous.get("nodes") or {})
+            node_key = record.get("node") or script_id
+            if record.get("_update_all_nodes"):
+                # Delete/stale marking applies to every recorded
+                # instance of the script, not only the latest node.
+                for key, entry in list(nodes.items()):
+                    if isinstance(entry, dict):
+                        nodes[key] = {
+                            **entry,
+                            "state": record["state"],
+                            "message": record["message"],
+                            "detail": record.get("detail"),
+                            "stale_reason": record.get("stale_reason"),
+                            "updated_unix": record.get("updated_unix"),
+                        }
+            merged = {**record, "nodes": nodes}
+            merged.pop("_update_all_nodes", None)
+            nodes[node_key] = {
+                key: value for key, value in merged.items() if key != "nodes"
+            }
+            scripts[script_id] = merged
+        temporary = path.with_name(path.name + f".tmp-{uuid.uuid4().hex}")
+        try:
+            with temporary.open("w", encoding="utf-8") as handle:
+                handle.write(json.dumps(document, indent=2, sort_keys=True) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            dataset.replace_with_retry(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return document
+
+
+def _record_script_status(
+    plan: dict,
+    output: Path,
+    records: list[dict],
+    *,
+    emit_events: bool = False,
+) -> Path | None:
+    """Merge records into the script-status file, never raising.
+
+    A recording failure (corrupt file that cannot be preserved,
+    unwritable path, held lock) is reported loudly and the import
+    or delete that produced the records continues.
+    """
+    if not records:
+        return None
+    path = _script_status_file(plan, output)
+    try:
+        with _script_status_lock:
+            _merge_script_status(path, records)
+    except Exception as error:  # noqa: BLE001 - status must not crash import
+        message = (
+            f"WARNING: could not record script status in {path}: {error}. "
+            "The import/delete itself continues; per-script status may be stale."
+        )
+        print(message, flush=True)
+        emit("warning", message=message)
+        return None
+    if emit_events:
+        for record in records:
+            emit(
+                "script-status",
+                script=record["script"],
+                node=record.get("node"),
+                state=record["state"],
+                status=record["state"],
+                script_status_file=str(path),
+                record={k: v for k, v in record.items()
+                        if not k.startswith("_")},
+                message=(
+                    f"Script status: {record['script']} "
+                    f"({record.get('node') or 'no node'}) is {record['state']}"
+                ),
+            )
+    return path
+
+
+def _read_script_status(plan: dict, output: Path) -> dict:
+    """Best-effort read for delete marking; corrupt reads as empty
+    here and the merge that follows preserves the corrupt file."""
+    path = _script_status_file(plan, output)
+    try:
+        return _parse_script_status(path.read_bytes()).get("scripts") or {}
+    except (OSError, ValueError, UnicodeDecodeError):
+        return {}
+
+
+def _script_dependencies(registry: Registry) -> dict[str, set[str]]:
+    """Script -> scripts it depends on, from registry inputs,
+    section requires and artifact dependencies.
+
+    Artifact edges mirror script_plan: a grid is never published
+    without Small Caves, mapping joins its mesh and palette, and
+    Mesh Depth joins its mesh and grid.
+    """
+    dependencies: dict[str, set[str]] = {}
+    for script_id, script in registry.scripts.items():
+        deps: set[str] = set()
+        for intermediate_id in script.get("inputs") or []:
+            row = registry.intermediates.get(intermediate_id)
+            if row:
+                deps.add(row["script"])
+        if script["kind"] == "section":
+            section = registry.sections[script["section"]]
+            for required in section.get("requires") or []:
+                deps.add(registry.sections[required]["script"])
+        dependencies[script_id] = deps
+    dependencies["build_grid"].add("build_small_caves")
+    dependencies["sample_mapping"].update({"build_mesh", "extract_palette"})
+    dependencies["build_mesh_depth"].update({"build_mesh", "build_grid"})
+    for script_id, deps in dependencies.items():
+        deps.discard(script_id)
+    return dependencies
+
+
+def _transitive_dependents(
+    registry: Registry, script_ids
+) -> list[str]:
+    """Every script that transitively depends on any of script_ids,
+    in registry order, excluding the named scripts themselves."""
+    dependencies = _script_dependencies(registry)
+    dependents: dict[str, set[str]] = {key: set() for key in dependencies}
+    for script_id, deps in dependencies.items():
+        for dependency in deps:
+            dependents.setdefault(dependency, set()).add(script_id)
+    seen = set(script_ids)
+    queue = list(script_ids)
+    found: set[str] = set()
+    while queue:
+        current = queue.pop()
+        for dependent in dependents.get(current, ()):
+            if dependent in seen:
+                continue
+            seen.add(dependent)
+            found.add(dependent)
+            queue.append(dependent)
+    return [key for key in registry.scripts if key in found]
+
+
+def _synthesized_status_record(
+    registry: Registry,
+    script_id: str,
+    state: str,
+    *,
+    game_id: str,
+    message: str,
+    detail: str | None = None,
+    stale_reason: str | None = None,
+    source_fingerprint: str | None = None,
+) -> dict:
+    """Status record for a script that did not run in this job
+    (delete/stale marking with no previous record to preserve)."""
+    script = registry.scripts[script_id]
+    section = script.get("section")
+    intermediate = script.get("intermediate")
+    if section:
+        node = f"section:{section}"
+        label = registry.sections[section]["label"]
+    elif intermediate:
+        node = f"intermediate:{intermediate}"
+        label = registry.intermediates[intermediate]["label"]
+    else:
+        node = None
+        label = script.get("purpose")
+    depends_on = [
+        f"intermediate:{name}" for name in script.get("inputs") or []
+    ]
+    if section:
+        depends_on += [
+            f"section:{name}"
+            for name in registry.sections[section].get("requires") or []
+        ]
+    depends_on_scripts = sorted(_script_dependencies(registry)[script_id])
+    for dependency in depends_on_scripts:
+        if dependency not in _node_dependency_scripts(registry, depends_on):
+            depends_on.append(f"script:{dependency}")
+    now = time.time()
+    return {
+        "script": script_id,
+        "state": state,
+        "node": node,
+        "kind": script["kind"],
+        "section": section,
+        "intermediate": intermediate,
+        "artifact": None,
+        "label": label,
+        "resource": script.get("resource"),
+        "estimate": script.get("estimate"),
+        "bytes": None,
+        "files": 0,
+        "started_unix": None,
+        "completed_unix": now,
+        "duration_seconds": 0.0,
+        "updated_unix": now,
+        "code_fingerprint": script.get("code_fingerprint"),
+        "depends_on": depends_on,
+        "external_depends_on": [],
+        "depends_on_scripts": depends_on_scripts,
+        "external_depends_on_scripts": [],
+        "message": message,
+        "detail": _bounded_status_detail(
+            detail
+            or "No previous script-status record existed; bytes/files "
+            "were not measured because the script did not run."
+        ),
+        "game_id": game_id,
+        "source_fingerprint": source_fingerprint,
+        "stale_reason": stale_reason,
+        "staging_path": None,
+        "output_path": None,
+        "staging_bytes": None,
+        "staging_files": 0,
+        "output_bytes": None,
+        "output_files": 0,
+    }
+
+
 def _artifact_file_sha(folder: Path, relative: str, label: str) -> str:
     doc = None
     try:
@@ -723,6 +1147,22 @@ def _artifact_file_sha(folder: Path, relative: str, label: str) -> str:
     )
 
 
+def _artifact_destination(output: Path, entry: dict) -> Path:
+    kind, identity = entry["kind"], entry["id"]
+    base = Path(output) / "map-artifacts"
+    if kind == "palette":
+        return base / "palette"
+    if kind == "grids":
+        return base / "grids" / identity
+    if kind == "mesh":
+        return base / "meshes" / identity
+    if kind == "mapping":
+        return base / "mappings" / identity
+    if kind == "mesh-depth":
+        return base / "mesh-depth" / f"{identity}--{entry['grid_id']}"
+    raise ValueError(f"Unknown artifact kind {kind}")
+
+
 def _publish_artifact(context: ImportContext, node: dict, staging: Path) -> None:
     import map_artifacts
 
@@ -730,18 +1170,7 @@ def _publish_artifact(context: ImportContext, node: dict, staging: Path) -> None
     map_artifacts.validate_artifact_entry(entry, context.game_id)
     kind, identity = entry["kind"], entry["id"]
     base = context.output / "map-artifacts"
-    if kind == "palette":
-        destination = base / "palette"
-    elif kind == "grids":
-        destination = base / "grids" / identity
-    elif kind == "mesh":
-        destination = base / "meshes" / identity
-    elif kind == "mapping":
-        destination = base / "mappings" / identity
-    elif kind == "mesh-depth":
-        destination = base / "mesh-depth" / f"{identity}--{entry['grid_id']}"
-    else:  # pragma: no cover - validated above
-        raise ValueError(f"Unknown artifact kind {kind}")
+    destination = _artifact_destination(context.output, entry)
     destination.parent.mkdir(parents=True, exist_ok=True)
     if staging.resolve() == destination.resolve():
         raise ValueError(f"Artifact {kind}:{identity} staging is its destination")
@@ -909,29 +1338,53 @@ def _external_dependency_error(context: ImportContext, registry: Registry, depen
 
 def run_import(plan: dict, registry: Registry) -> dict:
     game_id = plan["game_id"]
+    verbose = bool(plan.get("verbose"))
     output = fs_ops.normalize_windows_path(Path(plan["output"]).expanduser().resolve())
     expanded = registry.expand_selection(
         plan, game_id, exact_artifacts=bool(plan.get("exact_artifacts"))
     )
-    if not expanded["sections"] and not expanded["artifacts"]:
+    intermediates = expanded.get("intermediates") or []
+    if not expanded["sections"] and not expanded["artifacts"] and not intermediates:
         raise ValueError(
-            "Select at least one map artifact or data section to import."
+            "Select at least one map artifact, data section or "
+            "intermediate to import."
         )
     nodes = registry.script_plan(
         expanded, (plan.get("mesh_depth") or {}).get("resolution")
     )
     _add_optional_context_dependencies(nodes, set(expanded["sections"]))
     progress = Progress(nodes, elapsed_offset=plan.get("job_elapsed_seconds") or 0)
-    emit(
-        "job-plan",
-        sections=expanded["sections"],
-        artifacts=expanded["artifacts"],
-        scripts=[node["id"] for node in nodes],
-        estimate=registry.estimate(
+    job_plan = {
+        "sections": expanded["sections"],
+        "artifacts": expanded["artifacts"],
+        "scripts": [node["id"] for node in nodes],
+        "estimate": registry.estimate(
             expanded,
             mesh_depth_resolution=(plan.get("mesh_depth") or {}).get("resolution"),
         ),
-    )
+    }
+    if intermediates:
+        job_plan["intermediates"] = intermediates
+    if verbose:
+        # Full node dicts (dependencies, resource, fingerprints,
+        # estimates) plus every path the job will touch.
+        job_plan.update(
+            verbose=True,
+            game_id=game_id,
+            game=plan.get("game"),
+            output=str(output),
+            scratch=plan.get("scratch"),
+            failure_file=str(_failure_file(plan, output)),
+            script_status_file=str(_script_status_file(plan, output)),
+            source_fingerprint=plan.get("source_fingerprint"),
+            nodes=[dict(node) for node in nodes],
+            message=(
+                f"Verbose import plan: {len(expanded['sections'])} sections, "
+                f"{len(expanded['artifacts'])} map artifacts, "
+                f"{len(intermediates)} intermediates, {len(nodes)} script nodes."
+            ),
+        )
+    emit("job-plan", **job_plan)
     progress.emit_progress()
 
     # Old data is untouched until a v2 import succeeds: for a legacy
@@ -948,9 +1401,16 @@ def run_import(plan: dict, registry: Registry) -> dict:
             "This Imported Data Folder cannot be used. "
             "Choose another folder or update Atlas."
         )
+    # An intermediates-only job publishes no section/artifact data:
+    # it must neither stage-swap a legacy dataset nor recompose the
+    # flat view over one.  Its output is the retained build/cache
+    # evidence plus the script-status record.
+    publishes_data = any(
+        node["kind"] in ("section", "artifact") for node in nodes
+    )
     staging_dataset = None
     work_output = output
-    if gate == "legacy":
+    if gate == "legacy" and publishes_data:
         staging_dataset = output.with_name(output.name + f".v2-{uuid.uuid4().hex}")
         staging_dataset.mkdir(parents=True)
         work_output = staging_dataset
@@ -972,6 +1432,163 @@ def run_import(plan: dict, registry: Registry) -> dict:
     terminal: dict[str, dict] = {}
     root_causes: dict[str, set[str]] = {}
     terminal_lock = threading.Lock()
+    # Per-node runtime evidence for script status / verbose events:
+    # start/completion timing and measured staging/output sizes.
+    runtime: dict[str, dict] = {}
+    runtime_lock = threading.Lock()
+
+    def node_runtime(node) -> dict:
+        with runtime_lock:
+            return runtime.setdefault(node["id"], {})
+
+    def staging_candidate(node) -> Path:
+        safe = node["id"].replace(":", "-").replace("/", "-")
+        scratch = plan.get("scratch")
+        base = Path(scratch).expanduser() if scratch else output.parent
+        return base / "v2-staging" / safe
+
+    def verbose_paths(node, entry=None) -> dict:
+        entry = entry or {}
+        return {
+            "game": plan.get("game"),
+            "output": str(output),
+            "work_output": str(work_output),
+            "scratch": plan.get("scratch"),
+            "staging_candidate": str(staging_candidate(node)),
+            "staging_path": entry.get("staging_path"),
+            "output_path": entry.get("output_path"),
+            "failure_file": str(_failure_file(plan, output)),
+            "script_status_file": str(_script_status_file(plan, output)),
+        }
+
+    def emit_node_event(event, node, entry=None, **values) -> None:
+        if not verbose:
+            return
+        entry = entry or node_runtime(node)
+        emit(
+            event,
+            node=node["id"],
+            script=node.get("script"),
+            kind=node["kind"],
+            label=node.get("label"),
+            section=node.get("section"),
+            intermediate=node.get("intermediate"),
+            artifact=node.get("artifact"),
+            resource=node.get("resource"),
+            depends_on=list(node.get("depends_on") or []),
+            external_depends_on=list(node.get("external_depends_on") or []),
+            depends_on_scripts=_node_dependency_scripts(
+                registry, node.get("depends_on")
+            ),
+            external_depends_on_scripts=_node_dependency_scripts(
+                registry, node.get("external_depends_on")
+            ),
+            code_fingerprint=node.get("code_fingerprint")
+            or (registry.scripts.get(node.get("script")) or {}).get(
+                "code_fingerprint"
+            ),
+            source_fingerprint=context.source_fingerprint
+            or plan.get("source_fingerprint"),
+            game_id=game_id,
+            estimate=node.get("estimate"),
+            node_dict=dict(node),
+            paths=verbose_paths(node, entry),
+            started_unix=entry.get("started_unix"),
+            completed_unix=entry.get("completed_unix"),
+            duration_seconds=entry.get("duration_seconds"),
+            bytes=entry.get("bytes"),
+            files=entry.get("files"),
+            staging_bytes=entry.get("staging_bytes"),
+            staging_files=entry.get("staging_files"),
+            output_bytes=entry.get("output_bytes"),
+            output_files=entry.get("output_files"),
+            **values,
+        )
+
+    def status_record(node, status, message, detail=None) -> dict:
+        """Script-status record for one terminal node result."""
+        entry = node_runtime(node)
+        now = time.time()
+        # Completion is when the script itself finished; a staged
+        # result later superseded by published/discarded keeps the
+        # original timing and sizes.
+        entry.setdefault("completed_unix", now)
+        if entry.get("duration_seconds") is None:
+            started = entry.get("started_monotonic")
+            entry["duration_seconds"] = (
+                max(0.0, time.monotonic() - started)
+                if started is not None
+                else 0.0
+            )
+        state, stale_reason = {
+            "published": ("imported", None),
+            "staged": (
+                "stale",
+                "Staged for publication; not yet published",
+            ),
+            "discarded": (
+                "stale",
+                "Staged import was discarded; existing data retained",
+            ),
+            "failed": ("failed", None),
+            "dependency-failed": ("dependency-failed", None),
+            "cancelled": ("cancelled", None),
+            "unschedulable": ("failed", None),
+        }.get(status, ("failed", None))
+        notes = []
+        if entry.get("started_unix") is None:
+            notes.append("the script never ran")
+        if entry.get("measure_note"):
+            notes.append(entry["measure_note"])
+        if status == "unschedulable":
+            notes.append("the node was unschedulable in the import plan")
+        record_detail = detail
+        if notes:
+            note_text = "; ".join(notes)
+            record_detail = (
+                f"{record_detail}\n[{note_text}]" if record_detail else note_text
+            )
+        script_id = node.get("script") or node["id"]
+        return {
+            "script": script_id,
+            "state": state,
+            "node": node["id"],
+            "kind": node["kind"],
+            "section": node.get("section"),
+            "intermediate": node.get("intermediate"),
+            "artifact": node.get("artifact"),
+            "label": node.get("label"),
+            "resource": node.get("resource"),
+            "estimate": node.get("estimate"),
+            "bytes": entry.get("bytes"),
+            "files": entry.get("files") or 0,
+            "started_unix": entry.get("started_unix"),
+            "completed_unix": entry.get("completed_unix"),
+            "duration_seconds": entry.get("duration_seconds"),
+            "updated_unix": now,
+            "code_fingerprint": node.get("code_fingerprint")
+            or (registry.scripts.get(script_id) or {}).get("code_fingerprint"),
+            "depends_on": list(node.get("depends_on") or []),
+            "external_depends_on": list(node.get("external_depends_on") or []),
+            "depends_on_scripts": _node_dependency_scripts(
+                registry, node.get("depends_on")
+            ),
+            "external_depends_on_scripts": _node_dependency_scripts(
+                registry, node.get("external_depends_on")
+            ),
+            "message": message,
+            "detail": _bounded_status_detail(record_detail),
+            "game_id": game_id,
+            "source_fingerprint": context.source_fingerprint
+            or plan.get("source_fingerprint"),
+            "stale_reason": stale_reason,
+            "staging_path": entry.get("staging_path"),
+            "output_path": entry.get("output_path"),
+            "staging_bytes": entry.get("staging_bytes"),
+            "staging_files": entry.get("staging_files") or 0,
+            "output_bytes": entry.get("output_bytes"),
+            "output_files": entry.get("output_files") or 0,
+        }
 
     def record_terminal(node, status, message, detail=None, *, emit_event=True):
         key = _node_failure_key(node)
@@ -987,9 +1604,32 @@ def run_import(plan: dict, registry: Registry) -> dict:
             result["detail"] = detail
         with terminal_lock:
             terminal[node["id"]] = result
+        # Every node of every import records script status, whether
+        # or not the plan is verbose; verbose also emits the event.
+        _record_script_status(
+            plan,
+            output,
+            [status_record(node, status, message, detail)],
+            emit_events=verbose,
+        )
         if emit_event:
             emit("section-result", **result)
         return result
+
+    def finish_node_event(node, status, message, detail=None) -> None:
+        entry = node_runtime(node)
+        emit_node_event(
+            "node-finish",
+            node,
+            entry,
+            status=status,
+            state=status_record(node, status, message, detail)["state"]
+            if verbose
+            else None,
+            message=f"Node finished: {node['id']} {status}: {message}",
+            detail=_bounded_status_detail(detail),
+        )
+
 
     def fail_node(node, status, message, detail=None, causes=None):
         """Dependency-failed / unschedulable / failed terminal:
@@ -1011,12 +1651,14 @@ def run_import(plan: dict, registry: Registry) -> dict:
                 detail=detail or message,
             )
         progress.update(node["id"], "failed")
+        finish_node_event(node, status, message, detail)
 
     def cancel_node(node, message="Import cancelled"):
         results[node["id"]] = "cancelled"
         errors[node["id"]] = message
         record_terminal(node, "cancelled", message)
         progress.update(node["id"], "failed")
+        finish_node_event(node, "cancelled", message)
 
     def execute(node: dict) -> None:
         node_id = node["id"]
@@ -1052,12 +1694,34 @@ def run_import(plan: dict, registry: Registry) -> dict:
             return
         semaphore = semaphores.get(node["resource"], semaphores["cpu"])
         with semaphore:
+            entry = node_runtime(node)
+            entry["started_unix"] = time.time()
+            entry["started_monotonic"] = time.monotonic()
             progress.update(node_id, "running", reset=True)
             context.set_progress_sink(node_id, progress.report)
+            emit_node_event(
+                "node-start",
+                node,
+                entry,
+                status="running",
+                state="running",
+                message=f"Node started: {node_id} ({node.get('script')})",
+            )
             try:
                 context.check_cancel()
                 module = _script_module(node["script"])
                 staging = module.run(context, node)
+                # Measure staging before publishing moves it; the
+                # published output is measured again below and wins
+                # for bytes/files when it exists.
+                entry["staging_path"] = str(staging)
+                measured, count, note = _measure_path(Path(staging))
+                entry["staging_bytes"] = measured
+                entry["staging_files"] = count
+                entry["bytes"] = measured
+                entry["files"] = count
+                if note:
+                    entry["measure_note"] = note
                 context.check_cancel()
                 if node["kind"] in ("section", "artifact"):
                     if node["kind"] == "section":
@@ -1084,6 +1748,21 @@ def run_import(plan: dict, registry: Registry) -> dict:
                                 plan.get("game"), update_source=False,
                             )
                             _publish_artifact(context, node, Path(staging))
+                    destination = (
+                        dataset.section_dir(work_output, node["section"])
+                        if node["kind"] == "section"
+                        else _artifact_destination(work_output, node["artifact"])
+                    )
+                    entry["output_path"] = str(destination)
+                    measured, count, note = _measure_path(destination)
+                    entry["output_bytes"] = measured
+                    entry["output_files"] = count
+                    if measured is not None:
+                        entry["bytes"] = measured
+                        entry["files"] = count
+                        entry.pop("measure_note", None)
+                    elif note:
+                        entry["measure_note"] = note
                     key = _node_failure_key(node)
                     if staging_dataset is not None:
                         record_terminal(
@@ -1097,6 +1776,9 @@ def run_import(plan: dict, registry: Registry) -> dict:
                             message=f"Imported {node['label']}",
                         )
                 elif node["kind"] in ("artifact-part", "intermediate"):
+                    entry["output_path"] = entry.get("staging_path")
+                    entry["output_bytes"] = entry.get("staging_bytes")
+                    entry["output_files"] = entry.get("staging_files")
                     record_terminal(
                         node, "published", f"Completed {node['label']}"
                     )
@@ -1111,7 +1793,42 @@ def run_import(plan: dict, registry: Registry) -> dict:
                         f"{progress.node_elapsed(node_id) or 0:.1f}s"
                     ),
                 )
+                terminal_status = terminal.get(node_id, {}).get(
+                    "status", "published"
+                )
+                finish_node_event(
+                    node,
+                    terminal_status,
+                    terminal.get(node_id, {}).get(
+                        "message", f"Completed {node['label']}"
+                    ),
+                )
             except BaseException as error:  # noqa: BLE001 - reported per node
+                if entry.get("bytes") is None and node["kind"] in (
+                    "section", "artifact", "artifact-part"
+                ):
+                    candidate = staging_candidate(node)
+                    if candidate.exists():
+                        measured, count, note = _measure_path(candidate)
+                        entry["staging_path"] = str(candidate)
+                        entry["staging_bytes"] = measured
+                        entry["staging_files"] = count
+                        entry["bytes"] = measured
+                        entry["files"] = count
+                        entry["measure_note"] = (
+                            "partial staging measured after failure"
+                            + (f"; {note}" if note else "")
+                        )
+                    else:
+                        entry["measure_note"] = (
+                            "no staging/output was available to measure "
+                            "after failure"
+                        )
+                elif entry.get("bytes") is None:
+                    entry["measure_note"] = (
+                        "no staging/output was available to measure "
+                        "after failure"
+                    )
                 if _is_cancelled(error, context):
                     cancel_node(node, str(error) or "Import cancelled")
                     return
@@ -1184,9 +1901,20 @@ def run_import(plan: dict, registry: Registry) -> dict:
             if node["kind"] == "artifact" and results.get(node["id"]) == "failed"
         ]
         cancelled = any(value == "cancelled" for value in results.values())
+        failed_nodes = [
+            node["id"] for node in nodes if results.get(node["id"]) == "failed"
+        ]
+        failed_intermediates = []
+        for node in nodes:
+            if (
+                node["kind"] == "intermediate"
+                and results.get(node["id"]) == "failed"
+                and node.get("intermediate") not in failed_intermediates
+            ):
+                failed_intermediates.append(node.get("intermediate"))
         published_keys: list[str] = []
         if staging_dataset is not None:
-            if failed_sections or failed_artifacts or cancelled:
+            if failed_nodes or cancelled:
                 shutil.rmtree(staging_dataset, ignore_errors=True)
                 # Staged work was discarded with the staging
                 # dataset: it neither clears nor creates a failure
@@ -1226,7 +1954,7 @@ def run_import(plan: dict, registry: Registry) -> dict:
                         )
                         if key:
                             published_keys.append(key)
-        else:
+        elif publishes_data:
             with context.locks["publish"]:
                 dataset.compose_view(output, registry)
             published_keys = [
@@ -1234,6 +1962,8 @@ def run_import(plan: dict, registry: Registry) -> dict:
                 for result in terminal.values()
                 if result["status"] == "published" and result["key"]
             ]
+        else:
+            published_keys = []
         # Root source flips once, at job finalisation, only when
         # something actually published: a job that fails or cancels
         # midway must not suddenly mark every untouched section Out
@@ -1248,21 +1978,26 @@ def run_import(plan: dict, registry: Registry) -> dict:
         # and composed view, never per staged section.
         for key in published_keys:
             _record_failure(plan, output, key, None)
-        context.succeeded = (
-            not failed_sections and not failed_artifacts and not cancelled
-        )
-        failed_items = [
-            {"label": node["label"], "kind": node["kind"]}
+        context.succeeded = not failed_nodes and not cancelled
+        failed_item_nodes = [
+            node
             for node in nodes
             if node["kind"] in ("section", "artifact")
             and results.get(node["id"]) == "failed"
         ]
+        if not failed_item_nodes:
+            # Intermediates-only (or artifact-part) failure must
+            # still surface in the summary, not vanish because no
+            # section/artifact was selected.
+            failed_item_nodes = [
+                node for node in nodes if results.get(node["id"]) == "failed"
+            ]
+        failed_items = [
+            {"label": node["label"], "kind": node["kind"]}
+            for node in failed_item_nodes
+        ]
         cause_counts = {}
-        for node in nodes:
-            if node["kind"] not in ("section", "artifact"):
-                continue
-            if results.get(node["id"]) != "failed":
-                continue
+        for node in failed_item_nodes:
             for cause in root_causes.get(node["id"], set()):
                 cause_counts[cause] = cause_counts.get(cause, 0) + 1
         failure_summary = {
@@ -1283,42 +2018,214 @@ def run_import(plan: dict, registry: Registry) -> dict:
             "failure_summary": failure_summary,
             "results": [terminal[node["id"]] for node in nodes if node["id"] in terminal],
         }
+        if intermediates or verbose:
+            job_result["intermediates"] = intermediates
+        if failed_intermediates or verbose:
+            job_result["failed_intermediates"] = failed_intermediates
+        if (failed_nodes and not failed_sections and not failed_artifacts) or verbose:
+            job_result["failed_nodes"] = failed_nodes
+        if verbose:
+            job_result["verbose"] = True
+            job_result["script_status_file"] = str(
+                _script_status_file(plan, output)
+            )
+            job_result["nodes"] = [dict(node) for node in nodes]
         emit("job-result", message="Import results recorded", **job_result)
         return job_result
     finally:
         context.close()
 
 
+def _mark_scripts_deleted(
+    plan: dict,
+    output: Path,
+    registry: Registry,
+    targets: list[tuple[str, str]],
+) -> dict:
+    """Mark target scripts not-imported and every transitive
+    dependent stale in the script-status file.
+
+    ``targets`` is (script_id, reason) pairs.  Previous records are
+    preserved (bytes/files/timing/fingerprints/paths) with only
+    state/message/detail/stale_reason/updated_unix changed, so the
+    evidence of what last ran survives the marking.  Section or
+    artifact data removal is the caller's business: for
+    delete_scripts/intermediates plans Rust handles it, and this
+    function deletes nothing on disk beyond the status merge.
+    Emits a script-status event per affected script plus one
+    script-delete summary, verbose or not.
+    """
+    game_id = plan["game_id"]
+    reasons: dict[str, list[str]] = {}
+    for script_id, reason in targets:
+        reasons.setdefault(script_id, [])
+        if reason not in reasons[script_id]:
+            reasons[script_id].append(reason)
+    target_ids = list(reasons)
+    stale_ids = _transitive_dependents(registry, target_ids)
+    previous = _read_script_status(plan, output)
+    now = time.time()
+    records: list[dict] = []
+
+    def marked(script_id, state, message, detail, stale_reason):
+        prior = previous.get(script_id)
+        if prior:
+            record = {
+                key: value
+                for key, value in prior.items()
+                if key != "nodes"
+            }
+            record.update(
+                script=script_id,
+                state=state,
+                message=message,
+                detail=_bounded_status_detail(detail),
+                stale_reason=stale_reason,
+                game_id=game_id,
+                updated_unix=now,
+                previous_state=prior.get("state"),
+                _update_all_nodes=True,
+            )
+            # Fill any contract field an older/partial record lacks.
+            for field in (
+                "node", "kind", "section", "intermediate", "bytes",
+                "files", "started_unix", "completed_unix",
+                "duration_seconds", "code_fingerprint", "depends_on",
+                "external_depends_on", "source_fingerprint",
+            ):
+                record.setdefault(field, None)
+            if record.get("files") is None:
+                record["files"] = 0
+            if record.get("depends_on") is None:
+                record["depends_on"] = []
+            if record.get("external_depends_on") is None:
+                record["external_depends_on"] = []
+            return record
+        return {
+            **_synthesized_status_record(
+                registry,
+                script_id,
+                state,
+                game_id=game_id,
+                message=message,
+                detail=detail,
+                stale_reason=stale_reason,
+                source_fingerprint=plan.get("source_fingerprint"),
+            ),
+            "_update_all_nodes": True,
+        }
+
+    for script_id in target_ids:
+        reason_text = "; ".join(reasons[script_id])
+        records.append(
+            marked(
+                script_id,
+                "not-imported",
+                f"Not imported: {script_id} deleted ({reason_text})",
+                (
+                    f"Marked not-imported by delete plan: {reason_text}. "
+                    "Previous bytes/files/timing are preserved where a "
+                    "record existed."
+                ),
+                None,
+            )
+        )
+    target_text = ", ".join(target_ids)
+    for script_id in stale_ids:
+        stale_reason = (
+            f"Depends (directly or transitively) on deleted "
+            f"script(s): {target_text}"
+        )
+        records.append(
+            marked(
+                script_id,
+                "stale",
+                f"Stale: {script_id} depends on deleted {target_text}",
+                stale_reason
+                + ". Previous bytes/files/timing are preserved where a "
+                "record existed; reimport to refresh.",
+                stale_reason,
+            )
+        )
+    path = _record_script_status(plan, output, records, emit_events=True)
+    emit(
+        "script-delete",
+        delete_scripts=target_ids,
+        not_imported_scripts=target_ids,
+        stale_scripts=stale_ids,
+        script_status_file=str(path or _script_status_file(plan, output)),
+        game_id=game_id,
+        verbose=bool(plan.get("verbose")),
+        message=(
+            f"Script delete: {len(target_ids)} script(s) marked "
+            f"not-imported ({target_text or 'none'}), "
+            f"{len(stale_ids)} dependent script(s) marked stale"
+            + (f" ({', '.join(stale_ids)})" if stale_ids else "")
+            + "."
+        ),
+    )
+    return {
+        "not_imported_scripts": target_ids,
+        "stale_scripts": stale_ids,
+        "script_status_file": str(path or _script_status_file(plan, output)),
+    }
+
+
 def run_delete(plan: dict, registry: Registry) -> dict:
     game_id = plan["game_id"]
     output = fs_ops.normalize_windows_path(Path(plan["output"]).expanduser().resolve())
     expanded = registry.expand_selection(plan, game_id, include_requires=False)
+    intermediates = expanded.get("intermediates") or []
+    delete_scripts = plan.get("delete_scripts") or []
+    if not isinstance(delete_scripts, list) or any(
+        not isinstance(script_id, str) or script_id not in registry.scripts
+        for script_id in delete_scripts
+    ):
+        unknown = [
+            script_id
+            for script_id in delete_scripts
+            if not isinstance(script_id, str)
+            or script_id not in registry.scripts
+        ] if isinstance(delete_scripts, list) else delete_scripts
+        raise ValueError(f"Unknown import script: {unknown!r}.")
+    delete_scripts = list(dict.fromkeys(delete_scripts))
     delete_views = bool(plan.get("delete_composed_views"))
-    if not expanded["sections"] and not expanded["artifacts"] and not delete_views:
-        raise ValueError("Select at least one map artifact or data section to delete.")
+    if (
+        not expanded["sections"]
+        and not expanded["artifacts"]
+        and not intermediates
+        and not delete_scripts
+        and not delete_views
+    ):
+        raise ValueError(
+            "Select at least one map artifact, data section, "
+            "intermediate or script to delete."
+        )
     gate = dataset.gate(output, game_id)
     if gate in ("repair", "future"):
         raise ValueError(
             "This Imported Data Folder cannot be used, so delete is unavailable."
         )
+    deleted_sections: list[str] = []
     if gate == "ready":
         dataset.delete_sections(output, expanded["sections"], registry)
+        deleted_sections = list(expanded["sections"])
         for key in expanded["sections"]:
             _record_failure(plan, output, key, None)
+    elif expanded["sections"]:
+        message = (
+            f"WARNING: section data was not deleted because the "
+            f"dataset gate is {gate!r}; script status was not marked "
+            f"for section(s): {', '.join(expanded['sections'])}."
+        )
+        print(message, flush=True)
+        emit("warning", message=message)
     # Delete exactly the confirmed set. Dependent mapping/Mesh
     # Depth artifacts are kept (and become unavailable) unless
     # they were named in the plan themselves; nothing expands
     # silently here.
     for entry in expanded["artifacts"]:
-        base = output / "map-artifacts"
-        kind, identity = entry["kind"], entry["id"]
-        folder = {
-            "palette": base / "palette",
-            "grids": base / "grids" / identity,
-            "mesh": base / "meshes" / identity,
-            "mapping": base / "mappings" / identity,
-            "mesh-depth": base / "mesh-depth" / f"{identity}--{entry.get('grid_id')}",
-        }[kind]
+        folder = _artifact_destination(output, entry)
         if folder.exists():
             trash = folder.with_name(folder.name + f".delete-{uuid.uuid4().hex}")
             dataset.replace_with_retry(folder, trash)
@@ -1334,10 +2241,44 @@ def run_delete(plan: dict, registry: Registry) -> dict:
             trash = views.with_name(views.name + f".delete-{uuid.uuid4().hex}")
             dataset.replace_with_retry(views, trash)
             shutil.rmtree(trash, ignore_errors=True)
-    if gate == "ready":
+    if gate == "ready" and (expanded["sections"] or expanded["artifacts"]):
         dataset.compose_view(output, registry)
+    # Script-status marking.  delete_scripts/intermediates targets
+    # delete no section data here (Rust handles that); a section or
+    # artifact actually deleted above marks its own script
+    # not-imported.  Every transitive dependent goes stale.
+    targets: list[tuple[str, str]] = []
+    for script_id in delete_scripts:
+        targets.append((script_id, "named in delete_scripts"))
+    for intermediate_id in intermediates:
+        targets.append(
+            (
+                registry.intermediates[intermediate_id]["script"],
+                f"intermediate {intermediate_id} named for delete",
+            )
+        )
+    for key in deleted_sections:
+        targets.append(
+            (registry.sections[key]["script"], f"section {key} deleted")
+        )
+    for entry in expanded["artifacts"]:
+        targets.append(
+            (
+                _ARTIFACT_SCRIPTS[entry["kind"]],
+                f"artifact {entry['kind']}:{entry['id']} deleted",
+            )
+        )
+    marking = (
+        _mark_scripts_deleted(plan, output, registry, targets)
+        if targets
+        else {"not_imported_scripts": [], "stale_scripts": []}
+    )
     emit("complete", stage="Deleted", message="Deleted")
-    return expanded
+    return {
+        **expanded,
+        "delete_scripts": delete_scripts,
+        **marking,
+    }
 
 
 def main(argv=None) -> int:
@@ -1358,9 +2299,13 @@ def main(argv=None) -> int:
     try:
         if action in ("import", "reimport"):
             result = run_import(plan, registry)
-            if result.get("cancelled") and not (
-                result["failed_sections"] or result["failed_artifacts"]
-            ):
+            any_failed = bool(
+                result["failed_sections"]
+                or result["failed_artifacts"]
+                or result.get("failed_intermediates")
+                or result.get("failed_nodes")
+            )
+            if result.get("cancelled") and not any_failed:
                 emit(
                     "error",
                     stage="Import cancelled",
@@ -1368,7 +2313,7 @@ def main(argv=None) -> int:
                     detail=json.dumps(result["errors"], indent=2),
                 )
                 return 2
-            if result["failed_sections"] or result["failed_artifacts"]:
+            if any_failed:
                 import map_artifacts
 
                 def artifact_name(entry):
