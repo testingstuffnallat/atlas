@@ -106,11 +106,17 @@ pub(super) enum ImportMode {
     /// artifacts requested.
     Sections(std::collections::BTreeSet<String>),
     Profile(crate::map_imports::Request),
+    /// Exactly one registry script, from the Debug Import Menu:
+    /// a section script imports its section, an intermediate
+    /// script imports that intermediate, and an artifact script
+    /// imports its default artifact. Verbose logging is on.
+    DebugScript(String),
 }
 impl ImportMode {
     pub(super) fn title(&self) -> &'static str {
         match self {
             Self::Profile(_) => "Map Imports",
+            Self::DebugScript(_) => "Debug Import",
             Self::Section(_) | Self::Sections(_) => "Import Data",
             Self::Full => "Set Up Atlas",
             Self::Encyclopedia => "Import Encyclopedia",
@@ -131,6 +137,7 @@ impl ImportMode {
                     keys.iter().cloned().collect::<Vec<_>>().join("-")
                 )
             }
+            Self::DebugScript(script_id) => format!("debug-script-{script_id}"),
             Self::Profile(request) => {
                 format!(
                     "profile-{}-{}",
@@ -144,6 +151,13 @@ impl ImportMode {
                 )
             }
         }
+    }
+}
+impl ImportMode {
+    /// Debug script imports log verbosely: script-progress and
+    /// node events are forwarded to the log as text.
+    pub(super) fn verbose(&self) -> bool {
+        matches!(self, Self::DebugScript(_))
     }
 }
 pub(super) struct ImportOptions {
@@ -1147,9 +1161,53 @@ fn forward_line(
     events: &mut VecDeque<serde_json::Value>,
     started: std::time::Instant,
     log: &mut LogFile,
+    verbose: bool,
 ) {
     if let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) {
         if send_script_progress(&event, tx) {
+            if verbose {
+                // Compact text, never the raw JSON: the setup
+                // log view intercepts script-progress JSON lines
+                // as telemetry and would drop them.
+                let progress = event
+                    .get("script_progress")
+                    .or_else(|| event.get("progress"))
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(0.0);
+                let current = event
+                    .get("current_step")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let steps = event
+                    .get("steps")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|steps| {
+                        steps
+                            .iter()
+                            .map(|step| {
+                                format!(
+                                    "{}={}",
+                                    step.get("id")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or("?"),
+                                    step.get("state")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or("?")
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                send_log(
+                    tx,
+                    log,
+                    format!(
+                        "{} [verbose] script-progress progress={progress:.3} current={current} steps: {steps}",
+                        crate::format::elapsed_clock(started.elapsed())
+                    ),
+                );
+            }
             return;
         }
         // Typed orchestrator events: job-plan, section-result,
@@ -1162,6 +1220,11 @@ fn forward_line(
             log.record_result_event(&event);
         }
         let message = match kind {
+            "job-plan" if verbose && event.get("message").is_some() => event
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&line)
+                .to_owned(),
             "job-plan" => {
                 let sections = event["sections"].as_array().map_or(0, Vec::len);
                 let artifacts = event["artifacts"].as_array().map_or(0, Vec::len);
@@ -1184,6 +1247,34 @@ fn forward_line(
                 crate::format::elapsed_clock(started.elapsed())
             ),
         );
+        if verbose
+            && (kind.starts_with("node-")
+                || kind == "script-complete"
+                || event.get("node").is_some())
+        {
+            let node = event
+                .get("node")
+                .or_else(|| event.get("script"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let status = event
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let seconds = event
+                .get("seconds")
+                .and_then(serde_json::Value::as_f64)
+                .map(|seconds| format!(" seconds={seconds:.1}"))
+                .unwrap_or_default();
+            send_log(
+                tx,
+                log,
+                format!(
+                    "{} [verbose] {kind} node={node} status={status}{seconds}",
+                    crate::format::elapsed_clock(started.elapsed())
+                ),
+            );
+        }
         if kind == "error"
             && let Some(detail) = event.get("detail").and_then(|v| v.as_str())
             && !detail.trim().is_empty()
@@ -1242,8 +1333,10 @@ pub(super) fn run_command(
     cancelled: &Arc<AtomicBool>,
     started: std::time::Instant,
     log: &mut LogFile,
+    verbose: bool,
 ) -> Result<Vec<serde_json::Value>, ImportFailureSummary> {
-    run_command_detailed(command, tx, cancelled, started, log).map_err(|failure| failure.message)
+    run_command_detailed(command, tx, cancelled, started, log, verbose)
+        .map_err(|failure| failure.message)
 }
 
 fn run_command_detailed(
@@ -1252,9 +1345,10 @@ fn run_command_detailed(
     cancelled: &Arc<AtomicBool>,
     started: std::time::Instant,
     log: &mut LogFile,
+    verbose: bool,
 ) -> Result<Vec<serde_json::Value>, Box<CommandFailure>> {
     for attempt in 1..=4 {
-        match run_command_once(command, tx, cancelled, started, log) {
+        match run_command_once(command, tx, cancelled, started, log, verbose) {
             Err(failure) if attempt < 4 && failure.transient_startup => {
                 send_log(
                     tx,
@@ -1279,6 +1373,7 @@ fn run_command_once(
     cancelled: &Arc<AtomicBool>,
     started: std::time::Instant,
     log: &mut LogFile,
+    verbose: bool,
 ) -> Result<Vec<serde_json::Value>, Box<CommandFailure>> {
     let attempt_started = std::time::Instant::now();
     // Python's Windows locale can be cp1252. Every worker and its children
@@ -1334,7 +1429,7 @@ fn run_command_once(
             last_activity = std::time::Instant::now();
             output_bytes = output_bytes.saturating_add(line.len());
             if output_bytes <= MAX_HELPER_OUTPUT_BYTES {
-                forward_line(line, tx, &mut events, started, log);
+                forward_line(line, tx, &mut events, started, log, verbose);
             } else if !output_capped {
                 output_capped = true;
                 send_log(
@@ -1376,7 +1471,7 @@ fn run_command_once(
                         Ok(line) => {
                             output_bytes = output_bytes.saturating_add(line.len());
                             if output_bytes <= MAX_HELPER_OUTPUT_BYTES {
-                                forward_line(line, tx, &mut events, started, log);
+                                forward_line(line, tx, &mut events, started, log, verbose);
                             }
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => stdout_open = false,
@@ -1623,6 +1718,10 @@ pub(super) fn run_import(
 struct PlanSelection {
     action: &'static str,
     sections: Vec<String>,
+    /// Exact intermediate ids (Debug Import Menu only; ordinary
+    /// imports pull intermediates in through their sections and
+    /// artifacts).
+    intermediates: Vec<String>,
     checkboxes: Vec<String>,
     basic: Option<(String, std::collections::BTreeMap<String, bool>)>,
     artifacts: Vec<atlas_core::map_artifacts::ArtifactRef>,
@@ -1659,6 +1758,7 @@ fn plan_selection(options: &ImportOptions) -> PlanSelection {
                 return PlanSelection {
                     action: "import",
                     sections: Vec::new(),
+                    intermediates: Vec::new(),
                     checkboxes: Vec::new(),
                     basic: Some(basic.clone()),
                     artifacts: Vec::new(),
@@ -1673,6 +1773,7 @@ fn plan_selection(options: &ImportOptions) -> PlanSelection {
             PlanSelection {
                 action: "import",
                 sections: options.setup_sections.iter().cloned().collect(),
+                intermediates: Vec::new(),
                 checkboxes: Vec::new(),
                 basic: None,
                 artifacts,
@@ -1682,6 +1783,7 @@ fn plan_selection(options: &ImportOptions) -> PlanSelection {
         ImportMode::Encyclopedia => PlanSelection {
             action: "reimport",
             sections: Vec::new(),
+            intermediates: Vec::new(),
             checkboxes: vec!["encyclopedia".into()],
             basic: None,
             artifacts: Vec::new(),
@@ -1690,6 +1792,7 @@ fn plan_selection(options: &ImportOptions) -> PlanSelection {
         ImportMode::Crafting => PlanSelection {
             action: "reimport",
             sections: Vec::new(),
+            intermediates: Vec::new(),
             checkboxes: vec!["crafting".into()],
             basic: None,
             artifacts: Vec::new(),
@@ -1698,6 +1801,7 @@ fn plan_selection(options: &ImportOptions) -> PlanSelection {
         ImportMode::Events => PlanSelection {
             action: "reimport",
             sections: Vec::new(),
+            intermediates: Vec::new(),
             checkboxes: vec!["events".into()],
             basic: None,
             artifacts: Vec::new(),
@@ -1706,6 +1810,7 @@ fn plan_selection(options: &ImportOptions) -> PlanSelection {
         ImportMode::Sections(sections) => PlanSelection {
             action: "reimport",
             sections: sections.iter().cloned().collect(),
+            intermediates: Vec::new(),
             checkboxes: Vec::new(),
             basic: None,
             artifacts: Vec::new(),
@@ -1770,6 +1875,7 @@ fn plan_selection(options: &ImportOptions) -> PlanSelection {
             PlanSelection {
                 action: "reimport",
                 sections,
+                intermediates: Vec::new(),
                 checkboxes,
                 basic: None,
                 artifacts,
@@ -1787,6 +1893,7 @@ fn plan_selection(options: &ImportOptions) -> PlanSelection {
             PlanSelection {
                 action,
                 sections: Vec::new(),
+                intermediates: Vec::new(),
                 checkboxes: Vec::new(),
                 basic: None,
                 artifacts: planned_artifacts(
@@ -1794,6 +1901,47 @@ fn plan_selection(options: &ImportOptions) -> PlanSelection {
                     &request.action,
                     request.regenerate_dependents,
                 ),
+                exact_artifacts: true,
+            }
+        }
+        ImportMode::DebugScript(script_id) => {
+            // Exactly one script: a section script names its
+            // section, an intermediate script names its
+            // intermediate, and an artifact script names its
+            // default artifact with no prerequisite or dependent
+            // expansion. Reimport, so the named script always
+            // runs even when its output is already current.
+            let script = crate::import_registry::registry()
+                .scripts
+                .iter()
+                .find(|script| &script.id == script_id);
+            let (sections, intermediates, artifacts) = match script {
+                Some(script) if script.kind == "section" => (
+                    script.section.iter().cloned().collect(),
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                Some(script) if script.kind == "intermediate" => (
+                    Vec::new(),
+                    script.intermediate.iter().cloned().collect(),
+                    Vec::new(),
+                ),
+                Some(_) => (
+                    Vec::new(),
+                    Vec::new(),
+                    crate::debug_import_menu::default_artifact_ref(script_id)
+                        .into_iter()
+                        .collect(),
+                ),
+                None => (Vec::new(), Vec::new(), Vec::new()),
+            };
+            PlanSelection {
+                action: "reimport",
+                sections,
+                intermediates,
+                checkboxes: Vec::new(),
+                basic: None,
+                artifacts,
                 exact_artifacts: true,
             }
         }
@@ -1855,7 +2003,14 @@ fn plan_json(
         "failure_file": crate::common::normalize_windows_path(&crate::import_failures::path_for_data(&options.data)),
         "tools": tools,
         "sections": selection.sections,
+        "intermediates": selection.intermediates,
         "checkboxes": selection.checkboxes,
+        // Debug script imports log verbosely; the per-script
+        // status file is always named so every import updates it.
+        "verbose": options.mode.verbose(),
+        "script_status_file": crate::common::normalize_windows_path(
+            &crate::debug_import_menu::status_file_for_data(&options.data)
+        ),
         "artifacts": selection
             .artifacts
             .iter()
@@ -2469,7 +2624,7 @@ fn run_import_inner(
             if !options.dotnet.trim().is_empty() {
                 command.arg("--dotnet").arg(&options.dotnet);
             }
-            match run_command_detailed(&mut command, tx, cancelled, started, log) {
+            match run_command_detailed(&mut command, tx, cancelled, started, log, false) {
                 Ok(events) => break events,
                 Err(failure) => {
                     let base_unusable = failure.events.iter().any(|event| {
@@ -2570,10 +2725,20 @@ fn run_import_inner(
         .arg(&orchestrator)
         .arg("--plan-file")
         .arg(&plan_path);
-    let result = run_command(&mut command, tx, cancelled, started, log);
+    let result = run_command(
+        &mut command,
+        tx,
+        cancelled,
+        started,
+        log,
+        options.mode.verbose(),
+    );
     let _ = std::fs::remove_file(&plan_path);
     result?;
-    if !deleting && !options.data.join("manifest.json").is_file() {
+    let intermediate_only = !selection.intermediates.is_empty()
+        && selection.sections.is_empty()
+        && selection.artifacts.is_empty();
+    if !deleting && !intermediate_only && !options.data.join("manifest.json").is_file() {
         return Err("The importer finished without publishing a complete data manifest.".into());
     }
     log_final_measured_totals(&options, tx, log, started);
@@ -3003,6 +3168,153 @@ mod historical_log_tests {
         }
         assert_eq!(events.len(), MAX_RETAINED_EVENTS);
         assert_eq!(events[0]["event"], "ready", "ready survives eviction");
+    }
+
+    fn debug_options(home: &Path, script_id: &str) -> ImportOptions {
+        ImportOptions {
+            game_id: "subnautica",
+            game: home.join("game"),
+            python: String::new(),
+            assetstudio: String::new(),
+            dotnet: String::new(),
+            terrain_resolution: 2048,
+            terrain_full: true,
+            selection: Default::default(),
+            setup_sections: Default::default(),
+            download: false,
+            root: home.to_owned(),
+            home: home.to_owned(),
+            data: home.join("data"),
+            scratch: home.join("import-work/subnautica"),
+            mode: ImportMode::DebugScript(script_id.to_owned()),
+            basic: None,
+            mesh_depth: None,
+            cancel_file: home.join("cancel"),
+            log_file: home.join("import.log"),
+        }
+    }
+
+    #[test]
+    fn debug_script_plan_names_exactly_one_script_output() {
+        let home = temp_home("debug-plan");
+        // Section script: its section only.
+        let options = debug_options(&home, "extract_recipes");
+        let selection = plan_selection(&options);
+        assert_eq!(selection.sections, ["recipes"]);
+        assert!(selection.intermediates.is_empty());
+        assert!(selection.artifacts.is_empty());
+        assert!(selection.exact_artifacts);
+        // Intermediate script: its intermediate only.
+        let options = debug_options(&home, "prepare_asset_exports");
+        let selection = plan_selection(&options);
+        assert!(selection.sections.is_empty());
+        assert_eq!(selection.intermediates, ["asset-exports"]);
+        assert!(selection.artifacts.is_empty());
+        // Artifact scripts: the exact default artifact, Small
+        // Caves through the default grid, Mesh Depth as its pair.
+        for (script_id, kind, id, grid_id) in [
+            ("extract_palette", "palette", "palette", None),
+            ("build_grid", "grids", "full-1m", None),
+            ("build_small_caves", "grids", "full-1m", None),
+            ("build_mesh", "mesh", "full-1m", None),
+            ("sample_mapping", "mapping", "full-1m", None),
+            ("build_mesh_depth", "mesh-depth", "full-1m", Some("full-1m")),
+        ] {
+            let options = debug_options(&home, script_id);
+            let selection = plan_selection(&options);
+            assert!(selection.sections.is_empty(), "{script_id}");
+            assert!(selection.intermediates.is_empty(), "{script_id}");
+            assert_eq!(selection.artifacts.len(), 1, "{script_id}");
+            let plan = plan_json(&options, &selection, None, 0.0);
+            assert_eq!(plan["artifacts"][0]["kind"], kind, "{script_id}");
+            assert_eq!(plan["artifacts"][0]["id"], id, "{script_id}");
+            assert_eq!(
+                plan["artifacts"][0].get("grid_id").and_then(|v| v.as_str()),
+                grid_id,
+                "{script_id}"
+            );
+            assert_eq!(plan["exact_artifacts"], true, "{script_id}");
+            assert_eq!(plan["verbose"], true, "{script_id}");
+            assert!(
+                plan["script_status_file"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("import-script-status.json"),
+                "{script_id}"
+            );
+        }
+        // Ordinary imports are not verbose but still name the
+        // status file and an empty intermediates list.
+        let mut options = debug_options(&home, "extract_recipes");
+        options.mode = ImportMode::Section("recipes".into());
+        let selection = plan_selection(&options);
+        let plan = plan_json(&options, &selection, None, 0.0);
+        assert_eq!(plan["verbose"], false);
+        assert_eq!(plan["intermediates"], serde_json::json!([]));
+        assert!(
+            plan["script_status_file"]
+                .as_str()
+                .unwrap()
+                .ends_with("import-script-status.json")
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn verbose_forwarding_logs_script_progress_and_node_events() {
+        let (tx, rx) = mpsc::sync_channel(64);
+        let mut events = VecDeque::new();
+        let mut log = LogFile::disabled();
+        let started = std::time::Instant::now();
+        let progress = serde_json::json!({
+            "event": "script-progress",
+            "script_progress": 0.5,
+            "current_step": "Recipes",
+            "steps": [{"id": "section:recipes", "state": "active"}],
+        })
+        .to_string();
+        // Quiet by default: telemetry only, no log line.
+        forward_line(progress.clone(), &tx, &mut events, started, &mut log, false);
+        let quiet: Vec<_> = rx.try_iter().collect();
+        assert!(
+            !quiet
+                .iter()
+                .any(|message| matches!(message, Message::Log(_))),
+            "non-verbose script-progress stays out of the log"
+        );
+        forward_line(progress, &tx, &mut events, started, &mut log, true);
+        forward_line(
+            serde_json::json!({
+                "event": "node-timing",
+                "node": "section:recipes",
+                "seconds": 1.25,
+                "message": "Recipes timing: 1.2s",
+            })
+            .to_string(),
+            &tx,
+            &mut events,
+            started,
+            &mut log,
+            true,
+        );
+        let logs: Vec<String> = rx
+            .try_iter()
+            .filter_map(|message| match message {
+                Message::Log(line) => Some(line),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            logs.iter()
+                .any(|line| line.contains("[verbose] script-progress")
+                    && line.contains("section:recipes=active")),
+            "{logs:?}"
+        );
+        assert!(
+            logs.iter()
+                .any(|line| line.contains("[verbose] node-timing node=section:recipes")),
+            "{logs:?}"
+        );
     }
 
     #[test]

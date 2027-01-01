@@ -946,6 +946,11 @@ impl Manager {
                 "scratch": crate::common::normalize_windows_path(&scratch),
                 "failure_file": crate::common::normalize_windows_path(&crate::import_failures::path_for_data(&root)),
                 "sections": sections,
+                "intermediates": [],
+                "verbose": false,
+                "script_status_file": crate::common::normalize_windows_path(
+                    &crate::debug_import_menu::status_file_for_data(&root)
+                ),
                 "artifacts": artifacts,
                 // All/Map free the composed views too: they
                 // hardlink artifact files, so keeping them would

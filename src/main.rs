@@ -26,6 +26,7 @@ mod crafting_model;
 mod crafting_model_cache;
 mod data_manager;
 mod debug;
+mod debug_import_menu;
 // Cross-platform resource parsers are unit-tested on every OS but only
 // called on their own platform, so dead-code warnings are expected here.
 #[allow(dead_code)]
