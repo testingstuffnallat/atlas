@@ -2630,10 +2630,16 @@ pub fn group_openness(ui: &egui::Ui, id_salt: impl std::hash::Hash, open: bool) 
 }
 
 /// Row height while its group animates: the row and the spacing
-/// after it shrink together to zero when closed. Never negative:
-/// virtual-list extents and allocations panic on negative heights.
+/// after it shrink together, so the row's stride
+/// (`height + spacing_y`) scales with openness and reaches zero
+/// when closed. The result ranges over `[-spacing_y, base]`: a
+/// negative value is spacing-only — it cancels some or all of
+/// the layout spacing after the previous row and must never be
+/// allocated as a rect. `exact_height_row` and the virtual list
+/// both handle the negative range; flooring at zero instead
+/// would leave one spacing gap per collapsed row.
 pub fn animated_group_row_height(base: f32, openness: f32, spacing_y: f32) -> f32 {
-    ((base.max(0.0) + spacing_y.max(0.0)) * openness.clamp(0.0, 1.0) - spacing_y.max(0.0)).max(0.0)
+    (base.max(0.0) + spacing_y.max(0.0)) * openness.clamp(0.0, 1.0) - spacing_y.max(0.0)
 }
 pub fn group_header_row(
     ui: &mut egui::Ui,
@@ -4456,17 +4462,30 @@ pub fn bounded_variable_virtual_list_scroll_offset<R>(
 ) -> R {
     let viewport_width = ui.available_width();
     let spacing_y = ui.spacing().item_spacing.y;
-    // No caller may hand the extent math a negative or non-finite
-    // height; closed animated rows reach zero, never below.
+    // Closed animated rows are spacing-only negatives down to
+    // `-spacing_y` (see `animated_group_row_height`); anything
+    // below that, or non-finite, is clamped so the extent math
+    // stays sound and collapsed rows add no stride.
+    let spacing = if spacing_y.is_finite() {
+        spacing_y.max(0.0)
+    } else {
+        0.0
+    };
     let sanitized: Vec<f32> = row_heights
         .iter()
-        .map(|h| if h.is_finite() { h.max(0.0) } else { 0.0 })
+        .map(|h| {
+            if h.is_finite() {
+                h.clamp(-spacing, f32::INFINITY)
+            } else {
+                0.0
+            }
+        })
         .collect();
     let row_heights = &sanitized[..];
     let total_height = if row_heights.is_empty() {
         0.0
     } else {
-        row_heights.iter().sum::<f32>() + spacing_y * (row_heights.len() - 1) as f32
+        (row_heights.iter().sum::<f32>() + spacing_y * (row_heights.len() - 1) as f32).max(0.0)
     };
     let mut area = vertical_scroll_area()
         .id_salt(id)
@@ -4520,8 +4539,17 @@ pub fn exact_height_row<R: Default>(
     height: f32,
     content: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
-    if height <= 0.0 {
-        // Fully closed animated row: paint nothing.
+    if height < 0.0 {
+        // Spacing-only closed animated row: paint and allocate
+        // nothing, advancing only the un-cancelled remainder of
+        // the spacing the layout already added after the
+        // previous row, so the row's total stride is
+        // `height + spacing`.
+        let spacing = ui.spacing().item_spacing.y.max(0.0);
+        ui.add_space((height + spacing).clamp(0.0, spacing));
+        return R::default();
+    }
+    if height == 0.0 {
         ui.allocate_space(egui::vec2(ui.available_width(), 0.0));
         return R::default();
     }
@@ -5263,13 +5291,71 @@ pub fn resizable_section_enabled<R>(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn animated_group_row_height_never_negative() {
-        // Events/Commands/Food/Blueprints closed rows: zero, not
-        // negative spacing, or virtual-list extents panic.
-        assert_eq!(super::animated_group_row_height(40.0, 0.0, 4.0), 0.0);
-        assert_eq!(super::animated_group_row_height(40.0, 1.0, 4.0), 40.0);
-        assert!(super::animated_group_row_height(40.0, 0.05, 4.0) >= 0.0);
-        assert_eq!(super::animated_group_row_height(-1.0, 0.0, -2.0), 0.0);
+    fn animated_group_row_height_stride_scales_to_zero() {
+        // Events/Commands/Food/Garden/Blueprints closed rows are
+        // spacing-only negatives: height + spacing (the stride)
+        // is zero when closed, never one gap per collapsed row.
+        let height = super::animated_group_row_height;
+        assert_eq!(height(40.0, 0.0, 4.0), -4.0);
+        assert_eq!(height(40.0, 0.0, 4.0) + 4.0, 0.0);
+        assert_eq!(height(40.0, 1.0, 4.0), 40.0);
+        assert_eq!(height(40.0, 0.5, 4.0) + 4.0, 22.0);
+        assert_eq!(height(20.0, 0.0, 6.0), -6.0);
+        // Openness clamps; degenerate base/spacing stay at zero.
+        assert_eq!(height(40.0, 2.0, 4.0), 40.0);
+        assert_eq!(height(40.0, -1.0, 4.0), -4.0);
+        assert_eq!(height(-1.0, 0.0, -2.0), 0.0);
+        assert_eq!(height(-1.0, 1.0, -2.0), 0.0);
+    }
+
+    #[test]
+    fn collapsed_group_rows_add_no_gap_between_headers() {
+        // 46 collapsed rows between two headers: the headers sit
+        // exactly one header-plus-spacing stride apart, with no
+        // per-row spacing left behind. Mid-animation rows stride
+        // by their scaled height plus spacing.
+        for (openness, rows, expected) in [(0.0, 46, 26.0), (0.5, 1, 39.0), (0.1, 1, 28.6)] {
+            let ctx = egui::Context::default();
+            let mut heights = vec![20.0];
+            heights.extend(std::iter::repeat_n(
+                animated_group_row_height(20.0, openness, 6.0),
+                rows,
+            ));
+            heights.push(20.0);
+            let mut tops: Vec<f32> = Vec::new();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(640.0, 400.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        bounded_variable_virtual_list_scroll(
+                            ui,
+                            "test-collapsed-group",
+                            &heights,
+                            |ui, range| {
+                                for i in range {
+                                    exact_height_row(ui, i, heights[i], |ui| {
+                                        tops.push(ui.max_rect().top());
+                                    });
+                                }
+                            },
+                        );
+                    });
+                },
+            );
+            assert!(tops.len() >= 2, "openness {openness}: tops {tops:?}");
+            let distance = tops[tops.len() - 1] - tops[0];
+            assert!(
+                (distance - expected).abs() < 0.5,
+                "openness {openness}: header distance {distance}, expected {expected}"
+            );
+        }
     }
     use super::*;
     #[test]
