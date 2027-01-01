@@ -40,14 +40,9 @@ This guide describes how Atlas is divided up and the contracts that keep importe
 every mode: `--scene-transforms`, `--console-commands`, `--decompile-types`,
 `--decompile-type`, the AssetStudio reflection modes (`--asset-references`,
 `--model-render-state`, `--model-physics-state`, `--model-skin-state`), and
-the fallthrough evidence mode. Top-level locals share one declaration space
-across all of them, so a mode block redeclaring a fallthrough local is CS0136;
+the fallthrough evidence mode. Top-level locals share one declaration space across all of them, so a mode block redeclaring a fallthrough local is CS0136;
 `importer/tests/test_schemaprobe_source.py` scans for that collision class
-because the Python tests have no .NET SDK. Splitting the modes into separate
-files or classes is a worthwhile refactor, but it is deferred as isolated
-work: it touches every mode at once, changes the helper source stamp, and
-needs a republish plus a real import per mode to prove nothing moved. Do not
-fold it into an unrelated batch.
+because the Python tests have no .NET SDK. Splitting the modes into separate files or classes is a worthwhile refactor, but it is deferred as isolated work: it touches every mode at once, changes the helper source stamp, and needs a republish plus a real import per mode to prove nothing moved. Do not fold it into an unrelated batch.
 
 ## Save reader
 
@@ -76,8 +71,7 @@ Keep game-derived content out of GitHub. The packager's audit is a final guard, 
 
 ## GUI consistency
 
-Shared chrome tokens, components, scrolling and responsive rules,
-plus the split/rename/expand-on-touch conventions, are in
+Shared chrome tokens, components, scrolling and responsive rules, plus the split/rename/expand-on-touch conventions, are in
 `docs/GUI_CONSISTENCY.md`.
 
 ## Making changes safely
@@ -113,42 +107,19 @@ The 3D viewer filters its element buffer on layer changes. The surface keeps its
 ### Shared model/texture import batches
 
 `tools/model_bundle_cache.py` partitions Addressables bundles into deterministic
-batches (24 files / 32 MiB compressed, two workers). Info exports select hierarchy,
-material and gameplay PathIDs before dumping; mesh and texture byte-array dumps
-are avoided. Virtual indexes retain serialized-source identity alongside PathIDs.
-The model builder preserves OBJ winding/UV handling and produces the same geometry
-as the per-prefab path. `model_bundle_cache.VERSION` and the explicit prefab-format token
-must be bumped when an incompatible output format changes; comment-only edits do
-not invalidate completed imports. Batches checkpoint only after all exports and
-external-reference tables succeed. Partial model resumes retain the original batch
-partition to reuse completed batches.
+batches (24 files / 32 MiB compressed, two workers). Info exports select hierarchy, material and gameplay PathIDs before dumping; mesh and texture byte-array dumps are avoided. Virtual indexes retain serialized-source identity alongside PathIDs. The model builder preserves OBJ winding/UV handling and produces the same geometry as the per-prefab path. `model_bundle_cache.VERSION` and the explicit prefab-format token must be bumped when an incompatible output format changes; comment-only edits do not invalidate completed imports. Batches checkpoint only after all exports and external-reference tables succeed. Partial model resumes retain the original batch partition to reuse completed batches.
 
-Texture imports collect bindings first (one batched recovery for legacy models),
-then export only required Texture2D IDs across the union of dependencies. Texture
-lookups prefer the serialized source and reject ambiguous numeric IDs. Independent
-texture refreshes never write imported model binaries.
+Texture imports collect bindings first (one batched recovery for legacy models), then export only required Texture2D IDs across the union of dependencies. Texture lookups prefer the serialized source and reject ambiguous numeric IDs. Independent texture refreshes never write imported model binaries.
 
-Addon activation links unchanged files into its staging directory and copies the
-manifest. Every replaced owned path must be unlinked before writing. Never edit an
-unchanged linked file in place. Manifest hashes are reused only for unchanged source
-inodes, and validation reads only the datasets affected by the addon. This avoids
-copying and revalidating terrain when replacing encyclopedia media.
+Addon activation links unchanged files into its staging directory and copies the manifest. Every replaced owned path must be unlinked before writing. Never edit an unchanged linked file in place. Manifest hashes are reused only for unchanged source inodes, and validation reads only the datasets affected by the addon. This avoids copying and revalidating terrain when replacing encyclopedia media.
 
 Successful imports retain reusable model/texture batches and parsed model outputs under `data.import-work`; other work is removed unless `--keep-work` is set. Statistics and model checkpoints have separate directories so refreshing statistics does not invalidate model checkpoints. Source fingerprints still invalidate caches on game changes.
 
 ### Terrain reuse and concurrency
 
-The terrain stage owns its bounded local result cache. Restore verifies
-all files before copying them into the private build directory; never hard-link
-mutable build outputs back to this cache. `cleanup_import_work` preserves the
-cache after successful imports. Update its key/version when changing terrain
-semantics or new input dependencies. Failed cache writes are optional failures.
+The terrain stage owns its bounded local result cache. Restore verifies all files before copying them into the private build directory; never hard-link mutable build outputs back to this cache. `cleanup_import_work` preserves the cache after successful imports. Update its key/version when changing terrain semantics or new input dependencies. Failed cache writes are optional failures.
 
-Full mesher workers run in separate processes because the selected game's mesher
-can use static state. Strided source partitions are consumed in round-robin order
-to recover the original sorted sequence. Each worker waits for an acknowledgement,
-which bounds temporary geometry and permits safe cancellation. Native processors
-share `tools/terrain_mesh_io.h` for bounded binary reads and OBJ numeric parsing.
+Full mesher workers run in separate processes because the selected game's mesher can use static state. Strided source partitions are consumed in round-robin order to recover the original sorted sequence. Each worker waits for an acknowledgement, which bounds temporary geometry and permits safe cancellation. Native processors share `tools/terrain_mesh_io.h` for bounded binary reads and OBJ numeric parsing.
 
 ## Base planning
 
@@ -166,88 +137,47 @@ Optimized moonpool skins are baked by `tools/base_planner_skin.py` using SchemaP
 
 ### Base planner hierarchy and selection
 
-The persisted plan separates the interior context (`selected`) from the removal
-selection (`selected_ids`). Selecting a room or base expands the latter to its
-children; selecting an attachment retains the room only as interior context.
-Keep these separate to avoid deleting the parent when removing interior items.
+The persisted plan separates the interior context (`selected`) from the removal selection (`selected_ids`). Selecting a room or base expands the latter to its children; selecting an attachment retains the room only as interior context. Keep these separate to avoid deleting the parent when removing interior items.
 `base_groups` joins room connections and explicit base identities so exterior
 equipment stays with its base. User names are stored by base identity.
 
-Unsupported partitions are retained in `disabled_partitions`, excluded from
-rendering and calculations, and removed when their parent is removed. Every
-load path (saved plan, shared plan, paste, workspace) suspends them through
-the same helper and surfaces a visible count notice; MCP edits containing
-partitions are rejected instead of silently suspending them. The
-charging master switch updates existing chargers and applies to newly placed
-chargers. Room support assemblies and foundation-specific bottoms are separate
-imported mesh parts; dome attachments suppress the normal ceiling parts.
+Unsupported partitions are retained in `disabled_partitions`, excluded from rendering and calculations, and removed when their parent is removed. Every load path (saved plan, shared plan, paste, workspace) suspends them through the same helper and surfaces a visible count notice; MCP edits containing partitions are rejected instead of silently suspending them. The charging master switch updates existing chargers and applies to newly placed chargers. Room support assemblies and foundation-specific bottoms are separate imported mesh parts; dome attachments suppress the normal ceiling parts.
 
 ### Base-plan saves and edit history
 
 `base_planner_saves.rs` owns the `base-plans` library beside the working
 `base-plan.json`. The versioned `atlas-base-plan` envelope holds only user plan
-records; old raw plans remain loadable. ID/parent checks reject malformed files.
-A saved base is a subset including its attachments. Merges remap object and base
-IDs and shift the incoming footprint onto a free column of the planning grid.
-Replacement first writes a recoverable library snapshot. Files with duplicate
-names receive suffixes rather than overwriting previous saves. No built-in
-plans are seeded into the library.
+records; old raw plans remain loadable. ID/parent checks reject malformed files. A saved base is a subset including its attachments. Merges remap object and base IDs and shift the incoming footprint onto a free column of the planning grid. Replacement first writes a recoverable library snapshot. Files with duplicate names receive suffixes rather than overwriting previous saves. No built-in plans are seeded into the library.
 
 `base_planner_edit.rs` holds 100 undo/redo snapshots. The UI records one content
-change per frame; selection changes do not clear redo. Native text fields keep
-their editing shortcuts. Clipboard records include room contents and can also
-represent individual interior pieces, which require a compatible target room.
-Pastes validate interior occupancy and roll back the full operation on failure.
+change per frame; selection changes do not clear redo. Native text fields keep their editing shortcuts. Clipboard records include room contents and can also represent individual interior pieces, which require a compatible target room. Pastes validate interior occupancy and roll back the full operation on failure.
 
-Corridor import reads `Base.RegisterCorridors` for each shape's authored solid
-faces. The shell alone lacks replaceable side panels and floor/ceiling inserts;
+Corridor import reads `Base.RegisterCorridors` for each shape's authored solid faces. The shell alone lacks replaceable side panels and floor/ceiling inserts;
 `BuildCorridorGeometry` also requires interior cover counterparts and supports.
-These are imported as separate parts, while caps remain removable at connected
-faces. T-compartment connection directions must follow the authored cap faces.
+These are imported as separate parts, while caps remain removable at connected faces. T-compartment connection directions must follow the authored cap faces.
 
-Vertical corridor sockets are exposed on solid I/T/X compartments at half the
-cell height in both directions, including normalization of older imports. Their
-ceiling/floor inserts open when a vertical tube attaches. Grid snapping preserves
-the requested vertical layer so nearby side sockets cannot drag a stacked piece
-back into an occupied room. Pointer placement uses physical ceiling/floor hits
-to target the adjacent layer. Support assemblies are hidden in the planner,
-including the fallback preview assembled by new imports.
+Vertical corridor sockets are exposed on solid I/T/X compartments at half the cell height in both directions, including normalization of older imports. Their ceiling/floor inserts open when a vertical tube attaches. Grid snapping preserves the requested vertical layer so nearby side sockets cannot drag a stacked piece back into an occupied room. Pointer placement uses physical ceiling/floor hits to target the adjacent layer. Support assemblies are hidden in the planner, including the fallback preview assembled by new imports.
 
 ### Planner performance
 
 `Planner::derived` caches scene instances, base groups and the power/hull summary
-against the current plan records. All plan mutations (including selection color,
-undo, loads, charging and depth changes) are detected by the key comparison;
+against the current plan records. All plan mutations (including selection color, undo, loads, charging and depth changes) are detected by the key comparison;
 `reload` explicitly clears cached values when imported metadata changes. Camera
-movement does not rebuild scene topology. Keep the uncached `build_instances`
-path deterministic and avoid including camera state in this cache key.
+movement does not rebuild scene topology. Keep the uncached `build_instances` path deterministic and avoid including camera state in this cache key.
 
-Opening queries receive only ladder/containment records instead of repeatedly
-scanning every furniture attachment. GPU draw preparation conservatively rejects
-transformed model bounds entirely outside the camera frustum, retaining objects
-that intersect the view or contain the camera. Geometry bounds come from the
-loaded mesh, not the room-wide picking box.
+Opening queries receive only ladder/containment records instead of repeatedly scanning every furniture attachment. GPU draw preparation conservatively rejects transformed model bounds entirely outside the camera frustum, retaining objects that intersect the view or contain the camera. Geometry bounds come from the loaded mesh, not the room-wide picking box.
 
 `--atlas-base-benchmark DATA PLAN OUTPUT` measures release-build CPU scene
-preparation and egui side-panel layout using an isolated workspace. It reports
-seven measured frames after a warmup for several plan sizes. This is not a GPU
-or model-loading benchmark and must not be described as an FPS measurement.
+preparation and egui side-panel layout using an isolated workspace. It reports seven measured frames after a warmup for several plan sizes. This is not a GPU or model-loading benchmark and must not be described as an FPS measurement.
 
-Vertical corridor openings require both the exterior and interior authored
-opened-cover meshes. Removing the entire closed square loses the surrounding
-frame. `opened_mesh` is a validated import reference alongside other mesh parts.
+Vertical corridor openings require both the exterior and interior authored opened-cover meshes. Removing the entire closed square loses the surrounding frame. `opened_mesh` is a validated import reference alongside other mesh parts.
 
 ### Vehicle Bay placement-mask identity
 
 `ConstructorInput.validCraftPositionMap` is the authoritative serialized texture
-reference. The constructor display artwork has the same 512px dimensions and
-must never become `mvb-placement-mask.bin`. The importer exports the mask into
-its own `mvb-mask` directory, separate from MonoBehaviours and display textures.
+reference. The constructor display artwork has the same 512px dimensions and must never become `mvb-placement-mask.bin`. The importer exports the mask into its own `mvb-mask` directory, separate from MonoBehaviours and display textures.
 `vehicle_bay_mask.read_mask` resolves the texture PathID through `assets.xml`
-and rejects coloured display imagery, allowing RGB565/BC1 neutral-colour
-quantization. Native green > 0.5 sampling and north-first exported rows remain
-unchanged. Reimport only **Map → Vehicle Bay Placement** to repair an old mask;
-terrain and other imported data do not need to be replaced.
+and rejects coloured display imagery, allowing RGB565/BC1 neutral-colour quantization. Native green > 0.5 sampling and north-first exported rows remain unchanged. Reimport only **Map → Vehicle Bay Placement** to repair an old mask; terrain and other imported data do not need to be replaced.
 
 
 ## Planning tools
@@ -274,26 +204,11 @@ Progression keeps prerequisite groups and alternative trigger routes distinct. A
 ### Planning estimates and food links
 
 `atlas_core::expected_candidates` mirrors `CSVEntitySpawner.GetPrefabForSlot`:
-compatible prefab weights are divided by slot density, and totals above one are
-normalized together. Keep all competitors in the denominator, including types
-that are not displayed. Multiply the selection probability by the authored spawn
-count. These are fresh-world estimates, not claims about a loaded save's remaining
-resources. Keep fractional expectations until display; only final totals round down.
+compatible prefab weights are divided by slot density, and totals above one are normalized together. Keep all competitors in the denominator, including types that are not displayed. Multiply the selection probability by the authored spawn count. These are fresh-world estimates, not claims about a loaded save's remaining resources. Keep fractional expectations until display; only final totals round down.
 
 `resource_estimates` resolves existing tech-info drop parameters through the game's
-localized item table. Outcrop chance tests are ordered, with fallback only when no
-roll succeeds. Whole-deposit estimates use the midpoint of a recovered whole-yield
-range; unavailable ranges remain unknown. Deposit and loose-item localized names
-can be identical: never choose the first matching label.
+localized item table. Outcrop chance tests are ordered, with fallback only when no roll succeeds. Whole-deposit estimates use the midpoint of a recovered whole-yield range; unavailable ranges remain unknown. Deposit and loose-item localized names can be identical: never choose the first matching label.
 
-The food guide's optional `map_tech` joins TechData harvest outputs and serialized
-Plantable targets to world metadata. Do not infer plant identities from names.
-Crafting icons now retain the whole Items atlas, including uncooked food and seeds.
-Old installs can reimport Item Icons, Food/Water, and Events independently.
-Meal estimates evaluate spoilage at evenly spaced consumption times through the
-trip; the chosen food age is its age at departure. They describe one player.
+The food guide's optional `map_tech` joins TechData harvest outputs and serialized Plantable targets to world metadata. Do not infer plant identities from names. Crafting icons now retain the whole Items atlas, including uncooked food and seeds. Old installs can reimport Item Icons, Food/Water, and Events independently. Meal estimates evaluate spoilage at evenly spaced consumption times through the trip; the chosen food age is its age at departure. They describe one player.
 
-Progression routes are OR alternatives whose required keys are AND prerequisites.
-Radio availability differs from radio playback. `OnPlay...` links may navigate to
-its radio entry, but completion checks must retain the exact playback key. Missing
-scene/animation triggers must not be invented from numbered event names.
+Progression routes are OR alternatives whose required keys are AND prerequisites. Radio availability differs from radio playback. `OnPlay...` links may navigate to its radio entry, but completion checks must retain the exact playback key. Missing scene/animation triggers must not be invented from numbered event names.

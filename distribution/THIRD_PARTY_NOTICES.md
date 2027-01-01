@@ -25,8 +25,4 @@ Pinned download versions and hashes are recorded in `distribution/tool-catalog.j
 
 ## Atlas license
 
-Atlas's own code is MIT licensed; LICENSE is included in the application
-resources. Third-party components keep their own licences, as listed above
-and in the THIRD-PARTY folder. Import dependencies are installed from
-version-pinned, SHA-256-allowlisted wheels using
-distribution/python-requirements.lock.
+Atlas's own code is MIT licensed; LICENSE is included in the application resources. Third-party components keep their own licences, as listed above and in the THIRD-PARTY folder. Import dependencies are installed from version-pinned, SHA-256-allowlisted wheels using distribution/python-requirements.lock.
