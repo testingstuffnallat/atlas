@@ -209,6 +209,8 @@ def audit_tree(root, executable=None):
                     "atlas-icon.png",
                     "biome-legend.png",
                     "marker-colours.png",
+                    "settings-gear.png",
+                    "terminal.png",
                 }
                 or not authored_icon.is_file()
                 or p.read_bytes() != authored_icon.read_bytes()
