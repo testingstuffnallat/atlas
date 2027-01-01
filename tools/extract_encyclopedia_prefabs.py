@@ -1101,6 +1101,8 @@ class PrefabHierarchy:
         for asset_index, (ident, name, kind, src, path) in _assets_by_source(
             self.assets
         ).get(source, []):
+            if kind == "GameObject":
+                self.names.setdefault((src, ident), name or "")
             if not path:
                 continue
             if kind == "MonoBehaviour":
@@ -1283,6 +1285,7 @@ class PrefabHierarchy:
             None,
             {root_tid: (root_world, True, (root_go,), (root_world,))},
             False,
+            frozenset((root_tid,)),
         )
 
     def _walk(
@@ -1298,6 +1301,7 @@ class PrefabHierarchy:
         layer_override,
         context,
         spawned_root,
+        path_tids,
     ):
         go = self.owner(tid)
         active = active and not self._null_spawn_deactivates(go)
@@ -1316,7 +1320,9 @@ class PrefabHierarchy:
         child_context = dict(context)
         child_context[tid] = (world, active, family, family_worlds)
         for child_tid in self.children.get(tid, []):
-            if child_tid not in self.transforms:
+            if child_tid not in self.transforms or child_tid in path_tids:
+                # Authored parent cycle in corrupt/stripped data:
+                # stop instead of recursing forever.
                 continue
             child_go = self.owner(child_tid)
             child_world = multiply(world, self._local_matrix(child_tid))
@@ -1332,6 +1338,7 @@ class PrefabHierarchy:
                 layer_override,
                 child_context,
                 False,
+                path_tids | {child_tid},
             )
         if not active:
             # Awake/Start never run under an inactive spawner, so an
@@ -1413,6 +1420,7 @@ class PrefabHierarchy:
                 layer,
                 spawn_context,
                 True,
+                path_tids | {target_tid},
             )
 
 

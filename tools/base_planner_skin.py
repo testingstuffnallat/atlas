@@ -73,6 +73,8 @@ def prepare_skin(args, folder: Path, root_override, links=None):
         return {}
     # The view references the shared model batch's original source dump. Its
     # neighboring bundles directory retains AssetStudio-compatible staged bytes.
+    if not rows:
+        raise ValueError("Cannot locate staged bundle for optimized skin")
     primary_path = next(path for _, _, _, _, path in rows)
     dump = next((p for p in primary_path.parents if p.name == "dump"), None)
     if dump is None:
