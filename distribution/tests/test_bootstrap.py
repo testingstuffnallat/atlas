@@ -351,7 +351,7 @@ class ExtractionSecurityTests(unittest.TestCase):
                 (Path(t) / "python-env.installing").mkdir(exist_ok=True)
 
             with (
-                mock.patch.object(b, "python_ready", side_effect=[False, False, True]),
+                mock.patch.object(b, "python_ready", side_effect=lambda python: "python-env.installing" in str(python)),
                 mock.patch.object(b, "run", side_effect=fake_run),
             ):
                 b.prepare_python(sys.executable, Path(t), True, b.Reporter())
@@ -922,8 +922,8 @@ class PythonBootstrapTests(unittest.TestCase):
                 mock.patch.object(
                     b, "check_python_base", return_value=self.base_info()
                 ),
-                # Selected base is not package-ready; the venv is.
-                mock.patch.object(b, "python_ready", side_effect=[False, True]),
+                # The stamped venv is package-ready; the selected base is not.
+                mock.patch.object(b, "python_ready", side_effect=lambda python: "python-env" in str(python)),
                 mock.patch.object(b, "run") as run,
             ):
                 selected = b.prepare_python(
@@ -974,7 +974,8 @@ class PythonBootstrapTests(unittest.TestCase):
                     b, "check_python_base", return_value=self.base_info()
                 ),
                 mock.patch.object(
-                    b, "python_ready", side_effect=[False, False, True]
+                    b, "python_ready",
+                    side_effect=lambda python: "python-env.installing" in str(python),
                 ),
                 mock.patch.object(b, "run", side_effect=fake_run),
             ):
