@@ -243,7 +243,10 @@ def _sha256(path):
 
 
 def geometry_signature(path):
-    """FNV-1a 64 of the overview mesh, matching TerrainProbe/Mesh Depth."""
+    """FNV-1a 64 of terrain.bin only, matching the Rust
+    `geometry_signature`. A different domain from the Mesh Depth
+    sidecar manifest's `mesh_signature` (mesh index plus detail
+    tiles); the two values are never comparable."""
     value = 14695981039346656037
     with Path(path).open("rb") as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b""):

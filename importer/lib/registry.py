@@ -1141,6 +1141,11 @@ class Registry:
                 if entry.get("grid_id"):
                     dependencies.append(f"artifact:grids:{entry['grid_id']}")
             node_id = f"artifact:{entry['kind']}:{entry['id']}"
+            if entry["kind"] == "mesh-depth":
+                # Same mesh paired with different grids is a
+                # distinct node; without the grid the pairs
+                # collide and one silently replaces the other.
+                node_id += f":{entry.get('grid_id')}"
             nodes[node_id] = {
                 "id": node_id,
                 "script": script,

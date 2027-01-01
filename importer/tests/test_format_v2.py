@@ -256,9 +256,24 @@ class RegistryExpansionTests(unittest.TestCase):
             "subnautica",
         )
         nodes = {n["id"]: n for n in self.registry.script_plan(expanded)}
-        depth = nodes["artifact:mesh-depth:full-quarter"]
+        depth = nodes["artifact:mesh-depth:full-quarter:full-1m"]
         self.assertIn("artifact:mesh:full-quarter", depth["depends_on"])
         self.assertIn("artifact:grids:full-1m", depth["depends_on"])
+
+        # The same mesh paired with two grids is two nodes, not
+        # one silently replacing the other.
+        expanded = self.registry.expand_selection(
+            {"artifacts": [
+                {"kind": "mesh-depth", "id": "full-quarter",
+                 "grid_id": "full-1m"},
+                {"kind": "mesh-depth", "id": "full-quarter",
+                 "grid_id": "mini2-1m"},
+            ]},
+            "subnautica",
+        )
+        nodes = {n["id"]: n for n in self.registry.script_plan(expanded)}
+        self.assertIn("artifact:mesh-depth:full-quarter:full-1m", nodes)
+        self.assertIn("artifact:mesh-depth:full-quarter:mini2-1m", nodes)
 
     def test_exact_artifacts_do_not_reimport_ready_prerequisites(self):
         for artifacts in (

@@ -1228,7 +1228,17 @@ impl Setup {
     }
     pub fn changed_profile(&self) -> Option<String> {
         if let ImportMode::Profile(request) = &self.mode {
-            if request.artifacts.len() == 1
+            // A Mesh Depth artifact is a mesh/grid pair; its
+            // primary id names only the mesh, so routing by it
+            // would lose the grid and could skip recomposing
+            // the selected pair. Recompose unconditionally.
+            if request
+                .artifacts
+                .iter()
+                .any(|artifact| artifact.kind == atlas_core::map_artifacts::ArtifactKind::MeshDepth)
+            {
+                Some("all".into())
+            } else if request.artifacts.len() == 1
                 && request.artifacts[0].kind != atlas_core::map_artifacts::ArtifactKind::Palette
             {
                 Some(request.primary_id())
@@ -5401,6 +5411,15 @@ mod tests {
         let setup = Setup::profile_import(request);
         assert!(!setup.changes_map());
         assert_eq!(setup.changed_profile().as_deref(), Some("full-quarter"));
+        let request = crate::map_imports::Request::new(
+            "generate",
+            vec![atlas_core::map_artifacts::ArtifactRef::mesh_depth(
+                "full-quarter",
+                "full-1m",
+            )],
+        );
+        let setup = Setup::profile_import(request);
+        assert_eq!(setup.changed_profile().as_deref(), Some("all"));
     }
     #[test]
     fn setup_identity_is_independent_of_active_game() {

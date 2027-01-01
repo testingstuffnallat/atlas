@@ -3529,6 +3529,10 @@ impl eframe::App for DistributionApp {
                     &storage::data_dir(),
                     self.map_restart,
                     self.unfinished.mesh_depth,
+                    &(
+                        self.selected_terrain_grids.clone(),
+                        self.selected_terrain_mesh.clone(),
+                    ),
                 ) {
                     match action {
                         data_manager::Action::Profile(request) => {

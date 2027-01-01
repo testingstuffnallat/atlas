@@ -1251,6 +1251,7 @@ impl Manager {
         root: &Path,
         restart: bool,
         mesh_depth_enabled: bool,
+        selected_terrain: &(Option<String>, Option<String>),
     ) -> Option<Action> {
         self.refresh_status(ctx, game, root);
         let failures = self.failures(root);
@@ -1615,6 +1616,7 @@ impl Manager {
                                     root,
                                     manager.is_busy(),
                                     Self::actions_width(ui),
+                                    selected_terrain,
                                 )
                             {
                                 action = Some(Action::Profile(request));
@@ -2138,7 +2140,14 @@ mod tests {
         std::fs::remove_file(root.join("recipes.json")).unwrap();
         for _ in 0..5 {
             let _ = ctx.run(Default::default(), |ctx| {
-                manager.ui(ctx, atlas_core::Game::Subnautica, &root, false, false);
+                manager.ui(
+                    ctx,
+                    atlas_core::Game::Subnautica,
+                    &root,
+                    false,
+                    false,
+                    &(None, None),
+                );
             });
         }
         assert_eq!(
@@ -2192,7 +2201,14 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    manager.ui(ctx, atlas_core::Game::Subnautica, &root, false, false);
+                    manager.ui(
+                        ctx,
+                        atlas_core::Game::Subnautica,
+                        &root,
+                        false,
+                        false,
+                        &(None, None),
+                    );
                 },
             )
         };
@@ -2225,7 +2241,14 @@ mod tests {
             |ctx| {
                 assert!(
                     manager
-                        .ui(ctx, atlas_core::Game::Subnautica, &root, false, false)
+                        .ui(
+                            ctx,
+                            atlas_core::Game::Subnautica,
+                            &root,
+                            false,
+                            false,
+                            &(None, None)
+                        )
                         .is_none()
                 );
             },
@@ -2264,10 +2287,24 @@ mod tests {
         assert!(!shown("Brine Pools"));
         manager.confirm = Some(("recipes".into(), "Recipes".into()));
         let _ = ctx.run(Default::default(), |ctx| {
-            manager.ui(ctx, atlas_core::Game::Subnautica, &root, false, false);
+            manager.ui(
+                ctx,
+                atlas_core::Game::Subnautica,
+                &root,
+                false,
+                false,
+                &(None, None),
+            );
         });
         let output = ctx.run(Default::default(), |ctx| {
-            manager.ui(ctx, atlas_core::Game::Subnautica, &root, false, false);
+            manager.ui(
+                ctx,
+                atlas_core::Game::Subnautica,
+                &root,
+                false,
+                false,
+                &(None, None),
+            );
         });
         assert!(
             output
@@ -2303,7 +2340,14 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    manager.ui(ctx, atlas_core::Game::Subnautica, &root, false, false);
+                    manager.ui(
+                        ctx,
+                        atlas_core::Game::Subnautica,
+                        &root,
+                        false,
+                        false,
+                        &(None, None),
+                    );
                 },
             ));
         }

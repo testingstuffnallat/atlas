@@ -1064,16 +1064,42 @@ pub fn panel(
     finish_request(ui, request)
 }
 
+/// Pairs the Mesh Depth row acts on: every present pair plus
+/// the selected terrain pair (`(grid, mesh)`), always included
+/// so Generate creates the sidecar the map will actually use
+/// even when another pair is already present. The Full Terrain
+/// 1 m pair is the fallback only when neither exists.
+pub fn mesh_depth_panel_artifacts(
+    present: Vec<ArtifactRef>,
+    selected: &(Option<String>, Option<String>),
+) -> Vec<ArtifactRef> {
+    let mut artifacts = present;
+    if let (Some(grid), Some(mesh)) = selected {
+        let pair = ArtifactRef::mesh_depth(mesh, grid);
+        if pair.is_valid() && !artifacts.contains(&pair) {
+            artifacts.push(pair);
+        }
+    }
+    if artifacts.is_empty() {
+        vec![ArtifactRef::mesh_depth(
+            map_artifacts::DEFAULT_MESH_ID,
+            map_artifacts::DEFAULT_GRID_ID,
+        )]
+    } else {
+        artifacts
+    }
+}
+
 /// Mesh Depth as one Unfinished row in Import Data: aggregate
 /// status, time and size, with Generate/Regenerate and Delete
-/// acting on every present pair, or the Full Terrain 1 m pair
-/// when none exists yet.
+/// acting on every present pair plus the selected terrain pair.
 pub fn mesh_depth_panel(
     ui: &mut egui::Ui,
     game: crate::game_profile::Game,
     root: &Path,
     busy: bool,
     trailing: f32,
+    selected: &(Option<String>, Option<String>),
 ) -> Option<Request> {
     let statuses = cached_statuses(ui, game, root);
     let present: Vec<ArtifactRef> = statuses
@@ -1082,14 +1108,7 @@ pub fn mesh_depth_panel(
         .filter(|status| status.present)
         .map(|status| status.artifact.clone())
         .collect();
-    let artifacts = if present.is_empty() {
-        vec![ArtifactRef::mesh_depth(
-            map_artifacts::DEFAULT_MESH_ID,
-            map_artifacts::DEFAULT_GRID_ID,
-        )]
-    } else {
-        present.clone()
-    };
+    let artifacts = mesh_depth_panel_artifacts(present.clone(), selected);
     let info = artifacts_info(
         game,
         &artifacts,
@@ -1122,6 +1141,41 @@ pub fn mesh_depth_panel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mesh_depth_panel_always_includes_selected_pair() {
+        let selected = (Some("full-1m".to_owned()), Some("full-quarter".to_owned()));
+        // No pair present: the selected pair, not the default.
+        assert_eq!(
+            mesh_depth_panel_artifacts(Vec::new(), &selected),
+            vec![ArtifactRef::mesh_depth("full-quarter", "full-1m")]
+        );
+        // Another pair present: selected is added, not ignored.
+        let present = vec![ArtifactRef::mesh_depth("full-1m", "full-1m")];
+        assert_eq!(
+            mesh_depth_panel_artifacts(present.clone(), &selected),
+            vec![
+                ArtifactRef::mesh_depth("full-1m", "full-1m"),
+                ArtifactRef::mesh_depth("full-quarter", "full-1m"),
+            ]
+        );
+        // Already present: no duplicate.
+        assert_eq!(
+            mesh_depth_panel_artifacts(
+                vec![ArtifactRef::mesh_depth("full-quarter", "full-1m")],
+                &selected,
+            ),
+            vec![ArtifactRef::mesh_depth("full-quarter", "full-1m")]
+        );
+        // No selection and nothing present: default pair.
+        assert_eq!(
+            mesh_depth_panel_artifacts(Vec::new(), &(None, None)),
+            vec![ArtifactRef::mesh_depth(
+                map_artifacts::DEFAULT_MESH_ID,
+                map_artifacts::DEFAULT_GRID_ID,
+            )]
+        );
+    }
 
     #[test]
     fn catalogue_has_modular_sources_and_rational_details() {
