@@ -528,6 +528,7 @@ impl Dashboard {
                     ] {
                         crate::ui_polish::collapsing_header(ui, title)
                             .id_salt(("resizable-section", id))
+                            .default_open(true)
                             .show(ui, |ui| {
                                 for &view in views.iter().filter(|view| {
                                     view.available(crate::game_profile::capabilities())
