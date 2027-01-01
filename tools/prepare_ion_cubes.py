@@ -3,7 +3,7 @@
 from pathlib import Path
 from game_layout import bundle_dir, dotnet
 from asset_export_cache import ExportCache
-from prefab_dump import dump_complete
+from prefab_dump import dump_complete, dump_has_exported
 import argparse
 
 parser = argparse.ArgumentParser()
@@ -36,7 +36,7 @@ jobs = []
 for p in selected:
     stem = p.name.split(".prefab_")[0]
     dst = ROOT / "work/ion-prefabs" / stem
-    if dump_complete(dst):
+    if dump_complete(dst) and dump_has_exported(dst, "Transform"):
         continue
     jobs.append(
         dict(

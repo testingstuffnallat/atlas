@@ -167,6 +167,47 @@ class ExportCacheTests(unittest.TestCase):
                 )
             self.assertEqual(len(attempts), 1)
 
+
+    def test_unsupported_gameobject_type_is_dropped_not_empty(self):
+        # AssetStudioModCLI rejects gameObject (empty output, zero
+        # exit); the asset list still names GameObjects, so the
+        # supported remainder is exported as-is.
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            calls = []
+            bundles, cache = self.make(root, calls)
+            cache.export(
+                bundles / "alpha.prefab_abc.bundle",
+                root / "work" / "alpha",
+                ["-m", "dump", "-t", "gameObject,monoBehaviour",
+                 "--export-asset-list", "xml"],
+            )
+            self.assertEqual(len(calls), 1)
+            self.assertIn("monoBehaviour", calls[0])
+            self.assertNotIn("gameObject,monoBehaviour", calls[0])
+            self.assertTrue((root / "work" / "alpha" / "1.txt").is_file())
+
+    def test_unsupported_transform_type_dumps_by_pathid(self):
+        # Transform files are read by overlay consumers, so the
+        # fallback lists the source, then dumps matching PathIDs
+        # without a type filter.
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            calls = []
+            bundles, cache = self.make(root, calls)
+            cache.export(
+                bundles / "alpha.prefab_abc.bundle",
+                root / "work" / "alpha",
+                ["-m", "dump", "--load-all", "-t",
+                 "gameObject,transform,monoBehaviour",
+                 "--export-asset-list", "xml"],
+            )
+            self.assertEqual(len(calls), 2)
+            self.assertIn("info", calls[0])
+            self.assertIn("--filter-by-pathid", calls[1])
+            self.assertNotIn("gameObject,transform,monoBehaviour", calls[1])
+            self.assertTrue((root / "work" / "alpha" / "1.txt").is_file())
+
     def test_many_bundles_one_process_split_to_per_bundle_layout(self):
         with tempfile.TemporaryDirectory() as t:
             root = Path(t)

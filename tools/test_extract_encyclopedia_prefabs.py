@@ -135,11 +135,12 @@ class CompleteExistingDumpTests(unittest.TestCase):
 
 
 class PrefabDumpCompletenessTests(unittest.TestCase):
-    def test_dump_types_include_game_objects(self):
-        # Prefabs without a TechTag resolve by authored GameObject
-        # name; a MonoBehaviour-only dump empties their scalars.
-        self.assertIn("gameObject", PREFAB_DUMP_TYPES.split(","))
-        self.assertIn("monoBehaviour", PREFAB_DUMP_TYPES.split(","))
+    def test_dump_types_are_exportable(self):
+        # AssetStudioModCLI rejects gameObject as an export type
+        # (empty output, zero exit); the asset list names every
+        # GameObject regardless of the filter, so MonoBehaviour
+        # files plus the list carry the identity evidence.
+        self.assertEqual(PREFAB_DUMP_TYPES.split(","), ["monoBehaviour"])
 
     def test_mono_only_dump_is_not_complete(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -152,9 +153,8 @@ class PrefabDumpCompletenessTests(unittest.TestCase):
             )
             (dump / "2.txt").write_text("MonoBehaviour Base\n", encoding="utf-8")
             self.assertFalse(dump_complete(dump))
-            # A listed GameObject with no exported file is not
-            # complete either: type-filtered dumps still list the
-            # assets they filtered out.
+            # A listed GameObject needs no exported file (the type
+            # is not exportable); the listing is the identity.
             (dump / "assets.xml").write_text(
                 "<Assets><Asset><Name>authored_plant</Name>"
                 "<Type>GameObject</Type><PathID>1</PathID>"
@@ -163,12 +163,6 @@ class PrefabDumpCompletenessTests(unittest.TestCase):
                 "<Type>MonoBehaviour</Type><PathID>2</PathID>"
                 "<Source>CAB-plant</Source></Asset></Assets>",
                 encoding="utf-8",
-            )
-            self.assertFalse(dump_complete(dump))
-            nested = dump / "CAB-plant"
-            nested.mkdir()
-            (nested / "authored_plant @1.txt").write_text(
-                "GameObject Base\n", encoding="utf-8"
             )
             self.assertTrue(dump_complete(dump))
 

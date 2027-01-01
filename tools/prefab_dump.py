@@ -1,21 +1,23 @@
 """Shared definition of a complete prefab dump.
 
-Resolving a prefab's serialized source needs its GameObject assets:
-mature plants and other prefabs without a TechTag are matched by the
-authored GameObject name. A MonoBehaviour-only dump therefore cannot
-supply component scalars for those prefabs, however complete it looks
-to a consumer that only reads components. Every stage that produces
-or reuses a prefab dump for component extraction must use these types
-and this completeness check, so a stale narrow dump is refreshed
-instead of silently yielding empty data on every reimport.
+Resolving a prefab's serialized source needs its GameObject
+identity: mature plants and other prefabs without a TechTag are
+matched by the authored GameObject name.  GameObject is not an
+exportable AssetStudio type, but the asset list names every
+GameObject regardless of the type filter, so a MonoBehaviour dump
+with its asset list carries both the identity and the component
+files.  Every stage that produces or reuses a prefab dump for
+component extraction must use these types and this completeness
+check, so a stale narrow dump is refreshed instead of silently
+yielding empty data on every reimport.
 
 The asset list alone does not prove completeness: AssetStudio can
-list assets it did not export (a type-filtered dump's list still
-names the filtered-out GameObjects, and batched splits retain listed
-assets with no exported file). Completeness therefore requires an
-exported GameObject file on disk, not just a listed one. Exported
-files are not always flat ``<pathID>.txt`` beside the list either:
-batched and load-all dumps nest them under source folders and use
+list assets it did not export (batched splits retain listed assets
+with no exported file).  Completeness therefore requires an
+exported MonoBehaviour file on disk when components are listed,
+not just the listing.  Exported files are not always flat
+``<pathID>.txt`` beside the list either: batched and load-all
+dumps nest them under source folders and use
 ``<name> @<pathID>.txt`` or ``<name>_#<pathID>.txt`` naming, which
 the other dump consumers already handle by walking the tree.
 """
@@ -26,7 +28,11 @@ from pathlib import Path
 
 # Identical option string everywhere sharing is intended, so the
 # shared export cache serves every consumer from one export.
-PREFAB_DUMP_TYPES = "gameObject,monoBehaviour"
+# MonoBehaviour only: AssetStudioModCLI rejects gameObject as an
+# export type (empty output, zero exit), and the asset list names
+# every GameObject regardless of the type filter, which is the
+# identity evidence consumers read.
+PREFAB_DUMP_TYPES = "monoBehaviour"
 
 
 def asset_file_stems(name, ident):
@@ -89,7 +95,7 @@ def _file_present(folder, name, ident, stems=None):
 
 
 def dump_complete(folder):
-    """True when ``folder`` holds a dump with exported GameObject assets."""
+    """True when ``folder`` lists GameObjects and exports components."""
     entries = _entries(folder)
     if not entries:
         return False
@@ -106,19 +112,32 @@ def dump_complete(folder):
         if kind == "MonoBehaviour" and ident is not None
     ]
     # A partially materialised/split dump can contain the asset list
-    # and a GameObject file while every component file is missing;
-    # trusting it resolves no prefab.  Completeness needs exported
-    # component evidence as well as the GameObject identity.
+    # while every component file is missing; trusting it resolves
+    # no prefab.  Completeness needs exported component evidence as
+    # well as the GameObject identity the list carries (GameObject
+    # assets themselves are not exportable, so no file is required
+    # for them).
+    stems = _exported_stems(folder)
+    return not mono_behaviours or any(
+        _file_present(folder, name, ident, stems=stems)
+        for name, ident in mono_behaviours
+    )
+
+
+def dump_has_exported(folder, kind):
+    """True when ``folder`` exports at least one asset of ``kind``.
+
+    Listing alone is not proof: a type-filtered dump lists assets
+    it filtered out, so transform consumers must check the file.
+    """
+    entries = _entries(folder)
+    if not entries:
+        return False
     stems = _exported_stems(folder)
     return any(
         _file_present(folder, name, ident, stems=stems)
-        for name, ident in game_objects
-    ) and (
-        not mono_behaviours
-        or any(
-            _file_present(folder, name, ident, stems=stems)
-            for name, ident in mono_behaviours
-        )
+        for name, entry_kind, ident, _source in entries
+        if entry_kind == kind and ident is not None
     )
 
 

@@ -17,7 +17,7 @@ from asset_export_cache import ExportCache
 from augment_object_catalog import database
 from fs_utils import ensure_dir
 from placeholder_census import census
-from prefab_dump import dump_complete
+from prefab_dump import dump_complete, dump_has_exported
 
 BASE = Path(__file__).resolve().parents[1]
 ROOT = BASE
@@ -41,14 +41,10 @@ def prepare(game, assetstudio):
     jobs = []
     for stem in sorted(stems):
         dst = ROOT / "work/placeholder-prefabs" / stem
-        if dump_complete(dst) and (dst / "assets.xml").is_file():
+        if dump_complete(dst) and dump_has_exported(dst, "Transform"):
             # A capability dump has no transforms; only a dump that
             # actually exported Transform assets can place a child.
-            text = (dst / "assets.xml").read_text(
-                encoding="utf-8-sig", errors="replace"
-            )
-            if "<Type>Transform</Type>" in text:
-                continue
+            continue
         bundle = by_stem.get(stem)
         if bundle is None:
             print("Placeholder census: no bundle for", stem)

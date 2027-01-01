@@ -7,7 +7,7 @@ from asset_export_cache import ExportCache
 from extract_world import msg
 from game_profile import profile_for_game_root
 from fs_utils import ensure_dir
-from prefab_dump import dump_complete
+from prefab_dump import dump_complete, dump_has_exported
 
 p = argparse.ArgumentParser()
 p.add_argument("game", type=Path)
@@ -48,7 +48,7 @@ def dump(items):
         stem = Path(path).stem.lower()
         dst = ROOT / "work" / folder / stem
         ensure_dir(dst.parent, parents=True, exist_ok=True)
-        if dump_complete(dst) or (folder, stem) in seen:
+        if (dump_complete(dst) and dump_has_exported(dst, "Transform")) or (folder, stem) in seen:
             continue
         seen.add((folder, stem))
         bundle = _by_stem.get(stem)

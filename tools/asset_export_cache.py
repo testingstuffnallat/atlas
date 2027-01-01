@@ -249,6 +249,147 @@ def _key_options(options):
     return result
 
 
+# Asset types AssetStudioModCLI accepts for ``-t``.  Anything else
+# (gameObject, transform, meshFilter, ...) is rejected at argument
+# parsing with a zero exit code and an empty output folder, which
+# the cache then stored as a valid empty export: every capability
+# prefab dump on a fresh import was empty that way, so fragment
+# coverage never completed and legacy classification stayed off.
+# Dump consumers still need those assets (Transform hierarchy,
+# GameObject identity), so an unsupported dump type is produced by
+# listing the source (``-m info``) and dumping the matching PathIDs
+# without a type filter, the fallback model_bundle_cache already
+# uses.  A lone gameObject beside supported types needs no files:
+# the asset list names every GameObject regardless of the filter.
+SUPPORTED_ASSET_TYPES = {
+    "tex2d",
+    "tex2dArray",
+    "sprite",
+    "textAsset",
+    "monoBehaviour",
+    "font",
+    "shader",
+    "movieTexture",
+    "audio",
+    "video",
+    "mesh",
+    "all",
+}
+_ASSET_KIND_NAMES = {
+    "tex2d": "Texture2D",
+    "tex2dArray": "Texture2DArray",
+    "sprite": "Sprite",
+    "textAsset": "TextAsset",
+    "font": "Font",
+    "shader": "Shader",
+    "movieTexture": "MovieTexture",
+    "audio": "AudioClip",
+    "video": "VideoClip",
+    "mesh": "Mesh",
+    "gameObject": "GameObject",
+    "transform": "Transform",
+    "rectTransform": "RectTransform",
+    "meshFilter": "MeshFilter",
+    "meshRenderer": "MeshRenderer",
+    "skinnedMeshRenderer": "SkinnedMeshRenderer",
+    "material": "Material",
+    "monoBehaviour": "MonoBehaviour",
+    "boxCollider": "BoxCollider",
+    "sphereCollider": "SphereCollider",
+    "capsuleCollider": "CapsuleCollider",
+    "meshCollider": "MeshCollider",
+}
+
+
+def _asset_types(options):
+    """``-t`` values in ``options``, split on commas/semicolons."""
+    types = []
+    for index, option in enumerate(options):
+        if option in ("-t", "--asset-type") and index + 1 < len(options):
+            types += [
+                value
+                for value in re.split(r"[,;]", options[index + 1])
+                if value
+            ]
+    return types
+
+
+def _unsupported_asset_types(options):
+    return [
+        value
+        for value in _asset_types(options)
+        if value not in SUPPORTED_ASSET_TYPES
+    ]
+
+
+def _needs_pathid_dump(options):
+    """True when unsupported types need exported files, not just listing."""
+    unsupported = _unsupported_asset_types(options)
+    if not unsupported:
+        return False
+    supported = [
+        value for value in _asset_types(options) if value in SUPPORTED_ASSET_TYPES
+    ]
+    return not (supported and set(unsupported) == {"gameObject"})
+
+
+def _without_asset_types(options):
+    result = []
+    skip = False
+    for option in options:
+        if skip:
+            skip = False
+        elif option in ("-t", "--asset-type"):
+            skip = True
+        else:
+            result.append(option)
+    return result
+
+
+def _supported_only_options(options):
+    """Options with unsupported ``-t`` values dropped (listing covers them)."""
+    result = []
+    skip = False
+    for option in options:
+        if skip:
+            skip = False
+            kept = [
+                value
+                for value in re.split(r"[,;]", option)
+                if value in SUPPORTED_ASSET_TYPES
+            ]
+            if kept:
+                result += ["-t", ",".join(kept)]
+        elif option in ("-t", "--asset-type"):
+            skip = True
+        else:
+            result.append(option)
+    return result
+
+
+def _info_options(options):
+    """Info-listing options for the same source as a dump request."""
+    result = []
+    skip = False
+    for option in _without_asset_types(options):
+        if skip:
+            skip = False
+            result.append("info")
+        elif option in ("-m", "--mode"):
+            result.append(option)
+            skip = True
+        elif option in ("--filter-by-name", "--filter-by-pathid",
+                        "--filter-by-container", "--filter-by-text"):
+            skip = True
+        elif option == "--filter-with-regex":
+            continue
+        else:
+            result.append(option)
+    if "--export-asset-list" not in result:
+        result += ["--export-asset-list", "xml"]
+    return result
+
+
 _LOAD_ALL_UNSET = object()
 
 
@@ -673,6 +814,85 @@ class ExportCache:
                 before_retry=before_retry,
             )
 
+    def _produce(self, source, produced, options, log=None):
+        """Run one export into ``produced``, rewriting rejected types.
+
+        Unsupported ``-t`` values beside supported ones are dropped
+        when the asset list alone covers them (gameObject).  Types
+        whose files consumers read (transform, meshFilter, a lone
+        gameObject) are dumped by PathID: an info listing names
+        every asset and its kind, then unfiltered dump chunks
+        export exactly the requested kinds.  The info asset list is
+        kept when nothing matches, so a host with no such component
+        still counts as scanned rather than missing.
+        """
+        if not _unsupported_asset_types(options):
+            self._run(self._command(source, produced, options), log)
+            self._listing_if_empty(source, produced, options, log)
+            return
+        if not _needs_pathid_dump(options):
+            self._run(
+                self._command(source, produced, _supported_only_options(options)),
+                log,
+            )
+            self._listing_if_empty(source, produced, options, log)
+            return
+        kinds = {
+            _ASSET_KIND_NAMES.get(value, value[:1].upper() + value[1:])
+            for value in _asset_types(options)
+        }
+        base = _without_asset_types(options)
+        info_options = _info_options(options)
+        info = _unique_dir(self.root, ".info-")
+        try:
+            self._run(self._command(source, info, info_options), log)
+            listing = info / "assets.xml"
+            ids = []
+            if listing.is_file():
+                for entry in ET.parse(listing).getroot():
+                    if entry.findtext("Type") in kinds:
+                        ident = entry.findtext("PathID")
+                        if ident is not None:
+                            ids.append(ident)
+            if not ids:
+                if listing.is_file():
+                    shutil.copy2(listing, produced / "assets.xml")
+                return
+            for start in range(0, len(ids), 700):
+                chunk = [
+                    *base,
+                    "--filter-by-pathid",
+                    ",".join(ids[start : start + 700]),
+                ]
+                self._run(self._command(source, produced, chunk), log)
+        finally:
+            shutil.rmtree(info, ignore_errors=True)
+
+
+    def _listing_if_empty(self, source, produced, options, log=None):
+        """Keep an info listing when a typed dump exported nothing.
+
+        A bundle with no assets of the requested types exports an
+        empty folder with no asset list, which consumers cannot
+        tell from a dump that never ran: a scenery prefab with no
+        MonoBehaviour stayed unscanned for fragment coverage
+        forever.  The listing proves which kinds the source holds.
+        """
+        if "--export-asset-list" not in options:
+            return
+        if any(path.is_file() for path in produced.rglob("*")):
+            return
+        info = _unique_dir(self.root, ".info-")
+        try:
+            self._run(
+                self._command(source, info, _info_options(options)), log
+            )
+            listing = info / "assets.xml"
+            if listing.is_file():
+                shutil.copy2(listing, produced / "assets.xml")
+        finally:
+            shutil.rmtree(info, ignore_errors=True)
+
     def _store(self, key, produced):
         """Validate and atomically publish a produced export directory."""
         (produced / MANIFEST).write_text(
@@ -734,7 +954,7 @@ class ExportCache:
             if not hit:
                 produced = _unique_dir(self.root, ".tmp-")
                 try:
-                    self._run(self._command(source, produced, options), log)
+                    self._produce(source, produced, options, log)
                     entry = self._store(key, produced)
                 except BaseException:
                     shutil.rmtree(produced, ignore_errors=True)
@@ -868,7 +1088,9 @@ class ExportCache:
     def _export_chunk(self, chunk, options):
         identified = {}
         failed = list(chunk)
-        if self._batching and len(chunk) > 1:
+        # PathID dumps are per-source (ids collide across bundles),
+        # so those jobs take the per-bundle fallback below.
+        if self._batching and len(chunk) > 1 and not _needs_pathid_dump(options):
             try:
                 identified, failures = self._export_batched(chunk, options)
             except _BatchSplitError as error:
@@ -964,7 +1186,11 @@ class ExportCache:
                 )
             self._run(
                 self._command(
-                    bundles, produced, _batched_options(options, filter_ids)
+                    bundles,
+                    produced,
+                    _batched_options(
+                        _supported_only_options(options), filter_ids
+                    ),
                 ),
                 log=chunk[0].get("log"),
             )
@@ -1163,10 +1389,24 @@ def _split_batch(produced, chunk):
                 except OSError:
                     shutil.copy2(path, target)
         present = {p.stem for p in folder.rglob("*") if p.is_file()}
+        # A type-filtered dump lists assets it did not export
+        # (GameObjects under a monoBehaviour filter); only listed
+        # assets of a requested kind must have an exported file.
+        requested = _asset_types(job.get("options") or [])
+        exported_kinds = (
+            None
+            if not requested or "all" in requested
+            else {
+                _ASSET_KIND_NAMES.get(value, value[:1].upper() + value[1:])
+                for value in requested
+                if value in SUPPORTED_ASSET_TYPES
+            }
+        )
         missing_entries = [
             entry
             for entry in entries
-            if not any(
+            if (exported_kinds is None or entry.findtext("Type") in exported_kinds)
+            and not any(
                 stem in present
                 for stem in asset_file_stems(
                     entry.findtext("Name"), entry.findtext("PathID")
