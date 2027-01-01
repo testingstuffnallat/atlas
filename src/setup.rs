@@ -5436,7 +5436,7 @@ mod tests {
         let stale_manifest = checkout.with_file_name("atlas-new-temporary");
         assert_eq!(
             resources_from(None, Some(exe), None, stale_manifest, false),
-            checkout.canonicalize().unwrap()
+            crate::common::normalize_windows_path(&checkout.canonicalize().unwrap())
         );
         std::fs::remove_dir_all(checkout).unwrap();
     }
@@ -5457,7 +5457,7 @@ mod tests {
                 package.join("missing-manifest"),
                 false
             ),
-            resources.canonicalize().unwrap()
+            crate::common::normalize_windows_path(&resources.canonicalize().unwrap())
         );
         std::fs::remove_dir_all(package).unwrap();
     }
@@ -5475,7 +5475,7 @@ mod tests {
                 checkout.join("also-gone"),
                 false
             ),
-            checkout.canonicalize().unwrap()
+            crate::common::normalize_windows_path(&checkout.canonicalize().unwrap())
         );
         std::fs::remove_dir_all(checkout).unwrap();
     }
@@ -5489,7 +5489,7 @@ mod tests {
         );
         assert_eq!(
             resources_from(None, None, Some(checkout.clone()), manifest, true),
-            checkout.canonicalize().unwrap()
+            crate::common::normalize_windows_path(&checkout.canonicalize().unwrap())
         );
         std::fs::remove_dir_all(checkout).unwrap();
     }
