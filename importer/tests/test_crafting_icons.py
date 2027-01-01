@@ -72,7 +72,7 @@ with Path(__file__).with_name("calls.jsonl").open("a") as log:
     log.write(json.dumps(args) + "\\n")
 destination = Path(args[args.index("-o") + 1])
 destination.mkdir(parents=True, exist_ok=True)
-sprites = [("Titanium", 9, ["Items"]), ("Fish", 10, ["Log"])]
+sprites = [("Titanium", 9, ["Items"]), ("Fish", 10, ["Log"]), ("TabJournal", 11, ["Tabs"]), ("TabEncyclopedia", 12, ["Tabs"]), ("TabLog", 13, ["Tabs"])]
 if "dump" in args:
     for name, path_id, tags in sprites:
         (destination / f"{name} @{path_id}.txt").write_text(
@@ -188,7 +188,7 @@ class CachedExportTests(unittest.TestCase):
                 self.assertTrue(call[0].endswith("bundles"))
             # Fish carries the Items container in the asset list but is not
             # tagged Items, so the dump pass still decides membership.
-            self.assertEqual(set(index), {"titanium", "Titanium"})
+            self.assertEqual(set(index), {"titanium", "Titanium", "__ui__/blueprints", "__ui__/databank", "__ui__/voice-log"})
             self.assertTrue(all("icon" not in row for row in attached))
 
             # A rerun of the same game version reuses both cached exports
