@@ -45,7 +45,10 @@ PathID chunks merged into one folder and asset list.  AssetStudio's
 same-name file disambiguation (``Capsule.txt``, ``Capsule (2).txt``)
 restarts per chunk, so the merge renumbers colliding files and their
 asset-list entries together, keeping ``Name`` unique and
-``Name + ".txt"`` pointing at that entry's own file.
+``Name + ".txt"`` pointing at that entry's own file.  Asset identity
+is (Source, PathID, Type), not the chunk-local name: the same asset
+re-exported across chunks dedupes to one entry and one file instead
+of renumbering each re-export.
 """
 
 import concurrent.futures
@@ -415,11 +418,30 @@ def _filename_format(options):
 
 
 def _entry_key(entry):
+    """Asset identity across dump chunks: (Source, PathID, Type).
+
+    ``Name`` is excluded: it is chunk-local disambiguation, not
+    identity.  The same asset re-exported in several PathID chunks
+    (dependency/cross-source expansion under ``--load-all``) carries
+    a different suffixed name per chunk (``PrefabSpawn`` in one,
+    ``PrefabSpawn (11)`` in another), so keying on Name treated each
+    re-export as a distinct asset and renumbered its file instead of
+    deduping it.  An entry with no PathID has no identity to dedupe
+    on, so it falls back to its name rather than collapsing every
+    PathID-less entry of a type into one.
+    """
+    path_id = entry.findtext("PathID")
+    if path_id is None:
+        return (
+            entry.findtext("Source"),
+            None,
+            entry.findtext("Type"),
+            entry.findtext("Name"),
+        )
     return (
         entry.findtext("Source"),
-        entry.findtext("PathID"),
+        path_id,
         entry.findtext("Type"),
-        entry.findtext("Name"),
     )
 
 
@@ -443,10 +465,16 @@ class _ChunkMerge:
     name duplicates an earlier chunk's, is copied under the next
     free ``Name (n)`` stem and its asset-list entry renamed to
     match, restoring the single-run invariant that ``Name`` is
-    unique and ``Name + ".txt"`` is that asset's file.  Identical
-    re-exports of the same asset still dedupe.  Under ``pathID``
-    naming a conflicting file cannot be renamed without breaking
-    PathID resolution, so that still raises.
+    unique and ``Name + ".txt"`` is that asset's file.  The same
+    asset re-exported in several chunks (same Source/PathID/Type,
+    chunk-local name differing) dedupes to one entry and one file:
+    its later claimed files are neither copied nor renumbered.  If
+    the first occurrence was listed but not exported, a later
+    chunk's file lands under the merged entry's name instead of its
+    chunk-local one.  Distinct assets that merely share a name, or
+    share identical bytes, still renumber as above.  Under
+    ``pathID`` naming a conflicting file cannot be renamed without
+    breaking PathID resolution, so that still raises.
     """
 
     def __init__(self, produced, options, source_name):
@@ -458,6 +486,11 @@ class _ChunkMerge:
         self.name_is_stem = self.filename_format is None
         self.entries = []
         self.seen_entries = set()
+        # Identity -> merged entry, and identity -> landed file stem,
+        # so a re-exported asset's later files dedupe against the
+        # file (or listed-but-unexported entry) already merged.
+        self.entry_by_identity = {}
+        self.landed_stems = {}
         self.merged_names = set()
         self.reserved_names = set()
         self.taken_stems = set()
@@ -529,9 +562,62 @@ class _ChunkMerge:
             parent = relative.parent
             entry = claim(stem)
             name = entry.findtext("Name") if entry is not None else None
+            identity = _entry_key(entry) if entry is not None else None
+            if identity is not None and identity in self.landed_stems:
+                # Same asset already landed a file from an earlier
+                # chunk (or earlier in this chunk): its chunk-local
+                # name differs, so neither copy nor renumber this
+                # re-export -- one asset, one file.
+                continue
+            merged_entry = (
+                self.entry_by_identity.get(identity)
+                if identity is not None
+                else None
+            )
+            if merged_entry is not None and self.name_is_stem:
+                # Listed but not exported in an earlier chunk; this
+                # chunk exported it under a chunk-local name.  Land
+                # the file under the merged entry's name so
+                # ``Name + ".txt"`` resolves to it.
+                merged_name = merged_entry.findtext("Name")
+                if merged_name and stem != merged_name:
+                    target = (
+                        self.produced / parent / (merged_name + suffix)
+                    )
+                    if target.is_file() and (
+                        target.read_bytes() != path.read_bytes()
+                    ):
+                        # The merged name's stem is occupied by
+                        # different content (an unclaimed descriptor
+                        # landed there): renumber the merged entry
+                        # and this file together, reserving the old
+                        # name so it is not reused.
+                        candidate, _ = self._unique_name(
+                            merged_name,
+                            merged_name,
+                            merged_name,
+                            parent,
+                            chunk_names,
+                        )
+                        self.merged_names.discard(merged_name)
+                        self.reserved_names.add(merged_name)
+                        _set_entry_name(merged_entry, candidate)
+                        self.reserved_names.add(candidate)
+                        self.merged_names.add(candidate)
+                        merged_name = candidate
+                        target = (
+                            self.produced / parent / (merged_name + suffix)
+                        )
+                    if not target.is_file():
+                        ensure_dir(
+                            target.parent, parents=True, exist_ok=True
+                        )
+                        shutil.copy2(path, target)
+                    self.taken_stems.add(merged_name)
+                    self.landed_stems[identity] = merged_name
+                    continue
             same_asset = (
-                entry is not None
-                and _entry_key(entry) in self.seen_entries
+                identity is not None and identity in self.seen_entries
             )
             duplicate_name = (
                 self.name_is_stem
@@ -547,6 +633,8 @@ class _ChunkMerge:
             if identical and not duplicate_name:
                 # Same asset (or same bytes) already merged.
                 self.taken_stems.add(stem)
+                if identity is not None:
+                    self.landed_stems[identity] = stem
                 continue
             if target.is_file() or duplicate_name:
                 if self.filename_format == "pathID":
@@ -567,13 +655,33 @@ class _ChunkMerge:
             ensure_dir(target.parent, parents=True, exist_ok=True)
             shutil.copy2(path, target)
             self.taken_stems.add(landed)
+            if identity is not None:
+                self.landed_stems[identity] = landed
             if entry is None:
                 unclaimed_stems.append(landed)
 
         for entry in chunk_entries:
-            if _entry_key(entry) in self.seen_entries:
+            identity = _entry_key(entry)
+            if identity in self.seen_entries:
+                # Same asset re-exported in this or an earlier
+                # chunk under a chunk-local name: one merged entry.
                 continue
             name = entry.findtext("Name")
+            landed_stem = self.landed_stems.get(identity)
+            if (
+                self.name_is_stem
+                and landed_stem
+                and landed_stem != name
+                and landed_stem not in self.merged_names
+                and landed_stem not in self.reserved_names
+            ):
+                # This chunk listed the asset twice and only the
+                # duplicate occurrence exported a file, under its
+                # chunk-local stem: name the merged entry after the
+                # landed file so ``Name + ".txt"`` resolves.
+                _set_entry_name(entry, landed_stem)
+                self.reserved_names.add(landed_stem)
+                name = landed_stem
             if self.name_is_stem and name and name in self.merged_names:
                 # Duplicate name with no renamed file above: the
                 # asset was listed but not exported, or its file
@@ -601,7 +709,8 @@ class _ChunkMerge:
                 _set_entry_name(entry, candidate)
                 self.reserved_names.add(candidate)
                 name = candidate
-            self.seen_entries.add(_entry_key(entry))
+            self.seen_entries.add(identity)
+            self.entry_by_identity[identity] = entry
             self.entries.append(entry)
             if name:
                 self.merged_names.add(name)

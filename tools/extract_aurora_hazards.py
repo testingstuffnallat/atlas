@@ -40,6 +40,28 @@ def component_dump(folder, name, fields):
     return matches[0]
 
 
+def spawn_dump(folder):
+    # The PrefabSpawn component on scene GameObject PathID 18.
+    # The same component can be re-exported under several chunk-local
+    # names with identical contents (PrefabSpawn (11).txt beside
+    # PrefabSpawn_#14400.txt on a real import); identical duplicates
+    # are one component, as in component_dump.  Distinct contents or
+    # no match are ambiguous/missing evidence and fail clearly.
+    matches = []
+    for file in sorted(folder.glob("PrefabSpawn*.txt")):
+        text = file.read_text(encoding="utf-8-sig")
+        if re.search(r"m_GameObject\s+int m_FileID = 0\s+SInt64 m_PathID = 18\b", text):
+            matches.append((file, text))
+    matches = list({text: (file, text) for file, text in matches}.values())
+    if len(matches) != 1:
+        names = ", ".join(file.name for file, _ in matches) or "none"
+        raise ValueError(
+            f"Expected one PrefabSpawn component for GameObject PathID 18 in {folder}; "
+            f"found {len(matches)} distinct: {names}"
+        )
+    return matches[0]
+
+
 def world_transform(file, transforms):
     from extract_aurora_shape import local_matrix
 
@@ -108,14 +130,7 @@ def main():
     prefab = json.loads(
         (a.dump / "RadiationDamage.txt").read_text(encoding="utf-8-sig")
     )
-    spawn_files = []
-    for file in a.dump.glob("PrefabSpawn*.txt"):
-        text = file.read_text(encoding="utf-8-sig")
-        if re.search(r"m_GameObject\s+int m_FileID = 0\s+SInt64 m_PathID = 18\b", text):
-            spawn_files.append(file)
-    if not (len(spawn_files) == 1):
-        raise ValueError('Unexpected game data: len(spawn_files) == 1')
-    spawn = spawn_files[0].read_text(encoding="utf-8-sig")
+    spawn_file, spawn = spawn_dump(a.dump)
     for value in [
         "usePrefabTransformAsLocal = False",
         "useCurrentTransformAsLocal = False",
@@ -175,7 +190,7 @@ def main():
         a.dump / "RadiationOffset.txt",
         a.dump / "RadiationDamage.txt",
         a.dump / "Aurora.txt",
-        spawn_files[0],
+        spawn_file,
     ]
     provenance = dict(
         source_bundle=str(bundle),

@@ -447,6 +447,152 @@ class ExportCacheTests(unittest.TestCase):
                 {"descriptor", "component"},
             )
 
+    def _merge_chunks(self, root, chunks):
+        """Merge synthetic PathID chunks; each chunk is a list of
+        (Name, Type, PathID, Source, file text or None)."""
+        produced = root / "produced"
+        produced.mkdir(parents=True)
+        merge = asset_export_cache._ChunkMerge(
+            produced, ["-m", "dump"], "aurora.bundle"
+        )
+        for index, chunk in enumerate(chunks):
+            folder = root / f"chunk{index}"
+            folder.mkdir()
+            document = ET.Element("Assets")
+            for name, kind, path_id, source, text in chunk:
+                entry = ET.SubElement(document, "Asset")
+                for tag, value in [
+                    ("Name", name),
+                    ("Type", kind),
+                    ("PathID", path_id),
+                    ("Source", source),
+                ]:
+                    ET.SubElement(entry, tag).text = value
+                if text is not None:
+                    (folder / f"{name}.txt").write_text(
+                        text, encoding="utf-8"
+                    )
+            ET.ElementTree(document).write(
+                folder / "assets.xml", encoding="utf-8"
+            )
+            merge.merge(folder)
+        return produced, merge.entries
+
+    def test_chunk_merge_dedupes_same_asset_across_chunks(self):
+        # Regression: Aurora Hazards failed on a real import whose
+        # merged dump held two identical PrefabSpawn files.  The
+        # same asset (Source/PathID/Type) is re-exported in several
+        # PathID chunks under chunk-local names (PrefabSpawn,
+        # PrefabSpawn (11), ...); keying identity on Name renumbered
+        # each re-export instead of deduping it, so the merged list
+        # and folder accumulated duplicates.  One asset must merge
+        # to one entry and one file, with Name.txt resolving to it.
+        with tempfile.TemporaryDirectory() as t:
+            produced, entries = self._merge_chunks(
+                Path(t),
+                [
+                    [
+                        ("PrefabSpawn", "MonoBehaviour", "11202",
+                         "CAB-aurora", "spawn"),
+                        ("MonoScript", "MonoScript", "296",
+                         "CAB-aurora", "script"),
+                    ],
+                    [
+                        ("PrefabSpawn (11)", "MonoBehaviour", "11202",
+                         "CAB-aurora", "spawn"),
+                        ("MonoScript (2)", "MonoScript", "296",
+                         "CAB-aurora", "script"),
+                    ],
+                    [
+                        ("PrefabSpawn (40)", "MonoBehaviour", "11202",
+                         "CAB-aurora", "spawn"),
+                    ],
+                ],
+            )
+            self.assertEqual(len(entries), 2)
+            self.assertEqual(
+                sorted(path.name for path in produced.iterdir()),
+                ["MonoScript.txt", "PrefabSpawn.txt"],
+            )
+            for entry in entries:
+                self.assertTrue(
+                    (produced / (entry.findtext("Name") + ".txt")).is_file()
+                )
+            by_path_id = {
+                entry.findtext("PathID"): entry.findtext("Name")
+                for entry in entries
+            }
+            self.assertEqual(by_path_id["11202"], "PrefabSpawn")
+            self.assertEqual(by_path_id["296"], "MonoScript")
+
+    def test_chunk_merge_listed_then_exported_lands_under_merged_name(self):
+        # The same asset listed but not exported in one chunk and
+        # exported under a chunk-local name in a later chunk: the
+        # file must land under the merged entry's name, not copy
+        # beside it under the chunk-local stem.
+        with tempfile.TemporaryDirectory() as t:
+            produced, entries = self._merge_chunks(
+                Path(t),
+                [
+                    [
+                        ("Foo", "Transform", "5", "CAB-alpha", None),
+                        ("Bar", "Transform", "6", "CAB-alpha", "bar"),
+                    ],
+                    [
+                        ("Foo (11)", "Transform", "5",
+                         "CAB-alpha", "foo"),
+                    ],
+                ],
+            )
+            self.assertEqual(len(entries), 2)
+            self.assertEqual(
+                sorted(path.name for path in produced.iterdir()),
+                ["Bar.txt", "Foo.txt"],
+            )
+            self.assertEqual(
+                (produced / "Foo.txt").read_text(encoding="utf-8"), "foo"
+            )
+            names = {
+                entry.findtext("PathID"): entry.findtext("Name")
+                for entry in entries
+            }
+            self.assertEqual(names["5"], "Foo")
+
+    def test_chunk_merge_pathid_naming_conflict_still_raises(self):
+        # Under pathID naming a conflicting file cannot be renamed
+        # without breaking PathID resolution, so the merge still
+        # raises instead of renumbering or deduping it away.
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            produced = root / "produced"
+            produced.mkdir()
+            merge = asset_export_cache._ChunkMerge(
+                produced, ["-m", "dump", "-f", "pathID"], "alpha.bundle"
+            )
+            for index, text in enumerate(["first", "second"]):
+                folder = root / f"chunk{index}"
+                folder.mkdir()
+                document = ET.Element("Assets")
+                entry = ET.SubElement(document, "Asset")
+                for tag, value in [
+                    ("Name", "Foo"),
+                    ("Type", "Transform"),
+                    ("PathID", "5"),
+                    ("Source", f"CAB-{index}"),
+                ]:
+                    ET.SubElement(entry, tag).text = value
+                (folder / "5.txt").write_text(text, encoding="utf-8")
+                ET.ElementTree(document).write(
+                    folder / "assets.xml", encoding="utf-8"
+                )
+                if index == 0:
+                    merge.merge(folder)
+                else:
+                    with self.assertRaisesRegex(
+                        RuntimeError, "conflicting 5.txt"
+                    ):
+                        merge.merge(folder)
+
     def test_empty_export_without_asset_list_keeps_listing(self):
         # Zero-file export with no --export-asset-list requested
         # still stores the info listing, so legitimately empty
