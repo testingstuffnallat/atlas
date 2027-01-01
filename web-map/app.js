@@ -1617,7 +1617,7 @@ function renderMarkers() {
     name.addEventListener("click", () => selectMarker(index, false));
     const show = document.createElement("button");
     show.type = "button"; show.className = "marker-icon";
-    show.textContent = "◎"; show.title = "Show"; show.setAttribute("aria-label", `Show ${marker.name}`);
+    show.append(svgIcon([], [[12, 12, 7, false], [12, 12, 2, true]])); show.title = "Show"; show.setAttribute("aria-label", `Show ${marker.name}`);
     show.addEventListener("click", () => {
       $("opt-markers").checked = true;
       state.center = [marker.x, marker.z];
@@ -1627,7 +1627,7 @@ function renderMarkers() {
     });
     const remove = document.createElement("button");
     remove.type = "button"; remove.className = "marker-icon marker-remove";
-    remove.textContent = "×"; remove.title = "Remove";
+    remove.append(svgIcon(["M5 5 L19 19", "M19 5 L5 19"])); remove.title = "Remove";
     remove.setAttribute("aria-label", `Remove ${marker.name}`);
     remove.addEventListener("click", () => removeMarker(index));
     row.append(dot, name, show, remove);
@@ -1676,24 +1676,50 @@ function historyForward() {
   state.inspectHistory.back.push(navState());
   applyNav(next);
 }
+// Drawn SVG icon, not a font glyph: arrow/triangle/target
+// symbols are not guaranteed in system fonts.
+function svgIcon(paths, circles = []) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  svg.classList.add("svg-icon");
+  for (const d of paths) {
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("d", d);
+    svg.append(path);
+  }
+  for (const [cx, cy, r, filled] of circles) {
+    const circle = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+    circle.setAttribute("cx", cx); circle.setAttribute("cy", cy);
+    circle.setAttribute("r", r);
+    if (filled) circle.classList.add("filled");
+    svg.append(circle);
+  }
+  return svg;
+}
 // Subheading beneath the Inspect header, as text never a
-// badge, with Back/Forward arrow buttons beside it.
+// badge at the left, with Back/Forward arrows pinned to the
+// far right edge of the card on the same row.
 function historyRow(subheading) {
-  const row = element("div", undefined, "button-row");
+  const row = element("div", undefined, "history-row");
   if (subheading) row.append(element("strong", subheading));
-  const back = element("button", "←");
+  const arrows = element("div", undefined, "history-arrows");
+  const back = element("button", undefined, "history-arrow");
   back.type = "button";
+  back.append(svgIcon(["M20 12 H5", "M11 5 L4 12 L11 19"]));
   back.title = "Back";
   back.setAttribute("aria-label", "Back");
   back.disabled = state.inspectHistory.back.length === 0;
   back.addEventListener("click", historyBack);
-  const forward = element("button", "→");
+  const forward = element("button", undefined, "history-arrow");
   forward.type = "button";
+  forward.append(svgIcon(["M4 12 H19", "M13 5 L20 12 L13 19"]));
   forward.title = "Forward";
   forward.setAttribute("aria-label", "Forward");
   forward.disabled = state.inspectHistory.forward.length === 0;
   forward.addEventListener("click", historyForward);
-  row.append(back, forward);
+  arrows.append(back, forward);
+  row.append(arrows);
   return row;
 }
 function selectMarker(index, reveal = true) {
@@ -2057,7 +2083,8 @@ function filteredGroupRow(group) {
 function categoryElement({ label, colour, ids, rows, open, onToggle, scope }) {
   const wrapper = element("div", undefined, "category");
   const header = element("div", undefined, "category-header");
-  const toggle = element("button", open ? "▾" : "▸", "category-toggle");
+  const toggle = element("button", undefined, "category-toggle");
+  toggle.append(svgIcon([open ? "M5 8 L12 16 L19 8" : "M8 5 L16 12 L8 19"]));
   toggle.type = "button";
   toggle.setAttribute("aria-expanded", String(open));
   toggle.setAttribute("aria-label", `${open ? "Collapse" : "Expand"} ${label}`);

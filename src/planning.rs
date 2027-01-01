@@ -5355,7 +5355,7 @@ impl PowerSimulation {
                     .collect();
                 painter.add(egui::Shape::line(points, Stroke::new(1.5_f32, ACCENT())));
                 ui.label(format!(
-                    "Stored: {:.0} → {} / {}",
+                    "Stored: {:.0} to {} / {}",
                     result.stored[0],
                     crate::format::power(*result.stored.last().unwrap_or(&0.)),
                     crate::format::power(light.capacity)

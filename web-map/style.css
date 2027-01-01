@@ -236,3 +236,10 @@ label:has(input:disabled) { color: var(--muted); cursor: default; }
 .placement-inner { position: relative; }
 .placement-row { position: absolute; left: 0; right: 0; overflow: hidden; }
 .placement-coords { background: none; border: none; padding: 3px 0; text-align: left; cursor: pointer; color: var(--text); }
+.history-row { display: flex; align-items: center; gap: 6px; margin: 6px 0; }
+.history-arrows { margin-left: auto; display: flex; gap: 6px; }
+.history-arrow { flex: none; width: 28px; height: 28px; padding: 3px; }
+.history-arrow:disabled { opacity: 0.45; }
+.svg-icon { width: 100%; height: 100%; display: block; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.svg-icon circle.filled { fill: currentColor; stroke: none; }
+.category-toggle .svg-icon, .marker-icon .svg-icon { width: 16px; height: 16px; margin: auto; }

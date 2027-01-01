@@ -44,6 +44,51 @@ const DEPLOYABLE_TECH: &[&str] = &[
     "Flare",
 ];
 
+/// One drawn history arrow button. `forward` points right,
+/// otherwise left. Theme text colour when enabled, muted when
+/// disabled; tooltip in both states. Returns clicked.
+fn arrow_button(ui: &mut egui::Ui, forward: bool, enabled: bool, tooltip: &str) -> bool {
+    let size = egui::vec2(
+        crate::ui_polish::RIGHT_CHECKBOX_TARGET,
+        crate::ui_polish::RIGHT_CHECKBOX_TARGET,
+    );
+    let response = ui.add_enabled(enabled, egui::Button::new("").min_size(size));
+    let response = if enabled {
+        response.hover_text_once(tooltip)
+    } else {
+        response.disabled_hover_text_once(tooltip)
+    };
+    let rect = response.rect.shrink(7.0);
+    let colour = if enabled {
+        crate::ui_polish::TEXT()
+    } else {
+        crate::ui_polish::MUTED()
+    };
+    let stroke = egui::Stroke::new(1.8_f32, colour);
+    let centre_y = rect.center().y;
+    let (tip_x, tail_x) = if forward {
+        (rect.right(), rect.left())
+    } else {
+        (rect.left(), rect.right())
+    };
+    let head = rect.width() * 0.45;
+    let head_x = if forward { tip_x - head } else { tip_x + head };
+    let painter = ui.painter();
+    painter.line_segment(
+        [egui::pos2(tail_x, centre_y), egui::pos2(tip_x, centre_y)],
+        stroke,
+    );
+    painter.line_segment(
+        [egui::pos2(tip_x, centre_y), egui::pos2(head_x, rect.top())],
+        stroke,
+    );
+    painter.line_segment(
+        [egui::pos2(tip_x, centre_y), egui::pos2(head_x, rect.bottom())],
+        stroke,
+    );
+    response.clicked()
+}
+
 fn text(value: &Value, key: &str) -> String {
     value[key].as_str().unwrap_or_default().to_owned()
 }
@@ -248,34 +293,35 @@ impl Atlas {
             .map_or(&[], Vec::as_slice)
     }
 
-    /// Back/Forward arrow buttons with tooltips; disabled states
-    /// follow the history, as the old text buttons did.
+    /// Back/Forward arrow buttons, fully right-aligned at the
+    /// far edge of the Inspect card, separate from the
+    /// subheading text. Arrows are drawn, not font glyphs: the
+    /// arrow symbols are absent from egui's Proportional fonts
+    /// and rendered as missing-glyph boxes. Disabled states and
+    /// tooltips follow the history.
     fn history_arrows(&mut self, ui: &mut egui::Ui) {
         let can_back = self.inspect_history.can_back();
-        let back = ui.add_enabled(can_back, egui::Button::new("←"));
-        let back = if can_back {
-            back.hover_text_once("Back")
-        } else {
-            back.disabled_hover_text_once("Back")
-        };
-        if back.clicked() {
+        let can_forward = self.inspect_history.can_forward();
+        let mut go_back = false;
+        let mut go_forward = false;
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // Right-to-left: Forward first, so Back sits left of
+            // Forward with the pair pinned to the right edge.
+            go_forward = arrow_button(ui, true, can_forward, "Forward");
+            go_back = arrow_button(ui, false, can_back, "Back");
+        });
+        if go_back {
             self.history_back();
         }
-        let can_forward = self.inspect_history.can_forward();
-        let forward = ui.add_enabled(can_forward, egui::Button::new("→"));
-        let forward = if can_forward {
-            forward.hover_text_once("Forward")
-        } else {
-            forward.disabled_hover_text_once("Forward")
-        };
-        if forward.clicked() {
+        if go_forward {
             self.history_forward();
         }
     }
 
     /// Subheading row directly beneath the "Inspect" section
-    /// header: the subheading as text, never a badge, with the
-    /// history arrows beside it.
+    /// header: the subheading as text at the left, never a
+    /// badge, with the history arrows pinned to the far right
+    /// edge of the card on the same row.
     fn subheading_row(&mut self, ui: &mut egui::Ui, subheading: &str) {
         ui.horizontal(|ui| {
             ui.strong(subheading);
@@ -564,9 +610,7 @@ impl Atlas {
     }
 
     fn no_selection(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            self.history_arrows(ui);
-        });
+        self.history_arrows(ui);
         ui.label("Select a marker to inspect it.");
     }
 
