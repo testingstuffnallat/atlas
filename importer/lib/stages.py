@@ -300,6 +300,8 @@ def prepare_planning_context(context, node):
 def _planning_tool(context, only, output):
     importer = _imp(context)
     prepare_planning_context(context, {"id": "intermediate:planning-context"})
+    if only in (None, "scanner-rules"):
+        prepare_prefab_dumps(context, {"id": "intermediate:planning-context"})
     if only in (None, "blueprint-rules"):
         # Blueprint routes join Data Box sites and event unlocks;
         # regenerate that evidence for this generation instead of
@@ -315,6 +317,7 @@ def _planning_tool(context, only, output):
         "--output", output,
         "--context", _data(context),
         "--tech-data", importer.build / "work/field-guide-techdata/TechData.txt",
+        "--work", importer.build / "work",
         *(["--only", only] if only else []),
     )
 
@@ -1003,6 +1006,7 @@ def _field_guide_section(context, node, only, filename):
                 "extract_field_guide.py",
                 "--context", _data(context), "--code", importer.build / "evidence",
                 "--tech-data", importer.build / "work/field-guide-techdata/TechData.txt",
+        "--work", importer.build / "work",
                 "--output", folder / "combined.json",
             )
             return folder / "combined.json"
@@ -1016,6 +1020,7 @@ def _field_guide_section(context, node, only, filename):
             "extract_field_guide.py",
             "--context", _data(context), "--code", importer.build / "evidence",
             "--tech-data", importer.build / "work/field-guide-techdata/TechData.txt",
+        "--work", importer.build / "work",
             "--output", staging / filename, "--only", only,
         )
     return staging
@@ -1075,6 +1080,7 @@ def _details_section(context, node, only, filename, extra=()):
         "--pda", importer.build / "work/main-scene/PDAData.txt",
         "--enum", importer.build / "evidence/TechType.cs",
         "--tech-data", importer.build / "work/field-guide-techdata/TechData.txt",
+        "--work", importer.build / "work",
         "--prefab-data", data / "encyclopedia-prefab-data.json",
         "--code", importer.build / "evidence",
         "--metadata", data / "metadata.json",

@@ -416,6 +416,7 @@ fn overlays_payload(
                 "range": scanner["range"],
                 "interval": scanner["interval"],
                 "upgrade_slots": scanner["upgrade_slots"].as_u64().unwrap_or(0).min(100),
+                "targets": scanner["targets"].as_array().map(|items| items.iter().filter_map(|item| item.as_str()).collect::<Vec<_>>()).unwrap_or_default(),
             })
         })
     });

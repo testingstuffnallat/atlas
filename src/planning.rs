@@ -90,6 +90,9 @@ pub struct ScannerRules {
     pub range: Option<[f64; 3]>,
     pub interval: Option<[f64; 3]>,
     pub upgrade_slots: Option<u64>,
+    /// Techs a scanner room can target (ResourceTracker prefabs).
+    #[serde(default)]
+    pub targets: Vec<String>,
 }
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -4785,8 +4788,11 @@ impl MapTools {
             }
             // Alphabetical by display name and searchable: the raw tech list is
             // hundreds of entries in game-data order.
+            if data.scanner.targets.is_empty() {
+                ui.weak("Reimport Scanner to read scanner targets.");
+            }
             let targets = scanner_targets(
-                meta.types.iter().map(|e| e.tech.as_str()),
+                data.scanner.targets.iter().map(|tech| tech.as_str()),
                 |tech| data.display_name(tech),
                 &self.target_search,
             );

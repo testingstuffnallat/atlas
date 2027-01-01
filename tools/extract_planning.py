@@ -38,7 +38,52 @@ def split_document(result, only):
     }
 
 
-def extract(evidence, dump, language, output, context=None, tech_data=None, only=None):
+def scanner_target_techs(work, enum, ent_tech):
+    """Techs a scanner room can target: prefabs carrying a
+    ResourceTracker, resolved as the game resolves them
+    (overrideTechType, else CraftData tech via root TechTag,
+    else EntTechData stem). Empty when prefab dumps are absent."""
+    from extract_object_capabilities import dump as prefab_dump
+    from dump_parse import dump_scalar
+    targets = set()
+    if work is None or not Path(work).is_dir():
+        return []
+    for root_name in ("poi-prefabs", "poi-targets", "capability-prefabs",
+                      "ion-prefabs", "tech-prefabs"):
+        root = Path(work) / root_name
+        if not root.is_dir():
+            continue
+        for folder in sorted(root.iterdir()):
+            if not folder.is_dir():
+                continue
+            components = prefab_dump(folder)
+            if not components:
+                continue
+            trackers = [text for name, text, _ in components
+                        if name == "ResourceTracker"]
+            if not trackers:
+                continue
+            tech = None
+            for text in trackers:
+                override = dump_scalar(text, "overrideTechType", floats=False)
+                if isinstance(override, int) and override:
+                    tech = enum.get(override)
+                    break
+            if not tech or tech == "None":
+                for name, text, _ in components:
+                    if name == "TechTag":
+                        tag = dump_scalar(text, "type", floats=False)
+                        if isinstance(tag, int) and tag:
+                            tech = enum.get(tag)
+                            break
+            if not tech or tech == "None":
+                tech = ent_tech.get(folder.name)
+            if tech and tech != "None":
+                targets.add(tech)
+    return sorted(targets)
+
+
+def extract(evidence, dump, language, output, context=None, tech_data=None, only=None, work=None):
     def code(name):
         path = evidence / (name + ".cs")
         return path.read_text(encoding="utf-8-sig") if path.is_file() else ""
@@ -361,6 +406,14 @@ def extract(evidence, dump, language, output, context=None, tech_data=None, only
             range=values(match),
             interval=values(speed),
             upgrade_slots=int(slots[1]) if slots else None,
+            targets=scanner_target_techs(
+                work, enum,
+                __import__("extract_object_capabilities").ent_tech_map(
+                    (evidence / "EntTechData.txt").read_text(encoding="utf-8-sig")
+                    if (evidence / "EntTechData.txt").is_file() else "",
+                    enum,
+                ),
+            ) if only in (None, "scanner-rules") else [],
         ),
         fuels=fuels,
         fuel_item_sizes=fuel_item_sizes,
@@ -406,6 +459,7 @@ def main():
         p.add_argument("--" + name, type=Path, required=False)
     p.add_argument("--context", type=Path, action="append")
     p.add_argument("--tech-data", type=Path)
+    p.add_argument("--work", type=Path)
     p.add_argument("--only", choices=sorted(PLANNING_PARTS))
     p.add_argument("--split-from", type=Path)
     a = p.parse_args()
@@ -421,7 +475,7 @@ def main():
         return
     if not all((a.evidence, a.dump, a.language, a.output)):
         p.error("--evidence, --dump, --language and --output are required")
-    extract(a.evidence, a.dump, a.language, a.output, a.context, a.tech_data, only=a.only)
+    extract(a.evidence, a.dump, a.language, a.output, a.context, a.tech_data, only=a.only, work=a.work)
 
 
 if __name__ == "__main__":

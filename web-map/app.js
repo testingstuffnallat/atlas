@@ -1043,9 +1043,10 @@ function applyOverlays(overlays) {
   $("scanner-unavailable").hidden = scannerAvailable;
   $("scanner-controls").hidden = !scannerAvailable;
   if (scannerAvailable) {
+    const allowed = new Set(overlays.scanner.targets || []);
     const targets = new Map();
     for (const type of state.meta.types) {
-      if (type.tech && !targets.has(type.tech)) {
+      if (type.tech && allowed.has(type.tech) && !targets.has(type.tech)) {
         targets.set(type.tech, {
           name: type.display || type.tech,
           preferred: type.preferred || type.tech,
@@ -1056,7 +1057,7 @@ function applyOverlays(overlays) {
       .map(([tech, target]) => ({ tech, ...target }))
       .sort((a, b) => a.name.localeCompare(b.name));
     renderScannerTargets();
-    $("scanner-target-count").textContent = `${state.scannerTargets.length.toLocaleString()} targets`;
+    $("scanner-target-count").textContent = state.scannerTargets.length ? `${state.scannerTargets.length.toLocaleString()} targets` : "Reimport Scanner to read scanner targets.";
   }
   renderScanners(); updateScannerCount();
   if (overlays.lifepod) loadImage("api/overlay/lifepod.png")
