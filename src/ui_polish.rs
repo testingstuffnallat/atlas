@@ -3477,30 +3477,26 @@ pub fn stat_rows(ui: &mut egui::Ui, rows: &[(String, Option<&str>, String)]) {
     let gap = ROW_GAP;
     let available = ui.available_width().max(64.0);
     let usable = (available - gap - 8.0).max(48.0);
-    // Value column sized to the longest value, never wrapping it
-    // per character; label column takes the remainder. Values are
-    // short in Inspect, so cap the share and truncate only a
-    // value too long for its column.
-    let longest_value = rows
+    // Side-by-side columns sized to the longest row that fits
+    // that way. A row whose label and value cannot fit side by
+    // side stacks instead: label (badge beside it when it fits)
+    // on top, value below at full width, wrapping there if it
+    // is longer than the panel. Nothing truncates.
+    let fitting_value = rows
         .iter()
+        .filter(|(label, _, value)| text_width(ui, label) + text_width(ui, value) <= usable)
         .map(|(_, _, value)| text_width(ui, value))
         .fold(0.0_f32, f32::max);
-    let longest_label = rows
-        .iter()
-        .map(|(label, _, _)| text_width(ui, label))
-        .fold(0.0_f32, f32::max);
-    let mut value_width = (longest_value + TEXT_PAD)
-        .clamp(36.0, (usable * 0.45).max(36.0))
-        .min(usable - 48.0)
-        .max(24.0);
-    // Labels keep one line where the panel allows: shrink the
-    // value column (truncating only an over-long value) first.
-    if usable - value_width < longest_label {
-        value_width = (usable - longest_label).max(24.0);
-    }
-    let label_width = (usable - value_width).max(48.0);
+    let column_value_width = fitting_value.max(24.0).min(usable - 24.0);
+    let column_label_width = (usable - column_value_width).max(24.0);
     for (index, (label, badge_text, value)) in rows.iter().enumerate() {
         let label_text_width = text_width(ui, label);
+        let stacked = label_text_width + text_width(ui, value) > usable;
+        let (label_width, value_width) = if stacked {
+            (usable, usable)
+        } else {
+            (column_label_width, column_value_width)
+        };
         let badge_width = badge_text.map(|text| text_width(ui, text) + BADGE_HORIZONTAL_PADDING);
         let badge_beside =
             badge_width.is_some_and(|width| label_text_width + SPACE_SM + width <= label_width);
@@ -3532,10 +3528,14 @@ pub fn stat_rows(ui: &mut egui::Ui, rows: &[(String, Option<&str>, String)]) {
         let value_height = wrapped_text_height(
             ui,
             egui::WidgetText::from(value.as_str()),
-            f32::INFINITY,
+            value_width,
             egui::TextStyle::Body,
         );
-        let row_height = label_cell_height.max(value_height) + 4.0;
+        let row_height = if stacked {
+            label_cell_height + SPACE_XS + value_height + 4.0
+        } else {
+            label_cell_height.max(value_height) + 4.0
+        };
         let (rect, _) =
             ui.allocate_exact_size(egui::vec2(available, row_height), egui::Sense::hover());
         if index % 2 == 1 {
@@ -3554,7 +3554,7 @@ pub fn stat_rows(ui: &mut egui::Ui, rows: &[(String, Option<&str>, String)]) {
             .as_ref()
             .clone();
         job.wrap.max_width = if badge_beside {
-            label_text_width
+            label_text_width + 4.0
         } else {
             label_width
         };
@@ -3583,11 +3583,27 @@ pub fn stat_rows(ui: &mut egui::Ui, rows: &[(String, Option<&str>, String)]) {
             );
             badge(&mut child, badge_text, MUTED());
         }
-        let value_rect = egui::Rect::from_min_size(
-            egui::pos2(inner.right() - value_width, inner.top()),
-            egui::vec2(value_width, value_height),
-        );
-        paint_truncated(ui, value_rect, RichText::new(value.as_str()), true);
+        // Value wraps in its column, right-aligned, never
+        // ellipsis-truncated.
+        let mut value_job = egui::WidgetText::from(value.as_str())
+            .into_layout_job(
+                ui.style(),
+                egui::FontSelection::Style(egui::TextStyle::Body),
+                egui::Align::Max,
+            )
+            .as_ref()
+            .clone();
+        value_job.wrap.max_width = value_width;
+        value_job.wrap.break_anywhere = false;
+        let value_galley = ui.painter().layout_job(value_job);
+        let value_top = if stacked {
+            inner.top() + label_cell_height + SPACE_XS
+        } else {
+            inner.top()
+        };
+        let value_pos = egui::pos2(inner.right() - value_galley.size().x, value_top);
+        ui.painter()
+            .galley(value_pos, value_galley, ui.visuals().text_color());
     }
 }
 
@@ -5938,6 +5954,58 @@ mod tests {
                 .is_some_and(|bottom| *bottom <= second_label_y + 2.),
             "badge overlaps next row: {badge_bottoms:?} vs {second_label_y}"
         );
+    }
+
+    #[test]
+    fn stat_row_long_value_wraps_instead_of_truncating() {
+        // Guardrail: a long Category value must show in full,
+        // wrapping in its column, with no ellipsis, inside the
+        // panel even though space remains beside the label.
+        let ctx = egui::Context::default();
+        crate::apply_atlas_theme(&ctx, 18.0);
+        let value = "Interior, Constructable, Base Piece, Storage";
+        let mut output = None;
+        for _ in 0..3 {
+            output = Some(ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(360., 400.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        stat_rows(ui, &[("Category".to_owned(), None, value.to_owned())]);
+                    });
+                },
+            ));
+        }
+        let output = output.unwrap();
+        let texts: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => {
+                    Some((text.galley.text().to_owned(), text.pos, text.galley.size()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|(text, _, _)| text == value),
+            "full value present, no truncation: {texts:?}"
+        );
+        assert!(
+            texts.iter().all(|(text, _, _)| !text.contains('…')),
+            "no ellipsis: {texts:?}"
+        );
+        for (text, pos, size) in &texts {
+            assert!(
+                pos.x + size.x <= 361.,
+                "{text:?} past panel edge: {pos:?} {size:?}"
+            );
+        }
     }
 
     #[test]
