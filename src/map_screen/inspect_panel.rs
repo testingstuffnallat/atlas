@@ -1123,13 +1123,12 @@ impl Atlas {
                     .selectable_label(
                         self.inspect_entity == Some(candidate.entity),
                         format!(
-                            "{}, Spawn Chance {:.1}%, Expected {:.2}",
+                            "{}, Spawn Chance {:.1}%",
                             crate::format::quantity(
                                 &self.names.label(&self.meta.types[candidate.entity]),
                                 candidate.count
                             ),
-                            probability * 100.,
-                            probability * candidate.count as f64
+                            probability * 100.
                         ),
                     )
                     .clicked()

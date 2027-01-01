@@ -2013,8 +2013,7 @@ function renderObjectData() {
       const name = entityName(candidate.entity);
       const quantity = candidate.count > 1 ? `${name} × ${candidate.count}` : name;
       const button = element("button",
-        `${quantity}, Spawn Chance ${(probability * 100).toFixed(1)}%, ` +
-        `Expected ${(probability * candidate.count).toFixed(2)}`);
+        `${quantity}, Spawn Chance ${(probability * 100).toFixed(1)}%`);
       button.type = "button";
       if (state.inspectEntity === candidate.entity) button.classList.add("selected");
       button.addEventListener("click", () => {
