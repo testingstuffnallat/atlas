@@ -1149,7 +1149,7 @@ fn build_index(
                 breadcrumb(&[
                     "Map",
                     "Inspect",
-                    "Site/Pin",
+                    "Marker",
                     site_kind_label(&site.kind),
                     &name,
                 ]),
@@ -1163,7 +1163,7 @@ fn build_index(
         for (index, pin) in atlas.pins.iter().enumerate() {
             entries.push(Entry::new(
                 pin.name.clone(),
-                breadcrumb(&["Map", "Inspect", "Site/Pin", &pin.name]),
+                breadcrumb(&["Map", "Inspect", "Marker", &pin.name]),
                 Section::Content,
                 None,
                 false,

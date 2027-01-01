@@ -1642,7 +1642,7 @@ function renderMarkers() {
 // navigation records the state it leaves and clears forward;
 // navigating to the current state is a no-op. Saved-data
 // Inspect stays desktop-only, so web states are Object Data,
-// Slot Data, Site/Pin Data, marker and entity selections only.
+// Slot Data, Marker Data, marker and entity selections only.
 function navState() {
   return {
     pick: state.pick ? { ...state.pick } : null,
@@ -1909,7 +1909,7 @@ function renderObjectData() {
       container.append(historyRow(), element("div", "Select a marker to inspect it."));
       return;
     }
-    container.append(historyRow("Site/Pin Data"), element("h3", marker.name));
+    container.append(historyRow("Marker Data"), element("h3", marker.name));
     const nameRow = element("div", undefined, "marker-edit-row");
     const nameInput = document.createElement("input");
     nameInput.type = "text"; nameInput.value = marker.name; nameInput.maxLength = MAX_MARKER_NAME;
@@ -1964,7 +1964,7 @@ function renderObjectData() {
       container.append(historyRow(), element("div", "Select a marker to inspect it."));
       return;
     }
-    container.append(historyRow("Site/Pin Data"), element("h3", siteName(site)));
+    container.append(historyRow("Object Data"), element("h3", siteName(site)));
     container.append(element("div",
       `X ${site.position_xyz[0].toFixed(1)}, Y ${site.position_xyz[1].toFixed(1)}, Z ${site.position_xyz[2].toFixed(1)}`));
     container.append(visitedCheckbox(siteVisitKey(site)), copyButton(site.position_xyz));

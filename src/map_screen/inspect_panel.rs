@@ -659,7 +659,7 @@ impl Atlas {
             self.no_selection(ui);
             return;
         }
-        self.subheading_row(ui, "Site/Pin Data");
+        self.subheading_row(ui, "Marker Data");
         let pin = &mut self.pins[index];
         crate::ui_polish::heading(ui, pin.name.clone());
         ui.text_edit_singleline(&mut pin.name);
@@ -708,7 +708,7 @@ impl Atlas {
         let key = site.visit_key();
         let source = site.source.clone();
         let prefab = site.prefab.clone();
-        self.header(ui, &name, "Site/Pin Data", Some(position));
+        self.header(ui, &name, "Object Data", Some(position));
         let mut seen = self.visited.contains(&key);
         if ui.checkbox(&mut seen, "Visited and Collected").changed() {
             if seen {
