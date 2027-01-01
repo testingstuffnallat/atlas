@@ -1683,29 +1683,38 @@ fn ready_section_state(
     state(SectionStatus::Imported)
 }
 
-/// Aggregate state over exact section keys: Failed first, then
-/// Stale, Imported only when every key is imported, Partial
-/// when some data is present, `None` when nothing is.
+/// Aggregate state over section keys plus their transitive
+/// registry `requires`: a card reads Imported only when its
+/// members and every declared prerequisite are imported, and a
+/// Failed or Out of Date prerequisite stays visible on the card
+/// whose Reimport would remedy it. Size and completion still
+/// describe the exact member keys, so a prerequisite shared with
+/// another card is never double-counted. Failed first, then
+/// Stale, Partial when some member data is present, `None` when
+/// no member data is.
 pub fn aggregate_state(
     statuses: &BTreeMap<String, SectionState>,
     keys: &[&str],
 ) -> Option<SectionState> {
+    // Transitive requires closure, deduplicated.
+    let mut expanded: Vec<&str> = Vec::new();
+    let mut queue: Vec<&str> = keys.to_vec();
+    while let Some(key) = queue.pop() {
+        if expanded.contains(&key) {
+            continue;
+        }
+        expanded.push(key);
+        if let Some(part) = section(key) {
+            queue.extend(part.requires.iter().map(String::as_str));
+        }
+    }
     let mut bytes = 0_u64;
     let mut present = 0_usize;
-    let mut imported = 0_usize;
-    let mut stale = false;
     let mut completed_unix: Option<u64> = None;
     for key in keys {
         let Some(state) = statuses.get(*key) else {
             continue;
         };
-        if state.status == SectionStatus::FailedImport {
-            return Some(SectionState {
-                status: SectionStatus::FailedImport,
-                bytes: bytes + state.bytes,
-                completed_unix: state.completed_unix,
-            });
-        }
         if state.status == SectionStatus::NotImported {
             continue;
         }
@@ -1715,7 +1724,21 @@ pub fn aggregate_state(
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
+    }
+    let mut imported = 0_usize;
+    let mut stale = false;
+    for key in &expanded {
+        let Some(state) = statuses.get(*key) else {
+            continue;
+        };
         match state.status {
+            SectionStatus::FailedImport => {
+                return Some(SectionState {
+                    status: SectionStatus::FailedImport,
+                    bytes,
+                    completed_unix: state.completed_unix,
+                });
+            }
             SectionStatus::Imported => imported += 1,
             SectionStatus::Stale => stale = true,
             _ => {}
@@ -1723,7 +1746,7 @@ pub fn aggregate_state(
     }
     if present == 0 {
         None
-    } else if imported == keys.len() && !keys.is_empty() {
+    } else if imported == expanded.len() && !expanded.is_empty() {
         Some(SectionState {
             status: SectionStatus::Imported,
             bytes,
@@ -1831,6 +1854,51 @@ mod tests {
                 "{card}"
             );
         }
+    }
+
+    #[test]
+    fn aggregate_includes_transitive_requires_and_map_objects_flags_item_data() {
+        let state = |status| SectionState::new(status, 10);
+        let mut statuses: BTreeMap<String, SectionState> = registry()
+            .sections
+            .iter()
+            .map(|part| (part.key.clone(), state(SectionStatus::Imported)))
+            .collect();
+        // Item-data stale: Map Objects (its Import Data row)
+        // flags Out of Date. Crafting aggregates Recipes and
+        // Item Icons only, so it still reads Imported; the
+        // remedy is Map Features → Map Objects, not Crafting.
+        statuses.insert("item-data".into(), state(SectionStatus::Stale));
+        assert_eq!(
+            aggregate_state(&statuses, &crate::data_manager::MAP_OBJECTS_KEYS)
+                .unwrap()
+                .status,
+            SectionStatus::Stale
+        );
+        assert_eq!(
+            aggregate_state(&statuses, &crate::data_manager::CRAFTING_KEYS)
+                .unwrap()
+                .status,
+            SectionStatus::Imported
+        );
+        // A declared prerequisite outside the exact keys counts:
+        // Item Icons requires Recipes, so stale Recipes makes an
+        // Item Icons aggregate Out of Date, and failed Recipes
+        // makes it Failed Import.
+        statuses.insert("item-data".into(), state(SectionStatus::Imported));
+        statuses.insert("recipes".into(), state(SectionStatus::Stale));
+        assert_eq!(
+            aggregate_state(&statuses, &["icons"]).unwrap().status,
+            SectionStatus::Stale
+        );
+        statuses.insert("recipes".into(), state(SectionStatus::FailedImport));
+        assert_eq!(
+            aggregate_state(&statuses, &["icons"]).unwrap().status,
+            SectionStatus::FailedImport
+        );
+        // Size stays the exact members' size, never the
+        // prerequisite's as well.
+        assert_eq!(aggregate_state(&statuses, &["icons"]).unwrap().bytes, 10);
     }
 
     #[test]

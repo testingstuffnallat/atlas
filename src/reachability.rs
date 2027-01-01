@@ -883,9 +883,13 @@ impl Evidence {
 
     /// Short reimport notice for screens that classify by this
     /// evidence, or `None` when evidence is complete. The badge
-    /// label is fixed; this is its hover text: the sections to
-    /// reimport, then the file or marker behind each gap. No
-    /// explainer paragraph on the screen itself.
+    /// label is fixed; this is its hover text: the Import Data
+    /// button that remedies each gap, then the file or marker
+    /// behind it. No explainer paragraph on the screen itself.
+    /// Section labels alone do not name a button (Item Properties
+    /// and Filters has no row of its own; Map Features → Map
+    /// Objects reimports it), so each label resolves through the
+    /// registry checkboxes to the row that owns it.
     pub(crate) fn reimport_notice(&self) -> Option<String> {
         if self.complete {
             return None;
@@ -893,16 +897,21 @@ impl Evidence {
         if self.gaps.is_empty() {
             return Some("Unused classification is incomplete.\nReimport in Import Data.".into());
         }
-        let mut sections: Vec<&str> = Vec::new();
+        let mut targets: Vec<String> = Vec::new();
         for gap in &self.gaps {
-            if !sections.contains(&gap.section.as_str()) {
-                sections.push(&gap.section);
+            // One gap may name several sections together
+            // (Food/Water, Garden, Resource Renewal).
+            for label in gap.section.split(", ") {
+                let target = import_data_target(label);
+                if !targets.contains(&target) {
+                    targets.push(target);
+                }
             }
         }
         let details: Vec<&str> = self.gaps.iter().map(|gap| gap.detail.as_str()).collect();
         Some(format!(
             "Unused classification is incomplete.\nReimport {}.\n{}",
-            sections.join(", "),
+            targets.join(", "),
             details.join("\n")
         ))
     }
@@ -1107,6 +1116,30 @@ fn section_for_file(name: &str) -> &'static str {
         "renewable-rules.json" => "Resource Renewal",
         "blueprint-rules.json" => "Blueprints",
         _ => "Import Data",
+    }
+}
+
+/// The Import Data row whose Reimport button remedies one
+/// section label, derived from the registry checkboxes naming
+/// the section. The Map checkboxes sit inside the Map Features
+/// card, so their path names the card first. A label no checkbox
+/// owns falls back to the label itself.
+fn import_data_target(label: &str) -> String {
+    let registry = crate::import_registry::registry();
+    let Some(part) = registry.sections.iter().find(|part| part.label == label) else {
+        return label.to_owned();
+    };
+    let Some(checkbox) = registry
+        .checkboxes
+        .iter()
+        .find(|checkbox| checkbox.sections.iter().any(|key| key == &part.key))
+    else {
+        return label.to_owned();
+    };
+    if checkbox.id.starts_with("map-") {
+        format!("Map Features → {} ({label})", checkbox.label)
+    } else {
+        format!("{} ({label})", checkbox.label)
     }
 }
 
@@ -2543,7 +2576,8 @@ mod tests {
             );
             let notice = evidence.reimport_notice().unwrap();
             assert!(
-                notice.contains("Reimport Item Properties and Filters."),
+                notice
+                    .contains("Reimport Map Features → Map Objects (Item Properties and Filters)."),
                 "{notice}"
             );
             assert!(notice.contains(detail), "{notice}");
@@ -2689,7 +2723,7 @@ mod tests {
             evidence
                 .reimport_notice()
                 .unwrap()
-                .contains("Reimport Resource Renewal.")
+                .contains("Reimport Tools (Resource Renewal).")
         );
     }
 
