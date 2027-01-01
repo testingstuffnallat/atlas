@@ -909,6 +909,11 @@ fn entry_is_unused(
             // blueprint) grant a TechType, not this entry, and a
             // scanner record survives for creatures that cannot
             // actually be scanned.
+            // A scanner definition naming this entry is not a
+            // rescue: the extractor records every PDAData.scanner
+            // encyclopedia key as a Scanning route, including for
+            // creatures that cannot actually be scanned, whose
+            // entries keep the STATIC placeholder body.
             matches!(
                 route.method.as_str(),
                 "Authored PDA / Terminal"
@@ -920,7 +925,7 @@ fn entry_is_unused(
                     | "Encyclopedia"
                     | "Item Analysis"
                     | "Default"
-            ) || (route.method == "Scanning" && route.source.as_deref() == Some("PDAData.scanner"))
+            )
         })
     {
         return true;
@@ -2353,12 +2358,12 @@ mod tests {
             Acquisition {
                 method: "Scanning".into(),
                 description: "Scan EmperorLeviathan; scan duration 9 seconds.".into(),
-                source: None,
+                source: Some("PDAData.scanner".into()),
             },
             Acquisition {
                 method: "Scanning".into(),
                 description: "Scan Emperor; scan duration 9 seconds.".into(),
-                source: None,
+                source: Some("PDAData.scanner".into()),
             },
         ];
         assert!(entry_is_unused(
