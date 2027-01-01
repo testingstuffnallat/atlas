@@ -244,7 +244,7 @@ fn destination_icon_path(dest: DestIcon, planning: &crate::planning::Data) -> Op
         DestIcon::Renewables => {
             planning.exemplar_icon("Bulbo tree", &["BulboTree", "BulboTreeSeed"])
         }
-        DestIcon::Food => planning.ui_icon("food"),
+        DestIcon::Food => planning.exemplar_icon("Nutrient block", &["NutrientBlock"]),
         DestIcon::Blueprints => planning.ui_icon("blueprints"),
         DestIcon::Encyclopedia => planning.ui_icon("databank"),
         DestIcon::Events => planning.ui_icon("voice-log"),

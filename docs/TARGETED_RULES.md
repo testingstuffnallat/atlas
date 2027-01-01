@@ -370,13 +370,12 @@ code.
   candidates: `uGUI_PDA.SetTabs` loads
   `SpriteManager.Get(Group.Tab, $"Tab{item}")` per `PDATab`,
   `Group.Tab` is the `Tabs` atlas, Blueprints is
-  `PDATab.Journal` (`TabJournal`) and Encyclopedia is
-  `PDATab.Encyclopedia` (`TabEncyclopedia`). Strict Tabs-atlas
-  membership; absence fails the icons import loudly. The
-  voice-log entry icon (`PDAData.defaultLogIcon`) and HUD food
-  icon are asset/scene-authored with no code-visible name, so
-  those slots stay empty; `TabLog` is the Log tab icon and is
-  never substituted for the voice-log entry icon.
+  `PDATab.Journal` (`TabJournal`), Encyclopedia is
+  `PDATab.Encyclopedia` (`TabEncyclopedia`) and Events is
+  `PDATab.Log` (`TabLog`, chosen over the asset-only
+  `PDAData.defaultLogIcon`). Strict Tabs-atlas membership;
+  absence fails the icons import loudly. Food uses the
+  `NutrientBlock` item icon via the exemplar path.
 
 ## Sunbeam handler references
 

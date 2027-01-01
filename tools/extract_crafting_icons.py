@@ -228,13 +228,12 @@ def _normalised(name):
 # Global-search PDA destination icons are proven from game code:
 # uGUI_PDA.SetTabs loads SpriteManager.Get(Group.Tab, $"Tab{item}")
 # for each PDATab, Group.Tab is the Tabs atlas, Blueprints is
-# PDATab.Journal and Encyclopedia is PDATab.Encyclopedia. There is
-# no TabBlueprints/TabDatabank sprite; label-derived candidates
-# silently yielded nothing in a real import. The voice-log entry
-# icon (PDAData.defaultLogIcon) and the HUD food icon are
-# scene/asset-authored with no code-visible sprite name, so those
-# keys are absent and global search leaves the slot empty rather
-# than substituting the TabLog tab icon or a guessed food sprite.
+# PDATab.Journal, Encyclopedia is PDATab.Encyclopedia and Events
+# is PDATab.Log (TabLog), chosen for Events over the asset-only
+# PDAData.defaultLogIcon. There is no TabBlueprints/TabDatabank
+# sprite; label-derived candidates silently yielded nothing in a
+# real import. Food uses the NutrientBlock item icon through the
+# ordinary exemplar path, not a UI sprite.
 UI_ICON_NAMES = {
     "default": ("pda",),
     "fragment-scan": ("fragment",),
@@ -245,16 +244,17 @@ UI_ICON_NAMES = {
     "other": ("unknown",),
     "blueprints": ("tabjournal",),
     "databank": ("tabencyclopedia",),
+    "voice-log": ("tablog",),
 }
 UI_ICON_ATLAS = {
     "default": "items", "fragment-scan": "items", "object-scan": "items",
     "data-box": "items", "event": "items", "other": "default",
-    "blueprints": "tabs", "databank": "tabs",
+    "blueprints": "tabs", "databank": "tabs", "voice-log": "tabs",
 }
 # Keys whose sprite the game code guarantees; absence means the
 # staged export missed the Tabs atlas, so fail instead of
 # silently shipping empty destination slots.
-UI_ICON_REQUIRED = ("blueprints", "databank")
+UI_ICON_REQUIRED = ("blueprints", "databank", "voice-log")
 
 
 def export_ui_icons(exported, output, dumps=None):

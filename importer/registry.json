@@ -355,7 +355,7 @@
         "seconds": 15,
         "basis": "cold-estimated"
       },
-      "code_fingerprint": "cf9ee74a6e1305700192fcf03495c514f1776b989ae920dd46969e64e0a0bf99"
+      "code_fingerprint": "686cbce082e5b776818e9eaa0e0d1697f427cf9509815c7badc2e399d85b831f"
     },
     {
       "id": "prepare_world_feature_census",
@@ -409,7 +409,7 @@
       "progress_phases": {
         "base-planner-prefab": 0.9
       },
-      "code_fingerprint": "5cfc7e3083990ba2c5bb0460139f836e14dc9e244ef5a3e384b7e44dde9c3d02"
+      "code_fingerprint": "d2c71e458ef16933ac20dd6ae9e2a19e7bf4721c8809721d01023ef7a28e7803"
     },
     {
       "id": "prepare_model_cache",
@@ -634,7 +634,7 @@
         "seconds": 10,
         "basis": "estimated"
       },
-      "code_fingerprint": "2d174d79c9d1d3c6cd5591336e0869e35887ed7e28124631be94ac59614b382e"
+      "code_fingerprint": "dc9b4219a0c917afd6c3920fa5a5681123323ef9526b96263233fd1a8bf66c5d"
     },
     {
       "id": "extract_recipes",
@@ -652,7 +652,7 @@
         "seconds": 1,
         "basis": "measured"
       },
-      "code_fingerprint": "4c0066ca5e8506d69cc3a3568cf317c84255692b26c7d2035c002466acce309f"
+      "code_fingerprint": "0273e9b774ca05274789845ee3119309218a6c9f4d788bf612e5222cc3ca7696"
     },
     {
       "id": "extract_icons",
@@ -676,7 +676,7 @@
         "tools/fs_utils.py",
         "tools/cache_key.py"
       ],
-      "code_fingerprint": "f70d157ab0eff779b709de042cfa3650114fa00ecced849b197c6ccc35070218"
+      "code_fingerprint": "9b6f2882a37fa55a93de96a2fedb204bceaac0ffffad230ff003d0c76de8f662"
     },
     {
       "id": "extract_builder_catalogue",
@@ -713,7 +713,7 @@
         "base-planner-prefab": 0.45,
         "base-planner-assembly": 0.45
       },
-      "code_fingerprint": "ff75977dffa1af1f84540f9afd7d032d1c8baed9cdd64f0d86b50f22531e89a9"
+      "code_fingerprint": "e773d45539e054ee3ead839ca226d21d66cb62c8488edebe94644949a003d7c3"
     },
     {
       "id": "extract_placement_rules",
@@ -751,7 +751,7 @@
         "base-planner-prefab": 0.45,
         "base-planner-assembly": 0.45
       },
-      "code_fingerprint": "9f566a8850ec78e9fc6d28c6e5fa10aadce9b98b7241387e8fdd4b9e8bde160f"
+      "code_fingerprint": "4f000b46c18165ecfa129fdc4fc7d469fe944a30291f7ddffcffef6cc2abe8b5"
     },
     {
       "id": "extract_builder_models",
@@ -789,7 +789,7 @@
         "base-planner-assembly": 0.1,
         "base-planner-texture": 0.15
       },
-      "code_fingerprint": "6f4e06ce7f1dff3081d1b8eb9852b917e52022e0da1836f7fcd7b21a257e959c"
+      "code_fingerprint": "948b479428f151aff5ec3ce236877da41eee134e5a94cbc496e2abd28bcb73cc"
     },
     {
       "id": "extract_blueprint_rules",
@@ -986,7 +986,7 @@
         "seconds": 10,
         "basis": "estimated"
       },
-      "code_fingerprint": "f6f4a72216ed7503a07c70f89137b8bc983872b6331a74870840a397c6e9ff3b"
+      "code_fingerprint": "4185d0a1ec5ea3bd0140206a78b1d057f8a57ed17e6d0b9d3e220e83eccfc224"
     },
     {
       "id": "extract_acquisition",
@@ -1003,7 +1003,7 @@
         "seconds": 10,
         "basis": "estimated"
       },
-      "code_fingerprint": "e555de3dd3a6c81f1d7b9c31904527b7400f8a1c3fa7b0803be678c84322535d"
+      "code_fingerprint": "df1a9114542efa9987351fd22179cf488f3d067b649488d861e07fa98cc42512"
     },
     {
       "id": "extract_game_reference",
@@ -1021,7 +1021,7 @@
         "seconds": 15,
         "basis": "estimated"
       },
-      "code_fingerprint": "981aa0faf2e561d43350f2830261911dd5b27bec08d072366594b535b71b7a30"
+      "code_fingerprint": "59873bacfb7a8d75fa2b683521b7043c37f8bb59a8820f2dd9580d966276e435"
     },
     {
       "id": "extract_events",

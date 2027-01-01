@@ -228,13 +228,11 @@ class UiIconTests(unittest.TestCase):
             self.assertEqual(chosen["hand"], "Hand")
             self.assertEqual(chosen["fragment-scan"], "Fragment")
             # PDA destination sprites are the code-proven tab
-            # sprites in the Tabs atlas. Food and voice-log have
-            # no code-visible sprite name, so no key is emitted
-            # and TabLog/Food sprites are never substituted.
+            # sprites in the Tabs atlas; Logbook/Food never answer.
             self.assertEqual(chosen["blueprints"], "TabJournal")
             self.assertEqual(chosen["databank"], "TabEncyclopedia")
+            self.assertEqual(chosen["voice-log"], "TabLog")
             self.assertNotIn("food", chosen)
-            self.assertNotIn("voice-log", chosen)
             with Image.open(output / result["__ui__/default"]) as image:
                 self.assertEqual(image.size, (10, 10))
 
