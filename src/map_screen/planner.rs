@@ -1,14 +1,17 @@
 //! Base-plan overlays on the Map: frozen snapshots of the current
 //! Base Planning plan (added with its Add to Map button), placed
 //! at world scale, movable and rotatable (never resized),
-//! persistent across sessions. Interior pieces always show. The
-//! selected placed plan gets a selection box rotated with it, a
+//! persistent across sessions. Interior pieces always show.
+//! Shift+click toggles placed plans in a multi-selection; each
+//! selected plan gets its own selection box rotated with it, a
 //! rotate handle outside its top edge and a red X outside the
-//! box's top-right corner. Save-loaded floor plans are a
-//! separate path and never get this box. Up/Down arrows change
-//! the selected plan's depth, and terrain is repainted over
-//! any part of a placed plan beneath it, so a buried plan is
-//! covered by the terrain rather than hidden or drawn on top.
+//! box's top-right corner, and moving, rotating, depth,
+//! copy/cut and delete act on the whole selection, preserving
+//! the plans' relative positions, rotations and depths.
+//! Save-loaded floor plans are a separate path and never get
+//! this box. Terrain is repainted over any part of a placed
+//! plan beneath it, so a buried plan is covered by the terrain
+//! rather than hidden or drawn on top.
 use super::*;
 use crate::base_planner_rules::{
     Attachment, FloorplanClass, FreePlacement, PieceCatalog, Placement,
@@ -124,8 +127,11 @@ struct CachedOcclusion {
 #[derive(Default)]
 pub(crate) struct MapPlanner {
     pub(crate) placements: Vec<MapPlanPlacement>,
-    pub(crate) selected: Option<usize>,
-    clipboard: Option<MapPlanPlacement>,
+    /// Indices into `placements`, in placement order.
+    pub(crate) selected: std::collections::BTreeSet<usize>,
+    /// Copied placements in placement order, relative
+    /// positions, rotations and depths intact for pasting.
+    clipboard: Vec<MapPlanPlacement>,
     pieces: PieceCatalog,
     floorplan_version: u64,
     catalogue_stamp: Option<(std::path::PathBuf, Option<std::time::SystemTime>, u64)>,
@@ -137,8 +143,10 @@ pub(crate) struct MapPlanner {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DragKind {
-    Move,
-    Rotate,
+    /// Dragging the placement at this index.
+    Move(usize),
+    /// Dragging this placement's rotate handle.
+    Rotate(usize),
 }
 
 pub(crate) fn snap_rotation(degrees: f32, shift: bool) -> f32 {
@@ -640,33 +648,98 @@ impl MapPlanner {
         }
         None
     }
-    pub(crate) fn delete_selected(&mut self) {
-        if let Some(index) = self.selected.take()
-            && index < self.placements.len()
-        {
-            self.placements.remove(index);
-            self.cache.clear();
-            self.dirty = true;
+    fn select_only(&mut self, index: usize) {
+        self.selected.clear();
+        self.selected.insert(index);
+    }
+    fn toggle_selected(&mut self, index: usize) {
+        if !self.selected.remove(&index) {
+            self.selected.insert(index);
         }
+    }
+    /// Remove every selected placement at once.
+    pub(crate) fn delete_selected(&mut self) {
+        if self.selected.is_empty() {
+            return;
+        }
+        let mut index = 0;
+        self.placements.retain(|_| {
+            let keep = !self.selected.contains(&index);
+            index += 1;
+            keep
+        });
+        self.selected.clear();
+        self.cache.clear();
+        self.occlusion_cache.clear();
+        self.dirty = true;
+    }
+    /// Remove one placement (the panel row's X), keeping the
+    /// rest of the selection selected at their shifted indices.
+    fn delete_one(&mut self, index: usize) {
+        if index >= self.placements.len() {
+            return;
+        }
+        self.placements.remove(index);
+        self.selected = self
+            .selected
+            .iter()
+            .filter(|selected| **selected != index)
+            .map(|selected| {
+                if *selected > index {
+                    selected - 1
+                } else {
+                    *selected
+                }
+            })
+            .collect();
+        self.cache.clear();
+        self.occlusion_cache.clear();
+        self.dirty = true;
     }
     pub(crate) fn copy_selected(&mut self, cut: bool) {
-        if let Some(index) = self.selected
-            && let Some(placement) = self.placements.get(index)
-        {
-            self.clipboard = Some(placement.clone());
-            if cut {
-                self.delete_selected();
-            }
+        if self.selected.is_empty() {
+            return;
+        }
+        self.clipboard = self
+            .selected
+            .iter()
+            .filter_map(|index| self.placements.get(*index).cloned())
+            .collect();
+        if cut {
+            self.delete_selected();
         }
     }
+    /// Paste the copied placements so their centre lands on
+    /// `centre`, relative positions, rotations and depths
+    /// preserved, and select the pasted group.
     pub(crate) fn paste(&mut self, centre: [f32; 2]) {
-        if let Some(mut placement) = self.clipboard.clone() {
-            placement.position = centre;
-            self.placements.push(placement);
-            self.selected = Some(self.placements.len() - 1);
-            self.cache.clear();
-            self.dirty = true;
+        if self.clipboard.is_empty() {
+            return;
         }
+        let count = self.clipboard.len() as f32;
+        let copied_centre = [
+            self.clipboard
+                .iter()
+                .map(|placement| placement.position[0])
+                .sum::<f32>()
+                / count,
+            self.clipboard
+                .iter()
+                .map(|placement| placement.position[1])
+                .sum::<f32>()
+                / count,
+        ];
+        let offset = [centre[0] - copied_centre[0], centre[1] - copied_centre[1]];
+        let first = self.placements.len();
+        for mut placement in self.clipboard.clone() {
+            placement.position[0] += offset[0];
+            placement.position[1] += offset[1];
+            self.placements.push(placement);
+        }
+        self.selected = (first..self.placements.len()).collect();
+        self.cache.clear();
+        self.occlusion_cache.clear();
+        self.dirty = true;
     }
     /// Place a frozen snapshot at the map centre, select it and
     /// persist it. Returns false for an empty snapshot.
@@ -726,7 +799,7 @@ impl MapPlanner {
             attachments: snapshot.attachments,
             free_placements: snapshot.free_placements,
         });
-        self.selected = Some(self.placements.len() - 1);
+        self.select_only(self.placements.len() - 1);
         self.cache.clear();
         self.dirty = true;
         self.save();
@@ -750,12 +823,17 @@ impl MapPlanner {
             let mut delete = None;
             for index in 0..self.placements.len() {
                 ui.horizontal(|ui| {
-                    let selected = self.selected == Some(index);
+                    let selected = self.selected.contains(&index);
                     if ui
                         .selectable_label(selected, &self.placements[index].name)
                         .clicked()
                     {
-                        self.selected = Some(index);
+                        // Shift+click toggles, like the Map.
+                        if ui.input(|input| input.modifiers.shift) {
+                            self.toggle_selected(index);
+                        } else {
+                            self.select_only(index);
+                        }
                     }
                     if ui
                         .add(
@@ -772,8 +850,9 @@ impl MapPlanner {
                 });
             }
             if let Some(index) = delete {
-                self.selected = Some(index);
-                self.delete_selected();
+                // The row X removes just that plan, unlike the
+                // Map red X, which removes the whole selection.
+                self.delete_one(index);
             }
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Copy").clicked() {
@@ -786,34 +865,41 @@ impl MapPlanner {
                     self.paste(centre);
                 }
             });
-            if let Some(index) = self.selected
-                && index < self.placements.len()
+            if let Some(&first) = self.selected.first()
+                && first < self.placements.len()
             {
+                // Shows the first selected plan's depth; editing
+                // shifts every selected plan by the same amount,
+                // preserving their relative depths.
+                let mut depth = self.placements[first].depth;
                 ui.horizontal(|ui| {
                     ui.label("Depth");
                     if ui
-                        .add(
-                            egui::DragValue::new(&mut self.placements[index].depth)
-                                .speed(1.0)
-                                .suffix(" m"),
-                        )
+                        .add(egui::DragValue::new(&mut depth).speed(1.0).suffix(" m"))
                         .changed()
                     {
+                        let delta = depth - self.placements[first].depth;
+                        for index in &self.selected {
+                            if let Some(placement) = self.placements.get_mut(*index) {
+                                placement.depth += delta;
+                            }
+                        }
                         self.dirty = true;
                     }
                 });
             }
-            if self.selected.is_some() {
+            if !self.selected.is_empty() {
                 ui.weak(
-                    "Drag or WASD to move (Shift 10 m), Up/Down depth (Shift 10 m), Left/Right or drag the handle to rotate (Shift snaps 15°).",
+                    "Shift+click to select multiple. Drag or WASD to move (Shift faster), Up/Down depth (Shift 10 m), Left/Right or drag a handle to rotate (Shift snaps 15°).",
                 );
             }
         }
     }
 
-    /// Keyboard: Esc deselects, Backspace/Delete removes the
-    /// selected plan, WASD moves it and Up/Down change its
-    /// depth (1 m, Shift 10 m), copy/cut/paste use the command
+    /// Keyboard: Esc clears the selection, Backspace/Delete
+    /// removes every selected plan, WASD moves them and
+    /// Up/Down change their depths (1 m, Shift 10 m),
+    /// Left/Right rotate them, copy/cut/paste use the command
     /// modifier. Returns true when a key was consumed.
     pub(crate) fn keys(&mut self, ctx: &egui::Context, centre: [f32; 2]) -> bool {
         // Only a focused text field blocks these keys; a
@@ -825,13 +911,13 @@ impl MapPlanner {
         if text_editing {
             return false;
         }
-        if self.selected.is_some()
+        if !self.selected.is_empty()
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
-            self.selected = None;
+            self.selected.clear();
             return true;
         }
-        if self.selected.is_some()
+        if !self.selected.is_empty()
             && ctx.input_mut(|input| {
                 input.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)
                     || input.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
@@ -840,9 +926,7 @@ impl MapPlanner {
             self.delete_selected();
             return true;
         }
-        if let Some(index) = self.selected
-            && index < self.placements.len()
-        {
+        if !self.selected.is_empty() {
             let step = if ctx.input(|input| input.modifiers.shift) {
                 10.0
             } else {
@@ -871,39 +955,64 @@ impl MapPlanner {
                 let length = (direction[0] * direction[0] + direction[1] * direction[1]).sqrt();
                 let speed = if step > 1.0 { 100.0 } else { 10.0 };
                 let dt = ctx.input(|input| input.stable_dt).min(0.1);
-                self.placements[index].position[0] += direction[0] / length * speed * dt;
-                self.placements[index].position[1] += direction[1] / length * speed * dt;
+                let delta = [
+                    direction[0] / length * speed * dt,
+                    direction[1] / length * speed * dt,
+                ];
+                for index in &self.selected {
+                    if let Some(placement) = self.placements.get_mut(*index) {
+                        placement.position[0] += delta[0];
+                        placement.position[1] += delta[1];
+                    }
+                }
                 moved = true;
                 ctx.request_repaint();
             }
-            // Depth is signed Y: Up raises the plan toward (or
-            // above) the surface, Down lowers it.
+            // Depth is signed Y: Up raises the plans toward
+            // (or above) the surface, Down lowers them, all by
+            // the same amount so relative depths are kept.
             for (key, delta) in [(egui::Key::ArrowUp, step), (egui::Key::ArrowDown, -step)] {
                 if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, key))
                     || ctx.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, key))
                 {
-                    self.placements[index].depth += delta;
+                    for index in &self.selected {
+                        if let Some(placement) = self.placements.get_mut(*index) {
+                            placement.depth += delta;
+                        }
+                    }
                     moved = true;
                 }
             }
-            // Left/Right rotate 1 degree; Shift snaps to the
-            // next 15 degree step in that direction.
+            // Left/Right rotate 1 degree; Shift snaps the
+            // first selected plan to the next 15 degree step
+            // in that direction and rotates the rest by the
+            // same amount, preserving relative rotations.
             let shift = ctx.input(|input| input.modifiers.shift);
             for (key, direction) in [(egui::Key::ArrowLeft, -1.0), (egui::Key::ArrowRight, 1.0)] {
                 if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, key))
                     || ctx.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, key))
                 {
-                    let current = self.placements[index].rotation_deg;
-                    self.placements[index].rotation_deg = if shift {
+                    let delta = if shift {
+                        let current = self
+                            .selected
+                            .first()
+                            .and_then(|index| self.placements.get(*index))
+                            .map_or(0.0, |placement| placement.rotation_deg);
                         let snapped = if direction > 0.0 {
                             ((current / 15.0).floor() + 1.0) * 15.0
                         } else {
                             ((current / 15.0).ceil() - 1.0) * 15.0
                         };
-                        snapped.rem_euclid(360.0)
+                        snapped - current
                     } else {
-                        (current + direction).rem_euclid(360.0)
+                        direction
                     };
+                    for index in &self.selected {
+                        if let Some(placement) = self.placements.get_mut(*index) {
+                            placement.rotation_deg =
+                                (placement.rotation_deg + delta).rem_euclid(360.0);
+                        }
+                    }
                     moved = true;
                 }
             }
@@ -969,8 +1078,38 @@ impl MapPlanner {
         selection_geometry(placement, local_bounds, screen)
     }
 
-    /// Pointer handling before map pan/pick. Returns true when
-    /// the planner consumed the drag or click.
+    /// The selected placement whose delete (or rotate) handle
+    /// is under `mouse`, if any. Every selected plan has its
+    /// own handles, so all of them are checked.
+    fn handle_hit(
+        &mut self,
+        mouse: egui::Pos2,
+        screen: &impl Fn(f32, f32) -> egui::Pos2,
+        delete: bool,
+    ) -> Option<usize> {
+        for index in self.selected.clone() {
+            if index >= self.placements.len() {
+                continue;
+            }
+            let geometry = self.selection_geometry(index, screen);
+            let handle = if delete {
+                geometry.delete
+            } else {
+                geometry.rotate
+            };
+            if mouse.distance(handle) <= 12.0 {
+                return Some(index);
+            }
+        }
+        None
+    }
+
+    /// Pointer handling before map pan/pick. Shift+click
+    /// toggles a plan in the selection, a plain click selects
+    /// just that plan, dragging a selected plan moves the
+    /// whole selection, any red X removes the whole selection
+    /// and an empty click clears it. Returns true when the
+    /// planner consumed the drag or click.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn pointer(
         &mut self,
@@ -994,46 +1133,60 @@ impl MapPlanner {
             .input(|input| input.pointer.press_origin())
             .unwrap_or(mouse);
         let press_world = unproject([(press - mid).x, (press - mid).y], centre, scale);
-        if response.drag_started()
-            && let Some(index) = self.selected
-            && index < self.placements.len()
-        {
-            let geometry = self.selection_geometry(index, screen);
-            if mouse.distance(geometry.delete) <= 12.0 {
+        let shift = ctx.input(|input| input.modifiers.shift);
+        if response.drag_started() {
+            if self.handle_hit(mouse, screen, true).is_some() {
+                // Any selected plan's red X removes the
+                // whole selection.
                 self.delete_selected();
                 return true;
             }
-            if mouse.distance(geometry.rotate) <= 12.0 {
-                self.dragging = Some(DragKind::Rotate);
+            if let Some(index) = self.handle_hit(mouse, screen, false) {
+                self.dragging = Some(DragKind::Rotate(index));
+                return true;
+            }
+            if let Some(index) = self.hit(press_world, scale) {
+                if shift {
+                    // Shift+drag toggles like Shift+click,
+                    // then drags the selection if the plan
+                    // was added to it.
+                    self.toggle_selected(index);
+                    if self.selected.contains(&index) {
+                        self.dragging = Some(DragKind::Move(index));
+                    }
+                } else {
+                    // Dragging a selected plan keeps the
+                    // selection; dragging another plan
+                    // selects just it.
+                    if !self.selected.contains(&index) {
+                        self.select_only(index);
+                    }
+                    self.dragging = Some(DragKind::Move(index));
+                }
                 return true;
             }
         }
-        if response.drag_started()
-            && let Some(index) = self.hit(press_world, scale)
-        {
-            self.selected = Some(index);
-            self.dragging = Some(DragKind::Move);
-            return true;
-        }
         if response.dragged()
             && let Some(kind) = self.dragging
-            && let Some(index) = self.selected
-            && index < self.placements.len()
         {
             match kind {
-                DragKind::Move => {
+                DragKind::Move(_) => {
                     let delta = ctx.input(|input| input.pointer.delta());
-                    self.placements[index].position[0] += delta.x / scale;
-                    self.placements[index].position[1] -= delta.y / scale;
+                    for index in &self.selected {
+                        if let Some(placement) = self.placements.get_mut(*index) {
+                            placement.position[0] += delta.x / scale;
+                            placement.position[1] -= delta.y / scale;
+                        }
+                    }
                 }
-                DragKind::Rotate => {
-                    let position = self.placements[index].position;
-                    let angle = rotation_for_handle_pointer([
-                        world[0] - position[0],
-                        world[1] - position[1],
-                    ]);
-                    let shift = ctx.input(|input| input.modifiers.shift);
-                    self.placements[index].rotation_deg = snap_rotation(angle, shift);
+                DragKind::Rotate(index) => {
+                    if let Some(placement) = self.placements.get_mut(index) {
+                        let angle = rotation_for_handle_pointer([
+                            world[0] - placement.position[0],
+                            world[1] - placement.position[1],
+                        ]);
+                        placement.rotation_deg = snap_rotation(angle, shift);
+                    }
                 }
             }
             self.dirty = true;
@@ -1044,24 +1197,30 @@ impl MapPlanner {
             return true;
         }
         if response.clicked() {
-            if let Some(index) = self.selected
-                && index < self.placements.len()
-            {
-                let geometry = self.selection_geometry(index, screen);
-                if mouse.distance(geometry.delete) <= 12.0 {
-                    self.delete_selected();
-                    self.save();
-                    return true;
-                }
-            }
-            if let Some(index) = self.hit(press_world, scale) {
-                // Reselect by clicking any placed plan.
-                self.selected = Some(index);
+            if self.handle_hit(mouse, screen, true).is_some() {
+                self.delete_selected();
+                self.save();
                 return true;
             }
-            if self.selected.is_some() {
-                // Empty map click deselects.
-                self.selected = None;
+            if self.handle_hit(mouse, screen, false).is_some() {
+                // Clicking a rotate handle without dragging
+                // must not collapse the selection to that plan
+                // through the footprint hit below.
+                return true;
+            }
+            if let Some(index) = self.hit(press_world, scale) {
+                if shift {
+                    self.toggle_selected(index);
+                } else {
+                    self.select_only(index);
+                }
+                return true;
+            }
+            if !shift {
+                // Empty map click clears the selection;
+                // Shift+empty keeps it, matching Base
+                // Planning.
+                self.selected.clear();
             }
         }
         false
@@ -1069,8 +1228,8 @@ impl MapPlanner {
 
     /// Paint every placed plan, then repaint the terrain over
     /// the parts beneath it (when `terrain` is given), then
-    /// the selection box, handles and label, which always stay
-    /// visible above the terrain.
+    /// each selected plan's selection box, handles and label,
+    /// which always stay visible above the terrain.
     pub(crate) fn paint(
         &mut self,
         painter: &egui::Painter,
@@ -1080,7 +1239,7 @@ impl MapPlanner {
     ) {
         self.ensure_catalogue(root);
         for index in 0..self.placements.len() {
-            let selected = self.selected == Some(index);
+            let selected = self.selected.contains(&index);
             let placement = self.placements[index].clone();
             let Some((cached, local_bounds)) = self.cached(index).map(|cached| {
                 (
@@ -1230,11 +1389,11 @@ impl MapPlanner {
                 }
             }
             if selected {
-                // Selection box rotated with the plan, rotate
-                // handle outside its top edge, red X outside
-                // the box's top-right corner. Placed plans
-                // only; save-loaded floor plans never reach
-                // this path.
+                // Per-plan selection box rotated with the
+                // plan, rotate handle outside its top edge,
+                // red X outside the box's top-right corner.
+                // Placed plans only; save-loaded floor plans
+                // never reach this path.
                 let geometry = self.selection_geometry(index, screen);
                 for (a, b) in geometry
                     .corners
@@ -1272,10 +1431,10 @@ impl MapPlanner {
                 continue;
             }
             // Label over the terrain: name, depth, coordinates
-            // and rotation, selected plan only.
+            // and rotation, for each selected plan.
             let bounds = self.bounds_world(index);
-            let label_pos = screen((bounds[0] + bounds[2]) * 0.5, bounds[3])
-                - egui::vec2(0.0, if selected { 42.0 } else { 8.0 });
+            let label_pos =
+                screen((bounds[0] + bounds[2]) * 0.5, bounds[3]) - egui::vec2(0.0, 42.0);
             let depth_label = if placement.depth < 0.0 {
                 format!("Depth {:.0} m", -placement.depth)
             } else {
@@ -1317,6 +1476,44 @@ mod tests {
             attachments: Vec::new(),
             free_placements: Vec::new(),
         }
+    }
+
+    fn placement_at(
+        name: &str,
+        position: [f32; 2],
+        rotation_deg: f32,
+        depth: f32,
+    ) -> MapPlanPlacement {
+        MapPlanPlacement {
+            name: name.into(),
+            position,
+            rotation_deg,
+            depth,
+            origin: [0.0, 0.0],
+            placements: Vec::new(),
+            attachments: Vec::new(),
+            free_placements: Vec::new(),
+        }
+    }
+
+    fn press(planner: &mut MapPlanner, key: egui::Key, modifiers: egui::Modifiers) {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                modifiers,
+                ..Default::default()
+            },
+            |ctx| {
+                planner.keys(ctx, [0.0, 0.0]);
+            },
+        );
     }
 
     #[test]
@@ -1415,7 +1612,7 @@ mod tests {
     fn wasd_held_keys_move_diagonally() {
         let mut planner = MapPlanner {
             placements: vec![placement()],
-            selected: Some(0),
+            selected: [0].into(),
             ..Default::default()
         };
         let ctx = egui::Context::default();
@@ -1449,7 +1646,7 @@ mod tests {
     fn arrows_change_depth_one_metre_and_shift_ten() {
         let mut planner = MapPlanner {
             placements: vec![placement()],
-            selected: Some(0),
+            selected: [0].into(),
             ..Default::default()
         };
         let ctx = egui::Context::default();
@@ -1480,7 +1677,7 @@ mod tests {
         assert_eq!(planner.placements[0].depth, -41.0);
         assert_eq!(planner.placements[0].position, [100.0, 200.0]);
         // No selection, no depth change.
-        planner.selected = None;
+        planner.selected.clear();
         run(&mut planner, egui::Key::ArrowUp, egui::Modifiers::NONE);
         assert_eq!(planner.placements[0].depth, -41.0);
     }
@@ -1489,7 +1686,7 @@ mod tests {
     fn native_clipboard_events_and_arrow_rotation() {
         let mut planner = MapPlanner {
             placements: vec![placement()],
-            selected: Some(0),
+            selected: [0].into(),
             ..Default::default()
         };
         let ctx = egui::Context::default();
@@ -1512,11 +1709,11 @@ mod tests {
         run_event(&mut planner, egui::Event::Copy);
         run_event(&mut planner, egui::Event::Paste("x".into()));
         assert_eq!(planner.placements.len(), 2);
-        assert_eq!(planner.selected, Some(1));
+        assert_eq!(planner.selected, [1].into());
         run_event(&mut planner, egui::Event::Cut);
         assert_eq!(planner.placements.len(), 1);
         // Arrow rotation: 1 degree, Shift to next 15.
-        planner.selected = Some(0);
+        planner.select_only(0);
         planner.placements[0].rotation_deg = 10.0;
         let key = |key, modifiers| egui::Event::Key {
             key,
@@ -1657,20 +1854,309 @@ mod tests {
     fn copy_cut_paste_and_delete_keep_selection_valid() {
         let mut planner = MapPlanner {
             placements: vec![placement()],
-            selected: Some(0),
+            selected: [0].into(),
             ..Default::default()
         };
         planner.copy_selected(false);
         planner.paste([0.0, 0.0]);
         assert_eq!(planner.placements.len(), 2);
-        assert_eq!(planner.selected, Some(1));
+        assert_eq!(planner.selected, [1].into());
         planner.copy_selected(true);
         assert_eq!(planner.placements.len(), 1);
-        assert_eq!(planner.selected, None);
+        assert!(planner.selected.is_empty());
         planner.paste([5.0, 5.0]);
         assert_eq!(planner.placements.len(), 2);
         planner.delete_selected();
         assert_eq!(planner.placements.len(), 1);
+    }
+
+    #[test]
+    fn toggle_select_only_and_delete_one_keep_selection_valid() {
+        let mut planner = MapPlanner {
+            placements: vec![
+                placement_at("A", [0.0, 0.0], 0.0, -10.0),
+                placement_at("B", [100.0, 0.0], 0.0, -20.0),
+                placement_at("C", [200.0, 0.0], 0.0, -30.0),
+            ],
+            ..Default::default()
+        };
+        planner.toggle_selected(0);
+        planner.toggle_selected(2);
+        assert_eq!(planner.selected, [0, 2].into());
+        planner.toggle_selected(0);
+        assert_eq!(planner.selected, [2].into());
+        planner.toggle_selected(0);
+        assert_eq!(planner.selected, [0, 2].into());
+        planner.select_only(1);
+        assert_eq!(planner.selected, [1].into());
+        // Panel row removal keeps the rest selected at their
+        // shifted indices.
+        planner.selected = [0, 2].into();
+        planner.delete_one(0);
+        assert_eq!(planner.placements.len(), 2);
+        assert_eq!(planner.selected, [1].into());
+        assert_eq!(planner.placements[1].name, "C");
+        planner.delete_one(0);
+        assert_eq!(planner.placements.len(), 1);
+        assert_eq!(planner.selected, [0].into());
+        assert_eq!(planner.placements[0].name, "C");
+    }
+
+    #[test]
+    fn multi_copy_cut_paste_and_delete_preserve_relative_layout() {
+        let mut planner = MapPlanner {
+            placements: vec![
+                placement_at("A", [0.0, 0.0], 10.0, -10.0),
+                placement_at("B", [50.0, 50.0], 20.0, -20.0),
+                placement_at("C", [100.0, -20.0], 30.0, -30.0),
+            ],
+            selected: [0, 2].into(),
+            ..Default::default()
+        };
+        planner.copy_selected(false);
+        planner.paste([200.0, 200.0]);
+        // The copied group's centre lands on the paste centre,
+        // relative position, rotation and depth intact, and
+        // the pasted group becomes the selection.
+        assert_eq!(planner.placements.len(), 5);
+        assert_eq!(planner.selected, [3, 4].into());
+        assert_eq!(planner.placements[3].position, [150.0, 210.0]);
+        assert_eq!(planner.placements[4].position, [250.0, 190.0]);
+        assert_eq!(planner.placements[3].rotation_deg, 10.0);
+        assert_eq!(planner.placements[4].rotation_deg, 30.0);
+        assert_eq!(planner.placements[3].depth, -10.0);
+        assert_eq!(planner.placements[4].depth, -30.0);
+        // Cut removes the whole selection, paste restores it.
+        planner.copy_selected(true);
+        assert_eq!(planner.placements.len(), 3);
+        assert!(planner.selected.is_empty());
+        planner.paste([0.0, 0.0]);
+        assert_eq!(planner.placements.len(), 5);
+        assert_eq!(planner.selected, [3, 4].into());
+        assert_eq!(planner.placements[3].position, [-50.0, 10.0]);
+        assert_eq!(planner.placements[4].position, [50.0, -10.0]);
+        // Delete removes every selected plan and no others.
+        planner.selected = [0, 2].into();
+        planner.delete_selected();
+        assert_eq!(planner.placements.len(), 3);
+        assert!(planner.selected.is_empty());
+        assert_eq!(planner.placements[0].name, "B");
+    }
+
+    #[test]
+    fn wasd_depth_esc_and_delete_act_on_whole_selection() {
+        let mut planner = MapPlanner {
+            placements: vec![
+                placement_at("A", [0.0, 0.0], 0.0, -10.0),
+                placement_at("B", [100.0, 0.0], 0.0, -42.0),
+                placement_at("C", [200.0, 0.0], 0.0, -5.0),
+            ],
+            selected: [0, 1].into(),
+            ..Default::default()
+        };
+        press(&mut planner, egui::Key::W, egui::Modifiers::NONE);
+        let moved = planner.placements[0].position[1];
+        assert!(moved > 0.0);
+        assert_eq!(planner.placements[1].position, [100.0, moved]);
+        assert_eq!(planner.placements[2].position, [200.0, 0.0]);
+        // Depth arrows shift all selected by the same amount.
+        press(&mut planner, egui::Key::ArrowUp, egui::Modifiers::SHIFT);
+        assert_eq!(planner.placements[0].depth, 0.0);
+        assert_eq!(planner.placements[1].depth, -32.0);
+        assert_eq!(planner.placements[2].depth, -5.0);
+        press(&mut planner, egui::Key::ArrowDown, egui::Modifiers::NONE);
+        assert_eq!(planner.placements[0].depth, -1.0);
+        assert_eq!(planner.placements[1].depth, -33.0);
+        // Esc clears the whole selection.
+        press(&mut planner, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(planner.selected.is_empty());
+        press(&mut planner, egui::Key::ArrowUp, egui::Modifiers::NONE);
+        assert_eq!(planner.placements[0].depth, -1.0);
+        // Delete removes the whole selection.
+        planner.selected = [0, 2].into();
+        press(&mut planner, egui::Key::Delete, egui::Modifiers::NONE);
+        assert_eq!(planner.placements.len(), 1);
+        assert_eq!(planner.placements[0].name, "B");
+        assert!(planner.selected.is_empty());
+    }
+
+    /// Drive `pointer` through egui frames on an 800 by 600
+    /// map at scale 1, centre [0, 0], so world [x, z] is
+    /// screen (400 + x, 300 - z). The catalogue root holds an
+    /// empty catalogue so footprints use the origin fallback
+    /// bounds and no real data directory is read.
+    fn pointer_frames(planner: &mut MapPlanner, frames: Vec<(Vec<egui::Event>, egui::Modifiers)>) {
+        let root =
+            std::env::temp_dir().join(format!("atlas-planner-pointer-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("builder-catalogue.json"), "{}").unwrap();
+        let ctx = egui::Context::default();
+        for (events, modifiers) in frames {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    events,
+                    modifiers,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            let (response, _painter) = ui.allocate_painter(
+                                egui::vec2(800.0, 600.0),
+                                egui::Sense::click_and_drag(),
+                            );
+                            let mid = response.rect.center();
+                            let screen = |x: f32, z: f32| mid + egui::vec2(x, -z);
+                            planner.pointer(ctx, &response, &root, mid, [0.0, 0.0], 1.0, &screen);
+                        });
+                },
+            );
+        }
+    }
+
+    fn click_frames(
+        pos: egui::Pos2,
+        modifiers: egui::Modifiers,
+    ) -> Vec<(Vec<egui::Event>, egui::Modifiers)> {
+        vec![
+            (vec![egui::Event::PointerMoved(pos)], modifiers),
+            (
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers,
+                }],
+                modifiers,
+            ),
+            (
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers,
+                }],
+                modifiers,
+            ),
+        ]
+    }
+
+    #[test]
+    fn shift_click_toggles_plain_click_collapses_empty_clears_red_x_removes_all() {
+        let mut planner = MapPlanner {
+            placements: vec![
+                placement_at("A", [-100.0, 0.0], 0.0, -10.0),
+                placement_at("B", [100.0, 0.0], 0.0, -20.0),
+            ],
+            ..Default::default()
+        };
+        let a = egui::pos2(300.0, 300.0);
+        let b = egui::pos2(500.0, 300.0);
+        let empty = egui::pos2(400.0, 100.0);
+        pointer_frames(&mut planner, click_frames(a, egui::Modifiers::SHIFT));
+        assert_eq!(planner.selected, [0].into());
+        pointer_frames(&mut planner, click_frames(b, egui::Modifiers::SHIFT));
+        assert_eq!(planner.selected, [0, 1].into());
+        pointer_frames(&mut planner, click_frames(a, egui::Modifiers::SHIFT));
+        assert_eq!(planner.selected, [1].into());
+        pointer_frames(&mut planner, click_frames(a, egui::Modifiers::SHIFT));
+        assert_eq!(planner.selected, [0, 1].into());
+        // Clicking a rotate handle does not collapse the
+        // selection. A's handle is above its box top edge.
+        pointer_frames(
+            &mut planner,
+            click_frames(egui::pos2(300.0, 269.0), egui::Modifiers::NONE),
+        );
+        assert_eq!(planner.selected, [0, 1].into());
+        // Plain click selects just that plan.
+        pointer_frames(&mut planner, click_frames(b, egui::Modifiers::NONE));
+        assert_eq!(planner.selected, [1].into());
+        pointer_frames(&mut planner, click_frames(a, egui::Modifiers::SHIFT));
+        assert_eq!(planner.selected, [0, 1].into());
+        // Shift+empty keeps the selection, plain empty clears.
+        pointer_frames(&mut planner, click_frames(empty, egui::Modifiers::SHIFT));
+        assert_eq!(planner.selected, [0, 1].into());
+        pointer_frames(&mut planner, click_frames(empty, egui::Modifiers::NONE));
+        assert!(planner.selected.is_empty());
+        // Any selected plan's red X removes the whole
+        // selection. A's X sits outside its box top-right.
+        planner.selected = [0, 1].into();
+        pointer_frames(
+            &mut planner,
+            click_frames(egui::pos2(322.0, 278.0), egui::Modifiers::NONE),
+        );
+        assert!(planner.placements.is_empty());
+        assert!(planner.selected.is_empty());
+    }
+
+    #[test]
+    fn dragging_selected_plan_moves_whole_selection() {
+        let mut planner = MapPlanner {
+            placements: vec![
+                placement_at("A", [-100.0, 0.0], 0.0, -10.0),
+                placement_at("B", [100.0, 0.0], 0.0, -20.0),
+                placement_at("C", [0.0, -150.0], 0.0, -30.0),
+            ],
+            selected: [0, 1].into(),
+            ..Default::default()
+        };
+        let drag = |from: egui::Pos2, to: egui::Pos2| {
+            let mid = from + (to - from) * 0.5;
+            vec![
+                (vec![egui::Event::PointerMoved(from)], egui::Modifiers::NONE),
+                (
+                    vec![egui::Event::PointerButton {
+                        pos: from,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    egui::Modifiers::NONE,
+                ),
+                (vec![egui::Event::PointerMoved(mid)], egui::Modifiers::NONE),
+                (vec![egui::Event::PointerMoved(to)], egui::Modifiers::NONE),
+                (
+                    vec![egui::Event::PointerButton {
+                        pos: to,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    egui::Modifiers::NONE,
+                ),
+            ]
+        };
+        pointer_frames(
+            &mut planner,
+            drag(egui::pos2(300.0, 300.0), egui::pos2(340.0, 280.0)),
+        );
+        // Both selected plans moved by the same amount, the
+        // unselected plan and the selection are unchanged.
+        assert_eq!(planner.selected, [0, 1].into());
+        let delta_a = [
+            planner.placements[0].position[0] + 100.0,
+            planner.placements[0].position[1],
+        ];
+        assert!(delta_a[0] > 0.0 && delta_a[1] > 0.0, "{delta_a:?}");
+        assert_eq!(
+            planner.placements[1].position,
+            [100.0 + delta_a[0], delta_a[1]]
+        );
+        assert_eq!(planner.placements[2].position, [0.0, -150.0]);
+        // Dragging an unselected plan selects just it.
+        let before = planner.placements[0].position;
+        pointer_frames(
+            &mut planner,
+            drag(egui::pos2(400.0, 450.0), egui::pos2(440.0, 430.0)),
+        );
+        assert_eq!(planner.selected, [2].into());
+        assert_eq!(planner.placements[0].position, before);
+        assert_ne!(planner.placements[2].position, [0.0, -150.0]);
     }
 
     #[test]
@@ -1710,7 +2196,7 @@ mod tests {
         snapshot.name = "Changed".into();
         assert!(planner.place_snapshot(snapshot, [-50.0, 60.0]));
         assert_eq!(planner.placements.len(), 2);
-        assert_eq!(planner.selected, Some(1));
+        assert_eq!(planner.selected, [1].into());
         assert_eq!(planner.placements[0].name, "Home");
         assert_eq!(planner.placements[0].position, [100.0, 200.0]);
         assert_eq!(planner.placements[0].depth, -42.0);
