@@ -141,12 +141,28 @@ pub(crate) struct MapPlanner {
     pub(crate) dirty: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
 enum DragKind {
-    /// Dragging the placement at this index.
-    Move(usize),
-    /// Dragging this placement's rotate handle.
-    Rotate(usize),
+    Move,
+    Rotate(RotateDrag),
+}
+
+/// A rotate-handle drag in progress. The whole selection
+/// rotates around its centre (`pivot`), by the angle the
+/// pointer has swept around that centre since the press, so
+/// relative positions and rotations are preserved exactly
+/// however far the drag goes. Starts are frozen at the press
+/// so each frame recomputes from the same base.
+#[derive(Clone)]
+struct RotateDrag {
+    /// Placement whose handle was grabbed; Shift snapping
+    /// snaps this plan's rotation to 15 degrees.
+    grabbed: usize,
+    pivot: [f32; 2],
+    /// Pointer angle around `pivot` at the press, degrees.
+    start_angle_deg: f32,
+    /// (index, position, rotation) per selected placement.
+    starts: Vec<(usize, [f32; 2], f32)>,
 }
 
 pub(crate) fn snap_rotation(degrees: f32, shift: bool) -> f32 {
@@ -239,11 +255,15 @@ fn selection_geometry(
     }
 }
 
-/// Plan rotation that points its local +Z axis (and so the
-/// rotate handle) along a world X/Z offset from the plan
-/// centre to the pointer.
-fn rotation_for_handle_pointer(offset: [f32; 2]) -> f32 {
-    offset[1].atan2(offset[0]).to_degrees() - 90.0
+/// Rotate a world X/Z point around `pivot` by `delta_deg`,
+/// in the same direction as placement rotation.
+fn rotate_point(point: [f32; 2], pivot: [f32; 2], delta_deg: f32) -> [f32; 2] {
+    let (sin, cos) = delta_deg.to_radians().sin_cos();
+    let offset = [point[0] - pivot[0], point[1] - pivot[1]];
+    [
+        pivot[0] + offset[0] * cos - offset[1] * sin,
+        pivot[1] + offset[0] * sin + offset[1] * cos,
+    ]
 }
 
 impl MapPlanPlacement {
@@ -657,6 +677,76 @@ impl MapPlanner {
             self.selected.insert(index);
         }
     }
+    /// Mean position of the selected placements: the pivot
+    /// group rotation turns around, so a single selected plan
+    /// rotates in place exactly as before.
+    fn selection_centre(&self) -> Option<[f32; 2]> {
+        let mut centre = [0.0, 0.0];
+        let mut count = 0.0;
+        for index in &self.selected {
+            if let Some(placement) = self.placements.get(*index) {
+                centre[0] += placement.position[0];
+                centre[1] += placement.position[1];
+                count += 1.0;
+            }
+        }
+        (count > 0.0).then(|| [centre[0] / count, centre[1] / count])
+    }
+    /// Rotate every selected placement around `pivot` by
+    /// `delta_deg`, positions and rotations together, so the
+    /// group's layout is preserved.
+    fn rotate_selection(&mut self, delta_deg: f32, pivot: [f32; 2]) {
+        for index in &self.selected {
+            if let Some(placement) = self.placements.get_mut(*index) {
+                placement.position = rotate_point(placement.position, pivot, delta_deg);
+                placement.rotation_deg = (placement.rotation_deg + delta_deg).rem_euclid(360.0);
+            }
+        }
+    }
+    fn begin_rotate(&self, grabbed: usize, pointer_world: [f32; 2]) -> RotateDrag {
+        let pivot = self
+            .selection_centre()
+            .unwrap_or_else(|| self.placements[grabbed].position);
+        RotateDrag {
+            grabbed,
+            pivot,
+            start_angle_deg: (pointer_world[1] - pivot[1])
+                .atan2(pointer_world[0] - pivot[0])
+                .to_degrees(),
+            starts: self
+                .selected
+                .iter()
+                .filter_map(|index| {
+                    self.placements
+                        .get(*index)
+                        .map(|placement| (*index, placement.position, placement.rotation_deg))
+                })
+                .collect(),
+        }
+    }
+    fn apply_rotate_drag(&mut self, drag: &RotateDrag, pointer_world: [f32; 2], shift: bool) {
+        let angle = (pointer_world[1] - drag.pivot[1])
+            .atan2(pointer_world[0] - drag.pivot[0])
+            .to_degrees();
+        let mut delta = angle - drag.start_angle_deg;
+        if shift {
+            // Snap the grabbed plan's rotation to 15 degrees
+            // and rotate the rest by the same amount.
+            if let Some((_, _, start_rotation)) = drag
+                .starts
+                .iter()
+                .find(|(index, _, _)| *index == drag.grabbed)
+            {
+                delta = snap_rotation(start_rotation + delta, true) - start_rotation;
+            }
+        }
+        for (index, start_position, start_rotation) in &drag.starts {
+            if let Some(placement) = self.placements.get_mut(*index) {
+                placement.position = rotate_point(*start_position, drag.pivot, delta);
+                placement.rotation_deg = (start_rotation + delta).rem_euclid(360.0);
+            }
+        }
+    }
     /// Remove every selected placement at once.
     pub(crate) fn delete_selected(&mut self) {
         if self.selected.is_empty() {
@@ -983,10 +1073,11 @@ impl MapPlanner {
                     moved = true;
                 }
             }
-            // Left/Right rotate 1 degree; Shift snaps the
-            // first selected plan to the next 15 degree step
-            // in that direction and rotates the rest by the
-            // same amount, preserving relative rotations.
+            // Left/Right rotate the selection 1 degree around
+            // its centre; Shift snaps the first selected plan
+            // to the next 15 degree step in that direction and
+            // rotates the rest by the same amount, preserving
+            // relative positions and rotations.
             let shift = ctx.input(|input| input.modifiers.shift);
             for (key, direction) in [(egui::Key::ArrowLeft, -1.0), (egui::Key::ArrowRight, 1.0)] {
                 if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, key))
@@ -1007,11 +1098,8 @@ impl MapPlanner {
                     } else {
                         direction
                     };
-                    for index in &self.selected {
-                        if let Some(placement) = self.placements.get_mut(*index) {
-                            placement.rotation_deg =
-                                (placement.rotation_deg + delta).rem_euclid(360.0);
-                        }
+                    if let Some(pivot) = self.selection_centre() {
+                        self.rotate_selection(delta, pivot);
                     }
                     moved = true;
                 }
@@ -1142,7 +1230,9 @@ impl MapPlanner {
                 return true;
             }
             if let Some(index) = self.handle_hit(mouse, screen, false) {
-                self.dragging = Some(DragKind::Rotate(index));
+                // Any selected plan's handle rotates the
+                // whole selection around its centre.
+                self.dragging = Some(DragKind::Rotate(self.begin_rotate(index, press_world)));
                 return true;
             }
             if let Some(index) = self.hit(press_world, scale) {
@@ -1152,7 +1242,7 @@ impl MapPlanner {
                     // was added to it.
                     self.toggle_selected(index);
                     if self.selected.contains(&index) {
-                        self.dragging = Some(DragKind::Move(index));
+                        self.dragging = Some(DragKind::Move);
                     }
                 } else {
                     // Dragging a selected plan keeps the
@@ -1161,16 +1251,16 @@ impl MapPlanner {
                     if !self.selected.contains(&index) {
                         self.select_only(index);
                     }
-                    self.dragging = Some(DragKind::Move(index));
+                    self.dragging = Some(DragKind::Move);
                 }
                 return true;
             }
         }
         if response.dragged()
-            && let Some(kind) = self.dragging
+            && let Some(kind) = self.dragging.clone()
         {
             match kind {
-                DragKind::Move(_) => {
+                DragKind::Move => {
                     let delta = ctx.input(|input| input.pointer.delta());
                     for index in &self.selected {
                         if let Some(placement) = self.placements.get_mut(*index) {
@@ -1179,14 +1269,8 @@ impl MapPlanner {
                         }
                     }
                 }
-                DragKind::Rotate(index) => {
-                    if let Some(placement) = self.placements.get_mut(index) {
-                        let angle = rotation_for_handle_pointer([
-                            world[0] - placement.position[0],
-                            world[1] - placement.position[1],
-                        ]);
-                        placement.rotation_deg = snap_rotation(angle, shift);
-                    }
+                DragKind::Rotate(drag) => {
+                    self.apply_rotate_drag(&drag, world, shift);
                 }
             }
             self.dirty = true;
@@ -1582,11 +1666,6 @@ mod tests {
             geometry.delete,
             geometry.corners[2] + egui::vec2(11.31, -11.31),
         );
-
-        // Dragging the handle points the local top edge at the
-        // pointer: up keeps 0 degrees, right is -90 (270).
-        assert_eq!(rotation_for_handle_pointer([0.0, 1.0]), 0.0);
-        assert_eq!(rotation_for_handle_pointer([1.0, 0.0]), -90.0);
     }
 
     #[test]
@@ -2157,6 +2236,173 @@ mod tests {
         assert_eq!(planner.selected, [2].into());
         assert_eq!(planner.placements[0].position, before);
         assert_ne!(planner.placements[2].position, [0.0, -150.0]);
+    }
+
+    #[test]
+    fn rotate_arrows_orbit_whole_selection_around_its_centre() {
+        let mut planner = MapPlanner {
+            placements: vec![
+                placement_at("A", [0.0, 0.0], 10.0, -10.0),
+                placement_at("B", [100.0, 0.0], 40.0, -20.0),
+                placement_at("C", [200.0, 0.0], 70.0, -30.0),
+            ],
+            selected: [0, 1].into(),
+            ..Default::default()
+        };
+        let close = |actual: [f32; 2], expected: [f32; 2]| {
+            assert!(
+                (actual[0] - expected[0]).abs() < 0.01 && (actual[1] - expected[1]).abs() < 0.01,
+                "{actual:?} != {expected:?}"
+            );
+        };
+        // One degree around the centre [50, 0]: positions
+        // orbit, rotations and their difference are kept, the
+        // unselected plan does not move.
+        press(&mut planner, egui::Key::ArrowRight, egui::Modifiers::NONE);
+        let (sin, cos) = 1.0_f32.to_radians().sin_cos();
+        close(
+            planner.placements[0].position,
+            [50.0 - 50.0 * cos, -50.0 * sin],
+        );
+        close(
+            planner.placements[1].position,
+            [50.0 + 50.0 * cos, 50.0 * sin],
+        );
+        assert_eq!(planner.placements[0].rotation_deg, 11.0);
+        assert_eq!(planner.placements[1].rotation_deg, 41.0);
+        assert_eq!(planner.placements[2].position, [200.0, 0.0]);
+        assert_eq!(planner.placements[2].rotation_deg, 70.0);
+        // Shift snaps the first selected plan to 15 degrees
+        // and orbits the group by the same 4 degrees.
+        press(&mut planner, egui::Key::ArrowRight, egui::Modifiers::SHIFT);
+        let (sin, cos) = 5.0_f32.to_radians().sin_cos();
+        close(
+            planner.placements[0].position,
+            [50.0 - 50.0 * cos, -50.0 * sin],
+        );
+        close(
+            planner.placements[1].position,
+            [50.0 + 50.0 * cos, 50.0 * sin],
+        );
+        assert_eq!(planner.placements[0].rotation_deg, 15.0);
+        assert_eq!(planner.placements[1].rotation_deg, 45.0);
+        // A single selected plan rotates in place.
+        planner.select_only(2);
+        press(&mut planner, egui::Key::ArrowLeft, egui::Modifiers::NONE);
+        assert_eq!(planner.placements[2].position, [200.0, 0.0]);
+        assert_eq!(planner.placements[2].rotation_deg, 69.0);
+    }
+
+    #[test]
+    fn rotate_handle_drag_rotates_whole_selection() {
+        let mut planner = MapPlanner {
+            placements: vec![
+                placement_at("A", [0.0, 0.0], 10.0, -10.0),
+                placement_at("B", [100.0, 0.0], 40.0, -20.0),
+            ],
+            selected: [0, 1].into(),
+            ..Default::default()
+        };
+        // Press north of the centre [50, 0], drag to 45
+        // degrees further around it.
+        let drag = planner.begin_rotate(0, [50.0, 50.0]);
+        planner.apply_rotate_drag(&drag, [0.0, 50.0], false);
+        let offset = 50.0 / 2.0_f32.sqrt();
+        for (placement, expected, rotation) in [
+            (&planner.placements[0], [50.0 - offset, -offset], 55.0),
+            (&planner.placements[1], [50.0 + offset, offset], 85.0),
+        ] {
+            assert!(
+                (placement.position[0] - expected[0]).abs() < 0.01
+                    && (placement.position[1] - expected[1]).abs() < 0.01,
+                "{:?} != {expected:?}",
+                placement.position
+            );
+            assert!((placement.rotation_deg - rotation).abs() < 0.01);
+        }
+        // Shift snaps the grabbed plan to 15 degrees: a 3
+        // degree sweep from 10 degrees rotates the group 5.
+        let mut planner = MapPlanner {
+            placements: vec![
+                placement_at("A", [0.0, 0.0], 10.0, -10.0),
+                placement_at("B", [100.0, 0.0], 40.0, -20.0),
+            ],
+            selected: [0, 1].into(),
+            ..Default::default()
+        };
+        let drag = planner.begin_rotate(0, [50.0, 50.0]);
+        let (sin, cos) = 93.0_f32.to_radians().sin_cos();
+        planner.apply_rotate_drag(&drag, [50.0 + 50.0 * cos, 50.0 * sin], true);
+        assert_eq!(planner.placements[0].rotation_deg, 15.0);
+        assert_eq!(planner.placements[1].rotation_deg, 45.0);
+        let (sin, cos) = 5.0_f32.to_radians().sin_cos();
+        assert!((planner.placements[0].position[0] - (50.0 - 50.0 * cos)).abs() < 0.01);
+        assert!((planner.placements[0].position[1] + 50.0 * sin).abs() < 0.01);
+    }
+
+    #[test]
+    fn dragging_rotate_handle_rotates_whole_selection_on_map() {
+        let mut planner = MapPlanner {
+            placements: vec![
+                placement_at("A", [-100.0, 0.0], 0.0, -10.0),
+                placement_at("B", [100.0, 0.0], 0.0, -20.0),
+            ],
+            selected: [0, 1].into(),
+            ..Default::default()
+        };
+        // Press A's rotate handle at screen (300, 269), world
+        // [-100, 31], and drag to world [-31, -100]: exactly
+        // 90 degrees around the selection centre [0, 0].
+        let frames = vec![
+            (
+                vec![egui::Event::PointerMoved(egui::pos2(300.0, 269.0))],
+                egui::Modifiers::NONE,
+            ),
+            (
+                vec![egui::Event::PointerButton {
+                    pos: egui::pos2(300.0, 269.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                egui::Modifiers::NONE,
+            ),
+            (
+                vec![egui::Event::PointerMoved(egui::pos2(305.0, 275.0))],
+                egui::Modifiers::NONE,
+            ),
+            (
+                vec![egui::Event::PointerMoved(egui::pos2(369.0, 400.0))],
+                egui::Modifiers::NONE,
+            ),
+            (
+                vec![egui::Event::PointerButton {
+                    pos: egui::pos2(369.0, 400.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                egui::Modifiers::NONE,
+            ),
+        ];
+        pointer_frames(&mut planner, frames);
+        assert_eq!(planner.selected, [0, 1].into());
+        for (placement, expected) in [
+            (&planner.placements[0], [0.0, -100.0]),
+            (&planner.placements[1], [0.0, 100.0]),
+        ] {
+            assert!(
+                (placement.position[0] - expected[0]).abs() < 0.1
+                    && (placement.position[1] - expected[1]).abs() < 0.1,
+                "{:?} != {expected:?}",
+                placement.position
+            );
+            assert!(
+                (placement.rotation_deg - 90.0).abs() < 0.1,
+                "{}",
+                placement.rotation_deg
+            );
+        }
     }
 
     #[test]
