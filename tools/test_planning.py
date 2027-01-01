@@ -98,7 +98,7 @@ class PlanningExtractionTests(unittest.TestCase):
             )
             self.assertEqual(
                 result["scanner"],
-                {"range": [90, 30, 20], "interval": [2, 12, 3], "upgrade_slots": 3},
+                {"range": [90, 30, 20], "interval": [2, 12, 3], "upgrade_slots": 3, "targets": []},
             )
             self.assertEqual(result["default_blueprints"], ["Ore"])
             self.assertTrue(result["databox_sites_present"])
