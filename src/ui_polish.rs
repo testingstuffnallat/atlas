@@ -3478,43 +3478,34 @@ pub fn stat_rows(ui: &mut egui::Ui, rows: &[(String, Option<&str>, String)]) {
     let gap = ROW_GAP;
     let available = ui.available_width().max(64.0);
     let usable = (available - gap - 8.0).max(48.0);
-    // Longest label cell, including its badge when it has one,
-    // so the badge sits beside the label whenever the panel
-    // allows both.
-    let longest_label = rows
+    // Value column sized to the longest value, never wrapping it
+    // per character; label column takes the remainder. Values are
+    // short in Inspect, so cap the share and truncate only a
+    // value too long for its column.
+    let longest_value = rows
         .iter()
-        .map(|(label, badge_text, _)| {
-            text_width(ui, label)
-                + badge_text.map_or(0.0, |text| {
-                    SPACE_SM + text_width(ui, text) + BADGE_HORIZONTAL_PADDING
-                })
-        })
+        .map(|(_, _, value)| text_width(ui, value))
         .fold(0.0_f32, f32::max);
-    // At least the larger share for labels, more when the longest
-    // label needs it, but always leave a usable value column.
-    let label_share = usable * 0.58;
-    let label_cap = (usable - 36.0).max(label_share);
-    let label_width = (longest_label + TEXT_PAD).max(label_share).min(label_cap);
-    let value_width = (usable - label_width).max(24.0);
+    let value_width = (longest_value + TEXT_PAD)
+        .clamp(36.0, (usable * 0.45).max(36.0))
+        .min(usable - 48.0)
+        .max(24.0);
+    let label_width = (usable - value_width).max(48.0);
     for (index, (label, badge_text, value)) in rows.iter().enumerate() {
-        let label_text_width = text_width(ui, label).min(label_width);
-        let label_height = wrapped_text_height(
-            ui,
-            egui::WidgetText::from(label.as_str()),
-            label_width,
-            egui::TextStyle::Body,
-        );
-        let value_height = wrapped_text_height(
-            ui,
-            egui::WidgetText::from(value.as_str()),
-            value_width,
-            egui::TextStyle::Body,
-        );
-        // Badge beside the label when both fit the label column,
-        // below it when they do not; never squeezed.
+        let label_text_width = text_width(ui, label);
         let badge_width = badge_text.map(|text| text_width(ui, text) + BADGE_HORIZONTAL_PADDING);
         let badge_beside =
             badge_width.is_some_and(|width| label_text_width + SPACE_SM + width <= label_width);
+        let label_height = wrapped_text_height(
+            ui,
+            egui::WidgetText::from(label.as_str()),
+            if badge_beside {
+                label_text_width
+            } else {
+                label_width
+            },
+            egui::TextStyle::Body,
+        );
         let badge_height = if badge_text.is_some() {
             wrapped_text_height(
                 ui,
@@ -3530,6 +3521,12 @@ pub fn stat_rows(ui: &mut egui::Ui, rows: &[(String, Option<&str>, String)]) {
         } else {
             label_height.max(badge_height)
         };
+        let value_height = wrapped_text_height(
+            ui,
+            egui::WidgetText::from(value.as_str()),
+            f32::INFINITY,
+            egui::TextStyle::Body,
+        );
         let row_height = label_cell_height.max(value_height) + 4.0;
         let (rect, _) =
             ui.allocate_exact_size(egui::vec2(available, row_height), egui::Sense::hover());
@@ -3538,23 +3535,24 @@ pub fn stat_rows(ui: &mut egui::Ui, rows: &[(String, Option<&str>, String)]) {
                 .rect_filled(rect, 2.0, ui.visuals().faint_bg_color);
         }
         let inner = rect.shrink2(egui::vec2(4.0, 2.0));
-        let label_rect = egui::Rect::from_min_size(
-            inner.min,
-            egui::vec2(
-                if badge_beside {
-                    label_text_width
-                } else {
-                    label_width
-                },
-                label_height,
-            ),
-        );
-        ui.put(
-            label_rect,
-            egui::Label::new(label.as_str())
-                .wrap_mode(egui::TextWrapMode::Wrap)
-                .halign(egui::Align::Min),
-        );
+        // Paint the label manually, left-aligned: a sized egui
+        // Label centres its text in the slot.
+        let mut job = egui::WidgetText::from(label.as_str())
+            .into_layout_job(
+                ui.style(),
+                egui::FontSelection::Style(egui::TextStyle::Body),
+                egui::Align::Min,
+            )
+            .as_ref()
+            .clone();
+        job.wrap.max_width = if badge_beside {
+            label_text_width
+        } else {
+            label_width
+        };
+        let galley = ui.painter().layout_job(job);
+        ui.painter()
+            .galley(inner.min, galley, ui.visuals().text_color());
         if let Some(badge_text) = badge_text {
             let badge_rect = if badge_beside {
                 egui::Rect::from_min_size(
@@ -3564,7 +3562,7 @@ pub fn stat_rows(ui: &mut egui::Ui, rows: &[(String, Option<&str>, String)]) {
             } else {
                 egui::Rect::from_min_size(
                     egui::pos2(inner.left(), inner.top() + label_height + SPACE_XS),
-                    egui::vec2(label_width, badge_height),
+                    egui::vec2(badge_width.unwrap_or(label_width).min(label_width), badge_height),
                 )
             };
             let mut child = ui.new_child(
@@ -3575,15 +3573,10 @@ pub fn stat_rows(ui: &mut egui::Ui, rows: &[(String, Option<&str>, String)]) {
             badge(&mut child, badge_text, MUTED());
         }
         let value_rect = egui::Rect::from_min_size(
-            egui::pos2(inner.left() + label_width + gap, inner.top()),
+            egui::pos2(inner.right() - value_width, inner.top()),
             egui::vec2(value_width, value_height),
         );
-        ui.put(
-            value_rect,
-            egui::Label::new(value.as_str())
-                .wrap_mode(egui::TextWrapMode::Wrap)
-                .halign(egui::Align::Min),
-        );
+        paint_truncated(ui, value_rect, RichText::new(value.as_str()), true);
     }
 }
 
@@ -5838,12 +5831,12 @@ mod tests {
                                 (
                                     "Power Production".to_owned(),
                                     Some("Reconstructed"),
-                                    "12".to_owned(),
+                                    "-126.2".to_owned(),
                                 ),
                                 (
                                     "Power Consumption".to_owned(),
                                     Some("Reconstructed"),
-                                    "3".to_owned(),
+                                    "10000".to_owned(),
                                 ),
                             ],
                         );
@@ -5887,6 +5880,36 @@ mod tests {
                 "{text:?} past panel edge: {pos:?} {size:?}"
             );
         }
+        // Labels left-aligned, values whole on one line, badges
+        // never overlapping the next row's label.
+        let label_pos = texts
+            .iter()
+            .find(|(text, _, _)| text == "Power Production")
+            .unwrap()
+            .1;
+        assert!(label_pos.x < 24., "label not left: {label_pos:?}");
+        for value in ["-126.2", "10000"] {
+            let (_, _, size) = texts
+                .iter()
+                .find(|(text, _, _)| text == value)
+                .unwrap_or_else(|| panic!("{value} split or missing: {texts:?}"));
+            assert!(size.y < 30., "{value} wrapped: {size:?}");
+        }
+        let badge_bottoms: Vec<f32> = texts
+            .iter()
+            .filter(|(text, _, _)| text == "Reconstructed")
+            .map(|(_, pos, size)| pos.y + size.y)
+            .collect();
+        let second_label_y = texts
+            .iter()
+            .find(|(text, _, _)| text == "Power Consumption")
+            .unwrap()
+            .1
+            .y;
+        assert!(
+            badge_bottoms.iter().all(|bottom| *bottom <= second_label_y + 30.),
+            "badge overlaps next row: {badge_bottoms:?} vs {second_label_y}"
+        );
     }
 
     #[test]
