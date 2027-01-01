@@ -8,54 +8,47 @@
   An unofficial companion app for Subnautica and Below Zero.
 </p>
 
-Atlas contains a map, encyclopedia, crafting calculator, base planner and a few smaller tools, all built from data imported out of your own game installation. The program download does not include any assets so it all must be imported on first launch. All game and save data is read only
+Atlas contains a map, encyclopedia, crafting calculator, base planner and a few smaller tools, all built from data imported out of your own game installation. The program download does not include any assets so it all must be imported on first launch. All game and save data is read only.
 
 > [!NOTE]
-> Below Zero works for the 2D map, encyclopedia, crafting, base planning, events and tools. Below Zero saves, the 3D map and map object renders are not enabled yet. Below Zero also has no Saved Bases or Brine Pools, and its Low preset uses full terrain instead of scanner terrain.
+> Below Zero support lacks the extensive testing of the regular Subnautica side so there may be more inaccuracies and issues, but it does support most of the features Subnautica does, except certain unfinished features. 
 
 <p align="center">
   <img src="docs/screenshots/Map-Object.png" alt="Atlas map coloured by biome, with Data Box locations shown and one selected" width="100%"><br>
-  <sub>Map</sub>
 </p>
 
 <table>
   <tr>
     <td width="33%" valign="top">
       <img src="docs/screenshots/Map-Terrain.png" alt="Atlas map with terrain textures and the Aurora wreck"><br>
-      <sub>Terrain</sub>
     </td>
     <td width="33%" valign="top">
       <img src="docs/screenshots/Encyclopedia.png" alt="Encyclopedia entry for the Reaper Leviathan with its statistics"><br>
-      <sub>Encyclopedia</sub>
     </td>
     <td width="33%" valign="top">
       <img src="docs/screenshots/Crafting.png" alt="Crafting plan for the Neptune rocket broken down into raw materials"><br>
-      <sub>Crafting</sub>
     </td>
   </tr>
   <tr>
     <td width="33%" valign="top">
       <img src="docs/screenshots/BasePlanning.png" alt="A base being laid out in the 3D base planner"><br>
-      <sub>Base Planning</sub>
     </td>
     <td width="33%" valign="top">
       <img src="docs/screenshots/Progression.png" alt="Story progression in Tools, following the Sunbeam radio calls"><br>
-      <sub>Progression</sub>
     </td>
     <td width="33%" valign="top">
       <img src="docs/screenshots/Events.png" alt="Events screen showing a story event, its conditions and audio"><br>
-      <sub>Events</sub>
     </td>
   </tr>
 </table>
 
-- **Map** – Biome and depth layers, smaller caves, terrain textures and overlays. Show locations for objects, items and resources, including possible spawn slots, and inspect object details such as inventory or statistics. Loaded saves can show object icons, base/vehicle/Lifepod floor plans and PDA signals together or separately.
-- **Encyclopedia** – PDA entries and images. Item, creature and object information and statistics. Unlock requirements
-- **Crafting** – Choose items and quantities, get the raw materials and crafting steps. Can account for what a loaded save already has.
-- **Base Planning** – Create a base in 3D and check materials, structural integrity and power requirements. Bases can be saved, shared and exported as textured `.glb` 3D models. Interior placements may be a little buggy.
-- **Events** – View what triggers radio messages, story events, and game audio. Might be missing some audio connections.
+- **Map** – Biome and depth layers, smaller caves, terrain textures and overlays. Show locations for objects, items and resources, including possible spawn slots, and inspect object details such as object data and statistics. 
+- **Crafting** – Add any number of any item to tally up the total resources at every stage of crafting all the way down to the total raw resources.
+- **Base Planning** – Create a base in 3D and check required materials, structural integrity and power requirements. Bases can be saved, shared, and exported as textured `.glb` 3D models. Interior placements may be a little buggy.
 - **Tools** – Food/Water, Garden, Completion, Base Locations, Progression (Unfinished, off by default), Renewables, Saved Bases, Base Sharing, Blueprints, Power Generation and Commands (console commands extracted from your game, with parameters, allowed values, and Broken/Unregistered tags; descriptions and Broken tags are verified for Subnautica, Below Zero commands are extracted but not yet verified).
-- **Saves** – Load a save to see progress, inventories and objects, or bring a saved base into the planner.
+- **Encyclopedia** – Complete catalogue of PDA entries, images, and audio, item, creature and object information and statistics, and detailed unlock requirements
+- **Events** – View what triggers radio messages, story events, and game audio. Less relevant for regular players than the other tools.
+- **Saves** – Load a save to see progress, inventories and objects, or bring a saved base into the planner. Bases, vehicles, and the player are all shown on the map as well with detailed views allowing inspection of storage components and individual base pieces in bases and cyclops'.
 
 ## Download
 
@@ -72,12 +65,10 @@ Windows and Linux packages are built on their native operating systems, but game
 
 You do not need to install Python: Atlas bundles it, and can fetch its pinned private Python if the bundled copy cannot be used.
 
-**Upgrading from an older Atlas import:** imported data from before dataset format v2 is incompatible and must be reimported. Atlas opens Basic Setup prefilled with your previous choices, leaves the old dataset untouched until the new import succeeds, and keeps your saves, settings, preferences and markers. Budget the time and disk space for a fresh import.
-
 1. Extract the whole ZIP and keep the files together. Open **Atlas.app** (macOS), **Atlas.exe** (Windows) or **Atlas** (Linux).
-2. Point Atlas at your game installation. On macOS, select the whole **Subnautica.app** or **SubnauticaZero.app**, especially for audio import.
-3. In Basic Setup, choose a map preset — **Low** (fastest and smallest), **Standard** (the default) or **High** (finest terrain, slowest and largest) — and which feature cards to import, or open Advanced Setup for detailed choices. Setup may download extraction tools, pinned by version and checksum. Anything not selected on startup can be imported later from Import Data.
-4. Import runs in the background, with progress at the bottom of the window. First setup needs internet, disk space and can take some time. After that, Atlas works offline.
+2. Point Atlas at your game installation. On macOS, select the folder containing **Subnautica.app** or **SubnauticaZero.app**.
+3. In Basic Setup, choose a map preset (Low, Standard, or High) and which features to include, or open Advanced Setup for more detailed choices. The default selection is recommended for almost every use case. Setup may download extraction tools, pinned by version and checksum. Anything not selected on startup can be imported later from Import Data. 
+4. Import runs in the background allowing you to use any imported features while others finish, with progress at the bottom of the window. First setup needs internet, disk space and can take some time. After that, Atlas works offline.
 
 > [!WARNING]
 > Atlas is not notarized by Apple, so macOS may refuse to open it. If you downloaded it from here, move it to Applications and run:
@@ -90,11 +81,15 @@ You do not need to install Python: Atlas bundles it, and can fetch its pinned pr
 
 ## Using Atlas
 
-The two game icons floating at the bottom-right switch between Subnautica and Below Zero. Each game keeps its own imported data and settings. Switching does not wait for imports: an import keeps running in the background while you use the other game. Exports, map loads and data deletions still block switching until they finish. A game you have not imported yet shows an import icon instead; clicking it takes you to setup for that game.
+Atlas separates Subnautica and Below Zero via the game switcher in the bottom right, and because of this, each game requires a separate import which can be completed at any time and can be run in the background. This also separates any saved bases, recipe or progression between games.
 
-Most screens work the same for both games, using that game's data. Some things differ because the games differ: Below Zero has no Aurora or Sea Treader overlays, its map has land/ice and deep-biome views, and its base planner knows about the Control Room for example.
+Most screens work the same for both games, using that game's data. Certain unfinished features, namely the 3D Map and Save Loading, do not work in Below Zero at the moment.
 
-**Base Planning:** left-click places a piece, right-click removes, **R** rotates, **↑/↓** change layer, **Esc** deselects. Undo/redo and copy/cut/paste use Cmd on macOS, Ctrl elsewhere. Plans only save when you save them, as a whole workspace or one base at a time, and can be shared as a single `.atlasplan` file or exported as a textured `.glb` 3D model. The planner ignores terrain and does not reproduce every placement or power rule. Details and known limits: [docs/BASE_BUILDING_RULES.md](docs/BASE_BUILDING_RULES.md), [docs/BASE_PLACEMENT_RULES.md](docs/BASE_PLACEMENT_RULES.md).
+**Map** contains several overlays and options for displaying essentially anything from the game that you require. All placed objects and spawn slots are loaded into the program from game data and can be used to find things such as PDAs, Data Boxes, Fragments, Resources, and Fauna among other things. Object and slot data also contain technical details including the chance of each resource spawning in any given slot, providing very precise details if you require it.
+
+**Base Planning** imports base pieces and placement rules directly from your game installation, and hence is by design as accurate as possible, providing detailed power generation and integrity rules. Floor plans of individual base pieces and their connectors, alongside interior and exterior pieces, are rendered from game assets as well, and hence provides a realistic base footprint visible in both the Base Planner and on the map. Bases can be shared via an .atlasplan file, or can be exported as 3D models. 
+
+**Global Search** can be shown with Ctrl/Cmd+K and can be used to search across every screen for essentially every item, bringing you to the correct location for what you select. You can use keywords such as Craft, Inspect, Show, Enable, Place, and more, alongside parameters where supported, allowing combinations such as "Craft 20 Cyclops" if you'd ever want to do that for any reason. Global Search can also toggle any Atlas settings and perform actions through switching to the secondary results via tab. Can take a few secs to index on first use but after that it is instant.
 
 **Import Data** imports, replaces or deletes individual sections (Entries, Images, Recipes, Item Icons, Event Audio, map detail), so you only redo what changed. Keep imported data and saves to yourself.
 
@@ -111,11 +106,18 @@ The **Imported Data Folder** choice in Basic Setup and Settings can change this 
 
 </details>
 
-### Unfinished features
+### Unfinished Features
 
 Off by default under **Settings → Unfinished**: **3D Map**, **Object Renders** (import models first), **Precursor Arches**, **Brine Pools**, **Blueprint Fragments**, **Mesh Depth** ([docs](docs/MESH_DEPTH.md)), **Biome Mesh** ([docs](docs/BIOME_MESH.md)), and **Temperature**. Precursor Arches, Brine Pools and Mesh Depth also need their Unfinished imports. **MCP** ([docs](docs/MCP.md)) is off by default under **Settings → Debug**. These may be laggy or glitchy. **Progression** is also unfinished and off by default: enable it under **Settings → Unfinished → Progression** to show it in Tools. Events import either way.
 
-**Settings → Debug → Prefer IDs** shows TechType or internal IDs and names instead of titles in list items and entries where that identity is available, with numeric IDs in brackets, for example `PrecursorIonCrystal [42]`. It only changes labels, search still matches titles and IDs, and your own names for markers, plans and sites stay as written.
+### Debug Settings
+
+There are a variety of debug settings used for testing features, some users may find these useful. These include:
+- A locally hosted web map which can allow using Atlas' Map on any device with a web browser and is on the same network.
+- Fine control of the depth map appearance with a number of presets
+- MCP for AI control of Atlas
+
+Though these and the other settings there are also not polished features, please submit issues if you run into any serious issues with them.
 
 ### What import runs
 
