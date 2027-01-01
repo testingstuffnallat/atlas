@@ -305,6 +305,10 @@ pub struct Planner {
     pending_models: VecDeque<PreparedModel>,
     share_picker: Option<std::sync::mpsc::Receiver<Result<Option<String>, String>>>,
     pending_shares: VecDeque<(String, Plan)>,
+    /// Frozen whole-plan snapshots queued by Add to Map for the
+    /// app to place on the 2D Map. Queued rather than placed
+    /// here because the planner does not own the map.
+    pending_map_snapshots: VecDeque<crate::map_screen::planner::MapPlanSnapshot>,
     model_export: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     /// Adjusted destination of the running export, reserved so a
     /// queued export cannot silently overwrite its result.
@@ -395,6 +399,7 @@ impl Planner {
             pending_models: VecDeque::new(),
             share_picker: None,
             pending_shares: VecDeque::new(),
+            pending_map_snapshots: VecDeque::new(),
             model_export: None,
             active_model_destination: None,
             history: edit::History::default(),
@@ -3544,6 +3549,52 @@ impl Planner {
         self.right_panel = right_panel;
         import
     }
+    /// Frozen snapshot of the whole current plan for the 2D
+    /// Map, or `None` when the plan has no pieces. The copy is
+    /// deep: later planner edits never update it. Disabled
+    /// partitions fold into the attachments so partition pieces
+    /// do not vanish, and the plan depth (positive metres below
+    /// the surface) becomes the signed world Y the Map stores.
+    fn map_snapshot(&self) -> Option<crate::map_screen::planner::MapPlanSnapshot> {
+        if self.plan.placements.is_empty() && self.plan.free_placements.is_empty() {
+            return None;
+        }
+        let name = match self.plan.base_names.values().collect::<Vec<_>>().as_slice() {
+            [only] if !only.trim().is_empty() => (*only).clone(),
+            _ => "Base Plan".to_owned(),
+        };
+        let mut attachments = (*self.plan.attachments).clone();
+        attachments.extend(self.plan.disabled_partitions.iter().cloned());
+        Some(crate::map_screen::planner::MapPlanSnapshot {
+            name,
+            depth: if self.plan.depth == 0. {
+                0.
+            } else {
+                -self.plan.depth
+            },
+            placements: (*self.plan.placements).clone(),
+            attachments,
+            free_placements: (*self.plan.free_placements).clone(),
+        })
+    }
+    /// Queue the current plan for the Map; false when empty.
+    fn queue_map_snapshot(&mut self) -> bool {
+        match self.map_snapshot() {
+            Some(snapshot) => {
+                self.pending_map_snapshots.push_back(snapshot);
+                true
+            }
+            None => false,
+        }
+    }
+    pub(crate) fn has_pending_map_snapshots(&self) -> bool {
+        !self.pending_map_snapshots.is_empty()
+    }
+    pub(crate) fn take_pending_map_snapshots(
+        &mut self,
+    ) -> VecDeque<crate::map_screen::planner::MapPlanSnapshot> {
+        std::mem::take(&mut self.pending_map_snapshots)
+    }
     pub fn ui(&mut self, ctx: &egui::Context, frame: &eframe::Frame) -> bool {
         self.poll_model_export(ctx);
         self.ensure_loaded();
@@ -3593,11 +3644,38 @@ impl Planner {
                     )
                 }
             });
+            // Floating Add to Map button, bottom-right of the
+            // planner viewport; hidden while the plan is empty.
+            // Its rect is excluded from the viewport interaction
+            // below so a click on it cannot place, remove or
+            // orbit a piece underneath.
+            let add_to_map_rect = (!self.plan.placements.is_empty()
+                || !self.plan.free_placements.is_empty())
+            .then(|| {
+                let available = ui.available_rect_before_wrap();
+                let text = ui.painter().layout_no_wrap(
+                    "Add to Map".to_owned(),
+                    egui::TextStyle::Button.resolve(ui.style()),
+                    egui::Color32::PLACEHOLDER,
+                );
+                let size = text.size() + ui.spacing().button_padding * 2.0;
+                egui::Rect::from_min_size(
+                    egui::pos2(
+                        available.right() - size.x - 12.0,
+                        available.bottom() - size.y - 12.0,
+                    ),
+                    size,
+                )
+            });
+            let excluded: Vec<egui::Rect> = [floorplan_rect, add_to_map_rect]
+                .into_iter()
+                .flatten()
+                .collect();
             let input = self.view.interact_excluding(
                 ui,
                 &instances,
                 self.level as f32 * rules::CELL_SIZE[1],
-                floorplan_rect,
+                &excluded,
             );
             if input.rotate {
                 self.rotate_selection();
@@ -4045,6 +4123,16 @@ impl Planner {
                         self.plan.disabled_partitions.len(),
                     );
                 });
+            }
+            if let Some(rect) = add_to_map_rect
+                && ui
+                    .put(rect, egui::Button::new("Add to Map"))
+                    .hover_text_once(
+                        "Place a frozen copy of the current plan on the Map at its centre",
+                    )
+                    .clicked()
+            {
+                self.queue_map_snapshot();
             }
             if let Some(message) = self.message.visible(ui.ctx()) {
                 crate::ui_polish::painted_label(
@@ -4648,6 +4736,92 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn map_snapshot_is_frozen_named_and_depth_signed() {
+        let root =
+            std::env::temp_dir().join(format!("atlas-planner-map-snapshot-{}", std::process::id()));
+        let mut app = Planner::new(root.join("data"), root.join("state"));
+        // Empty plan queues nothing.
+        assert!(app.map_snapshot().is_none());
+        assert!(!app.queue_map_snapshot());
+        assert!(!app.has_pending_map_snapshots());
+
+        app.plan.placements.push(Placement {
+            id: 1,
+            base_id: 9,
+            tech: "BaseRoom".into(),
+            position: [10., 0., 20.],
+            ..Default::default()
+        });
+        app.plan.attachments.push(Attachment {
+            id: 2,
+            parent_id: 1,
+            tech: "Fabricator".into(),
+            ..Default::default()
+        });
+        app.plan.disabled_partitions.push(Attachment {
+            id: 3,
+            parent_id: 1,
+            tech: "Partition".into(),
+            ..Default::default()
+        });
+        app.plan.free_placements.push(FreePlacement {
+            id: 4,
+            base_id: 9,
+            tech: "SolarPanel".into(),
+            ..Default::default()
+        });
+        app.plan.depth = 42.;
+        app.plan.base_names.insert(9, "Home".into());
+
+        assert!(app.queue_map_snapshot());
+        assert!(app.has_pending_map_snapshots());
+        let mut queued = app.take_pending_map_snapshots();
+        assert_eq!(queued.len(), 1);
+        assert!(!app.has_pending_map_snapshots());
+        let snapshot = queued.pop_front().unwrap();
+        assert_eq!(snapshot.name, "Home");
+        // Planner depth is positive metres below the surface;
+        // the Map stores signed world Y.
+        assert_eq!(snapshot.depth, -42.);
+        assert_eq!(snapshot.placements.len(), 1);
+        // Disabled partitions fold into the attachments.
+        assert_eq!(
+            snapshot
+                .attachments
+                .iter()
+                .map(|a| a.id)
+                .collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+        assert_eq!(snapshot.free_placements.len(), 1);
+
+        // Later planner edits never update the frozen copy.
+        app.plan.placements[0].position[0] = 999.;
+        app.plan.placements.clear();
+        app.plan.attachments.clear();
+        app.plan.depth = 7.;
+        assert_eq!(snapshot.placements[0].position[0], 10.);
+        assert_eq!(snapshot.attachments.len(), 2);
+        assert_eq!(snapshot.depth, -42.);
+
+        // Zero or several base names fall back to Base Plan, and
+        // surface depth stays unsigned zero.
+        app.plan.placements.push(Placement {
+            id: 5,
+            tech: "BaseRoom".into(),
+            ..Default::default()
+        });
+        app.plan.depth = 0.;
+        app.plan.base_names.insert(10, "Other".into());
+        let snapshot = app.map_snapshot().unwrap();
+        assert_eq!(snapshot.name, "Base Plan");
+        assert_eq!(snapshot.depth, 0.);
+        assert!(!snapshot.depth.is_sign_negative());
+        app.plan.base_names.clear();
+        assert_eq!(app.map_snapshot().unwrap().name, "Base Plan");
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn selection_and_operating_assumptions_keep_cached_geometry() {
         let root = std::env::temp_dir().join(format!("atlas-planner-cache-{}", std::process::id()));

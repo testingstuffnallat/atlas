@@ -641,14 +641,15 @@ impl View {
         ui: &mut egui::Ui,
         instances: &[Instance],
         height: f32,
-        excluded: Option<egui::Rect>,
+        excluded: &[egui::Rect],
     ) -> Interaction {
         let response = ui.allocate_rect(visible_viewport(ui), egui::Sense::click_and_drag());
         let rect = response.rect;
-        // A floating control over the viewport owns its rectangle:
-        // dragging its slider must not orbit, zoom, place or remove.
-        let excluded_pointer = excluded.is_some_and(|excluded| {
-            ui.input(|i| {
+        // Floating controls over the viewport own their
+        // rectangles: dragging a slider or clicking a button
+        // there must not orbit, zoom, place or remove.
+        let excluded_pointer = ui.input(|i| {
+            excluded.iter().any(|excluded| {
                 i.pointer
                     .hover_pos()
                     .is_some_and(|pos| excluded.contains(pos))

@@ -3189,6 +3189,26 @@ impl DistributionApp {
             self.events.stop_audio();
         }
     }
+    /// Place any Add to Map snapshots queued by Base Planning
+    /// at the map centre (selected and persisted by the map
+    /// planner) and switch to the Map. While the map is still
+    /// loading the snapshots stay queued and the Map screen
+    /// shows its loading state; they place as soon as the map
+    /// exists. Returns true when snapshots were queued.
+    fn consume_pending_map_snapshots(&mut self) -> bool {
+        if !self.base_planner.has_pending_map_snapshots() {
+            return false;
+        }
+        if let Some(atlas) = self.atlas.as_mut() {
+            let centre = atlas.center;
+            let root = atlas.map_data_root.clone();
+            for snapshot in self.base_planner.take_pending_map_snapshots() {
+                atlas.map_planner.add_snapshot(snapshot, centre, &root);
+            }
+        }
+        self.screen = AppScreen::Map;
+        true
+    }
 }
 impl eframe::App for DistributionApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
@@ -3488,6 +3508,12 @@ impl eframe::App for DistributionApp {
             self.companion.add_site(position);
             self.screen = AppScreen::PlanningTools;
         }
+        // Snapshots queued while the map was loading place as
+        // soon as it exists, even if the user has since moved
+        // to another screen.
+        if self.atlas.is_some() {
+            self.consume_pending_map_snapshots();
+        }
         match self.screen {
             AppScreen::BasePlanning => {
                 if let Some(import) = failed_section_gate(ctx, "base-planning", "Base Planning") {
@@ -3496,8 +3522,13 @@ impl eframe::App for DistributionApp {
                             "base-planning".into(),
                         ));
                     }
-                } else if self.base_planner.ui(ctx, frame) {
-                    self.open_setup_screen(setup::Setup::section_import("base-planning".into()));
+                } else {
+                    let import = self.base_planner.ui(ctx, frame);
+                    if !self.consume_pending_map_snapshots() && import {
+                        self.open_setup_screen(setup::Setup::section_import(
+                            "base-planning".into(),
+                        ));
+                    }
                 }
             }
             AppScreen::Settings => self.settings(ctx),

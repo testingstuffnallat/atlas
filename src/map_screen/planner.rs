@@ -1,7 +1,8 @@
-//! Saved base-plan overlays on the Map: frozen snapshots of saved
-//! plans, placed at world scale, movable and rotatable (never
-//! resized), persistent across sessions. Interior pieces always
-//! show. No selection box is drawn around a placed plan.
+//! Base-plan overlays on the Map: frozen snapshots of the current
+//! Base Planning plan (added with its Add to Map button), placed
+//! at world scale, movable and rotatable (never resized),
+//! persistent across sessions. Interior pieces always show. No
+//! selection box is drawn around a placed plan.
 use super::*;
 use crate::base_planner_rules::{
     Attachment, FloorplanClass, FreePlacement, PieceCatalog, Placement,
@@ -20,12 +21,36 @@ pub(crate) struct MapPlanPlacement {
     /// Local X/Z centre of the composed footprint, frozen with
     /// the snapshot so later catalogue changes cannot shift it.
     pub(crate) origin: [f32; 2],
-    // Frozen snapshot: editing the saved plan afterwards does
+    // Frozen snapshot: editing the planner plan afterwards does
     // not change this placement.
     pub(crate) placements: Vec<Placement>,
     pub(crate) attachments: Vec<Attachment>,
     #[serde(default)]
     pub(crate) free_placements: Vec<FreePlacement>,
+}
+
+/// One frozen copy of the whole current Base Planning plan,
+/// queued by its Add to Map button. Later planner edits never
+/// update a snapshot already taken or placed.
+#[derive(Clone)]
+pub(crate) struct MapPlanSnapshot {
+    pub(crate) name: String,
+    /// Signed world Y in metres (negative below the surface),
+    /// matching `MapPlanPlacement::depth`. The planner's own
+    /// depth is positive metres below the surface, so the
+    /// snapshot negates it when taken.
+    pub(crate) depth: f32,
+    pub(crate) placements: Vec<Placement>,
+    /// Attachments with disabled partitions folded in, so
+    /// partition pieces do not vanish from the snapshot.
+    pub(crate) attachments: Vec<Attachment>,
+    pub(crate) free_placements: Vec<FreePlacement>,
+}
+
+impl MapPlanSnapshot {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.placements.is_empty() && self.free_placements.is_empty()
+    }
 }
 
 struct CachedPlan {
@@ -45,7 +70,6 @@ pub(crate) struct MapPlanner {
     cache: Vec<Option<CachedPlan>>,
     dragging: Option<DragKind>,
     pub(crate) dirty: bool,
-    status: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -287,31 +311,30 @@ impl MapPlanner {
             self.dirty = true;
         }
     }
-    fn add_snapshot(&mut self, name: String, plan: &serde_json::Value, centre: [f32; 2]) {
-        fn parse<T: serde::de::DeserializeOwned + Default>(
-            plan: &serde_json::Value,
-            key: &str,
-        ) -> T {
-            plan.get(key)
-                .cloned()
-                .and_then(|value| serde_json::from_value(value).ok())
-                .unwrap_or_default()
-        }
-        let placements: Vec<Placement> = parse(plan, "placements");
-        let mut attachments: Vec<Attachment> = parse(plan, "attachments");
-        // Disabled partitions are retained plan state; fold them
-        // in so partition pieces do not vanish from the snapshot.
-        attachments.extend(parse::<Vec<Attachment>>(plan, "disabled_partitions"));
-        let free_placements: Vec<FreePlacement> = parse(plan, "free_placements");
-        if placements.is_empty() && free_placements.is_empty() {
-            self.status = "That saved plan is empty.".into();
-            return;
+    /// Place a frozen snapshot at the map centre, select it and
+    /// persist it. Returns false for an empty snapshot.
+    pub(crate) fn add_snapshot(
+        &mut self,
+        snapshot: MapPlanSnapshot,
+        centre: [f32; 2],
+        root: &std::path::Path,
+    ) -> bool {
+        // The catalogue must be loaded before composing, or the
+        // frozen origin would fall back to the plan origin and
+        // the footprint would sit offset from its position.
+        self.ensure_catalogue(root);
+        self.place_snapshot(snapshot, centre)
+    }
+
+    fn place_snapshot(&mut self, snapshot: MapPlanSnapshot, centre: [f32; 2]) -> bool {
+        if snapshot.is_empty() {
+            return false;
         }
         let composed = crate::base_floorplan::compose(
             &self.pieces,
-            &placements,
-            &attachments,
-            &free_placements,
+            &snapshot.placements,
+            &snapshot.attachments,
+            &snapshot.free_placements,
             true,
             self.floorplan_version,
         );
@@ -337,86 +360,35 @@ impl MapPlanner {
             [0.0, 0.0]
         };
         self.placements.push(MapPlanPlacement {
-            name,
+            name: snapshot.name,
             position: centre,
             rotation_deg: 0.0,
-            depth: plan
-                .get("depth")
-                .and_then(|depth| depth.as_f64())
-                .unwrap_or(0.0) as f32,
+            depth: snapshot.depth,
             origin,
-            placements,
-            attachments,
-            free_placements,
+            placements: snapshot.placements,
+            attachments: snapshot.attachments,
+            free_placements: snapshot.free_placements,
         });
         self.selected = Some(self.placements.len() - 1);
         self.cache.clear();
         self.dirty = true;
-        self.status.clear();
+        self.save();
+        true
     }
 
-    /// Bottom-right planner panel content: saved plans as plain
-    /// rows (no box), then placed plans with red X removal.
+    /// Bottom-right planner panel content: the placed plans
+    /// with their controls. New plans are added from Base
+    /// Planning with its Add to Map button, never from a
+    /// saved-plan list here.
     pub(crate) fn panel(&mut self, ui: &mut egui::Ui, root: &std::path::Path, centre: [f32; 2]) {
         self.ensure_catalogue(root);
         if self.pieces.is_empty() {
-            ui.weak("Reimport Base Planning to place saved plans.");
+            ui.weak("Reimport Base Planning to place base plans.");
         }
-        let folder = crate::game_profile::state_dir().join("base-plans");
-        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&folder)
-            .map(|entries| {
-                entries
-                    .filter_map(Result::ok)
-                    .map(|entry| entry.path())
-                    .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-                    .collect()
-            })
-            .unwrap_or_default();
-        files.sort();
-        if files.is_empty() {
-            ui.weak("No saved plans. Save one in Base Planning first.");
-        }
-        for path in files {
-            let name = path
-                .file_stem()
-                .map(|stem| stem.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            if ui
-                .add(egui::Button::new(&name).frame(false))
-                .on_hover_text("Place a frozen copy at the map centre")
-                .clicked()
-            {
-                match std::fs::read(&path)
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                {
-                    Some(value) => {
-                        if crate::game_profile::validate_game_id(
-                            &value,
-                            crate::game_profile::active(),
-                        )
-                        .is_err()
-                        {
-                            self.status = format!("{name} is for a different game.");
-                            continue;
-                        }
-                        let plan = value.get("plan").cloned().unwrap_or(value.clone());
-                        let display = value
-                            .get("name")
-                            .and_then(|name| name.as_str())
-                            .unwrap_or(&name)
-                            .to_owned();
-                        self.add_snapshot(display, &plan, centre);
-                    }
-                    None => self.status = format!("Cannot read {name}."),
-                }
-            }
-        }
-        if !self.status.is_empty() {
-            ui.colored_label(crate::ui_polish::GOLD(), &self.status);
+        if self.placements.is_empty() {
+            ui.weak("Use Add to Map in Base Planning to place the current plan here.");
         }
         if !self.placements.is_empty() {
-            ui.separator();
             ui.weak("Placed on Map");
             let mut delete = None;
             for index in 0..self.placements.len() {
@@ -864,5 +836,51 @@ mod tests {
         assert_eq!(planner.placements.len(), 2);
         planner.delete_selected();
         assert_eq!(planner.placements.len(), 1);
+    }
+
+    #[test]
+    fn typed_snapshots_place_multiple_frozen_copies_at_centre() {
+        let mut planner = MapPlanner::default();
+        let empty = MapPlanSnapshot {
+            name: "Empty".into(),
+            depth: -10.0,
+            placements: Vec::new(),
+            attachments: Vec::new(),
+            free_placements: Vec::new(),
+        };
+        assert!(!planner.place_snapshot(empty, [0.0, 0.0]));
+        assert!(planner.placements.is_empty());
+
+        let mut snapshot = MapPlanSnapshot {
+            name: "Home".into(),
+            depth: -42.0,
+            placements: vec![Placement {
+                id: 1,
+                tech: "BaseRoom".into(),
+                position: [10.0, 0.0, 20.0],
+                ..Default::default()
+            }],
+            attachments: vec![Attachment {
+                id: 2,
+                parent_id: 1,
+                tech: "Partition".into(),
+                ..Default::default()
+            }],
+            free_placements: Vec::new(),
+        };
+        assert!(planner.place_snapshot(snapshot.clone(), [100.0, 200.0]));
+        // Mutating the source after placing cannot reach the
+        // frozen copy, and a second snapshot places alongside.
+        snapshot.placements[0].position[0] = 999.0;
+        snapshot.name = "Changed".into();
+        assert!(planner.place_snapshot(snapshot, [-50.0, 60.0]));
+        assert_eq!(planner.placements.len(), 2);
+        assert_eq!(planner.selected, Some(1));
+        assert_eq!(planner.placements[0].name, "Home");
+        assert_eq!(planner.placements[0].position, [100.0, 200.0]);
+        assert_eq!(planner.placements[0].depth, -42.0);
+        assert_eq!(planner.placements[0].placements[0].position[0], 10.0);
+        assert_eq!(planner.placements[0].attachments.len(), 1);
+        assert_eq!(planner.placements[1].position, [-50.0, 60.0]);
     }
 }

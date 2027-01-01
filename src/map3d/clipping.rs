@@ -59,7 +59,7 @@ mod tests {
                         // Reproduce a control whose minimum width exceeds the central panel.
                         ui.set_min_width(ui.available_width() + 150.);
                         let clip = ui.clip_rect();
-                        let input = view.interact_excluding(ui, &[], 0., None);
+                        let input = view.interact_excluding(ui, &[], 0., &[]);
                         assert!(
                             clip.contains_rect(input.rect),
                             "canvas {:?} escaped {:?}",
