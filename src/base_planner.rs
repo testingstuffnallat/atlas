@@ -3322,11 +3322,11 @@ impl Planner {
                     ui.weak(format!("{:.1} m", self.level as f32 * rules::CELL_SIZE[1]));
                 });
                 ui.horizontal_wrapped(|ui| {
-                    // Rotation value outside the button: Rotate 90º
+                    // Rotation value outside the button: Rotate 90°
                     if ui.button("Rotate").clicked() {
                         self.rotate_selection();
                     }
-                    ui.label(format!("{}º", self.yaw as u16 * 90));
+                    ui.label(format!("{}°", self.yaw as u16 * 90));
                 });
                 let remove_selected = ui.add_enabled(
                     !self.selected_ids.is_empty(),
@@ -3387,7 +3387,7 @@ impl Planner {
                             egui::DragValue::new(&mut self.free_rotation_step)
                                 .range(1.0..=90.0)
                                 .speed(1.0)
-                                .suffix("º"),
+                                .suffix("°"),
                         );
                     });
                     crate::ui_polish::button_group(ui, |ui| {
