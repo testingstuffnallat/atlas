@@ -75,13 +75,22 @@ def render_state(doc):
     )
 
 
-def technical_surface(name, shader=""):
-    """Colourless occlusion/shadow passes and fake light volumes are not surfaces."""
-    name = name.lower()
-    shader = shader.lower()
+def technical_surface(name, shader="", go_name=""):
+    """FX, occlusion/shadow passes and fake light volumes are not surfaces.
+
+    The game prefixes effect materials and their renderer GameObjects
+    with ``x_`` (fog volumes, light cones, glow shells); authored as
+    additive/animated FX, they render as solid blobs in a static model
+    if kept. The rule is the prefix generally, on either the material
+    or the renderer GameObject name, not a list of known FX names.
+    """
+    name = str(name or "").lower()
+    shader = str(shader or "").lower()
+    go_name = str(go_name or "").lower()
     return (
-        name == "depthonly"
-        or name.startswith("x_atmolight_")
+        name.startswith("x_")
+        or go_name.startswith("x_")
+        or name == "depthonly"
         or "shadowcaster" in name
         or "depthonly" in shader
         or "fakevolumetriclight" in shader

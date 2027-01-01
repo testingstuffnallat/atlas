@@ -102,6 +102,14 @@ class PlannerGeometryTests(unittest.TestCase):
                 self.assertFalse(
                     planner_surface({"m_Name": name, "m_Shader": {"Name": shader}})
                 )
+        # FX x_ prefix generally, material or renderer GameObject.
+        self.assertFalse(planner_surface({"m_Name": "x_glow"}))
+        self.assertFalse(
+            planner_surface({"m_Name": "Hull"}, go_name="x_glow")
+        )
+        self.assertTrue(
+            planner_surface({"m_Name": "Hull"}, go_name="Fabricator")
+        )
         self.assertTrue(planner_surface({"m_Name":"Water_Filtration_Machine_glass"}))
         self.assertTrue(
             planner_surface(

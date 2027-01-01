@@ -689,6 +689,25 @@ def lod_identity(tid, transforms, names, parents, root):
     return tuple(reversed(chain)), max(levels, default=0)
 
 
+def lod_chain_identity(chain):
+    """LOD identity for an already-resolved name chain below the model root.
+
+    Same grouping as lod_identity, but the chain may cross a PrefabSpawn
+    edge: the spawner path plus the spawned root name keep two spawns of
+    one prefab (and their LOD variants) in separate groups.
+    """
+    names = []
+    levels = []
+    for name in chain:
+        match = re.search(r"(?:^|[_\s])lod[_\s]?(\d+)(?:$|[_\s])", name, re.I)
+        if match:
+            levels.append(int(match[1]))
+            name = name[: match.start()] + name[match.end() :]
+        if name:
+            names.append(name.lower())
+    return tuple(names), max(levels, default=0)
+
+
 # --- Shared parse caches ---------------------------------------------------
 # Base Planning builds ~194 models over shared bundle views: the same dump
 # JSON documents, view asset lists and OBJ meshes recur across pieces.
@@ -701,6 +720,7 @@ _cache_lock = threading.Lock()
 _json_cache = {}
 _text_cache = {}
 _assets_maps_cache = {}
+_assets_by_source_cache = {}
 _obj_cache = {}
 
 
@@ -753,6 +773,22 @@ def _assets_maps(assets):
             _assets_maps_cache.clear()
         _assets_maps_cache[id(assets)] = (assets, byid, bykey)
     return byid, bykey
+
+
+def _assets_by_source(assets):
+    """Asset rows grouped by serialized source, built once per row list."""
+    with _cache_lock:
+        hit = _assets_by_source_cache.get(id(assets))
+        if hit is not None and hit[0] is assets:
+            return hit[1]
+    by_source = {}
+    for asset_index, row in enumerate(assets):
+        by_source.setdefault(row[3], []).append((asset_index, row))
+    with _cache_lock:
+        if len(_assets_by_source_cache) >= 64:
+            _assets_by_source_cache.clear()
+        _assets_by_source_cache[id(assets)] = (assets, by_source)
+    return by_source
 
 
 def _parsed_obj(path):
@@ -838,6 +874,533 @@ def _owner_path_id(document):
     return path_id or None
 
 
+# PrefabSpawnBase.SpawnType order is OnStart, Intermittent, OnAwake,
+# OnNewBorn, Manual. Only the automatic types instantiate without an
+# external trigger, so only they are part of a static prefab model:
+# Intermittent is a timed random respawn and Manual needs a proven
+# owner call (the floor-plan extractor expands proven Manual
+# Addressables spawners separately). Plain PrefabSpawn only here;
+# AddressablesPrefabSpawn carries an asset reference, not a direct
+# GameObject pointer, and is expanded by its own consumers.
+AUTO_SPAWN_TYPES = {0, 2, 3}
+# A spawn graph that branches without repeating an ancestor root can
+# still explode combinatorially; fail loudly instead of truncating a
+# model silently or hanging the import.
+MAX_SPAWN_INSTANCES = 4096
+
+
+def _spawn_pointer(text, field):
+    """(file_id, path_id) for a serialized PPtr field, or None if absent."""
+    match = re.search(
+        r"PPtr<[^>]+>\s+"
+        + re.escape(field)
+        + r"\s+int\s+m_FileID\s*=\s*(-?\d+)\s+SInt64\s+m_PathID\s*=\s*(-?\d+)",
+        text,
+    )
+    if match:
+        return int(match[1]), int(match[2])
+    try:
+        document = json.loads(text)
+    except ValueError:
+        return None
+    if isinstance(document, dict):
+        pointer = document.get(field)
+        if isinstance(pointer, dict) and "m_PathID" in pointer:
+            try:
+                return int(pointer.get("m_FileID", 0)), int(pointer["m_PathID"])
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def _spawn_scalar(text, field):
+    """Top-level serialized scalar field from a MonoBehaviour dump."""
+    match = re.search(
+        r"^\t(?:\w+ )?" + re.escape(field) + r" = (.*)$", text, re.M
+    )
+    if match:
+        raw = match[1].strip()
+        if raw in ("True", "False"):
+            return raw == "True"
+        try:
+            return int(raw)
+        except ValueError:
+            return raw
+    try:
+        document = json.loads(text)
+    except ValueError:
+        return None
+    return document.get(field) if isinstance(document, dict) else None
+
+
+def parse_prefab_spawn(text):
+    """Serialized plain PrefabSpawn fields, with PrefabSpawnBase defaults."""
+    owner = _spawn_pointer(text, "m_GameObject")
+    spawn_type = _spawn_scalar(text, "spawnType")
+    return {
+        "owner": owner[1] if owner and owner[0] == 0 else None,
+        "spawn_type": spawn_type if isinstance(spawn_type, int) else 0,
+        "prefab": _spawn_pointer(text, "prefab"),
+        "attach": _spawn_pointer(text, "attachToParent"),
+        "use_prefab_transform": bool(
+            _spawn_scalar(text, "usePrefabTransformAsLocal")
+        ),
+        "use_current_transform": bool(
+            _spawn_scalar(text, "useCurrentTransformAsLocal")
+        ),
+        # keepScale is the one PrefabSpawnBase flag defaulting true.
+        "keep_scale": _spawn_scalar(text, "keepScale") is not False,
+        "deactivate_on_spawn": bool(_spawn_scalar(text, "deactivateOnSpawn")),
+        "inherit_layer": bool(_spawn_scalar(text, "inheritLayer")),
+    }
+
+
+def spawn_local_matrix(spawn, spawner_local, prefab_local):
+    """Spawned root local matrix under its parent, per PrefabSpawnBase.
+
+    Instantiate(prefab, parent) starts from the prefab root's authored
+    local TRS. SpawnObj then rewrites it unless
+    usePrefabTransformAsLocal: useCurrentTransformAsLocal copies the
+    spawner transform's local position/rotation (scale retained),
+    keepScale zeroes position/rotation (scale retained), and otherwise
+    ZeroTransform also resets scale to one.
+    """
+    if spawn["use_prefab_transform"]:
+        return matrix(
+            prefab_local["m_LocalPosition"],
+            prefab_local["m_LocalRotation"],
+            prefab_local["m_LocalScale"],
+        )
+    if spawn["use_current_transform"]:
+        return matrix(
+            spawner_local["m_LocalPosition"],
+            spawner_local["m_LocalRotation"],
+            prefab_local["m_LocalScale"],
+        )
+    if spawn["keep_scale"]:
+        return matrix({}, {"W": 1}, prefab_local["m_LocalScale"])
+    return matrix({}, {"W": 1}, {"X": 1, "Y": 1, "Z": 1})
+
+
+def source_links_from_rows(rows, document):
+    """source_links() over already-merged rows instead of a folder."""
+    sources = {row[3] for row in rows}
+    byname = {}
+    for source in sources:
+        byname.setdefault(Path(source).name, []).append(source)
+    result = {}
+    for source in sources:
+        for fileid, name in enumerate(document.get(Path(source).name, []), 1):
+            matches = byname.get(name, [])
+            if len(matches) == 1:
+                result[(source, fileid)] = matches[0]
+    return result
+
+
+def spawn_reachable_sources(rows, primary, links):
+    """Primary source plus plain PrefabSpawn target sources, transitively.
+
+    Views carry render/physics state only for these sources: a spawned
+    root in another serialized source needs its authored active and
+    renderer-enabled state, but state for every dependency source in a
+    batch view would dwarf the model data. Only automatic spawn types
+    expand into a static model, so only they pull in state.
+    """
+    if primary is None:
+        return set()
+    by_source = _assets_by_source(rows)
+    reached = {primary}
+    pending = [primary]
+    while pending:
+        source = pending.pop()
+        for _asset_index, (_ident, name, kind, _src, path) in by_source.get(
+            source, []
+        ):
+            if kind != "MonoBehaviour" or name != "PrefabSpawn" or not path:
+                continue
+            try:
+                spawn = parse_prefab_spawn(text_file(path))
+            except OSError:
+                continue
+            if spawn["spawn_type"] not in AUTO_SPAWN_TYPES:
+                continue
+            pointer = spawn["prefab"]
+            if not pointer or not pointer[1]:
+                continue
+            target = (
+                source if not pointer[0] else (links or {}).get((source, pointer[0]))
+            )
+            if target and target not in reached:
+                reached.add(target)
+                pending.append(target)
+    return reached
+
+
+class PrefabHierarchy:
+    """Source-qualified authored hierarchy with PrefabSpawn expansion.
+
+    A spawned prefab is a separate root: its transform chain never
+    reaches the model root, so resolving authored parents alone drops
+    it (the scanner room fabricator under MapRoomFunctionality). This
+    walk follows authored children and, at each active spawner,
+    instantiates the plain PrefabSpawn target under its attach parent
+    with PrefabSpawnBase transform semantics. Identities are
+    (source, PathID) throughout, so a spawned root in another
+    serialized source joins by pointer, never by numeric PathID alone.
+    Sources load on demand: only the model root source and reachable
+    spawn targets are read, never every source merged into a view.
+
+    Each yielded node is one instance: the same spawned prefab under
+    two spawners yields two node instances with distinct
+    instance_key values (the spawn-edge ancestry), world matrices and
+    active chains. A spawn whose target root is already an ancestor
+    is a cycle and is not expanded again.
+    """
+
+    def __init__(
+        self,
+        assets,
+        links=None,
+        kinds=(
+            "Transform",
+            "RectTransform",
+            "GameObject",
+            "MeshFilter",
+            "SkinnedMeshRenderer",
+            "MeshRenderer",
+        ),
+        mono_behaviours="spawn",
+        state=None,
+        active_overrides=None,
+        root_source=None,
+    ):
+        self.assets = assets
+        self.links = links or {}
+        self.kinds = set(kinds)
+        self.mono_behaviours = mono_behaviours
+        self.state = state or {}
+        self.active_overrides = active_overrides or {}
+        self.root_source = root_source
+        self.loaded_sources = set()
+        self.transforms = {}
+        self.go_transform = {}
+        self.names = {}
+        self.parents = {}
+        self.children = {}
+        self.renderers = {}
+        self.components = {}
+        self.spawners = {}
+        self.mono_components = {}
+        self.objects = {}
+        self.spawn_instances = 0
+
+    def load_source(self, source):
+        if source is None or source in self.loaded_sources:
+            return
+        self.loaded_sources.add(source)
+        for asset_index, (ident, name, kind, src, path) in _assets_by_source(
+            self.assets
+        ).get(source, []):
+            if not path:
+                continue
+            if kind == "MonoBehaviour":
+                if self.mono_behaviours is None:
+                    continue
+                if self.mono_behaviours == "spawn" and name != "PrefabSpawn":
+                    continue
+                try:
+                    text = text_file(path)
+                except OSError:
+                    continue
+                if name == "PrefabSpawn":
+                    spawn = parse_prefab_spawn(text)
+                    if spawn["owner"] is not None:
+                        spawn["ident"] = ident
+                        self.spawners.setdefault((src, spawn["owner"]), []).append(
+                            spawn
+                        )
+                if self.mono_behaviours == "all":
+                    owner = _spawn_pointer(text, "m_GameObject")
+                    if owner and owner[0] == 0:
+                        self.mono_components.setdefault(
+                            (src, owner[1]), []
+                        ).append((ident, name, text))
+                continue
+            if kind not in self.kinds:
+                continue
+            try:
+                document = json_file(path)
+            except ValueError:
+                continue
+            if kind == "GameObject":
+                self.names[(src, ident)] = document.get("m_Name", name or "")
+                self.objects[(src, ident)] = document
+            elif kind in ("Transform", "RectTransform"):
+                go = _owner_path_id(document)
+                if go is None:
+                    # Stripped/external dependency records have no owner
+                    # pointer and cannot be placed in this hierarchy.
+                    continue
+                tid = (src, ident)
+                self.transforms[tid] = document
+                self.go_transform[(src, go)] = tid
+                father = document.get("m_Father")
+                parent = None
+                if isinstance(father, dict) and not father.get("m_FileID", 0):
+                    try:
+                        father_id = int(father.get("m_PathID") or 0)
+                    except (TypeError, ValueError):
+                        father_id = 0
+                    if father_id:
+                        parent = (src, father_id)
+                # A cross-source father is a stripped instance record,
+                # not an authored parent in this view; the node is a
+                # separate root unless a PrefabSpawn instantiates it.
+                self.parents[tid] = parent
+                if parent is not None:
+                    self.children.setdefault(parent, []).append(tid)
+            if kind in ("MeshRenderer", "SkinnedMeshRenderer"):
+                go = _owner_path_id(document)
+                if go is not None:
+                    self.renderers[(src, go)] = document
+            if (
+                kind in ("MeshFilter", "SkinnedMeshRenderer")
+                and _owner_path_id(document) is not None
+                and isinstance(document.get("m_Mesh"), dict)
+                and document["m_Mesh"].get("m_PathID")
+            ):
+                go = (src, _owner_path_id(document))
+                self.components.setdefault(go, []).append(
+                    (asset_index, kind, document)
+                )
+
+    def owner(self, tid):
+        return (tid[0], _owner_path_id(self.transforms[tid]))
+
+    def resolve_source(self, source, pointer):
+        if not pointer or not pointer[1]:
+            return None
+        return source if not pointer[0] else self.links.get((source, pointer[0]))
+
+    def authored_active(self, go):
+        override = self.active_overrides.get(
+            f"{go[0]}|{go[1]}",
+            self.active_overrides.get(str(go[1]))
+            if go[0] == self.root_source
+            else None,
+        )
+        if override is not None:
+            return override is not False
+        record = self.state.get(go[0], {}).get(str(go[1]), {})
+        return record.get("active") is not False
+
+    def _null_spawn_deactivates(self, go):
+        # PrefabSpawnBase.Awake deactivates the spawner GameObject
+        # itself when no prefab is specified, whatever the spawn type.
+        # An unresolved pointer is not proof of a null prefab; only an
+        # explicit zero pointer deactivates.
+        return any(
+            spawn["prefab"] is not None and not spawn["prefab"][1]
+            for spawn in self.spawners.get(go, [])
+        )
+
+    def _local_matrix(self, tid):
+        document = self.transforms[tid]
+        return matrix(
+            document["m_LocalPosition"],
+            document["m_LocalRotation"],
+            document["m_LocalScale"],
+        )
+
+    def _attach_context(self, spawn, spawner_source, context):
+        """(world, active, family, attach_tid) for attachToParent, or None.
+
+        None means the attach parent cannot be placed in this instance
+        (missing, or inside a sibling spawn instance); the spawn is
+        skipped rather than placed at an invented transform.
+        """
+        pointer = spawn["attach"]
+        if not pointer or not pointer[1]:
+            return None
+        target_source = self.resolve_source(spawner_source, pointer)
+        if target_source is None:
+            return False
+        self.load_source(target_source)
+        attach_tid = (target_source, pointer[1])
+        if attach_tid not in self.transforms:
+            return False
+        if attach_tid in context:
+            world, active, family = context[attach_tid]
+            return world, active, family, attach_tid
+        chain = []
+        tid = attach_tid
+        seen = set()
+        while tid not in context:
+            if tid in seen or tid not in self.transforms:
+                return False
+            seen.add(tid)
+            chain.append(tid)
+            tid = self.parents.get(tid)
+            if tid is None:
+                return False
+        world, active, family = context[tid]
+        for node_tid in reversed(chain):
+            world = multiply(world, self._local_matrix(node_tid))
+            go = self.owner(node_tid)
+            active = (
+                active
+                and self.authored_active(go)
+                and not self._null_spawn_deactivates(go)
+            )
+            family = family + (go,)
+        return world, active, family, attach_tid
+
+    def walk(self, root_go, root_world):
+        """Yield instance nodes below (and including) root_go.
+
+        Node keys: tid, go, world, active, family (GameObjects from
+        the model root through attach/spawn edges), lod_chain (names
+        below the model root along the spawner path), instance_key,
+        layer_override, spawned_root.
+        """
+        self.load_source(root_go[0])
+        root_tid = self.go_transform.get(root_go)
+        if root_tid is None:
+            return
+        # The model root's own authored active flag is not part of
+        # renderer visibility: a placed piece root is present by
+        # construction, matching the previous resolve() behaviour.
+        yield from self._walk(
+            root_tid,
+            root_world,
+            True,
+            (root_go,),
+            (),
+            (),
+            (root_go,),
+            None,
+            {root_tid: (root_world, True, (root_go,))},
+            False,
+        )
+
+    def _walk(
+        self,
+        tid,
+        world,
+        active,
+        family,
+        lod_chain,
+        instance_key,
+        ancestry,
+        layer_override,
+        context,
+        spawned_root,
+    ):
+        go = self.owner(tid)
+        active = active and not self._null_spawn_deactivates(go)
+        yield {
+            "tid": tid,
+            "go": go,
+            "world": world,
+            "active": active,
+            "family": family,
+            "lod_chain": lod_chain,
+            "instance_key": instance_key,
+            "layer_override": layer_override,
+            "spawned_root": spawned_root,
+        }
+        child_context = dict(context)
+        child_context[tid] = (world, active, family)
+        for child_tid in self.children.get(tid, []):
+            if child_tid not in self.transforms:
+                continue
+            child_go = self.owner(child_tid)
+            yield from self._walk(
+                child_tid,
+                multiply(world, self._local_matrix(child_tid)),
+                active and self.authored_active(child_go),
+                family + (child_go,),
+                lod_chain + (self.names.get(child_go, ""),),
+                instance_key,
+                ancestry,
+                layer_override,
+                child_context,
+                False,
+            )
+        if not active:
+            # Awake/Start never run under an inactive spawner, so an
+            # automatic spawn there does not instantiate in the
+            # authored state this static model represents.
+            return
+        for spawn in self.spawners.get(go, []):
+            if spawn["spawn_type"] not in AUTO_SPAWN_TYPES:
+                continue
+            target_source = self.resolve_source(go[0], spawn["prefab"])
+            if target_source is None:
+                continue
+            self.load_source(target_source)
+            target_go = (target_source, spawn["prefab"][1])
+            target_tid = self.go_transform.get(target_go)
+            if target_tid is None or target_go in ancestry:
+                # Missing target geometry stays absent like a missing
+                # mesh; a target already spawning an ancestor is a
+                # cycle the game would recurse on, stopped here.
+                continue
+            attach = self._attach_context(spawn, go[0], child_context)
+            if attach is False:
+                continue
+            if attach is None:
+                parent_world, parent_active, parent_family = world, active, family
+                spawn_context = child_context
+            else:
+                parent_world, parent_active, parent_family, attach_tid = attach
+                spawn_context = dict(child_context)
+                spawn_context[attach_tid] = (
+                    parent_world,
+                    parent_active,
+                    parent_family,
+                )
+            self.spawn_instances += 1
+            if self.spawn_instances > MAX_SPAWN_INSTANCES:
+                raise ValueError(
+                    "PrefabSpawn expansion exceeds "
+                    f"{MAX_SPAWN_INSTANCES} instances"
+                )
+            spawned_world = multiply(
+                parent_world,
+                spawn_local_matrix(
+                    spawn, self.transforms[tid], self.transforms[target_tid]
+                ),
+            )
+            if spawn["inherit_layer"]:
+                layer = (
+                    self.state.get(go[0], {}).get(str(go[1]), {}).get("layer")
+                )
+            else:
+                layer = None
+            edge = (
+                go[0],
+                go[1],
+                spawn.get("ident"),
+                target_go[0],
+                target_go[1],
+            )
+            yield from self._walk(
+                target_tid,
+                spawned_world,
+                parent_active
+                and self.authored_active(target_go)
+                and not spawn["deactivate_on_spawn"],
+                parent_family + (target_go,),
+                lod_chain + (self.names.get(target_go, ""),),
+                instance_key + (edge,),
+                ancestry + (target_go,),
+                layer,
+                spawn_context,
+                True,
+            )
+
+
 def build_model(
     folder,
     meshes,
@@ -854,7 +1417,6 @@ def build_model(
     """Resolve renderer -> mesh and transform links; reject ambiguous serialized identities."""
     assets = index(folder)
     byid, bykey = _assets_maps(assets)
-    components = []
     primary = (
         (folder / "primary-source").read_text(encoding="utf-8-sig")
         if (folder / "primary-source").is_file()
@@ -865,134 +1427,141 @@ def build_model(
     )
     if root is None:
         return None
-    transforms = {}
-    go_transform = {}
-    names = {}
-    parents = {}
-    renderers = {}
-    for ident, name, kind, src, path in assets:
-        if src != source or not path:
-            continue
-        if kind not in (
-            "Transform",
-            "RectTransform",
-            "GameObject",
-            "MeshFilter",
-            "SkinnedMeshRenderer",
-            "MeshRenderer",
-        ):
-            continue
-        try:
-            d = json_file(path)
-        except ValueError:
-            continue
-        if kind == "GameObject":
-            names[ident] = d.get("m_Name", "")
-        elif kind in ("Transform", "RectTransform"):
-            go = _owner_path_id(d)
-            if go is None:
-                # Stripped/external dependency records have no owner
-                # pointer and cannot be placed in this hierarchy.
-                continue
-            transforms[ident] = d
-            go_transform[go] = ident
-            father = d.get("m_Father")
-            try:
-                parents[ident] = int(
-                    father.get("m_PathID") or 0
-                ) if isinstance(father, dict) else 0
-            except (TypeError, ValueError):
-                parents[ident] = 0
-        if kind in ("MeshRenderer", "SkinnedMeshRenderer"):
-            go = _owner_path_id(d)
-            if go is not None:
-                renderers[go] = d
-        if (
-            kind in ("MeshFilter", "SkinnedMeshRenderer")
-            and _owner_path_id(d) is not None
-            and isinstance(d.get("m_Mesh"), dict)
-            and d["m_Mesh"].get("m_PathID")
-        ):
-            components.append(d)
-    root_transform = go_transform.get(root)
+    state_path = folder / "render-state.json"
+    state = json_file(state_path) if state_path.is_file() else {}
+    if not isinstance(state, dict):
+        state = {}
+    hierarchy = PrefabHierarchy(
+        assets,
+        links,
+        state=state,
+        active_overrides=active_overrides,
+        root_source=source,
+    )
+    hierarchy.load_source(source)
+    root_transform = hierarchy.go_transform.get((source, root))
     if root_transform is None:
         return None
-    state_path = folder / "render-state.json"
-    state = json_file(state_path).get(source, {}) if state_path.is_file() else {}
-    root_data = transforms[root_transform]
-    world = {
-        root_transform: matrix({}, {"W": 1}, {"X": 1, "Y": 1, "Z": 1})
+    root_data = hierarchy.transforms[root_transform]
+    root_world = (
+        matrix({}, {"W": 1}, {"X": 1, "Y": 1, "Z": 1})
         if root_override
         else matrix({}, root_data["m_LocalRotation"], root_data["m_LocalScale"])
-    }
+    )
+    # A surface filter may accept the renderer GameObject name as a
+    # second argument (FX x_ exclusion is a renderer-name rule as well
+    # as a material-name rule); older one-argument filters keep working.
+    filter_takes_go_name = False
+    if surface_filter is not None:
+        try:
+            import inspect
 
-    def resolve(tid, seen=None):
-        if tid in world:
-            return world[tid]
-        seen = set() if seen is None else seen
-        if tid in seen or tid not in transforms:
-            return None
-        seen.add(tid)
-        parent = resolve(parents[tid], seen)
-        if parent is None:
-            return None
-        t = transforms[tid]
-        world[tid] = multiply(
-            parent,
-            matrix(t["m_LocalPosition"], t["m_LocalRotation"], t["m_LocalScale"]),
-        )
-        return world[tid]
+            parameters = inspect.signature(surface_filter).parameters.values()
+            filter_takes_go_name = any(
+                parameter.kind
+                in (parameter.POSITIONAL_ONLY, parameter.POSITIONAL_OR_KEYWORD)
+                for parameter in list(parameters)[1:]
+            ) or any(
+                parameter.kind == parameter.VAR_POSITIONAL
+                for parameter in parameters
+            )
+        except (TypeError, ValueError):
+            filter_takes_go_name = False
 
     material_visibility = {}
 
-    def surface_visible(pointer):
+    def surface_visible(pointer, component_source, go_name, fx_only=False):
         from model_materials import technical_surface
 
         if not pointer or not pointer.get("m_PathID"):
-            return False
-        key = (pointer.get("m_FileID", 0), pointer["m_PathID"])
+            # Preview builds keep rendererless geometry; placed models
+            # require a material surface.
+            return fx_only
+        key = (
+            component_source,
+            pointer.get("m_FileID", 0),
+            pointer["m_PathID"],
+            go_name.casefold().startswith("x_"),
+            fx_only,
+        )
         if key not in material_visibility:
-            target = source if not key[0] else (links or {}).get((source, key[0]))
+            target = (
+                component_source
+                if not key[1]
+                else (links or {}).get((component_source, key[1]))
+            )
             docs = [
                 a
-                for a in byid.get(key[1], [])
+                for a in byid.get(key[2], [])
                 if a[1] == "Material" and a[2] == target and a[3]
             ]
             doc = json_file(docs[0][3]) if len(docs) == 1 else {}
-            material_visibility[key] = not technical_surface(
-                doc.get("m_Name", pointer.get("Name", "")),
-                doc.get("m_Shader", {}).get("Name", ""),
-            ) and (surface_filter is None or surface_filter(doc))
+            material_name = doc.get("m_Name", pointer.get("Name", ""))
+            if fx_only:
+                # Preview builds historically keep technical surfaces;
+                # only the FX x_ rule applies there.
+                visible = not (
+                    material_name.casefold().startswith("x_")
+                    or go_name.casefold().startswith("x_")
+                )
+            else:
+                visible = not technical_surface(
+                    material_name,
+                    doc.get("m_Shader", {}).get("Name", ""),
+                    go_name,
+                ) and (
+                    surface_filter is None
+                    or (
+                        surface_filter(doc, go_name)
+                        if filter_takes_go_name
+                        else surface_filter(doc)
+                    )
+                )
+            material_visibility[key] = visible
         return material_visibility[key]
 
-    def renderer_active(component):
-        go = _owner_path_id(component)
-        if go is None:
+    def renderer_active(node, go):
+        if not node["active"]:
             return False
-        renderer = renderers.get(go, {})
-        if state.get(str(renderer.get("m_PathID")), {}).get("enabled") is False:
-            return False
-        tid = go_transform.get(go)
-        while tid and tid != root_transform:
-            object_id = str(_owner_path_id(transforms[tid]))
-            if (active_overrides or {}).get(
-                object_id, state.get(object_id, {}).get("active")
-            ) is False:
-                return False
-            tid = parents.get(tid, 0)
-        return True
+        renderer = hierarchy.renderers.get(go, {})
+        record = state.get(go[0], {}).get(str(renderer.get("m_PathID")), {})
+        return record.get("enabled") is not False
 
+    # Walk authored children plus plain PrefabSpawn instances. Sorting
+    # component instances by their asset row keeps non-spawn models in
+    # exactly the previous component order; spawned duplicates follow
+    # in walk order.
     best_lod = {}
-    component_info = []
-    for component in components:
-        tid = go_transform.get(_owner_path_id(component))
-        transform = resolve(tid) if tid is not None else None
-        info = None
-        if transform is not None and renderer_active(component):
-            key, level = lod_identity(tid, transforms, names, parents, root_transform)
-            best_lod[key] = min(best_lod.get(key, level), level)
-            info = (tid, transform, key, level)
-        component_info.append(info)
+    component_instances = []
+    sequence = 0
+    for node in hierarchy.walk((source, root), root_world):
+        go = node["go"]
+        go_name = hierarchy.names.get(go, "")
+        if go_name.casefold().startswith("x_"):
+            # FX renderer (glow/light volume): not a model surface.
+            # Children and spawns below it are judged on their own
+            # names and materials.
+            continue
+        for asset_index, _kind, component in hierarchy.components.get(go, []):
+            if not renderer_active(node, go):
+                continue
+            lod_key, level = lod_chain_identity(node["lod_chain"])
+            best_lod[lod_key] = min(best_lod.get(lod_key, level), level)
+            component_instances.append(
+                (
+                    asset_index,
+                    sequence,
+                    component,
+                    go,
+                    go_name,
+                    node["world"],
+                    lod_key,
+                    level,
+                    node["instance_key"],
+                )
+            )
+            sequence += 1
+    component_instances.sort(key=lambda item: (item[0], item[1]))
     mesh_index = (
         json_file(folder / "mesh-index.json")
         if (folder / "mesh-index.json").is_file()
@@ -1004,15 +1573,26 @@ def build_model(
     face_blocks = []
     vertex_total = 0
     surface = []
-    for d, info in zip(components, component_info):
-        if info is None:
-            continue
-        tid, transform, key, level = info
+    for (
+        _asset_index,
+        _sequence,
+        d,
+        go,
+        go_name,
+        transform,
+        key,
+        level,
+        instance_key,
+    ) in component_instances:
         if level != best_lod[key]:
             continue
-        go = _owner_path_id(d)
+        component_source = go[0]
         fileid = d["m_Mesh"].get("m_FileID", 0)
-        mesh_source = source if fileid == 0 else (links or {}).get((source, fileid))
+        mesh_source = (
+            component_source
+            if fileid == 0
+            else (links or {}).get((component_source, fileid))
+        )
         meshid = int(d["m_Mesh"]["m_PathID"])
         choices = [
             a for a in byid.get(meshid, []) if a[1] == "Mesh" and a[2] == mesh_source
@@ -1032,13 +1612,21 @@ def build_model(
             continue
         # Optional static skin baking supplies root-local positions from the
         # selected game's Avatar; rigid import paths retain their old behavior.
-        posed = (posed_vertices or {}).get(str(d.get("m_PathID")))
+        posed = None
+        for posed_key in (
+            f"{component_source}|{d.get('m_PathID')}|{instance_key!r}",
+            f"{component_source}|{d.get('m_PathID')}",
+            str(d.get("m_PathID")),
+        ):
+            posed = (posed_vertices or {}).get(posed_key)
+            if posed is not None:
+                break
         points = []
         uvs = []
         base = vertex_total if root_override else len(vertices)
         submesh = 0
         groups = []
-        renderer = renderers.get(go, {})
+        renderer = hierarchy.renderers.get(go, {})
         materials = renderer.get("m_Materials", [])
         if root_override and (not renderer or not materials):
             continue
@@ -1062,7 +1650,7 @@ def build_model(
                 raise ValueError("Invalid model vertex")
             for submesh, tris, uv_tris, invalid in groups:
                 material = materials[min(submesh, len(materials) - 1)]
-                if not surface_visible(material):
+                if not surface_visible(material, component_source, go_name):
                     continue
                 if invalid:
                     raise ValueError("Invalid model face")
@@ -1072,7 +1660,7 @@ def build_model(
                     valid = (uv_tris >= 0) & (uv_tris < len(raw_uvs))
                     rows[valid] = raw_uvs[uv_tris[valid]]
                     surface.append(
-                        (material, source, rows.reshape(-1, 2).tolist())
+                        (material, component_source, rows.reshape(-1, 2).tolist())
                     )
             vertex_blocks.append(transformed)
             vertex_total += len(transformed)
@@ -1110,7 +1698,12 @@ def build_model(
                 material = (
                     materials[min(submesh, len(materials) - 1)] if materials else None
                 )
-                if root_override and not surface_visible(material):
+                if not surface_visible(
+                    material,
+                    component_source,
+                    go_name,
+                    fx_only=not root_override,
+                ):
                     continue
                 for j in range(1, len(ids) - 1):
                     face = [
@@ -1132,7 +1725,7 @@ def build_model(
                                     for k in corners
                                 ],
                                 "material": material,
-                                "source": source,
+                                "source": component_source,
                             }
                         )
         if root_override:

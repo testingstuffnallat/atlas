@@ -4,7 +4,7 @@ import tempfile, unittest
 from pathlib import Path
 import numpy as np
 from PIL import Image
-from model_materials import guard_alpha_classification, render_state
+from model_materials import guard_alpha_classification, render_state, technical_surface
 from extract_aurora_models import preview
 
 
@@ -60,6 +60,17 @@ class MaterialTests(unittest.TestCase):
         self.assertEqual(render_state(doc(_Cull=1))["cull_mode"], 1)
         self.assertEqual(render_state(doc(_MyCullVariable=0))["cull_mode"], 0)
         self.assertEqual(render_state(doc())["cull_mode"], 2)
+
+    def test_x_prefixed_fx_materials_and_renderers_are_hidden(self):
+        # The x_ prefix is the game's FX convention generally, on the
+        # material or on the renderer GameObject carrying it.
+        self.assertTrue(technical_surface("x_glow"))
+        self.assertTrue(technical_surface("Hull", "Standard", "x_glow"))
+        self.assertTrue(technical_surface("X_LightCone", go_name="Cone"))
+        self.assertFalse(technical_surface("Hull", "Standard", "Fabricator"))
+        self.assertFalse(technical_surface("extra_glass", "Standard", "Window"))
+        hidden = render_state({"m_Name": "x_hologram", "m_SavedProperties": {}})
+        self.assertTrue(hidden["hidden"])
 
     def test_opaque_alpha_is_not_opacity_and_glass_composites(self):
         with tempfile.TemporaryDirectory() as tmp:

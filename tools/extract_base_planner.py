@@ -1381,23 +1381,24 @@ def validate_floorplans(pieces):
             counts["holes"] += hole_count
     return counts
 
-def planner_surface(doc):
-    """Flood/fog volumes have shaders, not visible building surfaces."""
+def planner_surface(doc, go_name=""):
+    """Flood/fog volumes and FX have shaders, not visible building surfaces.
+
+    ``x_``-prefixed materials and renderer GameObjects are the game's
+    FX naming convention generally (fog, light cones, glow shells),
+    so the prefix excludes them without enumerating known FX names.
+    """
     name = doc.get("m_Name", "").casefold()
     shader = doc.get("m_Shader", {}).get("Name", "").casefold()
     return not (
-        name.startswith(
+        name.startswith("x_")
+        or str(go_name or "").casefold().startswith("x_")
+        or name.startswith(
             (
-                "x_basewaterfog",
-                "x_waterplane",
                 "waterplane",
                 "waterspray",
                 "underflood",
                 "waterrunonwall",
-                "x_cyclopsleak",
-                "x_baseleak",
-                "x_techlight_cone",
-                "x_spotlight",
                 "flare_",
             )
         )
