@@ -528,8 +528,7 @@ impl Dashboard {
                     ] {
                         crate::ui_polish::collapsing_header(ui, title)
                             .id_salt(("resizable-section", id))
-                            .default_open(true)
-                            .show(ui, |ui| {
+                                        .show(ui, |ui| {
                                 for &view in views.iter().filter(|view| {
                                     view.available(crate::game_profile::capabilities())
                                         && (**view != View::Timeline || self.progression_enabled)
@@ -1172,7 +1171,6 @@ impl Dashboard {
         {
             crate::ui_polish::collapsing_header(ui, &format!("Warnings ({})", warnings.len()))
                 .id_salt("saved-base-warnings")
-                .default_open(true)
                 .show(ui, |ui| {
                     for warning in warnings {
                         if let Some(s) = warning.as_str() {

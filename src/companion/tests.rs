@@ -828,11 +828,7 @@ fn unreadable_saved_base_shows_unavailable_metrics_not_zeroes() {
         .collect::<Vec<_>>();
     assert_eq!(texts.iter().filter(|text| text.as_str() == "–").count(), 4);
     assert!(!texts.iter().any(|text| text == "0" || text == "0 m"));
-    assert!(
-        texts
-            .iter()
-            .any(|text| text.contains("Atlas could not read this saved base"))
-    );
+    assert!(texts.iter().any(|text| text == "Warnings (1)"));
     assert!(action.is_none());
 }
 #[test]
