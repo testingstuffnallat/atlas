@@ -862,6 +862,34 @@ pub(crate) enum Action {
     },
 }
 
+/// Fixed widths of the right-aligned Debug Import Menu columns,
+/// measured from the longest label each column can show so every
+/// row in every group aligns.
+#[derive(Clone, Copy, Debug)]
+struct RowColumns {
+    mixed: f32,
+    status: f32,
+    size: f32,
+    import: f32,
+    delete: f32,
+}
+
+impl RowColumns {
+    /// Columns plus the gaps between them.
+    fn total(&self, gap: f32) -> f32 {
+        self.mixed + self.status + self.size + self.import + self.delete + gap * 4.0
+    }
+}
+
+/// Label width when the label and columns share one line, or
+/// `None` at narrow widths, where the label takes its own line
+/// and the columns right-align beneath it.
+fn row_label_width(available: f32, columns: &RowColumns, gap: f32) -> Option<f32> {
+    const LABEL_MIN: f32 = 180.0;
+    let label = available - gap - columns.total(gap);
+    (label >= LABEL_MIN).then_some(label)
+}
+
 #[derive(Default)]
 pub(crate) struct DebugImportMenu {
     sort: Sort,
@@ -1148,55 +1176,129 @@ impl DebugImportMenu {
 
     fn row_ui(&mut self, ui: &mut egui::Ui, row: &Row, busy: bool) -> Option<Action> {
         let mut action = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = crate::ui_polish::SPACE_SM;
-            let name = format!("{} ({})", row.label, row.script_id);
-            let hover = match (&row.message, row.files) {
-                (Some(message), Some(files)) => {
-                    format!("{name}\n{files} files\n{message}")
-                }
-                (Some(message), None) => format!("{name}\n{message}"),
-                (None, Some(files)) => format!("{name}\n{files} files"),
-                (None, None) => name.clone(),
-            };
-            ui.label(&name).hover_text_once(hover);
-            crate::ui_polish::badge(ui, row.state.label(), row.state.color());
-            ui.label(crate::format::size_bytes(row.bytes))
-                .hover_text_once(format!("{} bytes", row.bytes));
-            if !row.dependents.is_empty() {
-                crate::ui_polish::badge_hover(
-                    ui,
-                    "Mixed State",
-                    crate::ui_polish::GOLD(),
-                    &format!(
-                        "Deleting this leaves a mixed state: {} dependent script(s) were built from this data and will be marked Stale: {}.",
-                        row.dependents.len(),
-                        row.dependents.join(", ")
-                    ),
-                );
-            }
-            let import = ui.add_enabled(!busy, egui::Button::new(row.import_label()));
-            if busy {
-                import.disabled_hover_text_once(
-                    "Wait for the current import or deletion to finish.",
-                );
-            } else if import.clicked() {
-                action = Some(Action::Import(row.script_id.clone()));
-            }
-            let delete = ui.add_enabled(
-                !busy && row.deletable(),
-                crate::ui_polish::danger_button("Delete…"),
+        let name = format!("{} ({})", row.label, row.script_id);
+        let hover = match (&row.message, row.files) {
+            (Some(message), Some(files)) => format!("{name}\n{files} files\n{message}"),
+            (Some(message), None) => format!("{name}\n{message}"),
+            (None, Some(files)) => format!("{name}\n{files} files"),
+            (None, None) => name.clone(),
+        };
+        // Fixed right-aligned columns, identical on every row in
+        // every group: Mixed State (reserved even when absent),
+        // Status, Size, Import/Reimport and Delete. The label is
+        // left-aligned and flexes/truncates; at narrow widths it
+        // takes its own line and the columns right-align beneath
+        // it, so nothing ever needs a horizontal scrollbar.
+        let gap = crate::ui_polish::SPACE_SM;
+        let columns = RowColumns {
+            mixed: crate::ui_polish::button_width(ui, "Mixed State"),
+            status: crate::ui_polish::button_width(ui, "Failed Import"),
+            size: crate::ui_polish::text_width(ui, "1023.9 GB") + crate::ui_polish::SPACE_XS,
+            import: crate::ui_polish::button_width(ui, "Reimport"),
+            delete: crate::ui_polish::button_width(ui, "Delete…"),
+        };
+        let available = ui.available_width().max(0.0);
+        let label_width = row_label_width(available, &columns, gap);
+        let height = crate::ui_polish::row_height(ui);
+        let mut render_columns = |ui: &mut egui::Ui, action: &mut Option<Action>| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            // Mixed State column, reserved on every row.
+            ui.allocate_ui_with_layout(
+                egui::vec2(columns.mixed, height),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    if !row.dependents.is_empty() {
+                        crate::ui_polish::badge_hover(
+                            ui,
+                            "Mixed State",
+                            crate::ui_polish::GOLD(),
+                            &format!(
+                                "Deleting this leaves a mixed state: {} dependent script(s) were built from this data and will be marked Stale: {}.",
+                                row.dependents.len(),
+                                row.dependents.join(", ")
+                            ),
+                        );
+                    }
+                },
+            );
+            ui.add_space(gap);
+            ui.allocate_ui_with_layout(
+                egui::vec2(columns.status, height),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    crate::ui_polish::badge(ui, row.state.label(), row.state.color());
+                },
+            );
+            ui.add_space(gap);
+            ui.allocate_ui_with_layout(
+                egui::vec2(columns.size, height),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    ui.label(crate::format::size_bytes(row.bytes))
+                        .hover_text_once(format!("{} bytes", row.bytes));
+                },
+            );
+            ui.add_space(gap);
+            let import = ui.add_enabled(
+                !busy,
+                egui::Button::new(row.import_label()).min_size(egui::vec2(columns.import, height)),
             );
             if busy {
-                delete.disabled_hover_text_once(
-                    "Wait for the current import or deletion to finish.",
-                );
+                import
+                    .disabled_hover_text_once("Wait for the current import or deletion to finish.");
+            } else if import.clicked() {
+                *action = Some(Action::Import(row.script_id.clone()));
+            }
+            ui.add_space(gap);
+            let delete = ui.add_enabled(
+                !busy && row.deletable(),
+                crate::ui_polish::danger_button("Delete…")
+                    .min_size(egui::vec2(columns.delete, height)),
+            );
+            if busy {
+                delete
+                    .disabled_hover_text_once("Wait for the current import or deletion to finish.");
             } else if !row.deletable() {
                 delete.disabled_hover_text_once("Nothing to delete.");
             } else if delete.clicked() {
                 self.confirm_delete = Some(row.script_id.clone());
             }
-        });
+        };
+        match label_width {
+            Some(label_width) => {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(label_width, height),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            crate::ui_polish::list_label(
+                                ui,
+                                label_width,
+                                egui::RichText::new(&name),
+                                &hover,
+                            );
+                        },
+                    );
+                    ui.add_space(gap);
+                    render_columns(ui, &mut action);
+                });
+            }
+            None => {
+                // Narrow: label on its own line, columns
+                // right-aligned beneath it (wrapping only when
+                // even the columns alone exceed the width).
+                crate::ui_polish::list_label(ui, available, egui::RichText::new(&name), &hover);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    let indent = (available - columns.total(gap)).max(0.0);
+                    if indent > 0.0 {
+                        ui.add_space(indent);
+                    }
+                    render_columns(ui, &mut action);
+                });
+            }
+        }
         action
     }
 }
@@ -1546,6 +1648,28 @@ mod tests {
             assert!(!row_matches(item_data, "Crafting"));
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn row_columns_right_align_and_stack_at_narrow_widths() {
+        let columns = RowColumns {
+            mixed: 90.0,
+            status: 110.0,
+            size: 80.0,
+            import: 90.0,
+            delete: 80.0,
+        };
+        let gap = 8.0;
+        // Wide: label flexes, columns keep their fixed total and
+        // the row exactly fills the available width.
+        let label = row_label_width(1000.0, &columns, gap).unwrap();
+        assert_eq!(label + gap + columns.total(gap), 1000.0);
+        // The label never squeezes below its minimum: below that
+        // the row stacks instead of scrolling horizontally.
+        let threshold = 180.0 + gap + columns.total(gap);
+        assert_eq!(row_label_width(threshold, &columns, gap), Some(180.0));
+        assert_eq!(row_label_width(threshold - 1.0, &columns, gap), None);
+        assert_eq!(row_label_width(320.0, &columns, gap), None);
     }
 
     #[test]
