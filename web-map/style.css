@@ -207,7 +207,7 @@ label:has(input:disabled) { color: var(--muted); cursor: default; }
 #legend-panel {
   position: absolute; right: 12px; bottom: 59px; z-index: 4;
   width: 260px; max-width: calc(100% - 24px);
-  height: 420px; max-height: calc(100% - 83px); overflow-y: auto;
+  height: 33.333%; max-height: calc(100% - 83px); overflow-y: auto;
   background: var(--panel); border: 1px solid var(--border);
   border-radius: 8px; padding: 12px; text-align: left;
   box-shadow: 0 3px 12px rgba(0, 0, 0, 0.35);

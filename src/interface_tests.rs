@@ -819,6 +819,7 @@ fn unfinished_features_default_off_and_preferences_roundtrip() {
         progression: true,
         mesh_depth: true,
         biome_mesh: true,
+        show_object_filter_list: false,
         mcp: true,
     };
     let saved = serde_json::to_vec(&flags).unwrap();

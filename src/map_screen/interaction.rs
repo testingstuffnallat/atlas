@@ -2471,7 +2471,7 @@ impl Atlas {
         // to content and stay stuck at that size.
         let width = 260.0_f32.min((rect.width() - MARGIN * 2.0).max(120.0));
         let max_height = (rect.height() - size.y - MARGIN * 3.0).max(80.0);
-        let height = 420.0_f32.min(max_height);
+        let height = (rect.height() / 3.0).clamp(80.0, max_height);
         let pos = egui::pos2(
             (rect.right() - MARGIN - width).max(rect.left() + MARGIN),
             (outer.top() - GAP - height).max(rect.top() + MARGIN),
