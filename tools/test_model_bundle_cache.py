@@ -64,6 +64,41 @@ class BundleTests(unittest.TestCase):
             cache.view(["one"], view, "Assets/World/Missing.prefab")
             self.assertFalse((view / "primary-source").exists())
 
+    def test_view_render_state_includes_spawn_reachable_sources_only(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            spawn = root / "spawn.txt"
+            spawn.write_text(
+                "MonoBehaviour Base\n"
+                "\tSInt32 spawnType = 2\n"
+                "\tPPtr<GameObject> prefab\n\t\tint m_FileID = 1\n\t\tSInt64 m_PathID = 101\n"
+            )
+            cache = BundleCache(root, root, root / "tool", "dotnet", root, None)
+            cache.entries = {
+                "one": (
+                    [
+                        (1, "Target", "GameObject", "CAB-a", None),
+                        (5, "PrefabSpawn", "MonoBehaviour", "CAB-a", str(spawn)),
+                        (101, "Fabricator", "GameObject", "CAB-b", None),
+                        (201, "Other", "GameObject", "CAB-c", None),
+                    ],
+                    {},
+                    {"CAB-a": ["CAB-b"]},
+                    {"assets/world/target.prefab": "CAB-a"},
+                )
+            }
+            cache.render_states = {
+                "CAB-a": {"1": {"active": True}},
+                "CAB-b": {"101": {"active": False}},
+                "CAB-c": {"201": {"active": True}},
+            }
+            cache.view(["one"], root / "view", "world/target.prefab")
+            state = json.loads((root / "view/render-state.json").read_text())
+            # Spawned source state rides along; unrelated dependency
+            # source state does not.
+            self.assertEqual(sorted(state), ["CAB-a", "CAB-b"])
+            self.assertEqual(state["CAB-b"], {"101": {"active": False}})
+
     def test_texture_exports_are_filtered_and_resume_without_tool_launch(self):
         with tempfile.TemporaryDirectory() as t:
             root = Path(t)

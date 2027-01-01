@@ -45,6 +45,15 @@ class PlannerOwnershipTests(unittest.TestCase):
         self.assertIn(
             "tools/base_planner_rules.py", catalogue["fingerprint_files"]
         )
+        # Physics, material and texture-binding code changes the
+        # catalogue models too; they are named explicitly, not only
+        # reached through the import closure.
+        for name in (
+            "tools/base_planner_physics.py",
+            "tools/model_materials.py",
+            "tools/extract_model_textures.py",
+        ):
+            self.assertIn(name, catalogue["fingerprint_files"])
 
 
 class BuilderParserTests(unittest.TestCase):

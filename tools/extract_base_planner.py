@@ -24,6 +24,8 @@ from extract_encyclopedia_prefabs import (
     prefab_root,
     read_components,
     scalar,
+    source_links_from_rows,
+    spawn_reachable_sources,
 )
 from model_bundle_cache import BundleCache, shared_model_cache
 from game_layout import bundle_dir
@@ -279,6 +281,12 @@ class _ViewStore:
                     self._counter += 1
                     stem = "view-%04d" % self._counter
                     files = {}
+                    links = _source_links(ordered, refs)
+                    # Spawn-reachable sources carry render state, as
+                    # in BundleCache.view(); see there.
+                    reachable = spawn_reachable_sources(
+                        ordered, primary, links
+                    ) or {primary}
                     payloads = (
                         (
                             "asset-index.json",
@@ -296,14 +304,18 @@ class _ViewStore:
                         ("mesh-index.json", meshes),
                         (
                             "render-state.json",
-                            {primary: cache.render_states.get(primary, {})},
+                            {
+                                source: cache.render_states.get(source, {})
+                                for source in [primary]
+                                + sorted(reachable - {primary}, key=str)
+                            },
                         ),
                     )
                     for suffix, payload in payloads:
                         shared = self.root / (stem + "-" + suffix)
                         shared.write_text(json.dumps(payload), encoding="utf-8")
                         files[suffix] = shared
-                    view = (ordered, files, _source_links(ordered, refs), primary)
+                    view = (ordered, files, links, primary)
                     self._views[key] = view
         ordered, files, links, primary = view
         ensure_dir(folder, parents=True, exist_ok=True)
@@ -324,17 +336,7 @@ class _ViewStore:
 
 def _source_links(rows, document):
     """source_links() over already-merged rows instead of a folder."""
-    sources = {row[3] for row in rows}
-    result = {}
-    byname = {}
-    for source in sources:
-        byname.setdefault(Path(source).name, []).append(source)
-    for source in sources:
-        for fileid, name in enumerate(document.get(Path(source).name, []), 1):
-            matches = byname.get(name, [])
-            if len(matches) == 1:
-                result[(source, fileid)] = matches[0]
-    return result
+    return source_links_from_rows(rows, document)
 
 
 def _worker_count(scheduled=False):

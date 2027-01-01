@@ -593,8 +593,29 @@ class BundleCache:
             marker.write_text(primary, encoding="utf-8")
         elif marker.is_file():
             marker.unlink()
+        ordered = sorted(assets.values(), key=lambda row: row[3] != primary)
+        # A plain PrefabSpawn target is a separate root, possibly in
+        # another serialized source; its authored active/renderer
+        # state must ride along or spawned subtrees render with
+        # guessed visibility. Only spawn-reachable sources are
+        # included, never every dependency source in the batch view.
+        from extract_encyclopedia_prefabs import (
+            source_links_from_rows,
+            spawn_reachable_sources,
+        )
+
+        reachable = spawn_reachable_sources(
+            ordered, primary, source_links_from_rows(ordered, links)
+        ) or {primary}
         (folder / "render-state.json").write_text(
-            json.dumps({primary: self.render_states.get(primary, {})}), encoding="utf-8"
+            json.dumps(
+                {
+                    source: self.render_states.get(source, {})
+                    for source in [primary]
+                    + sorted(reachable - {primary}, key=str)
+                }
+            ),
+            encoding="utf-8",
         )
         # Physics consumers need native collider records for every
         # source in the view, not only the primary prefab source:
@@ -607,7 +628,6 @@ class BundleCache:
             }) if self.physics else "{}",
             encoding="utf-8",
         )
-        ordered = sorted(assets.values(), key=lambda row: row[3] != primary)
         (folder / "asset-index.json").write_text(json.dumps(ordered), encoding="utf-8")
         (folder / "mesh-index.json").write_text(json.dumps(meshes), encoding="utf-8")
         return links

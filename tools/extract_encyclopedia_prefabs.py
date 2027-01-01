@@ -1019,7 +1019,7 @@ def spawn_reachable_sources(rows, primary, links):
             if kind != "MonoBehaviour" or name != "PrefabSpawn" or not path:
                 continue
             try:
-                spawn = parse_prefab_spawn(text_file(path))
+                spawn = parse_prefab_spawn(text_file(Path(path)))
             except OSError:
                 continue
             if spawn["spawn_type"] not in AUTO_SPAWN_TYPES:
