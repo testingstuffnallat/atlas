@@ -122,6 +122,14 @@ impl MapPlanner {
         self.dirty = false;
     }
     fn ensure_catalogue(&mut self, root: &std::path::Path) {
+        // Builder catalogue lives in the data dir; the map data
+        // root only carries it for composed map views.
+        let root = if root.join("builder-catalogue.json").exists() {
+            root.to_path_buf()
+        } else {
+            crate::storage::data_dir()
+        };
+        let root = root.as_path();
         let path = root.join("builder-catalogue.json");
         let metadata = std::fs::metadata(&path).ok();
         let stamp = (
@@ -290,7 +298,10 @@ impl MapPlanner {
                 .unwrap_or_default()
         }
         let placements: Vec<Placement> = parse(plan, "placements");
-        let attachments: Vec<Attachment> = parse(plan, "attachments");
+        let mut attachments: Vec<Attachment> = parse(plan, "attachments");
+        // Disabled partitions are retained plan state; fold them
+        // in so partition pieces do not vanish from the snapshot.
+        attachments.extend(parse::<Vec<Attachment>>(plan, "disabled_partitions"));
         let free_placements: Vec<FreePlacement> = parse(plan, "free_placements");
         if placements.is_empty() && free_placements.is_empty() {
             self.status = "That saved plan is empty.".into();
@@ -380,6 +391,15 @@ impl MapPlanner {
                     .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
                 {
                     Some(value) => {
+                        if crate::game_profile::validate_game_id(
+                            &value,
+                            crate::game_profile::active(),
+                        )
+                        .is_err()
+                        {
+                            self.status = format!("{name} is for a different game.");
+                            continue;
+                        }
                         let plan = value.get("plan").cloned().unwrap_or(value.clone());
                         let display = value
                             .get("name")
