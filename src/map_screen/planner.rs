@@ -13,6 +13,10 @@ pub(crate) struct MapPlanPlacement {
     /// World X/Z of the plan's local centre.
     pub(crate) position: [f32; 2],
     pub(crate) rotation_deg: f32,
+    /// Depth in metres (negative below surface), from the saved
+    /// plan; editable per placement, never affects footprint size.
+    #[serde(default)]
+    pub(crate) depth: f32,
     /// Local X/Z centre of the composed footprint, frozen with
     /// the snapshot so later catalogue changes cannot shift it.
     pub(crate) origin: [f32; 2],
@@ -103,6 +107,12 @@ impl MapPlanner {
         }
     }
     pub(crate) fn save(&mut self) {
+        #[cfg(test)]
+        {
+            self.dirty = false;
+            return;
+        }
+        #[cfg(not(test))]
         if let Some(path) = state_path() {
             persistence::save(
                 &path.with_file_name("map-base-plans.json"),
@@ -319,6 +329,10 @@ impl MapPlanner {
             name,
             position: centre,
             rotation_deg: 0.0,
+            depth: plan
+                .get("depth")
+                .and_then(|depth| depth.as_f64())
+                .unwrap_or(0.0) as f32,
             origin,
             placements,
             attachments,
@@ -423,7 +437,26 @@ impl MapPlanner {
                     self.paste(centre);
                 }
             });
-            ui.weak("Drag to move, drag the handle to rotate (Shift snaps 15°).");
+            if let Some(index) = self.selected
+                && index < self.placements.len()
+            {
+                ui.horizontal(|ui| {
+                    ui.label("Depth");
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut self.placements[index].depth)
+                                .speed(1.0)
+                                .suffix(" m"),
+                        )
+                        .changed()
+                    {
+                        self.dirty = true;
+                    }
+                });
+            }
+            ui.weak(
+                "Drag or WASD to move (Shift 10 m), drag the handle to rotate (Shift snaps 15°).",
+            );
         }
     }
 
@@ -448,6 +481,35 @@ impl MapPlanner {
         {
             self.delete_selected();
             return true;
+        }
+        if let Some(index) = self.selected
+            && index < self.placements.len()
+        {
+            let step = if ctx.input(|input| input.modifiers.shift) {
+                10.0
+            } else {
+                1.0
+            };
+            let mut moved = false;
+            for (key, delta) in [
+                (egui::Key::W, [0.0, step]),
+                (egui::Key::S, [0.0, -step]),
+                (egui::Key::A, [-step, 0.0]),
+                (egui::Key::D, [step, 0.0]),
+            ] {
+                if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, key))
+                    || ctx.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, key))
+                {
+                    self.placements[index].position[0] += delta[0];
+                    self.placements[index].position[1] += delta[1];
+                    moved = true;
+                }
+            }
+            if moved {
+                self.dirty = true;
+                self.save();
+                return true;
+            }
         }
         let command = egui::Modifiers::COMMAND;
         if ctx.input_mut(|input| input.consume_key(command, egui::Key::C)) {
@@ -671,6 +733,30 @@ impl MapPlanner {
                     painter.line_segment([delete + a, delete + b], Stroke::new(2.2_f32, red));
                 }
             }
+            // Label over the terrain: name, depth, coordinates
+            // and rotation for every placed plan.
+            let bounds = self.bounds_world(index);
+            let label_pos = screen((bounds[0] + bounds[2]) * 0.5, bounds[3])
+                - egui::vec2(0.0, if selected { 42.0 } else { 8.0 });
+            let depth_label = if placement.depth < 0.0 {
+                format!("Depth {:.0} m", -placement.depth)
+            } else {
+                format!("Elevation {:.0} m", placement.depth)
+            };
+            crate::ui_polish::map_caption(
+                painter,
+                label_pos,
+                egui::Align2::CENTER_BOTTOM,
+                &format!(
+                    "{} – {} – X {:.0}, Z {:.0} – {:.0}°",
+                    placement.name,
+                    depth_label,
+                    placement.position[0],
+                    placement.position[1],
+                    placement.rotation_deg
+                ),
+                egui::FontId::proportional(11.0),
+            );
         }
         if self.dirty {
             self.save();
@@ -687,6 +773,7 @@ mod tests {
             name: "Test".into(),
             position: [100.0, 200.0],
             rotation_deg: 90.0,
+            depth: -42.0,
             origin: [10.0, 20.0],
             placements: Vec::new(),
             attachments: Vec::new(),
@@ -704,6 +791,39 @@ mod tests {
         assert_eq!(snap_rotation(23.0, true), 30.0);
         assert_eq!(snap_rotation(23.0, false), 23.0);
         assert_eq!(snap_rotation(-8.0, true), 345.0);
+    }
+
+    #[test]
+    fn wasd_moves_one_metre_and_shift_ten() {
+        let mut planner = MapPlanner {
+            placements: vec![placement()],
+            selected: Some(0),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let run = |planner: &mut MapPlanner, key: egui::Key, modifiers: egui::Modifiers| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    events: vec![egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    }],
+                    modifiers,
+                    ..Default::default()
+                },
+                |ctx| {
+                    planner.keys(ctx, [0.0, 0.0]);
+                },
+            );
+        };
+        run(&mut planner, egui::Key::W, egui::Modifiers::NONE);
+        assert_eq!(planner.placements[0].position, [100.0, 201.0]);
+        run(&mut planner, egui::Key::D, egui::Modifiers::SHIFT);
+        assert_eq!(planner.placements[0].position, [110.0, 201.0]);
+        assert_eq!(planner.placements[0].depth, -42.0);
     }
 
     #[test]
