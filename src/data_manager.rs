@@ -1780,7 +1780,7 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("atlas-manager-artifacts-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let grid = root.join("map-artifacts/grids/full-1m");
+        let grid = root.join("map-artifacts/palette");
         std::fs::create_dir_all(&grid).unwrap();
         std::fs::write(grid.join("biomes.bin"), [0u8; 16]).unwrap();
         let view = root.join("map-artifacts/views/full-1m--full-1m");

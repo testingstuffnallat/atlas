@@ -1172,6 +1172,7 @@ impl Dashboard {
         {
             crate::ui_polish::collapsing_header(ui, &format!("Warnings ({})", warnings.len()))
                 .id_salt("saved-base-warnings")
+                .default_open(true)
                 .show(ui, |ui| {
                     for warning in warnings {
                         if let Some(s) = warning.as_str() {

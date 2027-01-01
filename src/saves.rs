@@ -1128,7 +1128,7 @@ impl Saves {
                             &self.ping_icons,
                             &data_root,
                         );
-                        ui.add_space(6.0);
+                        ui.add_space(crate::ui_polish::SPACE_SM);
                         if load_clicked {
                             load_detected = Some(save.folder.to_string_lossy().into_owned());
                         }
@@ -2090,7 +2090,7 @@ mod tests {
                                     if load {
                                         clicked.push(index);
                                     }
-                                    ui.add_space(6.0);
+                                    ui.add_space(crate::ui_polish::SPACE_SM);
                                 }
                             });
                         });
@@ -2213,7 +2213,7 @@ mod tests {
                             std::path::Path::new("/nonexistent"),
                         );
                         narrow_rects.push(rect);
-                        ui.add_space(6.0);
+                        ui.add_space(crate::ui_polish::SPACE_SM);
                     }
                 });
             },

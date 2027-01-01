@@ -111,12 +111,12 @@ fn map_toolbar_and_footer_layout_match_on_desktop_and_web() {
     let css = include_str!("../web-map/style.css");
     assert!(css.contains("grid-template-columns: 1fr auto 1fr"));
     assert!(css.contains(".edge-tab"));
-    // Same 72pt hide threshold and quarter-height tab centred
+    // Same 72pt hide threshold and compact tab centred
     // a quarter of the way down, not at half height.
     assert!(polish.contains("PANEL_HIDE_DRAG: f32 = 72.0"));
     let js = include_str!("../web-map/app.js");
     assert!(js.contains("raw < minWidth - 72"));
-    assert!(css.contains("height: 25%"));
+    assert!(css.contains("height: 64px"));
     assert!(css.contains("top: 25%"));
 }
 #[test]

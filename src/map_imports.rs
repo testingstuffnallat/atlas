@@ -1197,9 +1197,19 @@ mod tests {
                 vec![ArtifactRef::grid("full-1m"), ArtifactRef::mesh("full-1m")],
             ),
         ] {
+            // Map Features owns Texture Palette only.
+            let expected: Vec<_> = present
+                .iter()
+                .filter(|a| a.kind == ArtifactKind::Palette)
+                .cloned()
+                .collect();
             assert_eq!(
                 section_artifacts("map", game, &statuses(present.clone()), false, 2048),
-                present
+                if expected.is_empty() {
+                    vec![ArtifactRef::palette()]
+                } else {
+                    expected
+                }
             );
         }
         // Mesh Depth is All-only, and fresh All uses the game's defaults.
