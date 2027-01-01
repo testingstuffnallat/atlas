@@ -46,6 +46,7 @@ const MAX_CACHED_ROOTS: usize = 4;
 pub(crate) struct Evidence {
     complete: bool,
     world_techs: BTreeSet<String>,
+    placed_techs: BTreeSet<String>,
     current_recipe_techs: BTreeSet<String>,
     current_crafted_techs: BTreeSet<String>,
     current_recipe_uses: BTreeSet<String>,
@@ -220,6 +221,8 @@ impl Evidence {
                 }
             }
         }
+        // Metadata types and spawn candidates are placement.
+        evidence.placed_techs = evidence.world_techs.clone();
         if let Some(identifiers) = identifiers.and_then(Value::as_object) {
             for identifier in identifiers.values() {
                 if let Some(tech) = identifier["tech_name"]
@@ -227,6 +230,15 @@ impl Evidence {
                     .filter(|tech| !tech.is_empty())
                 {
                     evidence.world_techs.insert(tech.to_owned());
+                    // `prefab_data` entries are identity fill-ins
+                    // merged from the prefab dump for every TechType
+                    // prefab, placed or not (cut biome eggs carry
+                    // one); they prove a prefab exists, not that it
+                    // is placed. Every other source is derived from
+                    // a world metadata type, so it is placement.
+                    if identifier["source"].as_str() != Some("prefab_data") {
+                        evidence.placed_techs.insert(tech.to_owned());
+                    }
                 }
             }
         }
@@ -535,15 +547,20 @@ impl Evidence {
         self.reachable_blueprint_techs.contains(tech)
     }
 
-    /// A fuel-table entry with no positive route and no current
-    /// recipe is unused/unobtainable in normal play: cut biome eggs
-    /// and similar table leftovers have neither. Current crafted
-    /// fuels and sourced/world/ingredient fuels stay visible.
-    /// Incomplete evidence hides nothing.
+    /// A fuel-table entry with no placed/sourced/crafted route and
+    /// no current recipe is unused/unobtainable in normal play: cut
+    /// biome eggs and similar table leftovers have neither, only a
+    /// `prefab_data` identity record. Current crafted fuels and
+    /// sourced/placed/ingredient fuels stay visible. Incomplete
+    /// evidence hides nothing.
     pub(crate) fn fuel_is_unused(&self, tech: &str) -> bool {
         self.complete
             && !tech.is_empty()
-            && !self.has_positive_route(tech)
+            && !self.placed_techs.contains(tech)
+            && !self.current_crafted_techs.contains(tech)
+            && !self.current_recipe_uses.contains(tech)
+            && !self.sourced_techs.contains(tech)
+            && !self.blueprint_techs.contains(tech)
             && !self.current_recipe_techs.contains(tech)
     }
 
@@ -990,8 +1007,16 @@ fn validate_identifiers(
     let Some(identifiers) = object(value) else {
         return false;
     };
-    if identifiers.len() != metadata_ids.len()
-        || !identifiers.keys().all(|id| metadata_ids.contains(id))
+    // Item Properties merges extra `prefab_data` identities for
+    // prefabs that are not map object types, so identifiers are a
+    // superset of the metadata ids: every metadata id must be
+    // present, and extras are only the merged prefab identities.
+    // Exact matching rejected every such import, leaving evidence
+    // permanently incomplete and nothing classified unused.
+    if !metadata_ids.iter().all(|id| identifiers.contains_key(id))
+        || identifiers.iter().any(|(id, identifier)| {
+            !metadata_ids.contains(id) && identifier["source"].as_str() != Some("prefab_data")
+        })
     {
         return false;
     }
@@ -2293,6 +2318,15 @@ mod tests {
                 "outputs": [{"tech": "OrphanOre", "name": "Orphan Ore"}],
                 "statistics": {"harvest_output_tech": "DroppedOre"}
             }));
+        // CutEgg carries only a merged prefab identity, like the
+        // cut biome eggs: superset identifiers stay complete
+        // evidence, and the identity is not placement.
+        values[4]["tech_ids"]["CutEgg"] = serde_json::json!(12);
+        values[4]["names"]["CutEgg"] = serde_json::json!("Cut Egg");
+        values[1]["cut-egg-prefab"] = serde_json::json!({
+            "tech_name": "CutEgg", "tech_id": null,
+            "prefab_id": "cut-egg-prefab", "source": "prefab_data"
+        });
         values[3]["coverage"]["resources"] = serde_json::json!(3);
         values[3]["coverage"]["resource_rules"] = serde_json::json!(2);
         let evidence = evidence_from(&values);
