@@ -108,6 +108,46 @@ class BaseRuleExtractionTests(unittest.TestCase):
             self.assertTrue(pieces[0]["power"]["room_power_controlled"])
             self.assertFalse(pieces[1]["power"]["room_power_controlled"])
 
+    def test_standard_vehicle_capacity_comes_from_dockable_prefabs(self):
+        with tempfile.TemporaryDirectory() as d:
+            evidence = Path(d)
+            (evidence / "BaseRechargePlatform.cs").write_text(
+                "float amount = Mathf.Min(capacity - charge, capacity * 0.02f);"
+            )
+            base = """enum CellType : byte { Empty, Room } enum FaceType : byte { None, Window }
+            float[] CellHullStrength = new float[2] {0f, -2f};
+            float[] FaceHullStrength = new float[2] {0f, -3f};
+            void SetPowered() {}"""
+            prefabs = {
+                "Vehicle": {
+                    "scalars": {
+                        "EnergyMixin": {"defaultBattery": 43},
+                        "Dockable": {},
+                        "TechTag": {"type": 100},
+                    }
+                },
+                "Tool": {
+                    "scalars": {
+                        "EnergyMixin": {"defaultBattery": 44},
+                        "TechTag": {"type": 101},
+                    }
+                },
+                "PowerCell": {
+                    "scalars": {"Battery": {"_capacity": 200}, "TechTag": {"type": 43}}
+                },
+                "Battery": {
+                    "scalars": {"Battery": {"_capacity": 100}, "TechTag": {"type": 44}}
+                },
+            }
+            rules = apply_rules([], base, prefabs, evidence)
+            self.assertEqual(
+                rules["energy"]["moonpool"]["standard_vehicle_capacity"], 200
+            )
+            self.assertEqual(
+                rules["energy"]["recharge_platform"]["standard_vehicle_capacity"], 200
+            )
+            self.assertEqual(rules["energy"]["recharge_platform"]["rate_fraction"], 0.02)
+
     def test_empty_rules_fail_instead_of_shipping(self):
         with tempfile.TemporaryDirectory() as d:
             # No Base evidence at all: hull tables cannot be read, so

@@ -458,7 +458,7 @@ def publish_models(built, omitted, output, texture_resolver, provenance=None, re
         )
         document = dict(
             schema_version=1,
-            material_version=3,
+            material_version=4,
             models=models,
             omitted=omitted,
             provenance=provenance or {},

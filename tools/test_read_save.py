@@ -1014,6 +1014,112 @@ class InspectSnapshotTests(unittest.TestCase):
         self.assertEqual(module["owner_id"], "moth")
         self.assertEqual(module["item_ids"], ["fish"])
 
+    def test_nested_host_equipment_and_descendant_containers(self):
+        # Battery under a slot node (not direct child), a loaded
+        # item in a loose tool with no container route, charger
+        # and reactor equipment slots, a scanner-room storage
+        # container on a descendant functionality node, a
+        # containment planter distinct from the creature list,
+        # and Cyclops contents owned by the outermost Cyclops
+        # node rather than an intermediate Cyclops-component node.
+        pair = field(1, "BatteryCharger1") + field(2, "charging")
+        objects = {o["id"]: o for o in [
+            _obj("base", components={"Base": {}}),
+            _obj("charger", parent="base",
+                 components={"Charger": {2: [pair]}}),
+            _obj("charging", parent="charger", class_id="battery-class",
+                 components={"Pickupable": {},
+                             "Battery": {2: [50.0], 3: [100.0]}}),
+            _obj("scanner-piece", parent="base"),
+            _obj("scanner-func", parent="scanner-piece",
+                 components={"MapRoomFunctionality": {},
+                             "StorageContainer": {}}),
+            _obj("scan-module", parent="scanner-func",
+                 class_id="module-class",
+                 components={"Pickupable": {}}),
+            _obj("park", parent="base",
+                 components={"LargeRoomWaterPark": {}}),
+            _obj("park-planter", parent="park",
+                 components={"Planter": {}, "StorageContainer": {}}),
+            _obj("seed", parent="park-planter", class_id="ore-class",
+                 components={"Pickupable": {}}),
+            _obj("loose-tool", class_id="tool-class",
+                 components={"Pickupable": {}}),
+            _obj("slot-node", parent="loose-tool"),
+            _obj("loose-battery", parent="slot-node",
+                 class_id="battery-class",
+                 components={"Pickupable": {},
+                             "Battery": {2: [10.0], 3: [100.0]}}),
+            _obj("cyclops", class_id="cyclops-class",
+                 components={"SubRoot": {}, "CyclopsMotorMode": {}}),
+            _obj("cyclops-inner", parent="cyclops",
+                 components={"CyclopsHelmHUDManager": {}}),
+            _obj("builtin-locker", parent="cyclops-inner",
+                 components={"StorageContainer": {}}),
+            _obj("locker-ore", parent="builtin-locker",
+                 class_id="ore-class",
+                 components={"Pickupable": {}}),
+        ]}
+        labels = {
+            "cyclops-class": {"tech": "Cyclops", "name": "Cyclops"},
+            "ore-class": {"tech": "Titanium", "name": "Titanium"},
+            "tool-class": {"tech": "Welder", "name": "Repair tool"},
+            "battery-class": {"tech": "Battery", "name": "Battery"},
+            "module-class": {"tech": "MapRoomUpgradeScanRange",
+                             "name": "Scanner Room Range Upgrade"},
+        }
+        kinds = {uid: reader.object_kind(o, labels)
+                 for uid, o in objects.items()}
+        _contents, stored = reader.inventory_ownership(
+            objects, kinds, labels)
+        items = reader.extract_inspect_items(
+            objects, labels, kinds, stored, [], None)
+        by_id = {item["id"]: item for item in items}
+        # Loose tool itself is loose world loot, but its nested
+        # battery is included through the ancestor chain so the
+        # tool's map-object Inspect can list it.
+        self.assertNotIn("loose-tool", by_id)
+        self.assertIn("loose-battery", by_id)
+        self.assertEqual(by_id["loose-battery"]["scope"], "nested")
+        self.assertEqual(
+            by_id["scan-module"]["container_id"], "scanner-func")
+        self.assertEqual(by_id["seed"]["container_id"], "park-planter")
+        self.assertEqual(by_id["locker-ore"]["owner_id"], "cyclops")
+        self.assertIn("cyclops", by_id["locker-ore"]["ancestor_ids"])
+        containers = {
+            c["id"]: c
+            for c in reader.extract_containers(objects, labels, items)
+        }
+        self.assertEqual(
+            containers["scanner-func"]["ancestor_ids"],
+            ["scanner-piece", "base"],
+        )
+        self.assertEqual(
+            containers["scanner-func"]["item_ids"], ["scan-module"])
+        self.assertTrue(containers["park-planter"]["planter"])
+        self.assertNotIn("planter", containers["park"])
+        self.assertEqual(containers["builtin-locker"]["owner_id"],
+                         "cyclops")
+        equipment = reader.extract_host_equipment(objects, labels)
+        self.assertEqual(len(equipment), 1)
+        self.assertEqual(equipment[0]["host_id"], "charger")
+        self.assertEqual(equipment[0]["slot"], "BatteryCharger1")
+        self.assertEqual(equipment[0]["id"], "charging")
+        self.assertEqual(equipment[0]["state"]["charge"], 50.0)
+        self.assertEqual(equipment[0]["ancestor_ids"], ["base"])
+
+        # Stored tool: battery under the slot node is included
+        # and its ancestor chain reaches the tool.
+        objects["loose-tool"]["parent"] = "builtin-locker"
+        items = reader.extract_inspect_items(
+            objects, labels, kinds, stored, [], None)
+        by_id = {item["id"]: item for item in items}
+        self.assertIn("loose-battery", by_id)
+        self.assertEqual(
+            by_id["loose-battery"]["ancestor_ids"][:2],
+            ["slot-node", "loose-tool"],
+        )
+
     def test_ledger_enrichment_keeps_crafting_semantics(self):
         objects, labels, kinds = self._world()
         rows = reader.inventory_ledger(objects, kinds, labels, [])

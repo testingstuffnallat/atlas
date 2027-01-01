@@ -9,9 +9,9 @@ These are serialized prefab defaults, not live-save current statistics.
 
 from pathlib import Path
 from game_layout import game_root, find_bundle
-import json, re, xml.etree.ElementTree as ET, hashlib
+import json, re, sys, hashlib
 from breakable_resource import breakable_yield_ids, parse_breakable_resource
-from tech_fragment import parse_tech_fragment
+from tech_fragment import dump_components, parse_tech_fragment, structured_record
 from dump_parse import dump_scalar, goid, strip_json_comments
 from tech_sizes import (
     container_size,
@@ -271,11 +271,17 @@ STATS = {
     "energyCost": "Tool energy cost",
     "eatEnergy": "Bioreactor energy",
 }
+FRAGMENT_RECORDS = []
+FRAGMENT_UNSCANNED = []
+FRAGMENT_PARSE_FAILURES = []
+FRAGMENT_HOSTS_SCANNED = 0
+_dump_cache = {}
 for entity in META["types"]:
     stem = Path(entity["prefab"]).stem.lower()
     # --load-all poi dumps win over monoBehaviour capability dumps
     # (in a serial import a stem had only one of them; concurrent
-    # preparation can produce both), then ion.
+    # preparation can produce both), then placeholder, drillable
+    # and ion dumps.
     folder = next(
         (
             candidate
@@ -283,6 +289,7 @@ for entity in META["types"]:
                 "poi-prefabs",
                 "poi-targets",
                 "capability-prefabs",
+                "placeholder-prefabs",
                 # Drillable --load-all dumps carry the Drillable
                 # component itself when no capability dump exists;
                 # without this, deposits (including both empty-TechType
@@ -290,40 +297,55 @@ for entity in META["types"]:
                 "tech-drillables",
                 "ion-prefabs",
             )
-            if ((candidate := ROOT / "work" / family / stem) / "assets.xml").exists()
+            if (candidate := ROOT / "work" / family / stem).is_dir()
+            and (
+                (candidate / "assets.xml").exists()
+                or (candidate / "asset-index.json").exists()
+            )
         ),
         None,
     )
     if folder is None:
+        # No dump means this host was not scanned for fragment
+        # placeholders; coverage stays incomplete rather than
+        # silently treating the host as fragment-free.
+        FRAGMENT_UNSCANNED.append(entity["id"])
         continue
-    files = list(folder.rglob("*.txt"))
-    parsed = [(p, p.read_text(errors="replace", encoding="utf-8-sig")) for p in files]
-    # Full prefab dumps also contain JSON MonoScript/native objects with matching names.
-    parsed = [(p, s) for p, s in parsed if not s.lstrip().startswith("{")]
-    xml = folder / "assets.xml"
-    lookup = {}
-    if xml.exists():
-        for asset in ET.parse(xml).getroot():
-            lookup[int(asset.findtext("PathID"))] = asset.findtext("Name")
-
-    def component(p):
-        return (
-            lookup.get(int(p.stem), p.stem)
-            if p.stem.lstrip("-").isdigit()
-            else p.stem.split("_#")[0]
+    if folder not in _dump_cache:
+        _dump_cache[folder] = dump_components(folder)
+    components, unresolved, indexed = _dump_cache[folder]
+    if not indexed:
+        FRAGMENT_UNSCANNED.append(entity["id"])
+        continue
+    host_failures = 0
+    if "TechFragment" in unresolved:
+        host_failures += 1
+        FRAGMENT_PARSE_FAILURES.append(
+            {"host": entity["id"], "detail": "TechFragment dump file unresolved"}
         )
-
+    # Full prefab dumps also contain JSON MonoScript/native objects
+    # with matching names; only a TechFragment JSON document is a
+    # component record here.
+    parsed = [
+        (cname, path, text, ident)
+        for cname, ident, path, text in components
+        if cname == "TechFragment" or not text.lstrip().startswith("{")
+    ]
+    lookup = {
+        int(ident): cname
+        for cname, ident, _path, _text in components
+        if str(ident).lstrip("-").isdigit()
+    }
     rootids = {
         goid(s)
-        for p, s in parsed
-        if component(p) == "TechTag" and scalar(s, "type") == IDS.get(entity["tech"])
+        for cname, _p, s, _ident in parsed
+        if cname == "TechTag" and scalar(s, "type") == IDS.get(entity["tech"])
     }
     info = {}
     raw = {}
     entity_container_sizes = []
     # Resolve LiveMixin.data pointers so child and unrelated health assets are not confused.
-    for p, s in parsed:
-        cname = component(p)
+    for cname, p, s, _ident in parsed:
         if cname == "LiveMixin" and (not rootids or goid(s) in rootids):
             m = re.search(
                 r"PPtr<LiveMixinData> data\n\t\tint m_FileID = 0\n\t\tSInt64 m_PathID = (-?\d+)",
@@ -331,7 +353,7 @@ for entity in META["types"]:
             )
             if m and int(m[1]) in lookup:
                 assetname = lookup[int(m[1])]
-                for dp, ds in parsed:
+                for _dcname, dp, ds, _dident in parsed:
                     if (
                         scalar(ds, "m_Name") == assetname
                         and scalar(ds, "maxHealth") is not None
@@ -393,12 +415,12 @@ for entity in META["types"]:
         if cname == "BreakableResource":
             # Full prefabList plus default; flattened scalars would
             # keep only the first entry and lose later yields.
-            parsed = parse_breakable_resource(s)
-            if parsed:
-                drops = parsed["drops"]
+            breakable = parse_breakable_resource(s)
+            if breakable:
+                drops = breakable["drops"]
                 unknown = (
                     any(t == 0 for t, _c in drops)
-                    or parsed["default"] == 0
+                    or breakable["default"] == 0
                     or any(c is None for _t, c in drops)
                 )
                 possible = [name(t) for t in breakable_yield_ids(parsed)]
@@ -413,11 +435,11 @@ for entity in META["types"]:
                     parameters = "; ".join(
                         f"{name(t)}: {c:g}" for t, c in drops
                     )
-                    if parsed["default"]:
+                    if breakable["default"]:
                         parameters += (
                             ("; " if parameters else "")
                             + "fallback: "
-                            + name(parsed["default"])
+                            + name(breakable["default"])
                         )
                     add(info, "Drop chance parameters", parameters)
                 add(
@@ -425,30 +447,39 @@ for entity in META["types"]:
                     "Drop rule",
                     "Ordered PlayerEntropy chance tests; fallback if none succeeds",
                 )
-                add(info, "Drop rolls", parsed["num_chances"])
-                add(info, "Hits to break", parsed["hits_to_break"])
+                add(info, "Drop rolls", breakable["num_chances"])
+                add(info, "Hits to break", breakable["hits_to_break"])
                 used.add(p)
                 raw[p.name] = {
                     "drops": drops,
-                    "fallback": parsed["default"],
+                    "fallback": breakable["default"],
                 }
         if cname == "TechFragment":
             # The placeholder becomes one rolled TechType; exact
             # TechType names avoid localized-name ambiguity, and an
-            # unknown outcome stays explicit.
-            parsed = parse_tech_fragment(s)
-            if parsed:
+            # unknown outcome stays explicit. The structured record
+            # is the placement evidence; the display string is for
+            # readers and joins repeated components, so it cannot
+            # carry per-component order on its own.
+            fragment = parse_tech_fragment(s)
+            record = structured_record(entity["id"], fragment, ENUM)
+            if record is None:
+                host_failures += 1
+                FRAGMENT_PARSE_FAILURES.append(
+                    {
+                        "host": entity["id"],
+                        "detail": "TechFragment component did not parse",
+                    }
+                )
+            else:
+                FRAGMENT_RECORDS.append(record)
                 def tech_name(t):
                     return ENUM.get(t, "Unknown") if t else "Unknown"
                 parts = [
-                    f"{tech_name(t)}: {c:g}"
-                    for t, c in parsed["rolls"]
-                    if c is not None
+                    f"{tech_name(t)}: {c:g}" for t, c in fragment["rolls"]
                 ]
-                if any(c is None for _t, c in parsed["rolls"]):
-                    parts = []
-                if parts and parsed["default"] is not None:
-                    parts.append("fallback: " + tech_name(parsed["default"]))
+                if fragment["default"] is not None:
+                    parts.append("fallback: " + tech_name(fragment["default"]))
                 if parts:
                     add(info, "Random tech parameters", "; ".join(parts))
                 add(
@@ -458,8 +489,8 @@ for entity in META["types"]:
                 )
                 used.add(p)
                 raw[p.name] = {
-                    "rolls": parsed["rolls"],
-                    "fallback": parsed["default"],
+                    "rolls": fragment["rolls"],
+                    "fallback": fragment["default"],
                 }
         if cname == "Drillable":
             from drillable_rules import drillable_fields
@@ -490,6 +521,8 @@ for entity in META["types"]:
     merged = merge_container_sizes(entity_container_sizes)
     if merged:
         info[merged[0]] = merged[1]
+    if not host_failures:
+        FRAGMENT_HOSTS_SCANNED += 1
     if info:
         BYENTITY[entity["id"]] = info
         EVIDENCE[entity["id"]] = {"prefab": entity["prefab"], "component_values": raw}
@@ -502,9 +535,37 @@ manifest = {
     str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest()
     for p in sorted(used)
 }
+fragment_coverage_complete = (
+    not FRAGMENT_UNSCANNED
+    and not FRAGMENT_PARSE_FAILURES
+    and FRAGMENT_HOSTS_SCANNED == len(META["types"])
+)
+if not fragment_coverage_complete:
+    print(
+        "Fragment placement coverage incomplete: "
+        f"{FRAGMENT_HOSTS_SCANNED}/{len(META['types'])} hosts scanned, "
+        f"{len(FRAGMENT_UNSCANNED)} without a dump, "
+        f"{len(FRAGMENT_PARSE_FAILURES)} TechFragment parse failure(s); "
+        "classification by absence stays off until a complete reimport",
+        file=sys.stderr,
+    )
 result = {
     "by_entity": BYENTITY,
     "by_tech": BYTECH,
+    # Structured TechFragment placement evidence, one record per
+    # component per host entity. coverage_complete is true only
+    # when every metadata host dump was scanned and every
+    # TechFragment component parsed; an unknown outcome parsed as
+    # unknown still counts, it just proves no placement.
+    "fragment_placements": {
+        "coverage_complete": fragment_coverage_complete,
+        "hosts_total": len(META["types"]),
+        "hosts_scanned": FRAGMENT_HOSTS_SCANNED,
+        "unscanned_count": len(FRAGMENT_UNSCANNED),
+        "unscanned_hosts": FRAGMENT_UNSCANNED[:50],
+        "parse_failures": FRAGMENT_PARSE_FAILURES[:50],
+        "records": FRAGMENT_RECORDS,
+    },
     "provenance": {
         "method": "Local game AssetStudio MonoBehaviour dumps with supplied Managed assemblies; PDAData scanner table and TechData text table. No web data.",
         "limits": [
@@ -513,6 +574,7 @@ result = {
             "Outcrop chance parameters are sequential PlayerEntropy tests, not independent normalized drop percentages.",
             "Deposit totals use exported mesh-piece count and integer Random.Range upper-exclusive bounds; resource spawn restrictions may reduce actual collected yield.",
             "Generic qualified component settings retain their game field meaning. Nested attack components may be included.",
+            "fragment_placements records are serialized TechFragment rolls per host prefab; coverage_complete requires every host dump scanned and every such component parsed, and an unknown outcome is explicit rather than dropped.",
             "item_size is normalised per TechData entry with the game's 1-cell per-axis default; equipment_type/slot_type are enum names from schema evidence, raw ordinals when evidence is unavailable, and absent for the None default. container_size comes from serialized StorageContainer/SeamothStorageContainer width/height; code-built containers have no entry.",
         ],
     },
@@ -544,6 +606,8 @@ counts = {
     "deposit_records": sum("Whole deposit yield" in v for v in BYENTITY.values()),
     "outcrop_records": sum("Possible drops" in v for v in BYENTITY.values()),
     "scanner_records": sum("Scan time (s)" in v for v in BYTECH.values()),
+    "fragment_records": len(FRAGMENT_RECORDS),
+    "fragment_hosts_scanned": FRAGMENT_HOSTS_SCANNED,
 }
 game_hashes = {
     str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(paths)

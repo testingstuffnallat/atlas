@@ -539,7 +539,10 @@ pub(crate) struct Unfinished {
     /// still imports with Events while it is hidden.
     pub(crate) progression: bool,
     pub(crate) mesh_depth: bool,
-    pub(crate) biome_mesh: bool,
+    /// GPU viewport Mesh Depth prototype under the Mesh Depth
+    /// gate. Off by default; the sidecar stays the fallback and
+    /// the export/web height source.
+    pub(crate) mesh_depth_gpu: bool,
     /// Show the Object Filters panel in Map. Off by default.
     pub(crate) show_object_filter_list: bool,
     pub(crate) mcp: bool,
@@ -644,6 +647,12 @@ pub(crate) struct DistributionApp {
     /// with no imported dataset sets this; the Import Data tab is
     /// never the substitute for first-import setup.
     pub(crate) show_setup_screen: bool,
+    /// Settings → Debug → Show Debug Import Menu: a full-screen
+    /// overlay like the setup screen, listing every import script.
+    /// An import opened from it covers it with the setup screen;
+    /// Back there returns here, and Back to Settings leaves.
+    pub(crate) show_debug_import_menu: bool,
+    pub(crate) debug_import_menu: debug_import_menu::DebugImportMenu,
     pub(crate) background_imports: Vec<setup::Setup>,
     /// Games whose imported data changed while another game was
     /// active. Their next switch constructs fresh screens from disk,
@@ -1189,6 +1198,8 @@ impl DistributionApp {
             screen: initial_screen,
             setup_screen: setup::Setup::first_import(error.clone()),
             show_setup_screen,
+            show_debug_import_menu: false,
+            debug_import_menu: Default::default(),
             background_imports: Vec::new(),
             changed_games: Default::default(),
             data_manager: Default::default(),
@@ -1466,6 +1477,12 @@ impl DistributionApp {
     pub(crate) fn completed_setup_screen_navigation(&mut self, map: bool) {
         let was_displayed = self.show_setup_screen;
         self.show_setup_screen = false;
+        // A debug script import returns to the Debug Import Menu,
+        // not the map, so the refreshed row state is visible.
+        if self.show_debug_import_menu {
+            self.debug_import_menu.refresh();
+            return;
+        }
         if was_displayed && map {
             self.screen = AppScreen::Map;
         }
@@ -2102,6 +2119,7 @@ impl DistributionApp {
         // flag and capped log buffer has exactly one owner.
         self.background_imports = preserved_imports;
         self.changed_games = changed_games;
+        self.show_debug_import_menu = false;
         if self.show_setup_screen
             && let Some(mut running) = take_running_import_for(game, &mut self.background_imports)
         {
@@ -2344,22 +2362,30 @@ impl DistributionApp {
                             // while mesh heights are in use.
                             if let Some(atlas) = &mut self.atlas {
                                 atlas.mesh_depth_enabled = false;
+                                atlas.mesh_depth_gpu_enabled = false;
+                                atlas.mesh_depth_gpu_status =
+                                    crate::map_screen::MeshDepthGpuStatus::Idle;
                                 atlas.refresh_mesh_depth();
                             }
                         }
                         if ui
-                            .checkbox(&mut self.unfinished.biome_mesh, "Biome Mesh")
-                            .hover_text_once("Show Biome Mesh in Map Options. Surface biome fill, borders, highlights and picking use reconstructed biome polygons instead of the raster. No reimport needed.")
+                            .add_enabled(
+                                self.unfinished.mesh_depth,
+                                egui::Checkbox::new(
+                                    &mut self.unfinished.mesh_depth_gpu,
+                                    "Mesh Depth GPU",
+                                ),
+                            )
+                            .hover_text_once("Prototype: shade the desktop 2D surface Depth Map from the terrain mesh on the GPU at viewport resolution, without a sidecar. Falls back to the sidecar, then the height grid. Export and the web map are unchanged.")
                             .changed()
-                            && !self.unfinished.biome_mesh
+                            && !self.unfinished.mesh_depth_gpu
+                            && let Some(atlas) = &mut self.atlas
                         {
-                            // Turning the feature off returns the
-                            // surface map to the biome raster
-                            // immediately; the cached polygons stay
-                            // for if it is turned back on.
-                            if let Some(atlas) = &mut self.atlas {
-                                atlas.biome_mesh_enabled = false;
-                            }
+                            // Immediate fallback: do not wait for
+                            // the per-frame sync to stop GPU shading.
+                            atlas.mesh_depth_gpu_enabled = false;
+                            atlas.mesh_depth_gpu_status =
+                                crate::map_screen::MeshDepthGpuStatus::Idle;
                         }
                         ui.checkbox(
                             &mut self.unfinished.show_object_filter_list,
@@ -2529,6 +2555,10 @@ impl DistributionApp {
                         }
                         if ui.button("Show Setup Screen").clicked() {
                             self.show_setup_from_debug();
+                        }
+                        if ui.button("Show Debug Import Menu").clicked() {
+                            self.debug_import_menu.refresh();
+                            self.show_debug_import_menu = true;
                         }
                         if ui.button("Open Log Folder").clicked()
                             && let Some(folder) = log_path.parent()
@@ -2733,6 +2763,7 @@ impl DistributionApp {
     pub(crate) fn go_to_screen(&mut self, screen: AppScreen) {
         self.screen = screen;
         self.show_setup_screen = false;
+        self.show_debug_import_menu = false;
         if self.screen != AppScreen::Map
             && let Some(atlas) = &mut self.atlas
         {
@@ -3299,6 +3330,9 @@ impl eframe::App for DistributionApp {
         self.tabs(ctx, frame.gl().map(|gl| gl.as_ref()));
         if let Some((key, Ok(()))) = self.data_manager.poll() {
             self.changed_data(ctx, data_manager::affects_map(&key));
+            if self.show_debug_import_menu {
+                self.debug_import_menu.refresh();
+            }
         }
         if self.show_setup_screen {
             self.setup_screen.ui(ctx);
@@ -3310,11 +3344,45 @@ impl eframe::App for DistributionApp {
             if self.setup_screen.back_requested {
                 self.setup_screen.back_requested = false;
                 self.show_setup_screen = false;
+                if self.show_debug_import_menu {
+                    self.debug_import_menu.refresh();
+                }
                 ctx.request_repaint();
             }
             // A worker may finish between the update poll and drawing its setup page.
             if self.setup_screen.ready {
                 ctx.request_repaint();
+            }
+            return;
+        }
+        if self.show_debug_import_menu {
+            let game = game_profile::active();
+            let busy = self.mutation_busy();
+            match self.debug_import_menu.ui(ctx, game, busy) {
+                Some(debug_import_menu::Action::Back) => {
+                    self.show_debug_import_menu = false;
+                    self.screen = AppScreen::Settings;
+                }
+                Some(debug_import_menu::Action::Import(script_id)) => {
+                    self.open_setup_screen(setup::Setup::debug_script_import(script_id));
+                }
+                Some(debug_import_menu::Action::DeleteSection {
+                    script_id,
+                    section_key,
+                }) => {
+                    self.data_manager
+                        .delete(game, storage::data_dir(), section_key);
+                    self.debug_import_menu.note_deleted(game, &script_id);
+                }
+                Some(debug_import_menu::Action::DeleteArtifact {
+                    script_id,
+                    artifact,
+                }) => {
+                    let request = crate::map_imports::Request::new("delete", vec![artifact]);
+                    self.debug_import_menu.note_deleted(game, &script_id);
+                    self.open_setup_screen(setup::Setup::profile_delete_confirmed(request));
+                }
+                None => {}
             }
             return;
         }
@@ -3395,8 +3463,8 @@ impl eframe::App for DistributionApp {
             atlas.brine_pools_enabled = self.unfinished.brine_pools
                 && game_profile::active() == game_profile::Game::Subnautica;
             atlas.mesh_depth_enabled = self.unfinished.mesh_depth;
+            atlas.mesh_depth_gpu_enabled = self.unfinished.mesh_depth_gpu;
             atlas.refresh_mesh_depth();
-            atlas.biome_mesh_enabled = self.unfinished.biome_mesh;
             atlas.show_object_filter_list = self.unfinished.show_object_filter_list;
             // Object-render toggles keep their values while the feature
             // is off; consumption sites gate on object_renders_enabled
@@ -3472,6 +3540,10 @@ impl eframe::App for DistributionApp {
                     &storage::data_dir(),
                     self.map_restart,
                     self.unfinished.mesh_depth,
+                    &(
+                        self.selected_terrain_grids.clone(),
+                        self.selected_terrain_mesh.clone(),
+                    ),
                 ) {
                     match action {
                         data_manager::Action::Profile(request) => {

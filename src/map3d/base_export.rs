@@ -226,19 +226,15 @@ pub(crate) fn write_glb(
         if policy.hidden {
             return Ok(None);
         }
-        // Glass exports as tint only, matching the planner;
-        // imported window glass binds no albedo texture.
+        // Glass exports with its authored albedo, matching the
+        // planner; only its blend equation is approximated.
         let glass = preview_glass(
             &material.material_name,
             &material.shader_name,
             policy.hidden,
         );
         let color = material.color;
-        let texture_name = if glass {
-            None
-        } else {
-            material.texture.as_ref()
-        };
+        let texture_name = material.texture.as_ref();
         let key = format!(
             "{:?}|{:?}|{}|{}|{}|{}",
             texture_name,
@@ -681,13 +677,12 @@ mod tests {
             2
         );
         assert_eq!(document["materials"][0]["alphaMode"], "BLEND");
-        // Glass is double-sided tint only: no atlas texture, and
-        // the wall material still shares the exported image.
+        // Glass is double-sided and keeps its authored texture,
+        // sharing the one exported image with the wall material.
         assert_eq!(document["materials"][0]["doubleSided"], true);
-        assert!(
-            document["materials"][0]["pbrMetallicRoughness"]
-                .get("baseColorTexture")
-                .is_none()
+        assert_eq!(
+            document["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"]["index"],
+            document["materials"][1]["pbrMetallicRoughness"]["baseColorTexture"]["index"]
         );
         assert_eq!(document["materials"][1]["doubleSided"], false);
         assert!(

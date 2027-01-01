@@ -1,7 +1,6 @@
 //! Inventory icons shared by food and renewal cards. Dataset revisions invalidate
 //! the bounded texture cache so a replacement import retries missing files.
 use super::*;
-use crate::ui_polish::HoverTextOnce as _;
 pub(super) fn path<'a>(data: &'a Knowledge, tech: &str) -> Option<&'a str> {
     let direct = |tech: &str| {
         data.icons
@@ -34,8 +33,8 @@ pub(super) fn path<'a>(data: &'a Knowledge, tech: &str) -> Option<&'a str> {
 }
 impl Dashboard {
     /// Whether a real inventory icon texture loads for this tech,
-    /// so rows can omit the placeholder symbol entirely and
-    /// left-align their name instead.
+    /// so rows can omit the icon slot entirely and left-align
+    /// their name instead.
     pub(super) fn has_item_icon(
         &mut self,
         ctx: &egui::Context,
@@ -53,89 +52,21 @@ impl Dashboard {
         data: &Knowledge,
         root: &Path,
         tech: &str,
-        category: &str,
     ) {
-        let visible = ui.is_rect_visible(egui::Rect::from_min_size(
-            ui.cursor().min,
-            egui::vec2(crate::ui_polish::ICON_SLOT, crate::ui_polish::ICON_SLOT),
-        ));
-        let texture = if visible {
-            path(data, tech)
-                .and_then(|name| self.icons.get(ui.ctx(), root, name, data.icons_revision))
-        } else {
-            None
-        };
-        if let Some(texture) = texture {
-            // Same equal slot as every other list, texture fitted
-            // inside it without stretching, so text starts at the
-            // same x and the icon centres in the slot.
-            let (rect, _) = ui.allocate_exact_size(
-                egui::vec2(crate::ui_polish::ICON_SLOT, crate::ui_polish::ICON_SLOT),
-                egui::Sense::hover(),
-            );
-            if ui.is_rect_visible(rect) {
-                crate::ui_polish::paint_icon_aspect(ui, &texture, rect);
-            }
-            return;
-        }
-        // Many world-only prefabs have no inventory sprite. A static category
-        // symbol keeps the list aligned without borrowing an unrelated game icon.
-        let (r, response) = ui.allocate_exact_size(
+        // Always allocate the same equal slot as every other
+        // list, so text starts at the same x whether or not a
+        // real inventory icon loads. A missing icon leaves the
+        // slot empty: no placeholder shape stands in for it.
+        let (rect, _) = ui.allocate_exact_size(
             egui::vec2(crate::ui_polish::ICON_SLOT, crate::ui_polish::ICON_SLOT),
             egui::Sense::hover(),
         );
-        let c = r.center();
-        let p = ui.painter();
-        if matches!(category, "grow" | "regrow" | "food") {
-            let color = GREEN();
-            p.line_segment(
-                [c + egui::vec2(0., 14.), c - egui::vec2(0., 11.)],
-                Stroke::new(2_f32, color),
-            );
-            for sign in [-1., 1.] {
-                p.add(egui::Shape::convex_polygon(
-                    vec![
-                        c + egui::vec2(0., 3.),
-                        c + egui::vec2(sign * 13., -11.),
-                        c + egui::vec2(sign * 13., 0.),
-                    ],
-                    color.gamma_multiply(0.5),
-                    Stroke::new(1_f32, color),
-                ));
-            }
-        } else if matches!(category, "breeding" | "creature-produced") {
-            p.add(egui::Shape::convex_polygon(
-                vec![
-                    c + egui::vec2(-14., 0.),
-                    c + egui::vec2(-3., -9.),
-                    c + egui::vec2(9., 0.),
-                    c + egui::vec2(-3., 9.),
-                ],
-                ACCENT().gamma_multiply(0.4),
-                Stroke::new(1_f32, ACCENT()),
-            ));
-            p.line_segment(
-                [c + egui::vec2(9., 0.), c + egui::vec2(15., -8.)],
-                Stroke::new(2_f32, ACCENT()),
-            );
-            p.line_segment(
-                [c + egui::vec2(9., 0.), c + egui::vec2(15., 8.)],
-                Stroke::new(2_f32, ACCENT()),
-            );
-        } else {
-            p.add(egui::Shape::convex_polygon(
-                vec![
-                    c - egui::vec2(0., 14.),
-                    c + egui::vec2(13., -3.),
-                    c + egui::vec2(8., 12.),
-                    c + egui::vec2(-9., 12.),
-                    c + egui::vec2(-13., -4.),
-                ],
-                GOLD().gamma_multiply(0.3),
-                Stroke::new(1.5_f32, GOLD()),
-            ));
+        if ui.is_rect_visible(rect)
+            && let Some(texture) = path(data, tech)
+                .and_then(|name| self.icons.get(ui.ctx(), root, name, data.icons_revision))
+        {
+            crate::ui_polish::paint_icon_aspect(ui, &texture, rect);
         }
-        response.hover_text_once("Category symbol – no inventory icon in the imported data");
     }
 }
 #[cfg(test)]

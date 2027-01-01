@@ -80,6 +80,14 @@ impl Default for MaterialPolicy {
         }
     }
 }
+/// Authored HDR tints above 1 blow out to white in the simple
+/// lit-albedo shaders; clamp RGB on load. Alpha is opacity and
+/// is preserved exactly.
+pub(crate) fn clamp_color_rgb(color: &mut [f32; 4]) {
+    for value in &mut color[..3] {
+        *value = value.clamp(0., 1.);
+    }
+}
 pub(crate) fn blend_factor(value: u32) -> u32 {
     match value {
         0 => glow::ZERO,
@@ -424,6 +432,7 @@ fn model_surface_folder_inner(
         {
             return Err("Invalid material values".into());
         }
+        clamp_color_rgb(&mut m.color);
         if let Some(name) = &m.texture {
             if !crate::common::single_component(Path::new(name)) || !name.ends_with(".png") {
                 return Err("Invalid texture path".into());
@@ -511,6 +520,13 @@ pub(crate) fn normalize_model(mut mesh: Mesh) -> Result<Mesh, String> {
 #[cfg(test)]
 mod glass_duplicate_tests {
     use super::*;
+
+    #[test]
+    fn loaded_colour_rgb_is_clamped_alpha_preserved() {
+        let mut color = [2., -1., 0.5, 0.4];
+        clamp_color_rgb(&mut color);
+        assert_eq!(color, [1., 0., 0.5, 0.4]);
+    }
 
     fn material(name: &str, alpha_mode: u8) -> SurfaceMaterial {
         SurfaceMaterial {

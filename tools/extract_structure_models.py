@@ -812,7 +812,7 @@ def extract(a):
         json.dumps(
             dict(
                 schema_version=1,
-                material_version=3,
+                material_version=4,
                 models=models,
                 omitted=omitted,
                 source="World instances and parent TRS from the selected world (Build18/Expansion); authored prefab renderers, UVs and albedo. Static poses, highest visible top projection; no animated shaders or web data.",

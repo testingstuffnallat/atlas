@@ -454,9 +454,7 @@ impl Dashboard {
                                                     - gap.x * 2.0)
                                                     .max(40.0);
                                                 ui.horizontal(|ui| {
-                                                    self.item_icon(
-                                                        ui, data, root, &food.tech, "food",
-                                                    );
+                                                    self.item_icon(ui, data, root, &food.tech);
                                                     ui.allocate_ui_with_layout(
                                                         egui::vec2(
                                                             text_width,

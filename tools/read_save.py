@@ -177,6 +177,22 @@ def _ancestor_chain(obj, objects):
     return None
 
 
+def _ancestor_ids(obj, objects):
+    """Strict ancestor object ids, nearest first; [] if unresolved.
+
+    Nested items are not always direct children of their host
+    item: a battery sits under a tool's battery-slot node, a
+    loaded propulsion item under its storage root, a scanner
+    module under the functionality node. The full chain lets
+    the UI find the nearest host item/structure without
+    assuming direct parentage.
+    """
+    chain = _ancestor_chain(obj, objects)
+    if not chain:
+        return []
+    return [node["id"] for node in chain[1:]]
+
+
 def world_transform(obj, objects):
     """Composed world position/rotation/scale, or None if unresolved.
 
@@ -686,6 +702,46 @@ def equipped_item_ids(objects):
     return result
 
 
+def extract_host_equipment(objects, labels):
+    """Installed equipment-slot items per host object.
+
+    Every component carrying a serialized slot dictionary
+    (vehicle modules and arms, Cyclops upgrade console and
+    decoy tube, battery/power-cell chargers, nuclear reactor
+    rods) contributes one record per filled slot. Player
+    equipment is separate (Inventory slots). Scanner-room
+    upgrade modules are not equipment slots: they live in the
+    functionality node's StorageContainer and arrive through
+    containers. ancestor_ids lets a base piece or structure
+    claim equipment hosted on a descendant node.
+    """
+    records = []
+    for uid, obj in objects.items():
+        for component, field in EQUIPMENT_SLOT_FIELDS.items():
+            payload = obj.get("components", {}).get(component)
+            if payload is None:
+                continue
+            for slot, item_id in sorted(_string_dict(payload, field).items()):
+                item = objects.get(item_id)
+                if item is None:
+                    continue
+                meta = labels.get(item.get("class_id"), {})
+                records.append(
+                    {
+                        "host_id": uid,
+                        "ancestor_ids": _ancestor_ids(obj, objects),
+                        "owner_id": owner_id(obj, objects, labels),
+                        "component": component,
+                        "slot": slot,
+                        "id": item_id,
+                        "tech": meta.get("tech") or "",
+                        "name": display_name(meta),
+                        "state": extract_state(item),
+                    }
+                )
+    return records
+
+
 # Proven serialized state fields (ProtoMember numbers from the
 # game classes). Only finite values enter the snapshot; absent
 # fields stay absent rather than becoming invented defaults.
@@ -889,7 +945,18 @@ def extract_containers(objects, labels, inspect_items=(), names=None):
     direct = {}
     for item in inspect_items:
         container_id = item.get("container_id")
-        if container_id and item.get("parent_id") not in item_ids:
+        # Direct contents only: an item nested inside another
+        # item (through any intermediate slot/storage node) is
+        # reached through that item, not listed in the grid.
+        ancestors = item.get("ancestor_ids") or (
+            [item["parent_id"]] if item.get("parent_id") else []
+        )
+        # The container host itself may be an item (storage
+        # module); only an item between this item and that host
+        # makes it nested rather than direct.
+        if container_id in ancestors:
+            ancestors = ancestors[: ancestors.index(container_id)]
+        if container_id and not any(a in item_ids for a in ancestors):
             direct.setdefault(container_id, []).append(item["id"])
     capacities = _waterpark_capacities(objects, labels)
     # Lifepods whose storage is a serialized descendant host
@@ -915,6 +982,7 @@ def extract_containers(objects, labels, inspect_items=(), names=None):
         record = {
             "id": record_id,
             "host_id": uid,
+            "ancestor_ids": _ancestor_ids(obj, objects),
             "owner_id": owner,
             "tech": tech,
             "name": name,
@@ -922,6 +990,11 @@ def extract_containers(objects, labels, inspect_items=(), names=None):
             "position": world_position(obj, objects),
             "item_ids": direct.get(record_id, []),
         }
+        if "Planter" in obj.get("components", {}):
+            # Plant-placement storage (growbeds, plant pots, the
+            # containment planter): seeds/planted items, distinct
+            # from a creature capacity list on the same host.
+            record["planter"] = True
         if uid in capacities and component.endswith("WaterPark"):
             record["capacity"] = capacities[uid]
         containers.append(record)
@@ -952,6 +1025,28 @@ def extract_inspect_items(objects, labels, kinds, stored, groups, player_id):
     result = []
     seen = set()
     world_orders = _sibling_orders(objects.values())
+    # Parent map across the player trees and the world objects,
+    # for ancestor chains of tree items whose parents are not
+    # world objects.
+    tree_objects = {}
+    for _scope, group in groups:
+        for obj in group:
+            if obj.get("id"):
+                tree_objects[obj["id"]] = obj
+
+    def ancestor_ids(obj):
+        chain = _ancestor_ids(obj, objects)
+        if chain:
+            return chain
+        ids = []
+        seen_ids = {obj.get("id")}
+        parent = obj.get("parent")
+        while parent and parent not in seen_ids and len(ids) < 256:
+            ids.append(parent)
+            seen_ids.add(parent)
+            node = tree_objects.get(parent) or objects.get(parent)
+            parent = node.get("parent") if node else None
+        return ids
 
     def add(obj, scope, order, container_id, owner):
         uid = obj.get("id")
@@ -966,6 +1061,7 @@ def extract_inspect_items(objects, labels, kinds, stored, groups, player_id):
                 "name": display_name(label),
                 "class_id": obj.get("class_id") or "",
                 "parent_id": obj.get("parent") or None,
+                "ancestor_ids": ancestor_ids(obj),
                 "container_id": container_id,
                 "owner_id": owner,
                 "scope": scope,
@@ -1008,6 +1104,39 @@ def extract_inspect_items(objects, labels, kinds, stored, groups, player_id):
             host["id"] if host is not None else None,
             owner,
         )
+    # Nested items with no container/equipment route of their
+    # own (a battery in a loose tool, an item loaded in a loose
+    # propulsion cannon, contents of a container item inside
+    # another item): include recursively through ancestor
+    # chains, however deep. The host item itself may be loose
+    # world loot reached as a map object, so any pickupable
+    # ancestor qualifies, not only an included one.
+    pickupable_ids = {
+        uid
+        for uid, obj in objects.items()
+        if "Pickupable" in obj["components"]
+    }
+    changed = True
+    while changed:
+        changed = False
+        for uid, obj in objects.items():
+            if uid in seen or "Pickupable" not in obj["components"]:
+                continue
+            ancestors = _ancestor_ids(obj, objects)
+            if not any(ancestor in pickupable_ids for ancestor in ancestors):
+                continue
+            host = _container_host(obj, objects)
+            owner = owner_id(obj, objects, labels)
+            if owner is None:
+                owner = host["id"] if host is not None else None
+            add(
+                obj,
+                "nested",
+                world_orders.get(uid, 0),
+                host["id"] if host is not None else None,
+                owner,
+            )
+            changed = True
     return result
 
 
@@ -1316,14 +1445,34 @@ def _is_owner_node(obj, labels):
 
 
 def owner_id(obj, objects, labels):
-    """Nearest strict base/vehicle/lifepod ancestor, or None."""
+    """Owning base/vehicle/lifepod ancestor id, or None.
+
+    The nearest owner ancestor, except that child nodes of one
+    structure can themselves carry that structure's components
+    (Cyclops helm/decoy/upgrade-console nodes qualify as
+    Cyclops), so same-kind owner ancestors collapse to the
+    outermost one: the structure record the UI lists. A
+    different-kind owner in between (a docked vehicle inside a
+    Cyclops) is the owner and stops the walk.
+    """
     chain = _ancestor_chain(obj, objects)
     if not chain:
         return None
+    owner = None
+    owner_kind = None
     for node in chain[1:]:
-        if _is_owner_node(node, labels):
-            return node["id"]
-    return None
+        kind = structure_kind(node, labels)
+        if kind is None and "Base" in node.get("components", {}):
+            kind = "Base"
+        if kind is None:
+            continue
+        if owner is None:
+            owner, owner_kind = node["id"], kind
+        elif kind == owner_kind:
+            owner = node["id"]
+        else:
+            break
+    return owner
 
 
 def _attached(obj):
@@ -1993,6 +2142,7 @@ display_name(labels.get(obj["class_id"], {}))
     result["containers"] = extract_containers(
         object_index, labels, result["inspect_items"], blueprint_names
     )
+    result["host_equipment"] = extract_host_equipment(object_index, labels)
     # The app embeds this helper before the reader; standalone use imports it.
     # A standalone isolated reader without tools still produces a usable snapshot.
     base_decoder = globals().get("extract_base_plans")

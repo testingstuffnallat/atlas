@@ -1228,10 +1228,12 @@ fn planner_count_row(ui: &mut egui::Ui, label: &str, count: &mut u32, detail: &s
 /// Imported display name for a tech, or a plain fallback label when
 /// the import carries no name for it. Labels only; never a rate.
 fn planner_label(data: &Data, tech: &str, fallback: &str) -> String {
-    if data.names.contains_key(tech) {
-        data.display_name(tech)
-    } else {
-        fallback.into()
+    // An unlocalized TechType imports its own raw name (the Below
+    // Zero recharge platform in Subnautica); that is no name, so
+    // the plain label wins over showing the raw TechType.
+    match data.names.get(tech) {
+        Some(name) if name != tech => data.display_name(tech),
+        _ => fallback.into(),
     }
 }
 /// Generator display name resolved from imported names, with the
@@ -3282,6 +3284,7 @@ impl Tools {
             Some(self.planner_vehicle_capacity)
         } else {
             num("moonpool", "standard_vehicle_capacity")
+                .or_else(|| num("recharge_platform", "standard_vehicle_capacity"))
         };
         let vehicle_rate = |kind: &str| match (num(kind, "rate_fraction"), vehicle_capacity) {
             (Some(fraction), Some(capacity)) => Some(fraction * capacity),

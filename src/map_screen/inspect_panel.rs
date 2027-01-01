@@ -31,6 +31,8 @@ struct StorageSection {
     position: Option<[f32; 3]>,
     /// Size-unit capacity for alien containment; no grid.
     capacity: Option<u64>,
+    /// Plant-placement storage, distinct from creature capacity.
+    planter: bool,
 }
 
 /// TechTypes the player deploys rather than builds into a base.
@@ -279,6 +281,40 @@ fn item_ref(item: &Value) -> ItemRef {
     )
 }
 
+/// Ancestor ids of a snapshot record, nearest first. Older
+/// snapshots without the field fall back to the raw parent.
+fn ancestor_ids(value: &Value) -> Vec<String> {
+    let ids: Vec<String> = value["ancestor_ids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|id| id.as_str().map(str::to_owned))
+        .collect();
+    if !ids.is_empty() {
+        return ids;
+    }
+    let parent = text(value, "parent_id");
+    if parent.is_empty() {
+        Vec::new()
+    } else {
+        vec![parent]
+    }
+}
+
+/// Whether an item is nested inside another inspect item:
+/// some ancestor before its container host is itself an item.
+/// The container host may be an item (storage module); only an
+/// item between this item and that host makes it nested.
+fn is_nested_item(item: &Value, item_ids: &BTreeSet<String>) -> bool {
+    let container = text(item, "container_id");
+    let ancestors = ancestor_ids(item);
+    let upto = ancestors
+        .iter()
+        .position(|id| id == &container)
+        .unwrap_or(ancestors.len());
+    ancestors[..upto].iter().any(|id| item_ids.contains(id))
+}
+
 impl Atlas {
     /// Borrowed snapshot slices: cloning thousands of item
     /// records per frame would stall the panel on a large save.
@@ -286,6 +322,13 @@ impl Atlas {
         self.save
             .as_ref()
             .and_then(|save| save["inspect_items"].as_array())
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn snapshot_host_equipment(&self) -> &[Value] {
+        self.save
+            .as_ref()
+            .and_then(|save| save["host_equipment"].as_array())
             .map_or(&[], Vec::as_slice)
     }
 
@@ -375,18 +418,23 @@ impl Atlas {
         default_open: bool,
     ) -> Option<String> {
         let mut clicked = None;
+        // Creature capacity (alien containment) is a list under
+        // a collapsible Capacity header, never a grid.
+        let title = if let Some(capacity) = capacity {
+            let used: u64 = items
+                .iter()
+                .map(|(_, tech, _, _)| {
+                    item_size(&self.tech_info, tech)
+                        .map(|size| u64::from(size[0]))
+                        .unwrap_or(1)
+                })
+                .sum();
+            format!("Capacity – {used} / {capacity}")
+        } else {
+            title.to_owned()
+        };
+        let expandable = expandable || capacity.is_some();
         let mut body = |ui: &mut egui::Ui, this: &mut Self| {
-            if let Some(capacity) = capacity {
-                let used: u64 = items
-                    .iter()
-                    .map(|(_, tech, _, _)| {
-                        item_size(&this.tech_info, tech)
-                            .map(|size| u64::from(size[0]))
-                            .unwrap_or(1)
-                    })
-                    .sum();
-                ui.label(format!("Capacity: {used} / {capacity}"));
-            }
             if items.is_empty() {
                 ui.weak("No items.");
                 return;
@@ -448,12 +496,12 @@ impl Atlas {
             }
         };
         if expandable {
-            crate::ui_polish::collapsing_header(ui, title)
+            crate::ui_polish::collapsing_header(ui, &title)
                 .id_salt(("inspect-container", salt))
                 .default_open(default_open)
                 .show(ui, |ui| body(ui, self));
         } else {
-            ui.strong(title);
+            ui.strong(&title);
             body(ui, self);
         }
         clicked
@@ -477,8 +525,19 @@ impl Atlas {
             .snapshot_containers()
             .iter()
             .filter(|container| {
-                text(container, "host_id") == host_id
-                    || (owner_match && text(container, "owner_id") == host_id)
+                // Host itself or a descendant host node (scanner
+                // functionality, containment planter). For a
+                // structure, only containers it owns: a docked
+                // vehicle's storage has the Cyclops in its
+                // ancestor chain but belongs to the vehicle.
+                let host_match = text(container, "host_id") == host_id
+                    || ancestor_ids(container).iter().any(|id| id == host_id);
+                if owner_match {
+                    let owner = text(container, "owner_id");
+                    owner == host_id || (host_match && owner.is_empty())
+                } else {
+                    host_match
+                }
             })
             .collect();
         let all_items = self.snapshot_items();
@@ -490,7 +549,7 @@ impl Atlas {
             let direct: Vec<ItemRef> = all_items
                 .iter()
                 .filter(|item| text(item, "container_id") == host_id)
-                .filter(|item| !item_ids.contains(&text(item, "parent_id")))
+                .filter(|item| !is_nested_item(item, &item_ids))
                 .map(item_ref)
                 .collect();
             if direct.is_empty() {
@@ -514,6 +573,7 @@ impl Atlas {
                 tech,
                 position: None,
                 capacity: None,
+                planter: false,
             }];
         }
         let wanted: BTreeSet<&str> = containers
@@ -551,8 +611,11 @@ impl Atlas {
                     resolve_container_size(&self.tech_info, &tech, code)
                 };
                 let name = text(container, "name");
+                let planter = container["planter"].as_bool() == Some(true);
                 StorageSection {
-                    title: if name.is_empty() {
+                    title: if planter {
+                        "Plants".to_owned()
+                    } else if name.is_empty() {
                         "Storage".to_owned()
                     } else {
                         name
@@ -564,6 +627,7 @@ impl Atlas {
                     tech,
                     position: position_of(&container["position"]),
                     capacity,
+                    planter,
                 }
             })
             .collect()
@@ -577,7 +641,19 @@ impl Atlas {
         default_open: bool,
     ) {
         let mut clicked = None;
-        for section in sections {
+        // Creature capacity first, then plant placement, then
+        // ordinary storage (alien containment shows both).
+        let mut ordered: Vec<&StorageSection> = sections.iter().collect();
+        ordered.sort_by_key(|section| {
+            if section.capacity.is_some() {
+                0
+            } else if section.planter {
+                1
+            } else {
+                2
+            }
+        });
+        for section in ordered {
             if let Some(id) = self.container_section(
                 ui,
                 &section.title,
@@ -606,6 +682,113 @@ impl Atlas {
     ) {
         let sections = self.storage_section_data(host_id, owner_match, size_override);
         self.render_storage_sections(ui, &sections, expandable, true);
+    }
+
+    /// Installed equipment-slot items for one host (chargers,
+    /// nuclear reactor, decoy tube, upgrade consoles, vehicle
+    /// slots not already listed as modules), through the same
+    /// icon-list component as other inventories. A host claims
+    /// equipment on itself or a descendant node; `exclude`
+    /// drops components already shown elsewhere for this host.
+    fn host_equipment_section(&mut self, ui: &mut egui::Ui, host_id: &str, exclude: &[&str]) {
+        if host_id.is_empty() {
+            return;
+        }
+        let items: Vec<ItemRef> = self
+            .snapshot_host_equipment()
+            .iter()
+            .filter(|entry| {
+                !exclude.contains(&text(entry, "component").as_str())
+                    && (text(entry, "host_id") == host_id
+                        || ancestor_ids(entry).iter().any(|id| id == host_id))
+            })
+            .enumerate()
+            .map(|(order, entry)| {
+                let name = text(entry, "name");
+                let name = if name.is_empty() {
+                    text(entry, "tech")
+                } else {
+                    name
+                };
+                let slot = text(entry, "slot");
+                (
+                    text(entry, "id"),
+                    text(entry, "tech"),
+                    if slot.is_empty() {
+                        name
+                    } else {
+                        format!("{} – {name}", equipment_slot_label(&slot))
+                    },
+                    order,
+                )
+            })
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        if let Some(id) = self.container_section(
+            ui,
+            "Equipment",
+            &items,
+            None,
+            None,
+            &format!("host-equipment-{host_id}"),
+            false,
+            true,
+        ) {
+            self.navigate_item(id);
+        }
+    }
+
+    /// Items nested inside one host item/object (battery in a
+    /// tool, loaded propulsion item, container-in-container),
+    /// through the same icon-list component. Direct nested
+    /// items only: the nearest inspect-item ancestor is this
+    /// host, however many slot/storage nodes sit between.
+    /// Items already listed as this host's container contents
+    /// are not repeated.
+    fn nested_items_section(&mut self, ui: &mut egui::Ui, host_id: &str) {
+        let all_items = self.snapshot_items();
+        let item_ids: BTreeSet<String> = all_items.iter().map(|item| text(item, "id")).collect();
+        let container_contents: BTreeSet<String> = self
+            .snapshot_containers()
+            .iter()
+            .filter(|container| text(container, "host_id") == host_id)
+            .flat_map(|container| {
+                container["item_ids"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|id| id.as_str().map(str::to_owned))
+            })
+            .collect();
+        let nested: Vec<ItemRef> = all_items
+            .iter()
+            .filter(|item| text(item, "id") != host_id)
+            .filter(|item| !container_contents.contains(&text(item, "id")))
+            .filter(|item| {
+                ancestor_ids(item)
+                    .iter()
+                    .find(|id| item_ids.contains(*id) || id.as_str() == host_id)
+                    .is_some_and(|id| id == host_id)
+            })
+            .map(item_ref)
+            .collect();
+        if nested.is_empty() {
+            return;
+        }
+        if let Some(id) = self.container_section(
+            ui,
+            "Nested Items",
+            &nested,
+            None,
+            None,
+            &format!("nested-{host_id}"),
+            false,
+            true,
+        ) {
+            self.navigate_item(id);
+        }
     }
 
     fn state_rows(&self, ui: &mut egui::Ui, state: &Value) {
@@ -1116,6 +1299,7 @@ impl Atlas {
                     }
                 }
                 self.module_rows(ui, &modules);
+                self.host_equipment_section(ui, &id, &["Vehicle", "UpgradeConsole"]);
                 self.docked_row(ui, parent.as_deref(), &id);
                 let storage_modules = modules
                     .iter()
@@ -1166,29 +1350,29 @@ impl Atlas {
         if modules.is_empty() {
             return;
         }
-        ui.strong("Modules");
-        let item_ids: BTreeSet<String> = self
-            .snapshot_items()
+        let items: Vec<ItemRef> = modules
             .iter()
-            .map(|item| text(item, "id"))
+            .enumerate()
+            .map(|(order, (slot, id, name, tech, _state))| {
+                (
+                    id.clone(),
+                    tech.clone(),
+                    if slot.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{} – {name}", equipment_slot_label(slot))
+                    },
+                    order,
+                )
+            })
             .collect();
-        let mut clicked = None;
-        for (slot, id, name, _, state) in modules {
-            let label = if slot.is_empty() {
-                name.clone()
-            } else {
-                format!("{slot} – {name}")
-            };
-            if !id.is_empty() && item_ids.contains(id) {
-                if ui.selectable_label(false, label).clicked() {
-                    clicked = Some(id.clone());
-                }
-            } else {
-                ui.label(label);
-            }
-            self.state_rows(ui, state);
-        }
-        if let Some(id) = clicked {
+        if let Some(id) =
+            self.container_section(ui, "Modules", &items, None, None, "modules", false, true)
+            && self
+                .snapshot_items()
+                .iter()
+                .any(|item| text(item, "id") == id)
+        {
             self.navigate_item(id);
         }
     }
@@ -1642,7 +1826,8 @@ impl Atlas {
         ui.horizontal(|ui| {
             if !icon.is_empty() {
                 let root = crate::storage::data_dir();
-                if let Some(texture) = self.inspect_icons.get(ui.ctx(), &root, &icon, 0) {
+                let revision = crate::planning::load(&root, ui.ctx()).icons_revision;
+                if let Some(texture) = self.inspect_icons.get(ui.ctx(), &root, &icon, revision) {
                     let (rect, _) = ui.allocate_exact_size(
                         egui::vec2(crate::ui_polish::ICON_SLOT, crate::ui_polish::ICON_SLOT),
                         egui::Sense::hover(),
@@ -1712,6 +1897,7 @@ impl Atlas {
         });
         if let Some(host) = host {
             self.storage_sections(ui, &host, false, code_container(&tech, ""), false);
+            self.host_equipment_section(ui, &host, &[]);
         }
     }
 
@@ -1770,6 +1956,8 @@ impl Atlas {
             .iter()
             .any(|container| text(container, "host_id") == id || text(container, "owner_id") == id);
         self.storage_sections(ui, &id, true, None, subheading != "Object Data");
+        self.host_equipment_section(ui, &id, &[]);
+        self.nested_items_section(ui, &id);
         if !had_containers {
             let inventory: Vec<String> = object["inventory"]
                 .as_array()
@@ -1836,22 +2024,35 @@ impl Atlas {
             .and_then(|save| save["equipment"].as_array().cloned())
             .unwrap_or_default();
         if !equipment.is_empty() {
-            ui.strong("Equipment");
-            let mut clicked = None;
-            for item in &equipment {
-                let label = format!("{} – {}", equipment_slot_label(&text(item, "slot")), {
+            let items: Vec<ItemRef> = equipment
+                .iter()
+                .enumerate()
+                .map(|(order, item)| {
                     let name = text(item, "name");
-                    if name.is_empty() {
+                    let name = if name.is_empty() {
                         text(item, "tech")
                     } else {
                         name
-                    }
-                });
-                if ui.selectable_label(false, label).clicked() {
-                    clicked = Some(text(item, "id"));
-                }
-            }
-            if let Some(id) = clicked.filter(|id| !id.is_empty()) {
+                    };
+                    (
+                        text(item, "id"),
+                        text(item, "tech"),
+                        format!("{} – {name}", equipment_slot_label(&text(item, "slot"))),
+                        order,
+                    )
+                })
+                .collect();
+            if let Some(id) = self.container_section(
+                ui,
+                "Equipment",
+                &items,
+                None,
+                None,
+                "player-equipment",
+                false,
+                true,
+            ) && !id.is_empty()
+            {
                 self.navigate_item(id);
                 return;
             }
@@ -1864,7 +2065,7 @@ impl Atlas {
                 all_items
                     .iter()
                     .filter(|item| text(item, "scope") == scope)
-                    .filter(|item| !item_ids.contains(&text(item, "parent_id")))
+                    .filter(|item| !is_nested_item(item, &item_ids))
                     .map(item_ref)
                     .collect()
             };
@@ -1900,7 +2101,7 @@ impl Atlas {
     }
 
     fn item_data(&mut self, ui: &mut egui::Ui, item_id: &str) -> bool {
-        let (item, parent, nested) = {
+        let (item, parent) = {
             let all_items = self.snapshot_items();
             let Some(item) = all_items
                 .iter()
@@ -1909,16 +2110,20 @@ impl Atlas {
             else {
                 return false;
             };
-            let parent = all_items
+            let item_ids: BTreeSet<String> =
+                all_items.iter().map(|other| text(other, "id")).collect();
+            // Nearest inspect-item ancestor, through any slot or
+            // storage nodes between this item and its host item.
+            let parent = ancestor_ids(&item)
                 .iter()
-                .find(|other| text(other, "id") == text(&item, "parent_id"))
-                .map(item_ref);
-            let nested: Vec<ItemRef> = all_items
-                .iter()
-                .filter(|other| text(other, "parent_id") == item_id)
-                .map(item_ref)
-                .collect();
-            (item, parent, nested)
+                .find(|id| item_ids.contains(*id))
+                .and_then(|id| {
+                    all_items
+                        .iter()
+                        .find(|other| &text(other, "id") == id)
+                        .map(item_ref)
+                });
+            (item, parent)
         };
         let tech = text(&item, "tech");
         let name = text(&item, "name");
@@ -1968,7 +2173,9 @@ impl Atlas {
         {
             ui.label(format!("Equipment Slot: {}", equipment_slot_label(&slot)));
         }
-        // Parent item link (a battery in a tool).
+        // Parent item link (a battery in a tool). No early
+        // return: an item inside another item can itself hold
+        // nested items or storage.
         if let Some(parent) = &parent {
             ui.horizontal(|ui| {
                 ui.label("Inside");
@@ -1976,23 +2183,12 @@ impl Atlas {
                     self.navigate_item(parent.0.clone());
                 }
             });
-            return true;
         }
-        // Nested items, clickable.
-        if !nested.is_empty() {
-            ui.strong("Nested Items");
-            let mut clicked = None;
-            for (id, _, name, _) in &nested {
-                if ui.selectable_label(false, name).clicked() {
-                    clicked = Some(id.clone());
-                }
-            }
-            if let Some(id) = clicked {
-                self.navigate_item(id);
-            }
-        }
-        // A container item (storage module, capsule) shows its grid.
+        // Nested items (battery, loaded item), clickable, and
+        // a container item's own grid.
+        self.nested_items_section(ui, item_id);
         self.storage_sections(ui, item_id, false, None, false);
+        self.host_equipment_section(ui, item_id, &[]);
         true
     }
 }

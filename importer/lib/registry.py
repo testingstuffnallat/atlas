@@ -835,6 +835,9 @@ class Registry:
     ) -> dict:
         """Resolve checkboxes/presets/cards to exact sections+artifacts.
 
+        A plan may also name ``intermediates`` directly, alone or
+        alongside sections/artifacts; they are returned verbatim
+        (deduplicated) and ``script_plan`` adds their prerequisites.
         Unknown ids fail closed.  Sections unsupported by the game are
         dropped only when they arrived through a checkbox/preset/card
         (Below Zero has no Subnautica-only overlays); an explicitly
@@ -842,6 +845,18 @@ class Registry:
         """
         sections: list[str] = []
         artifacts: list[dict] = []
+        intermediates: list[str] = []
+
+        def add_intermediate(intermediate_id) -> None:
+            if (
+                not isinstance(intermediate_id, str)
+                or intermediate_id not in self.intermediates
+            ):
+                raise ValueError(
+                    f"Unknown import intermediate: {intermediate_id!r}."
+                )
+            if intermediate_id not in intermediates:
+                intermediates.append(intermediate_id)
 
         def add_section(key: str, explicit: bool) -> None:
             row = self.sections.get(key)
@@ -903,6 +918,11 @@ class Registry:
                     add_section(key, explicit=False)
         for entry in selection.get("artifacts", []):
             add_artifact(entry)
+        named_intermediates = selection.get("intermediates") or []
+        if not isinstance(named_intermediates, list):
+            raise ValueError("Unknown import intermediate: intermediates must be a list.")
+        for intermediate_id in named_intermediates:
+            add_intermediate(intermediate_id)
         # Section prerequisites that are themselves published sections
         # (icons need recipes, audio needs entries, mapping needs its
         # mesh) are added explicitly and visibly in the plan; they are
@@ -929,18 +949,67 @@ class Registry:
                     raise ValueError("Mesh Depth requires a Terrain Grid.")
                 add_artifact({"kind": "mesh", "id": entry["id"]})
                 add_artifact({"kind": "grids", "id": entry["grid_id"]})
-        return {"sections": sections, "artifacts": artifacts}
+        return {
+            "sections": sections,
+            "artifacts": artifacts,
+            "intermediates": intermediates,
+        }
 
     def script_plan(self, expanded: dict, mesh_depth_resolution=None) -> list[dict]:
         """Ordered script nodes for an expanded selection.
 
         Nodes carry their dependencies (intermediate ids and section
         keys) so the orchestrator can schedule a DAG.  Intermediates
-        are deduplicated; each section/artifact appears once.
+        are deduplicated; each section/artifact appears once.  An
+        intermediates-only selection plans exactly those intermediates
+        plus their own prerequisites, never a section or artifact.
         """
         nodes: dict[str, dict] = {}
 
+        def add_terrain_stream(source: str, entry: dict | None = None) -> str:
+            # Terrain stream is the one intermediate with a source
+            # variant (full/mini2); the stage reads node["source"]
+            # and node["artifacts"], so an explicitly selected
+            # terrain-stream gets the same node shape (full source,
+            # no artifacts) an artifact plan would create.
+            node_id = f"intermediate:terrain-stream:{source}"
+            if node_id not in nodes:
+                nodes[node_id] = {
+                    "id": node_id,
+                    "script": "prepare_terrain_stream",
+                    "kind": "intermediate",
+                    "intermediate": "terrain-stream",
+                    "source": source,
+                    "artifacts": [],
+                    "label": (
+                        "Scanner Terrain Data"
+                        if source == "mini2"
+                        else "Full Terrain Data"
+                    ),
+                    "depends_on": [add_intermediate("world-decode")],
+                    "resource": "terrain",
+                    "estimate": self._terrain_stream_estimate(source),
+                    "progress_phases": self.scripts[
+                        "prepare_terrain_stream"
+                    ].get("progress_phases", {}),
+                    "fingerprint_files": self.scripts[
+                        "prepare_terrain_stream"
+                    ].get("fingerprint_files", []),
+                    "code_fingerprint": self.scripts[
+                        "prepare_terrain_stream"
+                    ]["code_fingerprint"],
+                }
+            if entry is not None and entry not in nodes[node_id]["artifacts"]:
+                nodes[node_id]["artifacts"].append(entry)
+            return node_id
+
         def add_intermediate(intermediate_id: str) -> str:
+            if intermediate_id == "terrain-stream":
+                return add_terrain_stream("full")
+            if intermediate_id not in self.intermediates:
+                raise ValueError(
+                    f"Unknown import intermediate: {intermediate_id!r}."
+                )
             node_id = f"intermediate:{intermediate_id}"
             if node_id in nodes:
                 return node_id
@@ -965,7 +1034,7 @@ class Registry:
             }
             return node_id
 
-        for key in expanded["sections"]:
+        for key in expanded.get("sections") or []:
             section = self.sections[key]
             dependencies = [
                 add_intermediate(name) for name in section["intermediates"]
@@ -1020,32 +1089,9 @@ class Registry:
 
         def terrain_stream(entry: dict) -> str:
             source = "mini2" if str(entry["id"]).startswith("mini2") else "full"
-            node_id = f"intermediate:terrain-stream:{source}"
-            if node_id not in nodes:
-                nodes[node_id] = {
-                    "id": node_id,
-                    "script": "prepare_terrain_stream",
-                    "kind": "intermediate",
-                    "intermediate": "terrain-stream",
-                    "source": source,
-                    "artifacts": [],
-                    "label": (
-                        "Scanner Terrain Data"
-                        if source == "mini2"
-                        else "Full Terrain Data"
-                    ),
-                    "depends_on": [add_intermediate("world-decode")],
-                    "resource": "terrain",
-                    "estimate": self._terrain_stream_estimate(source),
-                    "progress_phases": self.scripts[
-                        "prepare_terrain_stream"
-                    ].get("progress_phases", {}),
-                }
-            if entry not in nodes[node_id]["artifacts"]:
-                nodes[node_id]["artifacts"].append(entry)
-            return node_id
+            return add_terrain_stream(source, entry)
 
-        for entry in expanded["artifacts"]:
+        for entry in expanded.get("artifacts") or []:
             script = artifact_scripts[entry["kind"]]
             if entry["kind"] in ("grids", "mesh"):
                 dependencies = [terrain_stream(entry)]
@@ -1077,6 +1123,12 @@ class Registry:
                     "progress_phases": self.scripts["build_small_caves"].get(
                         "progress_phases", {}
                     ),
+                    "fingerprint_files": self.scripts[
+                        "build_small_caves"
+                    ].get("fingerprint_files", []),
+                    "code_fingerprint": self.scripts["build_small_caves"][
+                        "code_fingerprint"
+                    ],
                 }
                 dependencies.append(cave_id)
             if entry["kind"] == "mapping":
@@ -1089,6 +1141,11 @@ class Registry:
                 if entry.get("grid_id"):
                     dependencies.append(f"artifact:grids:{entry['grid_id']}")
             node_id = f"artifact:{entry['kind']}:{entry['id']}"
+            if entry["kind"] == "mesh-depth":
+                # Same mesh paired with different grids is a
+                # distinct node; without the grid the pairs
+                # collide and one silently replaces the other.
+                node_id += f":{entry.get('grid_id')}"
             nodes[node_id] = {
                 "id": node_id,
                 "script": script,
@@ -1111,6 +1168,12 @@ class Registry:
                 ),
                 "code_fingerprint": self.scripts[script]["code_fingerprint"],
             }
+        # Explicitly selected intermediates (alone or alongside
+        # sections/artifacts) plan after the rest so existing plan
+        # order is unchanged; deduplication makes naming an
+        # intermediate a section already needs a no-op.
+        for intermediate_id in expanded.get("intermediates") or []:
+            add_intermediate(intermediate_id)
         # A dependency outside the plan is an already-imported
         # prerequisite (exact-artifacts mapping/Mesh Depth, or a
         # section requirement the game does not support). It is
@@ -1163,12 +1226,25 @@ class Registry:
         nodes = self.script_plan(expanded, mesh_depth_resolution)
         by_id = {node["id"]: node for node in nodes}
         # Keep only nodes reachable from work that will actually run.
+        # Explicitly selected intermediates are roots in their own
+        # right (an intermediates-only plan estimates its real work);
+        # intermediates merely pulled in by an already-imported
+        # section stay free.
+        explicit_intermediates = set(expanded.get("intermediates") or [])
         reachable: set[str] = set()
         stack = [
             node["id"]
             for node in nodes
-            if not (node["kind"] == "section" and node["section"] in imported)
-            and node["kind"] in ("section", "artifact")
+            if (
+                node["kind"] in ("section", "artifact")
+                and not (
+                    node["kind"] == "section" and node["section"] in imported
+                )
+            )
+            or (
+                node["kind"] == "intermediate"
+                and node.get("intermediate") in explicit_intermediates
+            )
         ]
         while stack:
             node_id = stack.pop()

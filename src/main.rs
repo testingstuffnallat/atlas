@@ -16,7 +16,6 @@ mod base_planner;
 mod base_planner_collision;
 mod base_planner_energy;
 mod base_planner_rules;
-mod biome_mesh;
 mod common;
 mod companion;
 mod companion_data;
@@ -26,6 +25,7 @@ mod crafting_model;
 mod crafting_model_cache;
 mod data_manager;
 mod debug;
+mod debug_import_menu;
 // Cross-platform resource parsers are unit-tested on every OS but only
 // called on their own platform, so dead-code warnings are expected here.
 #[allow(dead_code)]

@@ -862,7 +862,6 @@ def packaged_readme(native=False):
         for doc in (
             "docs/RELEASING.md",
             "docs/TARGETED_RULES.md",
-            "docs/BIOME_MESH.md",
             "docs/MESH_DEPTH.md",
             "docs/MCP.md",
         ):

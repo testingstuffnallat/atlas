@@ -820,7 +820,14 @@ impl eframe::App for Worker {
             // Preview first, so a status never references a revision
             // whose pixels are not on disk yet. Written via a
             // temporary name and renamed, so reads are never torn.
-            if self.preview_revision != self.preview_written && !self.preview_pixels.is_empty() {
+            // The final section completes inside export_ui, which
+            // writes that preview itself before leaving Rendering;
+            // this worker's copy is then one revision stale and
+            // must not overwrite the finished composite.
+            if self.preview_revision != self.preview_written
+                && self.preview_revision > self.viewer.export_preview_written
+                && !self.preview_pixels.is_empty()
+            {
                 let preview = self.status.with_file_name("preview.rgba");
                 let temporary = self.status.with_file_name("preview.rgba.part");
                 if std::fs::write(&temporary, &self.preview_pixels).is_ok()
@@ -2587,6 +2594,16 @@ impl Viewer {
                 } else {
                     Err("OpenGL renderer is unavailable.".into())
                 };
+                // The last block's preview revision exists only on
+                // the job, which is dropped with the transition to
+                // Message; write it now or the finished preview
+                // permanently misses the final section.
+                if self.export_worker
+                    && matches!(result, Ok(true) | Err(_))
+                    && let Some(path) = &self.export_status
+                {
+                    write_export_status(path, job, &mut self.export_preview_written);
+                }
                 match result {
                     Ok(true) => {
                         let message = format!(
@@ -2919,6 +2936,7 @@ impl Job {
                 cursor: None,
                 clicked: false,
                 focus: false,
+                mesh_depth: None,
             },
         );
     }

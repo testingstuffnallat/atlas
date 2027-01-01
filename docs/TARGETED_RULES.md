@@ -152,14 +152,6 @@ Atlas prefers general import logic derived from the game files. A few places nee
 - Caps: subprocess line, retained-event, log-file and validator file-size limits, plus planner/save entry limits, are Atlas-chosen robustness bounds rather than game facts. They are named beside the code that enforces them and should be raised only with evidence a legitimate import or save exceeds them.
 - Remove by: signing or hash-pinning the complete resource tree and verifying it before execution, which would make layout trust less load-bearing.
 
-## Biome Mesh reconstruction caps and picking
-
-- Where: `src/biome_mesh.rs` (`MAX_DEVIATION`, `THIN_MAX_DEVIATION`, `CUT`, `THIN_CUT`, `BiomeMesh::region_at`), used by the desktop surface map only.
-- Rule: a smoothed boundary branch stays within 0.42 raster cells of the raw staircase, or 0.20 cells beside a one-cell-thick strip of either neighbouring biome. Chaikin corner cutting uses a 0.25 cut fraction, or 0.12 beside a thin strip. Junction vertices (boundary degree other than two), raster-perimeter vertices and vertices where thin meets non-thin are never moved. Hover and click picking in Biome Mesh mode is polygon membership, with a point exactly on a shared boundary resolving to the lowest biome index among the containing faces. Other layers, the web map, the 3D map, exports and all counts keep native raster lookup.
-- Why: the caps are below half a cell, so a smoothed branch cannot cross the parallel boundary on the other side of a one-cell peninsula, island or corridor, and pinned junctions keep every branch meeting at one shared point. Polygon picking keeps hover and click consistent with the drawn fill where smoothing moved a boundary across a cell corner.
-- Evidence: synthetic junction, peninsula, island, corridor, hole, pinch and random-grid tests in `src/biome_mesh.rs` check shared junction points, cell accounting, smoothed area against cell counts, triangulation area against ring area, and cell-centre lookup, checked 23 December 2026. Real imported grids have not been checked yet.
-- Remove by: deriving biome polygons during import from authored biome geometry, if extraction ever exposes it, instead of reconstructing them from the raster at display time. The 24 December 2026 AtmosphereVolume probe exposed prefab definitions only (685 across both games, 219 shared, no placement or collider, zero raster cells sampled), so it does not meet that bar; placed instances recorded in `extraction-report.json` on world import are the next evidence step, and authored-versus-raster agreement stays unmeasured until a reimport supplies them.
-
 ## Mesh Depth surface band and void preservation
 
 - Where: `src/mesh_depth.rs` (`SURFACE_BAND_MARGIN_M`, `select_surface_height`, sidecar `void_semantics`).
@@ -261,7 +253,7 @@ Atlas prefers general import logic derived from the game files. A few places nee
 ## Web map exclusions
 
 - Where: `web-map/README.md`, `web-map/app.js` and `src/web_map.rs`.
-- Rule: the local web map mirrors the desktop Map, with these deliberate exclusions: themes (Atlas Dark palette only), terrain textures, Depth Map Settings, object models and Object Renders, save data, the Small Caves derived view, brine pools, temperature, alien arches, export, and Mesh Depth and Biome Mesh shading (the web map always uses the height grid and biome raster). Height Slice and the Trim Map Edge/Terrain LOD controls mirror desktop behavior and defaults. Everything else, including defaults, grouping, counts and inspector behaviour, is meant to match desktop; a difference outside this list is a bug, not a web-only feature.
+- Rule: the local web map mirrors the desktop Map, with these deliberate exclusions: themes (Atlas Dark palette only), terrain textures, Depth Map Settings, object models and Object Renders, save data, the Small Caves derived view, brine pools, temperature, alien arches, export, and Mesh Depth shading (the web map always uses the height grid and biome raster). Height Slice and the Trim Map Edge/Terrain LOD controls mirror desktop behavior and defaults. Everything else, including defaults, grouping, counts and inspector behaviour, is meant to match desktop; a difference outside this list is a bug, not a web-only feature.
 - Why: those parts need data the local server does not serve, or were excluded by request. Listing them keeps parity checkable instead of approximate.
 - Evidence: the exclusion list in `web-map/README.md` and the server payload tests, checked 25 December 2026.
 - Remove by: serving the excluded data to the web map and deleting entries from this list as each one reaches parity.

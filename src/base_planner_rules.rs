@@ -2467,6 +2467,46 @@ pub fn cover_is_open(
         if !is_ladder && !is_tank {
             continue;
         }
+        if is_ladder {
+            // A ladder crosses exactly one boundary: the one its
+            // span direction faces (see ladder_span). Opening the
+            // parent's other cover, or the room on the other side,
+            // holes a boundary the ladder never crosses when the
+            // parent is the middle of a stack.
+            if let Some((source, direction)) =
+                ladder_span(pieces, placed, at, container, a.wall_slot)
+            {
+                let target_cell = grid(target);
+                let far = [source[0], source[1] + direction, source[2]];
+                // Parent cover only on the side facing the span,
+                // and only when the span reaches an occupied far
+                // cell (room, corridor or connector).
+                if target_cell == source
+                    && top == (direction > 0)
+                    && placement_occupying(pieces, placed, at.id, far).is_some()
+                {
+                    return true;
+                }
+                // Far room or connector cover facing back across
+                // the same boundary; its other cover stays closed.
+                if target_cell == far && top != (direction > 0) {
+                    return true;
+                }
+                // A room or corridor beyond a connector shaft: its
+                // facing cover opens across the connector too.
+                let beyond = [source[0], source[1] + 2 * direction, source[2]];
+                if target_cell == beyond
+                    && top != (direction > 0)
+                    && placement_occupying(pieces, placed, at.id, far).is_some_and(|other| {
+                        find_piece(pieces, &other.tech)
+                            .is_some_and(|piece| piece.cell_type == "Connector")
+                    })
+                {
+                    return true;
+                }
+            }
+            continue;
+        }
         for position in component_cells(container, component, a.wall_slot.unwrap_or(0)) {
             let point = world(
                 std::array::from_fn(|i| position[i] as f32 * CELL_SIZE[i]),
@@ -2476,29 +2516,10 @@ pub fn cover_is_open(
                 continue;
             }
             let dy = point[1] - target[1];
-            let boundary = if top { CELL_SIZE[1] } else { -CELL_SIZE[1] };
-            if is_ladder && (dy - boundary).abs() < 0.1 {
-                return true;
-            }
-            if is_ladder && dy.abs() < 0.1 {
-                let neighbor_cell = grid([target[0], target[1] + boundary, target[2]]);
-                if placed
-                    .iter()
-                    .filter(|other| other.id != parent_id)
-                    .any(|other| {
-                        find_piece(pieces, &other.tech).is_some_and(|other_piece| {
-                            occupied_cells(other_piece, other).contains(&neighbor_cell)
-                        })
-                    })
-                {
-                    return true;
-                }
-            }
-            if is_tank
-                && ((top && dy.abs() < 0.1)
-                    || (!top
-                        && (dy + CELL_SIZE[1]).abs() < 0.1
-                        && owner.cell_type == container.cell_type))
+            if (top && dy.abs() < 0.1)
+                || (!top
+                    && (dy + CELL_SIZE[1]).abs() < 0.1
+                    && owner.cell_type == container.cell_type)
             {
                 return true;
             }
@@ -2860,6 +2881,50 @@ fn ladder_face_transform(owner: &Piece, cell: [i32; 3]) -> ([f32; 3], f32) {
     }
 }
 
+/// Placement other than `exclude_id` occupying a world grid cell.
+fn placement_occupying<'a>(
+    pieces: &(impl PieceLookup + ?Sized),
+    placed: &'a [Placement],
+    exclude_id: u64,
+    cell: [i32; 3],
+) -> Option<&'a Placement> {
+    placed.iter().filter(|p| p.id != exclude_id).find(|p| {
+        find_piece(pieces, &p.tech).is_some_and(|piece| occupied_cells(piece, p).contains(&cell))
+    })
+}
+
+/// World grid cell a ladder is fitted in and the vertical direction
+/// its span crosses from there: down only when nothing is stacked
+/// above the ladder cell and a placement occupies the cell below
+/// (a planner-made ladder attached to the upper room), otherwise up
+/// (the imported saved-base attachment to the lower room, including
+/// the middle of a stack, where both neighbours are occupied).
+/// Shared by the render anchor and cover opening so the mesh and
+/// the holed boundary always agree.
+fn ladder_span(
+    pieces: &(impl PieceLookup + ?Sized),
+    placed: &[Placement],
+    parent: &Placement,
+    owner: &Piece,
+    slot: Option<usize>,
+) -> Option<([i32; 3], i32)> {
+    let cell = *ladder_cells(owner).get(slot.unwrap_or(0))?;
+    let root = grid(parent.position);
+    let rotated = local_cell(cell, parent.yaw);
+    let source: [i32; 3] = std::array::from_fn(|i| root[i] + rotated[i]);
+    let occupied = |layer: i32| {
+        placement_occupying(
+            pieces,
+            placed,
+            parent.id,
+            [source[0], source[1] + layer, source[2]],
+        )
+        .is_some()
+    };
+    let direction = if !occupied(1) && occupied(-1) { -1 } else { 1 };
+    Some((source, direction))
+}
+
 /// Render anchor for a ladder attachment. The imported ladder mesh
 /// combines the game's Top half (lower cell) and Bottom half (upper
 /// cell), anchored at the lower cell. Imported saved bases attach the
@@ -2876,18 +2941,8 @@ pub fn ladder_render_transform(
 ) -> Option<([f32; 3], f32)> {
     let (mut position, yaw) = attachment_transform(pieces, parent, component, slot)?;
     let owner = find_piece(pieces, &parent.tech)?;
-    let cell = *ladder_cells(owner).get(slot.unwrap_or(0))?;
-    let root = grid(parent.position);
-    let rc = local_cell(cell, parent.yaw);
-    let source: [i32; 3] = std::array::from_fn(|i| root[i] + rc[i]);
-    let occupied = |layer: i32| {
-        placed.iter().filter(|p| p.id != parent.id).any(|p| {
-            find_piece(pieces, &p.tech).is_some_and(|pc| {
-                occupied_cells(pc, p).contains(&[source[0], source[1] + layer, source[2]])
-            })
-        })
-    };
-    if !occupied(1) && occupied(-1) {
+    let (_, direction) = ladder_span(pieces, placed, parent, owner, slot)?;
+    if direction < 0 {
         position[1] -= CELL_SIZE[1];
     }
     Some((position, yaw))
@@ -3874,6 +3929,87 @@ mod tests {
         let (position, _) =
             ladder_render_transform(&pieces, &placed, &upper, ladder, Some(2)).unwrap();
         assert_eq!(position[1], 0.);
+    }
+    #[test]
+    fn ladder_cover_opens_only_the_spanned_boundary() {
+        // Room ladder slot 2 is the centre cell; its covers are the
+        // centre floor/ceiling squares.
+        let pieces = vec![room(), component("BaseLadder", "ladder")];
+        let ladder_on = |parent_id: u64| Attachment {
+            id: 10,
+            parent_id,
+            tech: "BaseLadder".into(),
+            wall_slot: Some(2),
+            ..Default::default()
+        };
+        let cover = |placed: &[Placement], attachments: &[Attachment], id: u64, top: bool| {
+            cover_is_open(&pieces, placed, attachments, id, [1, 0, 1], top)
+        };
+        // Middle of a three-stack: the span goes up (as the render
+        // anchor does), so only the middle ceiling and top floor
+        // open. The middle floor and bottom ceiling stay closed
+        // even though a room sits below.
+        let placed = vec![
+            at(1, "BaseRoom", [0.; 3]),
+            at(2, "BaseRoom", [0., CELL_SIZE[1], 0.]),
+            at(3, "BaseRoom", [0., 2. * CELL_SIZE[1], 0.]),
+        ];
+        let attachments = vec![ladder_on(2)];
+        assert!(cover(&placed, &attachments, 2, true));
+        assert!(!cover(&placed, &attachments, 2, false));
+        assert!(cover(&placed, &attachments, 3, false));
+        assert!(!cover(&placed, &attachments, 3, true));
+        assert!(!cover(&placed, &attachments, 1, true));
+        assert!(!cover(&placed, &attachments, 1, false));
+        // Attached to the top room instead: the span goes down, so
+        // only the top floor and bottom ceiling open.
+        let placed = vec![
+            at(1, "BaseRoom", [0.; 3]),
+            at(2, "BaseRoom", [0., CELL_SIZE[1], 0.]),
+        ];
+        let attachments = vec![ladder_on(2)];
+        assert!(cover(&placed, &attachments, 2, false));
+        assert!(!cover(&placed, &attachments, 2, true));
+        assert!(cover(&placed, &attachments, 1, true));
+        assert!(!cover(&placed, &attachments, 1, false));
+    }
+    #[test]
+    fn ladder_cover_corridor_connector_span() {
+        // Corridor ladder under a connector shaft, with a room
+        // below the corridor and a corridor above the connector.
+        // The span goes up through the connector: corridor ceiling,
+        // connector floor and far corridor floor open; the corridor
+        // floor, room ceiling below, connector ceiling and far
+        // corridor ceiling stay closed.
+        let pieces = vec![
+            room(),
+            corridor(),
+            cell_piece("BaseConnector", "Connector", [1, 1, 1]),
+            component("BaseLadder", "ladder"),
+        ];
+        let placed = vec![
+            at(1, "BaseRoom", [0.; 3]),
+            at(2, "BaseCorridor", [5., CELL_SIZE[1], 5.]),
+            at(3, "BaseConnector", [5., 2. * CELL_SIZE[1], 5.]),
+            at(4, "BaseCorridor", [5., 3. * CELL_SIZE[1], 5.]),
+        ];
+        let attachments = vec![Attachment {
+            id: 10,
+            parent_id: 2,
+            tech: "BaseLadder".into(),
+            wall_slot: Some(0),
+            ..Default::default()
+        }];
+        let cover = |id: u64, cell: [i32; 3], top: bool| {
+            cover_is_open(&pieces, &placed, &attachments, id, cell, top)
+        };
+        assert!(cover(2, [0, 0, 0], true));
+        assert!(!cover(2, [0, 0, 0], false));
+        assert!(!cover(1, [1, 0, 1], true));
+        assert!(cover(3, [0, 0, 0], false));
+        assert!(!cover(3, [0, 0, 0], true));
+        assert!(cover(4, [0, 0, 0], false));
+        assert!(!cover(4, [0, 0, 0], true));
     }
     #[test]
     fn socket_buckets_handle_extreme_finite_authored_offsets() {

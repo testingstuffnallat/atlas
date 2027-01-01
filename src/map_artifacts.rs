@@ -637,8 +637,11 @@ pub fn material_fingerprint(material_ids: &[u64]) -> String {
     sha256_hex(format!("atlas-material-ids/1:{joined}").as_bytes())
 }
 
-/// FNV-1a 64 geometry signature of a mesh file, matching the
-/// importer and Mesh Depth manifest (`mesh_signature`).
+/// FNV-1a 64 geometry signature of `terrain.bin` only, matching
+/// the importer's `geometry_signature`. This is a different
+/// domain from the Mesh Depth sidecar manifest's
+/// `mesh_signature`, which hashes the mesh index and detail
+/// tiles; the two values are never comparable.
 pub fn geometry_signature(path: &Path) -> Result<String, String> {
     let mut file =
         std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
@@ -2048,19 +2051,18 @@ pub fn statuses_for(game: Game, root: &Path) -> Statuses {
                     .cloned()
                     .flatten()
                     .and_then(|m| manifest_file_sha(&m, "depth-surface.bin"));
-                let mesh_signature = mesh_manifests
-                    .get(&mesh_id)
-                    .cloned()
-                    .flatten()
-                    .and_then(|m| m.mesh_signature.clone().or(m.geometry_signature));
-                let signature_mismatch = manifest.mesh_signature.is_none()
-                    || mesh_signature.is_none()
-                    || manifest.mesh_signature != mesh_signature;
-                let mesh_mismatch = signature_mismatch
-                    || manifest
-                        .mesh_terrain_sha256
-                        .as_deref()
-                        .is_none_or(|sha| !is_sha256(sha))
+                // No signature comparison here: the sidecar
+                // manifest's `mesh_signature` hashes the mesh
+                // index and detail tiles, while the mesh
+                // artifact's hashes `terrain.bin` only, so they
+                // never match. The SHA-256 bindings below tie
+                // the sidecar to its exact mesh and grid, and
+                // `mesh_depth::discover` enforces the real
+                // generator signature at shade time.
+                let mesh_mismatch = manifest
+                    .mesh_terrain_sha256
+                    .as_deref()
+                    .is_none_or(|sha| !is_sha256(sha))
                     || mesh_sha.as_deref().is_none_or(|sha| !is_sha256(sha))
                     || manifest.mesh_terrain_sha256 != mesh_sha;
                 let grid_mismatch = manifest
@@ -3124,7 +3126,14 @@ mod tests {
         let depth = ArtifactRef::mesh_depth("mini2-4m", "mini2-4m");
         let depth_manifest_path = depth.dir(root).join("manifest.json");
         let mut depth_manifest = read_json_capped(&depth_manifest_path, 1024 * 1024).unwrap();
-        depth_manifest["mesh_signature"] = serde_json::json!(mesh_manifest.mesh_signature);
+        // Generator-domain signature (mesh index + detail tiles):
+        // deliberately distinct from the mesh artifact's
+        // terrain.bin-only signature, as in real imports.
+        depth_manifest["mesh_signature"] = serde_json::json!("0123456789abcdef");
+        assert_ne!(
+            depth_manifest["mesh_signature"].as_str(),
+            mesh_manifest.mesh_signature.as_deref()
+        );
         write_json(&depth_manifest_path, &depth_manifest).unwrap();
         let grid_manifest = read_manifest(&ArtifactRef::grid("mini2-4m").dir(root)).unwrap();
         refresh_artifact_manifest(
@@ -3297,6 +3306,12 @@ mod tests {
         assert_eq!(profile["mesh_id"], "mini2-4m");
         assert_eq!(profile["source"], "mini2");
         assert_eq!(profile["textures_ready"], false);
+        assert_eq!(profile["mesh_depth_ready"], true);
+        assert!(
+            statuses_for(Game::Subnautica, &root)
+                .usable(&ArtifactRef::mesh_depth("mini2-4m", "mini2-4m")),
+            "sidecar with a generator-domain signature is usable"
+        );
         // Reuse: same view, no rebuild error.
         assert_eq!(
             compose_view(&root, Some("mini2-4m"), Some("mini2-4m")).unwrap(),
@@ -3411,6 +3426,24 @@ mod tests {
         write_json(&manifest_path, &doc).unwrap();
         assert!(!statuses_for(Game::Subnautica, &root).ready(&mesh));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn mesh_depth_sha_bindings_gate_readiness() {
+        for key in ["mesh_terrain_sha256", "grid_depth_sha256"] {
+            let root = temp_root("mesh-depth-sha");
+            write_artifacts(&root);
+            let depth = ArtifactRef::mesh_depth("mini2-4m", "mini2-4m");
+            assert!(statuses_for(Game::Subnautica, &root).usable(&depth));
+            let manifest_path = depth.dir(&root).join("artifact.json");
+            let mut doc = read_json_capped(&manifest_path, 1024 * 1024).unwrap();
+            doc[key] = serde_json::json!("0".repeat(64));
+            write_json(&manifest_path, &doc).unwrap();
+            let statuses = statuses_for(Game::Subnautica, &root);
+            assert!(!statuses.ready(&depth), "tampered {key} stays ready");
+            assert!(!statuses.usable(&depth), "tampered {key} stays usable");
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 
     #[test]

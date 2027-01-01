@@ -1043,6 +1043,15 @@ pub(crate) fn planner_material_policy(
         policy.depth_write = false;
         policy.premultiply = false;
     }
+    // The same ONE/ONE blow-out applies to every alpha-blended
+    // material, not only glass: authored additive in this simple
+    // shader adds the full tint, so ordinary alpha compositing
+    // stands in. Other blend equations are preserved exactly.
+    if policy.alpha_mode == 2 && policy.blend_src == 1 && policy.blend_dst == 1 {
+        policy.blend_src = 5;
+        policy.blend_dst = 10;
+        policy.premultiply = false;
+    }
     policy
 }
 
@@ -1642,9 +1651,12 @@ impl Graphics {
                 );
                 gl.uniform_1_f32(
                     self.textured.as_ref(),
-                    // Glass previews from tint alone; imported
-                    // window glass binds no albedo texture.
-                    if glass || texture.is_none() {
+                    // Glass keeps its authored albedo like any
+                    // other material; only the blend equation is
+                    // approximated. Untextured-colour (ghost) mode
+                    // still samples alpha so cutout/blended shapes
+                    // keep their silhouette.
+                    if texture.is_none() {
                         0.
                     } else if colored {
                         1.
@@ -2553,6 +2565,51 @@ mod material_policy_tests {
             assert!(!preview.depth_write);
             // Authored culling is preserved, never forced two-sided.
             assert_eq!(preview.cull_mode, source.cull_mode);
+        }
+    }
+    #[test]
+    fn additive_alpha_blend_uses_ordinary_compositing() {
+        let hologram = planner_material_policy(
+            "hologram",
+            "",
+            MaterialPolicy {
+                alpha_mode: 2,
+                blend_src: 1,
+                blend_dst: 1,
+                ..Default::default()
+            },
+        );
+        assert_eq!((hologram.blend_src, hologram.blend_dst), (5, 10));
+        assert!(!hologram.premultiply);
+        // Authored depth writing is not the glass approximation.
+        assert!(hologram.depth_write);
+        // Other equations and non-blended modes are preserved.
+        for source in [
+            MaterialPolicy {
+                alpha_mode: 2,
+                blend_src: 1,
+                blend_dst: 10,
+                premultiply: true,
+                ..Default::default()
+            },
+            MaterialPolicy {
+                alpha_mode: 1,
+                blend_src: 1,
+                blend_dst: 1,
+                ..Default::default()
+            },
+            MaterialPolicy {
+                alpha_mode: 0,
+                blend_src: 1,
+                blend_dst: 1,
+                ..Default::default()
+            },
+        ] {
+            let preview = planner_material_policy("panel", "", source);
+            assert_eq!(
+                (preview.blend_src, preview.blend_dst, preview.premultiply),
+                (source.blend_src, source.blend_dst, source.premultiply)
+            );
         }
     }
     #[test]

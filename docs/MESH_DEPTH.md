@@ -1,6 +1,6 @@
 # Mesh Depth
 
-Mesh Depth shades the surface Depth Map from the imported terrain mesh instead of the height grid. It is unfinished and off by default.
+Mesh Depth shades the surface Depth Map from the imported terrain mesh instead of the height grid. It is unfinished and off by default. The sidecar path below is the shared desktop/export source; the Mesh Depth GPU prototype further down renders the desktop 2D viewport directly and needs no sidecar.
 
 ## Turning it on
 
@@ -27,6 +27,46 @@ Surface only. Cave layers need ceiling and floor interval semantics, not a topmo
 Finite terrain in void or world-edge biomes is preserved in the sidecar and shaded. Trim Map Edge is the opt-in display mask on desktop, web, and export; it is never baked into the heights. The web map mirrors the desktop default of Trim Map Edge off. The earlier prototype masked void cells to background, so old prototype sidecars are treated as stale.
 
 Desktop shading runs in the background and the texture side is capped by the GPU texture limit; the sidecar resolution still applies to export sampling.
+
+## Mesh Depth GPU prototype
+
+Settings, Unfinished, **Mesh Depth GPU** (only while Mesh Depth
+is on) shades the desktop 2D surface Depth Map from the terrain
+mesh on the GPU at viewport resolution. No sidecar is needed.
+The Map Options **Mesh Depth** toggle still applies, Terrain
+Textures still wins, and Terrain LOD still controls detail-tile
+streaming. While tiles or the mesh load, and on any GPU setup
+failure, the map falls back to the sidecar, then the height
+grid; the Map Options note reports GPU tile count, loading or
+fallback. Turning the checkbox off falls back immediately.
+
+Each frame renders the overview and detail mesh top-down keeping
+the topmost height inside the same surface-grid 3x3 band
+(6 m margin) the sidecar selection uses, fills no-hit pixels
+from the surface grid, edge-aware smooths the selected heights,
+then shades with the same preset maths, relief range, pigment,
+backgrounds and Colour Depth ramp as the sidecar. Trim Map Edge
+remains the screen-space mask over the result. Cave layers,
+export, the web map and the 3D map are unchanged and never use
+this path; the sidecar remains their height source and the
+desktop fallback.
+
+Known differences from the sidecar, to judge in visual A/B:
+heights are sampled per viewport pixel, so zoomed out the mesh
+aliases where the sidecar shades from its full resolution, and
+zoomed in there is no detail beyond the imported triangles.
+Detail-tile coverage follows Terrain LOD, so LOD boundaries and
+overview/detail depth seams can show where the sidecar is
+uniform. The band test runs per fragment against the grid cell
+under that fragment, not per sidecar pixel centre. Smoothing
+radius is clamped to 1-4 viewport pixels, so its metre radius
+changes with zoom instead of staying near 1 m. Pigment is grid
+resolution in both paths. Relief samples clamp at the viewport
+edge where the sidecar reads a halo. Output is 1x viewport
+resolution with no supersampling. Pigment and the relief range
+use the desktop surface regions, including batch biome
+overrides, where the sidecar uses the raw biome raster, so
+pigment can differ near overrides.
 
 ## Limits
 

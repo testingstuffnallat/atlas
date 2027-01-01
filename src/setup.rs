@@ -1203,9 +1203,42 @@ impl Setup {
         setup.mode = ImportMode::Profile(request);
         setup
     }
+    /// Exactly one registry script, from the Debug Import Menu.
+    /// Starts immediately, like Import Data section imports; a
+    /// validation failure opens the options form with the error.
+    pub fn debug_script_import(script_id: String) -> Self {
+        Self::debug_script_import_for(crate::game_profile::active(), script_id)
+    }
+    pub fn debug_script_import_for(profile: crate::game_profile::Game, script_id: String) -> Self {
+        let mut setup = Self::first_import_for(profile, None);
+        setup.basic_available = false;
+        setup.basic_view = false;
+        setup.auto_start = true;
+        setup.mode = ImportMode::DebugScript(script_id);
+        setup
+    }
+    /// A map artifact delete already confirmed in the Debug
+    /// Import Menu: starts immediately instead of asking again
+    /// in the profile delete confirmation dialog.
+    pub fn profile_delete_confirmed(request: crate::map_imports::Request) -> Self {
+        let mut setup = Self::profile_import(request);
+        setup.auto_start = true;
+        setup.confirm_delete = false;
+        setup
+    }
     pub fn changed_profile(&self) -> Option<String> {
         if let ImportMode::Profile(request) = &self.mode {
-            if request.artifacts.len() == 1
+            // A Mesh Depth artifact is a mesh/grid pair; its
+            // primary id names only the mesh, so routing by it
+            // would lose the grid and could skip recomposing
+            // the selected pair. Recompose unconditionally.
+            if request
+                .artifacts
+                .iter()
+                .any(|artifact| artifact.kind == atlas_core::map_artifacts::ArtifactKind::MeshDepth)
+            {
+                Some("all".into())
+            } else if request.artifacts.len() == 1
                 && request.artifacts[0].kind != atlas_core::map_artifacts::ArtifactKind::Palette
             {
                 Some(request.primary_id())
@@ -1261,6 +1294,23 @@ impl Setup {
                     )
                 };
                 Some((request.action.clone(), plan))
+            }
+            ImportMode::DebugScript(script_id) => {
+                let requested: Vec<_> = crate::debug_import_menu::default_artifact_ref(script_id)
+                    .into_iter()
+                    .collect();
+                if requested.is_empty() {
+                    None
+                } else {
+                    Some((
+                        "reimport".into(),
+                        atlas_core::map_artifacts::plan_import(
+                            &requested,
+                            &statuses,
+                            self.regenerate_dependents,
+                        ),
+                    ))
+                }
             }
             ImportMode::Section(key) if matches!(key.as_str(), "map" | "all") => {
                 let requested = crate::map_imports::section_artifacts(
@@ -1327,6 +1377,7 @@ impl Setup {
             && request.artifacts.iter().any(|artifact| {
                 artifact.kind == atlas_core::map_artifacts::ArtifactKind::MeshDepth
             }))
+            || matches!(&self.mode, ImportMode::DebugScript(script_id) if script_id == "build_mesh_depth")
     }
     fn mesh_depth_applies(&self) -> bool {
         match &self.mode {
@@ -1345,6 +1396,7 @@ impl Setup {
             ImportMode::Section(key) => {
                 matches!(key.as_str(), "map" | "all")
             }
+            ImportMode::DebugScript(script_id) => script_id == "build_mesh_depth",
             _ => false,
         }
     }
@@ -1365,7 +1417,11 @@ impl Setup {
         &self,
         statuses: Option<&atlas_core::map_artifacts::Statuses>,
     ) -> Option<crate::mesh_depth::GenerateOptions> {
-        if !self.mesh_depth_feature || !self.mesh_depth_applies() {
+        let debug_mesh_depth = matches!(
+            &self.mode,
+            ImportMode::DebugScript(script_id) if script_id == "build_mesh_depth"
+        );
+        if (!self.mesh_depth_feature && !debug_mesh_depth) || !self.mesh_depth_applies() {
             return None;
         }
         // All reimports a present Mesh Depth even when it was
@@ -2036,6 +2092,15 @@ impl Setup {
             ImportMode::Sections(keys) => {
                 keys.iter().any(|key| crate::data_manager::affects_map(key))
             }
+            ImportMode::DebugScript(script_id) => {
+                crate::debug_import_menu::default_artifact_ref(script_id).is_some()
+                    || crate::import_registry::registry()
+                        .scripts
+                        .iter()
+                        .find(|script| &script.id == script_id)
+                        .and_then(|script| script.section.as_deref())
+                        .is_some_and(crate::data_manager::affects_map)
+            }
             _ => false,
         }
     }
@@ -2289,6 +2354,10 @@ impl Setup {
                 &[],
                 &Default::default(),
             ),
+            // The Debug Import Menu shows actual sizes and no
+            // time estimates; the debug job footer hides its
+            // estimate line entirely.
+            ImportMode::DebugScript(_) => (0., 0., true),
         }
     }
     pub fn has_activity(&self) -> bool {
@@ -2365,6 +2434,12 @@ impl Setup {
                     "unfinished" => "Unfinished".to_owned(),
                     _ => "Import Data".to_owned(),
                 }),
+            ImportMode::DebugScript(script_id) => crate::import_registry::registry()
+                .scripts
+                .iter()
+                .find(|script| &script.id == script_id)
+                .map(|script| format!("{} ({})", script.purpose, script.id))
+                .unwrap_or_else(|| script_id.clone()),
             _ => self.mode.title().into(),
         }
     }
@@ -2838,6 +2913,7 @@ impl Setup {
             {
                 "Import"
             }
+            ImportMode::DebugScript(_) => "Import",
             _ => {
                 // Reimport once any selected data is already
                 // imported; Import on a fresh dataset.
@@ -3043,7 +3119,7 @@ impl Setup {
                         ui.button(action)
                     };
                     start_clicked = start.clicked();
-                    if !deleting {
+                    if !deleting && !matches!(self.mode, ImportMode::DebugScript(_)) {
                         let _ = unknown;
                         let estimate = crate::estimates::total_estimate(bytes, seconds);
                         ui.weak(estimate);
@@ -5335,6 +5411,15 @@ mod tests {
         let setup = Setup::profile_import(request);
         assert!(!setup.changes_map());
         assert_eq!(setup.changed_profile().as_deref(), Some("full-quarter"));
+        let request = crate::map_imports::Request::new(
+            "generate",
+            vec![atlas_core::map_artifacts::ArtifactRef::mesh_depth(
+                "full-quarter",
+                "full-1m",
+            )],
+        );
+        let setup = Setup::profile_import(request);
+        assert_eq!(setup.changed_profile().as_deref(), Some("all"));
     }
     #[test]
     fn setup_identity_is_independent_of_active_game() {
@@ -6031,6 +6116,7 @@ print(json.dumps({"event":"timing","message":"Total importer time: 12m 34s"}))
             &Arc::new(AtomicBool::new(false)),
             std::time::Instant::now(),
             &mut runner::LogFile::disabled(),
+            false,
         )
         .unwrap();
         let logs: Vec<_> = rx
@@ -6078,6 +6164,7 @@ print(json.dumps({"event":"timing","message":"Total importer time: 12m 34s"}))
             &Arc::new(AtomicBool::new(false)),
             std::time::Instant::now(),
             &mut log,
+            false,
         )
         .unwrap();
         drop(log);
@@ -6212,6 +6299,7 @@ print(json.dumps({"event":"progress","message":"Reading entries","progress":0.15
             &Arc::new(AtomicBool::new(false)),
             std::time::Instant::now(),
             &mut runner::LogFile::disabled(),
+            false,
         )
         .unwrap();
         let messages: Vec<_> = rx.try_iter().collect();

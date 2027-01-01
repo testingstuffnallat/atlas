@@ -98,7 +98,10 @@ class PaletteFingerprint(unittest.TestCase):
         self.assertTrue(artifacts.mesh_ready(mesh))
         doc = artifacts.describe(mesh, "mesh", "full-1m", fingerprint="fp")
         self.assertEqual(doc["vertex_count"], 3)
-        self.assertTrue(doc["mesh_signature"])
+        self.assertEqual(
+            doc["mesh_signature"],
+            artifacts.geometry_signature(mesh / "mesh3d/terrain.bin"),
+        )
 
     def test_describe_grids_and_palette_paths(self):
         grids = self.root / "grids"
@@ -166,6 +169,9 @@ class ArtifactValidationTests(unittest.TestCase):
                 "grid_depth_sha256": "b" * 64,
             },
         )
+        # The generator-domain signature is preserved verbatim,
+        # never replaced by a terrain.bin-only signature.
+        self.assertEqual(doc["mesh_signature"], "abc")
         self.assertEqual(doc["mesh_terrain_sha256"], "a" * 64)
         self.assertEqual(doc["grid_depth_sha256"], "b" * 64)
         artifacts.validate_artifact_manifest(

@@ -1,23 +1,5 @@
 use super::*;
 #[test]
-fn biome_mesh_controls_are_gated_by_biome_mesh() {
-    // Settings carries the Unfinished gate and desktop Map Options
-    // shows the Biome Mesh toggle only inside the enabled branch.
-    // Biome Mesh is desktop surface only for now, so the web map
-    // has no row or payload handling for it.
-    let app = include_str!("app.rs");
-    assert!(app.contains("\"Biome Mesh\""));
-    let interaction = include_str!("map_screen/interaction.rs");
-    let gate = interaction.find("if self.biome_mesh_enabled {").unwrap();
-    let toggle = interaction[gate..].find("\"Biome Mesh\"").unwrap() + gate;
-    assert!(gate < toggle, "Biome Mesh toggle must sit inside the gate");
-    let web = include_str!("../web-map/index.html");
-    assert!(!web.contains("Biome Mesh"));
-    let script = include_str!("../web-map/app.js");
-    assert!(!script.contains("biomeMesh"));
-    assert!(!script.contains("biome_mesh"));
-}
-#[test]
 #[cfg_attr(
     not(feature = "game-data-tests"),
     ignore = "requires ATLAS_TEST_DATA game data"
@@ -509,6 +491,8 @@ fn settings_debug_shows_depth_map_settings_button() {
         screen: AppScreen::Settings,
         setup_screen: setup::Setup::first_import(None),
         show_setup_screen: false,
+        show_debug_import_menu: false,
+        debug_import_menu: Default::default(),
         background_imports: Vec::new(),
         changed_games: Default::default(),
         data_manager: Default::default(),
@@ -804,12 +788,15 @@ fn unfinished_features_default_off_and_preferences_roundtrip() {
             && !flags.blueprint_fragments
             && !flags.progression
             && !flags.mesh_depth
-            && !flags.biome_mesh
+            && !flags.mesh_depth_gpu
             && !flags.mcp
     );
-    // Preferences saved before Mesh Depth existed leave it off.
+    // Preferences saved before Mesh Depth existed leave it off,
+    // and Mesh Depth alone does not enable the GPU prototype.
     let legacy: Unfinished = serde_json::from_str(r#"{"map_3d":true}"#).unwrap();
-    assert!(legacy.map_3d && !legacy.mesh_depth && !legacy.biome_mesh);
+    assert!(legacy.map_3d && !legacy.mesh_depth && !legacy.mesh_depth_gpu);
+    let sidecar_only: Unfinished = serde_json::from_str(r#"{"mesh_depth":true}"#).unwrap();
+    assert!(sidecar_only.mesh_depth && !sidecar_only.mesh_depth_gpu);
     let flags = Unfinished {
         map_3d: true,
         object_renders: true,
@@ -818,7 +805,7 @@ fn unfinished_features_default_off_and_preferences_roundtrip() {
         blueprint_fragments: true,
         progression: true,
         mesh_depth: true,
-        biome_mesh: true,
+        mesh_depth_gpu: true,
         show_object_filter_list: false,
         mcp: true,
     };
@@ -832,7 +819,7 @@ fn unfinished_features_default_off_and_preferences_roundtrip() {
             && loaded.blueprint_fragments
             && loaded.progression
             && loaded.mesh_depth
-            && loaded.biome_mesh
+            && loaded.mesh_depth_gpu
             && loaded.mcp
     );
 }
@@ -840,7 +827,7 @@ fn unfinished_features_default_off_and_preferences_roundtrip() {
 #[test]
 fn temperature_map_controls_are_gated_by_unfinished_temperature() {
     // The checkbox now lives in Settings → Unfinished, labelled
-    // Temperature, after Biome Mesh, rather
+    // Temperature, after Show Object Filter List, rather
     // than Appearance. Its existing per-game `show_temperature`
     // preference key and false default are unchanged, so an enabled
     // game stays enabled across the move.
@@ -868,11 +855,11 @@ fn temperature_map_controls_are_gated_by_unfinished_temperature() {
         .split("\"settings-debug\"")
         .next()
         .unwrap();
-    let biome_mesh = unfinished.find("\"Biome Mesh\"").unwrap();
+    let object_filter = unfinished.find("\"Show Object Filter List\"").unwrap();
     let temperature = unfinished.find("\"Temperature\"").unwrap();
     assert!(
-        biome_mesh < temperature,
-        "Temperature sits after Biome Mesh"
+        object_filter < temperature,
+        "Temperature sits after Show Object Filter List"
     );
     // MCP moved out of Unfinished into Debug, grouped with the
     // Debug checkboxes, with its collapsible list below them.
@@ -968,6 +955,35 @@ fn mesh_depth_controls_are_gated_by_mesh_depth() {
     let script = include_str!("../web-map/app.js");
     assert!(!script.contains("meshDepth"));
     assert!(!script.contains("mesh_depth"));
+    // Mesh Depth GPU sits under Mesh Depth in Settings, disabled
+    // while Mesh Depth is off, syncs to the map each frame, and
+    // disabling it falls back immediately rather than waiting for
+    // the sync.
+    let mesh_depth = app.find("\"Mesh Depth\"").unwrap();
+    let mesh_depth_gpu = app.find("\"Mesh Depth GPU\"").unwrap();
+    assert!(
+        mesh_depth < mesh_depth_gpu,
+        "Mesh Depth GPU under Mesh Depth"
+    );
+    assert!(app.contains("self.unfinished.mesh_depth,"));
+    assert!(app.contains("atlas.mesh_depth_gpu_enabled = self.unfinished.mesh_depth_gpu;"));
+    assert!(app.contains("atlas.mesh_depth_gpu_enabled = false;"));
+    // Global search exposes the Settings toggle only while Mesh
+    // Depth is on, following the checkbox gate.
+    let search = include_str!("global_search_actions.rs");
+    assert!(search.contains("UnfinishedMeshDepthGpu"));
+    assert!(search.contains("if app.unfinished.mesh_depth {"));
+    // Desktop 2D precedence: the GPU attempt runs before the
+    // sidecar texture, and the sidecar/grid fallback is skipped
+    // only when the GPU painted.
+    let gpu_attempt = interaction.find("TopDownMode::MeshDepth").unwrap();
+    let sidecar = interaction.find("self.mesh_depth_texture(ctx").unwrap();
+    assert!(gpu_attempt < sidecar, "GPU attempt before sidecar fallback");
+    assert!(interaction.contains("mesh_depth_gpu_effective()"));
+    // Export and the 3D map never request the GPU mode.
+    let export = include_str!("map3d/export.rs");
+    assert!(!export.contains("TopDownMode::MeshDepth"));
+    assert!(export.contains("mesh_depth: None"));
 }
 #[test]
 fn progression_is_gated_by_unfinished_and_completion_events_open_events() {
@@ -1045,6 +1061,8 @@ fn top_tabs_switch_screens_and_preserve_map_state() {
         screen: AppScreen::Map,
         setup_screen: setup::Setup::first_import(None),
         show_setup_screen: false,
+        show_debug_import_menu: false,
+        debug_import_menu: Default::default(),
         background_imports: Vec::new(),
         changed_games: Default::default(),
         data_manager: Default::default(),

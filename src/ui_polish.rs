@@ -2630,10 +2630,16 @@ pub fn group_openness(ui: &egui::Ui, id_salt: impl std::hash::Hash, open: bool) 
 }
 
 /// Row height while its group animates: the row and the spacing
-/// after it shrink together to zero when closed. Never negative:
-/// virtual-list extents and allocations panic on negative heights.
+/// after it shrink together, so the row's stride
+/// (`height + spacing_y`) scales with openness and reaches zero
+/// when closed. The result ranges over `[-spacing_y, base]`: a
+/// negative value is spacing-only — it cancels some or all of
+/// the layout spacing after the previous row and must never be
+/// allocated as a rect. `exact_height_row` and the virtual list
+/// both handle the negative range; flooring at zero instead
+/// would leave one spacing gap per collapsed row.
 pub fn animated_group_row_height(base: f32, openness: f32, spacing_y: f32) -> f32 {
-    ((base.max(0.0) + spacing_y.max(0.0)) * openness.clamp(0.0, 1.0) - spacing_y.max(0.0)).max(0.0)
+    (base.max(0.0) + spacing_y.max(0.0)) * openness.clamp(0.0, 1.0) - spacing_y.max(0.0)
 }
 pub fn group_header_row(
     ui: &mut egui::Ui,
@@ -3477,30 +3483,26 @@ pub fn stat_rows(ui: &mut egui::Ui, rows: &[(String, Option<&str>, String)]) {
     let gap = ROW_GAP;
     let available = ui.available_width().max(64.0);
     let usable = (available - gap - 8.0).max(48.0);
-    // Value column sized to the longest value, never wrapping it
-    // per character; label column takes the remainder. Values are
-    // short in Inspect, so cap the share and truncate only a
-    // value too long for its column.
-    let longest_value = rows
+    // Side-by-side columns sized to the longest row that fits
+    // that way. A row whose label and value cannot fit side by
+    // side stacks instead: label (badge beside it when it fits)
+    // on top, value below at full width, wrapping there if it
+    // is longer than the panel. Nothing truncates.
+    let fitting_value = rows
         .iter()
+        .filter(|(label, _, value)| text_width(ui, label) + text_width(ui, value) <= usable)
         .map(|(_, _, value)| text_width(ui, value))
         .fold(0.0_f32, f32::max);
-    let longest_label = rows
-        .iter()
-        .map(|(label, _, _)| text_width(ui, label))
-        .fold(0.0_f32, f32::max);
-    let mut value_width = (longest_value + TEXT_PAD)
-        .clamp(36.0, (usable * 0.45).max(36.0))
-        .min(usable - 48.0)
-        .max(24.0);
-    // Labels keep one line where the panel allows: shrink the
-    // value column (truncating only an over-long value) first.
-    if usable - value_width < longest_label {
-        value_width = (usable - longest_label).max(24.0);
-    }
-    let label_width = (usable - value_width).max(48.0);
+    let column_value_width = fitting_value.max(24.0).min(usable - 24.0);
+    let column_label_width = (usable - column_value_width).max(24.0);
     for (index, (label, badge_text, value)) in rows.iter().enumerate() {
         let label_text_width = text_width(ui, label);
+        let stacked = label_text_width + text_width(ui, value) > usable;
+        let (label_width, value_width) = if stacked {
+            (usable, usable)
+        } else {
+            (column_label_width, column_value_width)
+        };
         let badge_width = badge_text.map(|text| text_width(ui, text) + BADGE_HORIZONTAL_PADDING);
         let badge_beside =
             badge_width.is_some_and(|width| label_text_width + SPACE_SM + width <= label_width);
@@ -3532,10 +3534,14 @@ pub fn stat_rows(ui: &mut egui::Ui, rows: &[(String, Option<&str>, String)]) {
         let value_height = wrapped_text_height(
             ui,
             egui::WidgetText::from(value.as_str()),
-            f32::INFINITY,
+            value_width,
             egui::TextStyle::Body,
         );
-        let row_height = label_cell_height.max(value_height) + 4.0;
+        let row_height = if stacked {
+            label_cell_height + SPACE_XS + value_height + 4.0
+        } else {
+            label_cell_height.max(value_height) + 4.0
+        };
         let (rect, _) =
             ui.allocate_exact_size(egui::vec2(available, row_height), egui::Sense::hover());
         if index % 2 == 1 {
@@ -3554,7 +3560,7 @@ pub fn stat_rows(ui: &mut egui::Ui, rows: &[(String, Option<&str>, String)]) {
             .as_ref()
             .clone();
         job.wrap.max_width = if badge_beside {
-            label_text_width
+            label_text_width + 4.0
         } else {
             label_width
         };
@@ -3583,11 +3589,27 @@ pub fn stat_rows(ui: &mut egui::Ui, rows: &[(String, Option<&str>, String)]) {
             );
             badge(&mut child, badge_text, MUTED());
         }
-        let value_rect = egui::Rect::from_min_size(
-            egui::pos2(inner.right() - value_width, inner.top()),
-            egui::vec2(value_width, value_height),
-        );
-        paint_truncated(ui, value_rect, RichText::new(value.as_str()), true);
+        // Value wraps in its column, right-aligned, never
+        // ellipsis-truncated.
+        let mut value_job = egui::WidgetText::from(value.as_str())
+            .into_layout_job(
+                ui.style(),
+                egui::FontSelection::Style(egui::TextStyle::Body),
+                egui::Align::Max,
+            )
+            .as_ref()
+            .clone();
+        value_job.wrap.max_width = value_width;
+        value_job.wrap.break_anywhere = false;
+        let value_galley = ui.painter().layout_job(value_job);
+        let value_top = if stacked {
+            inner.top() + label_cell_height + SPACE_XS
+        } else {
+            inner.top()
+        };
+        let value_pos = egui::pos2(inner.right() - value_galley.size().x, value_top);
+        ui.painter()
+            .galley(value_pos, value_galley, ui.visuals().text_color());
     }
 }
 
@@ -4440,17 +4462,30 @@ pub fn bounded_variable_virtual_list_scroll_offset<R>(
 ) -> R {
     let viewport_width = ui.available_width();
     let spacing_y = ui.spacing().item_spacing.y;
-    // No caller may hand the extent math a negative or non-finite
-    // height; closed animated rows reach zero, never below.
+    // Closed animated rows are spacing-only negatives down to
+    // `-spacing_y` (see `animated_group_row_height`); anything
+    // below that, or non-finite, is clamped so the extent math
+    // stays sound and collapsed rows add no stride.
+    let spacing = if spacing_y.is_finite() {
+        spacing_y.max(0.0)
+    } else {
+        0.0
+    };
     let sanitized: Vec<f32> = row_heights
         .iter()
-        .map(|h| if h.is_finite() { h.max(0.0) } else { 0.0 })
+        .map(|h| {
+            if h.is_finite() {
+                h.clamp(-spacing, f32::INFINITY)
+            } else {
+                0.0
+            }
+        })
         .collect();
     let row_heights = &sanitized[..];
     let total_height = if row_heights.is_empty() {
         0.0
     } else {
-        row_heights.iter().sum::<f32>() + spacing_y * (row_heights.len() - 1) as f32
+        (row_heights.iter().sum::<f32>() + spacing_y * (row_heights.len() - 1) as f32).max(0.0)
     };
     let mut area = vertical_scroll_area()
         .id_salt(id)
@@ -4504,8 +4539,17 @@ pub fn exact_height_row<R: Default>(
     height: f32,
     content: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
-    if height <= 0.0 {
-        // Fully closed animated row: paint nothing.
+    if height < 0.0 {
+        // Spacing-only closed animated row: paint and allocate
+        // nothing, advancing only the un-cancelled remainder of
+        // the spacing the layout already added after the
+        // previous row, so the row's total stride is
+        // `height + spacing`.
+        let spacing = ui.spacing().item_spacing.y.max(0.0);
+        ui.add_space((height + spacing).clamp(0.0, spacing));
+        return R::default();
+    }
+    if height == 0.0 {
         ui.allocate_space(egui::vec2(ui.available_width(), 0.0));
         return R::default();
     }
@@ -4822,6 +4866,7 @@ pub struct CollapsingCustomHeader {
     state: egui::collapsing_header::CollapsingState,
     toggle_allowed: bool,
     header_response: Option<egui::Response>,
+    toggled: bool,
 }
 impl CollapsingCustomHeader {
     pub fn new(ui: &egui::Ui, id_salt: impl std::hash::Hash, default_open: bool) -> Self {
@@ -4854,6 +4899,7 @@ impl CollapsingCustomHeader {
             state,
             toggle_allowed,
             header_response: None,
+            toggled: false,
         }
     }
     pub fn show_header(&mut self, ui: &mut egui::Ui, header: impl FnOnce(&mut egui::Ui) -> bool) {
@@ -4894,8 +4940,16 @@ impl CollapsingCustomHeader {
             }
         });
         if toggle_requested {
+            self.toggled = true;
             self.state.toggle(ui);
         }
+    }
+
+    /// Whether `show_header` toggled the state this frame, for
+    /// callers that mirror openness in their own set (forced
+    /// open while searching, Expand/Collapse All).
+    pub fn toggled(&self) -> bool {
+        self.toggled
     }
     pub fn body<R>(
         mut self,
@@ -5237,13 +5291,71 @@ pub fn resizable_section_enabled<R>(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn animated_group_row_height_never_negative() {
-        // Events/Commands/Food/Blueprints closed rows: zero, not
-        // negative spacing, or virtual-list extents panic.
-        assert_eq!(super::animated_group_row_height(40.0, 0.0, 4.0), 0.0);
-        assert_eq!(super::animated_group_row_height(40.0, 1.0, 4.0), 40.0);
-        assert!(super::animated_group_row_height(40.0, 0.05, 4.0) >= 0.0);
-        assert_eq!(super::animated_group_row_height(-1.0, 0.0, -2.0), 0.0);
+    fn animated_group_row_height_stride_scales_to_zero() {
+        // Events/Commands/Food/Garden/Blueprints closed rows are
+        // spacing-only negatives: height + spacing (the stride)
+        // is zero when closed, never one gap per collapsed row.
+        let height = super::animated_group_row_height;
+        assert_eq!(height(40.0, 0.0, 4.0), -4.0);
+        assert_eq!(height(40.0, 0.0, 4.0) + 4.0, 0.0);
+        assert_eq!(height(40.0, 1.0, 4.0), 40.0);
+        assert_eq!(height(40.0, 0.5, 4.0) + 4.0, 22.0);
+        assert_eq!(height(20.0, 0.0, 6.0), -6.0);
+        // Openness clamps; degenerate base/spacing stay at zero.
+        assert_eq!(height(40.0, 2.0, 4.0), 40.0);
+        assert_eq!(height(40.0, -1.0, 4.0), -4.0);
+        assert_eq!(height(-1.0, 0.0, -2.0), 0.0);
+        assert_eq!(height(-1.0, 1.0, -2.0), 0.0);
+    }
+
+    #[test]
+    fn collapsed_group_rows_add_no_gap_between_headers() {
+        // 46 collapsed rows between two headers: the headers sit
+        // exactly one header-plus-spacing stride apart, with no
+        // per-row spacing left behind. Mid-animation rows stride
+        // by their scaled height plus spacing.
+        for (openness, rows, expected) in [(0.0, 46, 26.0), (0.5, 1, 39.0), (0.1, 1, 28.6)] {
+            let ctx = egui::Context::default();
+            let mut heights = vec![20.0];
+            heights.extend(std::iter::repeat_n(
+                animated_group_row_height(20.0, openness, 6.0),
+                rows,
+            ));
+            heights.push(20.0);
+            let mut tops: Vec<f32> = Vec::new();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(640.0, 400.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        bounded_variable_virtual_list_scroll(
+                            ui,
+                            "test-collapsed-group",
+                            &heights,
+                            |ui, range| {
+                                for i in range {
+                                    exact_height_row(ui, i, heights[i], |ui| {
+                                        tops.push(ui.max_rect().top());
+                                    });
+                                }
+                            },
+                        );
+                    });
+                },
+            );
+            assert!(tops.len() >= 2, "openness {openness}: tops {tops:?}");
+            let distance = tops[tops.len() - 1] - tops[0];
+            assert!(
+                (distance - expected).abs() < 0.5,
+                "openness {openness}: header distance {distance}, expected {expected}"
+            );
+        }
     }
     use super::*;
     #[test]
@@ -5928,6 +6040,58 @@ mod tests {
                 .is_some_and(|bottom| *bottom <= second_label_y + 2.),
             "badge overlaps next row: {badge_bottoms:?} vs {second_label_y}"
         );
+    }
+
+    #[test]
+    fn stat_row_long_value_wraps_instead_of_truncating() {
+        // Guardrail: a long Category value must show in full,
+        // wrapping in its column, with no ellipsis, inside the
+        // panel even though space remains beside the label.
+        let ctx = egui::Context::default();
+        crate::apply_atlas_theme(&ctx, 18.0);
+        let value = "Interior, Constructable, Base Piece, Storage";
+        let mut output = None;
+        for _ in 0..3 {
+            output = Some(ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(360., 400.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        stat_rows(ui, &[("Category".to_owned(), None, value.to_owned())]);
+                    });
+                },
+            ));
+        }
+        let output = output.unwrap();
+        let texts: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => {
+                    Some((text.galley.text().to_owned(), text.pos, text.galley.size()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|(text, _, _)| text == value),
+            "full value present, no truncation: {texts:?}"
+        );
+        assert!(
+            texts.iter().all(|(text, _, _)| !text.contains('…')),
+            "no ellipsis: {texts:?}"
+        );
+        for (text, pos, size) in &texts {
+            assert!(
+                pos.x + size.x <= 361.,
+                "{text:?} past panel edge: {pos:?} {size:?}"
+            );
+        }
     }
 
     #[test]

@@ -15,7 +15,14 @@
 //! objects, creatures, fragments and story objects are not classified by
 //! absence from the world-entity list alone; the Encyclopedia caller
 //! additionally requires resource components before applying the resource
-//! rule.
+//! rule. A merged prefab identity (`prefab_data`) proves a prefab
+//! exists, not that it is placed, so placement routes use placed
+//! evidence only: metadata types and spawn candidates, non-prefab
+//! identifiers, and winnable TechFragment rolls from tech-info.
+//! That roll evidence is complete only when the extractor scanned
+//! every host dump and parsed every TechFragment component; an
+//! import without that coverage marker is incomplete evidence and
+//! hides nothing until Item Properties and Filters is reimported.
 
 use serde_json::{Map, Value};
 use std::{
@@ -45,7 +52,7 @@ const MAX_CACHED_ROOTS: usize = 4;
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Evidence {
     complete: bool,
-    world_techs: BTreeSet<String>,
+    placed_techs: BTreeSet<String>,
     current_recipe_techs: BTreeSet<String>,
     current_crafted_techs: BTreeSet<String>,
     current_recipe_uses: BTreeSet<String>,
@@ -196,7 +203,7 @@ impl Evidence {
             let types = metadata["types"].as_array().into_iter().flatten();
             for entity in types.clone() {
                 if let Some(tech) = entity["tech"].as_str().filter(|tech| !tech.is_empty()) {
-                    evidence.world_techs.insert(tech.to_owned());
+                    evidence.placed_techs.insert(tech.to_owned());
                 }
             }
             let type_techs: Vec<Option<&str>> = types
@@ -216,17 +223,63 @@ impl Evidence {
                     .copied()
                     .flatten()
                 {
-                    evidence.world_techs.insert(tech.to_owned());
+                    evidence.placed_techs.insert(tech.to_owned());
                 }
             }
         }
+        // Metadata types and spawn candidates are placement.
         if let Some(identifiers) = identifiers.and_then(Value::as_object) {
             for identifier in identifiers.values() {
                 if let Some(tech) = identifier["tech_name"]
                     .as_str()
                     .filter(|tech| !tech.is_empty())
                 {
-                    evidence.world_techs.insert(tech.to_owned());
+                    // `prefab_data` entries are identity fill-ins
+                    // merged from the prefab dump for every TechType
+                    // prefab, placed or not (cut biome eggs carry
+                    // one); they prove a prefab exists, not that it
+                    // is placed. Every other source is derived from
+                    // a world metadata type, so it is placement.
+                    if identifier["source"].as_str() != Some("prefab_data") {
+                        evidence.placed_techs.insert(tech.to_owned());
+                    }
+                }
+            }
+        }
+
+        // Winnable TechFragment rolls are placement: the host
+        // prefab is placed, and a roll that can actually win
+        // spawns its TechType there. Sequential semantics: a roll
+        // is evidence only when its chance is positive and no
+        // earlier roll always wins (chance >= 1, since the game
+        // tests Random.value <= chance); the fallback is evidence
+        // only when every roll can fail. An unknown outcome is
+        // not evidence, but its chance mass still shadows later
+        // rolls exactly as the game rolls it. Coverage is gated
+        // in validate_tech_info, so records here are complete.
+        if let Some(records) =
+            tech_info.and_then(|value| value["fragment_placements"]["records"].as_array())
+        {
+            for record in records {
+                let mut shadowed = false;
+                for roll in record["rolls"].as_array().into_iter().flatten() {
+                    let chance = roll["chance"].as_f64().unwrap_or(0.0);
+                    if !shadowed
+                        && chance > 0.0
+                        && let Some(tech) = roll["tech"].as_str().filter(|tech| !tech.is_empty())
+                    {
+                        evidence.placed_techs.insert(tech.to_owned());
+                    }
+                    if chance >= 1.0 {
+                        shadowed = true;
+                    }
+                }
+                if !shadowed
+                    && let Some(tech) = record["fallback"]["tech"]
+                        .as_str()
+                        .filter(|tech| !tech.is_empty())
+                {
+                    evidence.placed_techs.insert(tech.to_owned());
                 }
             }
         }
@@ -388,7 +441,7 @@ impl Evidence {
                     let target = route["tech"].as_str().unwrap_or("");
                     !target.is_empty()
                         && (target == tech
-                            || evidence.world_techs.contains(target)
+                            || evidence.placed_techs.contains(target)
                             || evidence.sourced_techs.contains(target)
                             || evidence.current_recipe_uses.contains(target)
                             || evidence.reachable_blueprint_techs.contains(target)
@@ -438,15 +491,12 @@ impl Evidence {
                     .extend(evidence.reachable_blueprint_techs.iter().cloned());
             }
         }
-        if let Some(by_tech) = tech_info.and_then(|value| value["by_tech"].as_object()) {
-            for (tech, info) in by_tech {
-                if info.get("Blueprint unlocked").is_some()
-                    || info.get("Fragments to unlock").is_some()
-                {
-                    evidence.blueprint_techs.insert(tech.clone());
-                }
-            }
-        }
+        // No tech-info leg: a scanner record ("Blueprint
+        // unlocked" / "Fragments to unlock") survives for cut
+        // content exactly like an unreachable blueprint route, so
+        // it rescued cut fragment TechTypes (the audit's
+        // TransfuserFragment class) while genuine fragments are
+        // already routed by placed or rolled placement evidence.
         // Constructor recipes are offered through a staged
         // construction flow: later stages have no blueprint, world,
         // ingredient or field-guide route of their own, and become
@@ -473,7 +523,7 @@ impl Evidence {
     /// source (including food records for cooked and cured items), or
     /// a blueprint route.
     pub(crate) fn has_positive_route(&self, tech: &str) -> bool {
-        self.world_techs.contains(tech)
+        self.placed_techs.contains(tech)
             || self.current_crafted_techs.contains(tech)
             || self.current_recipe_uses.contains(tech)
             || self.sourced_techs.contains(tech)
@@ -535,15 +585,20 @@ impl Evidence {
         self.reachable_blueprint_techs.contains(tech)
     }
 
-    /// A fuel-table entry with no positive route and no current
-    /// recipe is unused/unobtainable in normal play: cut biome eggs
-    /// and similar table leftovers have neither. Current crafted
-    /// fuels and sourced/world/ingredient fuels stay visible.
-    /// Incomplete evidence hides nothing.
+    /// A fuel-table entry with no placed/sourced/crafted route and
+    /// no current recipe is unused/unobtainable in normal play: cut
+    /// biome eggs and similar table leftovers have neither, only a
+    /// `prefab_data` identity record. Current crafted fuels and
+    /// sourced/placed/ingredient fuels stay visible. Incomplete
+    /// evidence hides nothing.
     pub(crate) fn fuel_is_unused(&self, tech: &str) -> bool {
         self.complete
             && !tech.is_empty()
-            && !self.has_positive_route(tech)
+            && !self.placed_techs.contains(tech)
+            && !self.current_crafted_techs.contains(tech)
+            && !self.current_recipe_uses.contains(tech)
+            && !self.sourced_techs.contains(tech)
+            && !self.blueprint_techs.contains(tech)
             && !self.current_recipe_techs.contains(tech)
     }
 
@@ -630,7 +685,7 @@ impl Evidence {
     ) -> Self {
         Self {
             complete: true,
-            world_techs: world_techs.iter().map(|tech| (*tech).to_owned()).collect(),
+            placed_techs: world_techs.iter().map(|tech| (*tech).to_owned()).collect(),
             current_recipe_uses: current_recipe_uses
                 .iter()
                 .map(|tech| (*tech).to_owned())
@@ -896,7 +951,7 @@ fn validate_evidence(
         && validate_identifiers(identifiers, &metadata_info.ids, &tech_ids)
         && validate_recipes(recipes, &tech_ids)
         && validate_field_guide(field_guide, &tech_ids)
-        && validate_tech_info(tech_info, &metadata_info.ids)
+        && validate_tech_info(tech_info, &metadata_info.ids, &tech_ids)
 }
 
 struct MetadataInfo {
@@ -990,8 +1045,16 @@ fn validate_identifiers(
     let Some(identifiers) = object(value) else {
         return false;
     };
-    if identifiers.len() != metadata_ids.len()
-        || !identifiers.keys().all(|id| metadata_ids.contains(id))
+    // Item Properties merges extra `prefab_data` identities for
+    // prefabs that are not map object types, so identifiers are a
+    // superset of the metadata ids: every metadata id must be
+    // present, and extras are only the merged prefab identities.
+    // Exact matching rejected every such import, leaving evidence
+    // permanently incomplete and nothing classified unused.
+    if !metadata_ids.iter().all(|id| identifiers.contains_key(id))
+        || identifiers.iter().any(|(id, identifier)| {
+            !metadata_ids.contains(id) && identifier["source"].as_str() != Some("prefab_data")
+        })
     {
         return false;
     }
@@ -1391,7 +1454,11 @@ fn validate_field_guide(value: &Value, tech_ids: &BTreeSet<String>) -> bool {
     true
 }
 
-fn validate_tech_info(value: &Value, metadata_ids: &BTreeSet<String>) -> bool {
+fn validate_tech_info(
+    value: &Value,
+    metadata_ids: &BTreeSet<String>,
+    tech_ids: &BTreeSet<String>,
+) -> bool {
     let Some(info) = object(value) else {
         return false;
     };
@@ -1435,6 +1502,68 @@ fn validate_tech_info(value: &Value, metadata_ids: &BTreeSet<String>) -> bool {
             .is_some_and(|sizes| sizes.len() >= 2 && sizes.iter().all(&size_pair)),
         _ => scalar(value),
     };
+    // Fragment placement coverage, like databox_sites_present in
+    // planning evidence: without it, rolled placement may be
+    // missing rather than absent, so the evidence is incomplete
+    // and hides nothing. An old import has no marker at all and
+    // fails safe the same way until reimport. The counts must
+    // cover this metadata generation exactly.
+    let Some(placements) = info.get("fragment_placements").and_then(Value::as_object) else {
+        return false;
+    };
+    if placements.get("coverage_complete").and_then(Value::as_bool) != Some(true)
+        || placements.get("hosts_total").and_then(Value::as_u64) != Some(metadata_ids.len() as u64)
+        || placements.get("hosts_scanned").and_then(Value::as_u64)
+            != Some(metadata_ids.len() as u64)
+        || placements.get("unscanned_count").and_then(Value::as_u64) != Some(0)
+        || placements
+            .get("parse_failures")
+            .and_then(Value::as_array)
+            .is_none_or(|failures| !failures.is_empty())
+    {
+        return false;
+    }
+    let Some(records) = placements.get("records").and_then(Value::as_array) else {
+        return false;
+    };
+    let outcome = |value: &Value| {
+        let Some(outcome) = value.as_object() else {
+            return false;
+        };
+        matches!(outcome.get("tech"), Some(Value::Null))
+            || outcome
+                .get("tech")
+                .and_then(Value::as_str)
+                .is_some_and(|tech| tech_ids.contains(tech))
+    };
+    if !records.iter().all(|record| {
+        let Some(record) = record.as_object() else {
+            return false;
+        };
+        record
+            .get("host")
+            .and_then(Value::as_str)
+            .is_some_and(|host| metadata_ids.contains(host))
+            && record
+                .get("rolls")
+                .and_then(Value::as_array)
+                .is_some_and(|rolls| {
+                    rolls.iter().all(|roll| {
+                        outcome(roll)
+                            && roll
+                                .get("chance")
+                                .and_then(Value::as_f64)
+                                .is_some_and(|chance| chance.is_finite())
+                    })
+                })
+            && match record.get("fallback") {
+                Some(Value::Null) => true,
+                Some(fallback) => outcome(fallback),
+                None => false,
+            }
+    }) {
+        return false;
+    }
     by_entity.values().chain(by_tech.values()).all(|record| {
         record.as_object().is_some_and(|record| {
             record.iter().all(|(field, value)| {
@@ -1601,6 +1730,19 @@ mod tests {
             "by_entity": {"placed": {"Harvest method": "Pick"}},
             "by_tech": {
                 "FragmentOre": {"Fragments to unlock": "2", "Blueprint unlocked": "Thing"}
+            },
+            "fragment_placements": {
+                "coverage_complete": true,
+                "hosts_total": 2,
+                "hosts_scanned": 2,
+                "unscanned_count": 0,
+                "unscanned_hosts": [],
+                "parse_failures": [],
+                "records": [
+                    {"host": "placed",
+                     "rolls": [{"tech": "FragmentOre", "tech_id": 9, "chance": 0.5}],
+                     "fallback": null}
+                ]
             }
         });
         [
@@ -1735,6 +1877,117 @@ mod tests {
             {"kind": "location", "source": "databox", "id": "site-1"}
         ]);
         assert!(!evidence_from(&databox).recipe_is_unused("CraftedOre", false, true));
+    }
+
+    #[test]
+    fn winnable_fragment_rolls_are_placement_and_shadowed_rolls_are_not() {
+        // Sequential TechFragment semantics: a positive-chance
+        // roll routes its TechType, an earlier always-winning
+        // roll (including an unknown outcome) shadows later
+        // rolls and the fallback, a zero chance routes nothing,
+        // and the fallback routes only when every roll can fail.
+        let mut values = valid_values();
+        for (tech, id) in [
+            ("RolledOre", 20),
+            ("ShadowedOre", 21),
+            ("ZeroOre", 22),
+            ("FallbackOre", 23),
+            ("BlockedFallbackOre", 24),
+            ("CutFragment", 25),
+        ] {
+            values[4]["tech_ids"][tech] = serde_json::json!(id);
+            values[4]["names"][tech] = serde_json::json!(tech);
+            values[2].as_array_mut().unwrap().push(serde_json::json!({
+                "id": tech.to_lowercase(), "name": tech, "tech_type": tech,
+                "category": "Raw materials", "legacy": false, "ingredients": []
+            }));
+        }
+        // A scanner record alone no longer routes a fragment
+        // TechType: cut fragments keep theirs.
+        values[5]["by_tech"]["CutFragment"] = serde_json::json!({"Fragments to unlock": "2"});
+        values[5]["fragment_placements"]["records"] = serde_json::json!([
+            {"host": "placed",
+             "rolls": [{"tech": "RolledOre", "tech_id": 20, "chance": 0.5}],
+             "fallback": {"tech": "FallbackOre", "tech_id": 23}},
+            {"host": "candidate",
+             "rolls": [
+                 {"tech": null, "tech_id": 0, "chance": 1.0},
+                 {"tech": "ShadowedOre", "tech_id": 21, "chance": 0.5},
+                 {"tech": "ZeroOre", "tech_id": 22, "chance": 0.0}
+             ],
+             "fallback": {"tech": "BlockedFallbackOre", "tech_id": 24}}
+        ]);
+        let evidence = evidence_from(&values);
+        assert!(evidence.complete);
+        assert!(!evidence.resource_is_unobtainable("RolledOre"));
+        assert!(!evidence.resource_is_unobtainable("FallbackOre"));
+        for tech in [
+            "ShadowedOre",
+            "ZeroOre",
+            "BlockedFallbackOre",
+            "CutFragment",
+        ] {
+            assert!(evidence.resource_is_unobtainable(tech), "{tech}");
+            assert!(evidence.material_is_unused(tech), "{tech}");
+        }
+
+        // A prefab identity alone is not placement for a scan
+        // target either: the same fragment route that a rolled
+        // record rescues stays unreachable on identity alone.
+        let mut scan = values.clone();
+        scan[4]["blueprints"]["CraftedOre"] = serde_json::json!([
+            {"kind": "scan", "tech": "CutFragment", "is_fragment": true}
+        ]);
+        scan[1]["cut-fragment-prefab"] = serde_json::json!({
+            "tech_name": "CutFragment", "tech_id": 25,
+            "prefab_id": "cut-fragment-prefab", "source": "prefab_data"
+        });
+        let evidence = evidence_from(&scan);
+        assert!(evidence.complete);
+        assert!(evidence.recipe_is_unused("CraftedOre", false, true));
+        scan[5]["fragment_placements"]["records"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "host": "placed",
+                "rolls": [{"tech": "CutFragment", "tech_id": 25, "chance": 0.25}],
+                "fallback": null
+            }));
+        assert!(!evidence_from(&scan).recipe_is_unused("CraftedOre", false, true));
+    }
+
+    #[test]
+    fn missing_fragment_coverage_hides_nothing() {
+        // An old import has no fragment_placements marker; an
+        // incomplete-coverage import has one saying so. Both are
+        // incomplete evidence: nothing is classified by absence
+        // until Item Properties and Filters is reimported.
+        for mutate in [
+            |values: &mut [Value; 6]| {
+                values[5]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("fragment_placements");
+            },
+            |values: &mut [Value; 6]| {
+                values[5]["fragment_placements"]["coverage_complete"] = serde_json::json!(false);
+            },
+            |values: &mut [Value; 6]| {
+                values[5]["fragment_placements"]["hosts_scanned"] = serde_json::json!(1);
+            },
+            |values: &mut [Value; 6]| {
+                values[5]["fragment_placements"]["records"][0]["host"] =
+                    serde_json::json!("other-game-host");
+            },
+        ] {
+            let mut values = valid_values();
+            mutate(&mut values);
+            let evidence = evidence_from(&values);
+            assert!(!evidence.complete);
+            assert!(!evidence.resource_is_unobtainable("OrphanOre"));
+            assert!(!evidence.tech_is_unused("LegacyThing"));
+            assert!(!evidence.recipe_is_unused("CraftedOre", false, true));
+        }
     }
 
     #[test]
@@ -1930,7 +2183,16 @@ mod tests {
         });
         let tech_info = serde_json::json!({
             "by_entity": {"raw-fish": {"Harvest method": "Pick"}},
-            "by_tech": {"RawFish": {"Food value": "5"}}
+            "by_tech": {"RawFish": {"Food value": "5"}},
+            "fragment_placements": {
+                "coverage_complete": true,
+                "hosts_total": 1,
+                "hosts_scanned": 1,
+                "unscanned_count": 0,
+                "unscanned_hosts": [],
+                "parse_failures": [],
+                "records": []
+            }
         });
         let evidence = Evidence::from_values(
             Some(&metadata),
@@ -2293,6 +2555,15 @@ mod tests {
                 "outputs": [{"tech": "OrphanOre", "name": "Orphan Ore"}],
                 "statistics": {"harvest_output_tech": "DroppedOre"}
             }));
+        // CutEgg carries only a merged prefab identity, like the
+        // cut biome eggs: superset identifiers stay complete
+        // evidence, and the identity is not placement.
+        values[4]["tech_ids"]["CutEgg"] = serde_json::json!(12);
+        values[4]["names"]["CutEgg"] = serde_json::json!("Cut Egg");
+        values[1]["cut-egg-prefab"] = serde_json::json!({
+            "tech_name": "CutEgg", "tech_id": null,
+            "prefab_id": "cut-egg-prefab", "source": "prefab_data"
+        });
         values[3]["coverage"]["resources"] = serde_json::json!(3);
         values[3]["coverage"]["resource_rules"] = serde_json::json!(2);
         let evidence = evidence_from(&values);

@@ -228,6 +228,50 @@ fn food_groups_collapse_and_reopen_from_their_header() {
     std::fs::remove_dir_all(root).unwrap();
 }
 #[test]
+fn renewables_items_start_collapsed_and_expand_from_their_header() {
+    let root = fixture();
+    let ctx = egui::Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let mut d = Dashboard {
+        manual_path: root.join("completion.json"),
+        ..Default::default()
+    };
+    d.view = View::Resources;
+    frame(&mut d, &ctx, &root, vec![]);
+    let (out, _) = frame(&mut d, &ctx, &root, vec![]);
+    // Header (icon slot, name, badges, Find on Map) shows;
+    // the body rule stays hidden until the item is expanded.
+    let header = position(&out, "Test seed");
+    position(&out, "Grow");
+    position(&out, "Find on Map");
+    assert!(
+        !out.shapes.iter().any(|s| matches!(
+            &s.shape,
+            egui::Shape::Text(t) if t.galley.text() == "Can be planted."
+        )),
+        "collapsed renewables item still shows its body"
+    );
+    assert!(d.resource_open_items.is_empty());
+    click(&mut d, &ctx, &root, header);
+    assert!(d.resource_open_items.contains("Seed"));
+    let (out, _) = frame(&mut d, &ctx, &root, vec![]);
+    position(&out, "Can be planted.");
+    // The badge lives in the header only, not repeated in
+    // the expanded body.
+    assert_eq!(
+        out.shapes
+            .iter()
+            .filter(|s| matches!(
+                &s.shape,
+                egui::Shape::Text(t) if t.galley.text() == "Grow"
+            ))
+            .count(),
+        1,
+        "expanded renewables item repeats its header badge in the body"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+#[test]
 fn completion_marks_and_single_file_preview_do_not_apply_the_plan() {
     let root = fixture();
     let ctx = egui::Context::default();
