@@ -388,8 +388,9 @@ impl Gpu {
                     || name.contains("shadowcaster")
                     || shader.contains("depthonly")
                     || shader.contains("fakevolumetriclight");
-                // Glass previews from tint alone here too, as in
-                // the planner; imported window glass has no albedo.
+                // Glass keeps its authored albedo here too, as in
+                // the planner; only its blend equation is
+                // approximated by the planner material policy.
                 if super::planner::preview_glass(&m.material_name, &m.shader_name, m.policy.hidden)
                 {
                     m.policy = super::planner::planner_material_policy(
@@ -397,8 +398,6 @@ impl Gpu {
                         &m.shader_name,
                         m.policy,
                     );
-                    materials.push((None, m.color, m.policy));
-                    continue;
                 }
                 if let Some(texture) = m
                     .texture

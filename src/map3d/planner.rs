@@ -1651,9 +1651,12 @@ impl Graphics {
                 );
                 gl.uniform_1_f32(
                     self.textured.as_ref(),
-                    // Glass previews from tint alone; imported
-                    // window glass binds no albedo texture.
-                    if glass || texture.is_none() {
+                    // Glass keeps its authored albedo like any
+                    // other material; only the blend equation is
+                    // approximated. Untextured-colour (ghost) mode
+                    // still samples alpha so cutout/blended shapes
+                    // keep their silhouette.
+                    if texture.is_none() {
                         0.
                     } else if colored {
                         1.
