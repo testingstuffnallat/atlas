@@ -4822,6 +4822,7 @@ pub struct CollapsingCustomHeader {
     state: egui::collapsing_header::CollapsingState,
     toggle_allowed: bool,
     header_response: Option<egui::Response>,
+    toggled: bool,
 }
 impl CollapsingCustomHeader {
     pub fn new(ui: &egui::Ui, id_salt: impl std::hash::Hash, default_open: bool) -> Self {
@@ -4854,6 +4855,7 @@ impl CollapsingCustomHeader {
             state,
             toggle_allowed,
             header_response: None,
+            toggled: false,
         }
     }
     pub fn show_header(&mut self, ui: &mut egui::Ui, header: impl FnOnce(&mut egui::Ui) -> bool) {
@@ -4894,8 +4896,16 @@ impl CollapsingCustomHeader {
             }
         });
         if toggle_requested {
+            self.toggled = true;
             self.state.toggle(ui);
         }
+    }
+
+    /// Whether `show_header` toggled the state this frame, for
+    /// callers that mirror openness in their own set (forced
+    /// open while searching, Expand/Collapse All).
+    pub fn toggled(&self) -> bool {
+        self.toggled
     }
     pub fn body<R>(
         mut self,

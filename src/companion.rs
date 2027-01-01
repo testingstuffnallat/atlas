@@ -186,6 +186,9 @@ pub struct Dashboard {
     completion_closed: BTreeSet<String>,
     food_closed: BTreeSet<String>,
     resource_closed: BTreeSet<String>,
+    /// Renewables items the user has expanded; every item
+    /// starts collapsed, so this starts empty.
+    resource_open_items: BTreeSet<String>,
     /// Fixed-placement counts by tech from the imported map,
     /// keyed by map root and placement count so a reimport or
     /// game switch recomputes instead of showing stale totals.
@@ -293,6 +296,7 @@ impl Default for Dashboard {
             completion_closed: Default::default(),
             food_closed: Default::default(),
             resource_closed: Default::default(),
+            resource_open_items: Default::default(),
             placement_counts: None,
             progression: Default::default(),
             commands: Vec::new(),
@@ -833,6 +837,15 @@ impl Dashboard {
                         self.resource_closed.insert((*category).to_owned());
                     }
                 }
+                // Expand/Collapse All covers the item cards as
+                // well as their category groups.
+                if open {
+                    for item in &items {
+                        self.resource_open_items.insert(item.tech.to_owned());
+                    }
+                } else {
+                    self.resource_open_items.clear();
+                }
             }
         });
         if counts.is_some() {
@@ -855,237 +868,268 @@ impl Dashboard {
                 .show(ui, |ui| {
                     for item in group {
                         card(ui, |ui| {
-                            ui.horizontal_top(|ui| {
-                                self.item_icon(ui, data, root, item.tech);
-                                let reserved =
-                                    crate::ui_polish::small_button_width(ui, "Find on Map")
-                                        + ui.spacing().item_spacing.x;
-                                let display =
-                                    crate::identifiers::tech_label(item.name, item.tech);
-                                crate::ui_polish::list_label(
+                            // Each item is its own collapsible
+                            // card, collapsed by default, with
+                            // the shared header/animation. The
+                            // icon, name and Find on Map stay in
+                            // the header; searching force-opens
+                            // matching items without touching the
+                            // remembered open set.
+                            let mut item_header =
+                                crate::ui_polish::CollapsingCustomHeader::with_open(
                                     ui,
-                                    (ui.available_width() - reserved).max(60.0),
-                                    egui::RichText::new(&display).strong(),
-                                    &display,
+                                    ("renewable-item", item.tech),
+                                    false,
+                                    Some(
+                                        searching
+                                            || self.resource_open_items.contains(item.tech),
+                                    ),
+                                    !searching,
                                 );
-                                if ui.small_button("Find on Map").clicked() {
-                                    *action = Some(Action::Map {
-                                        tech: Some(item.tech.to_owned()),
-                                        position: None,
-                                    });
-                                }
-                            });
-                            // One badge per distinct state, in
-                            // catalogue order, wrapping instead of
-                            // widening the card.
-                            let mut categories: Vec<&str> = Vec::new();
-                            for (_, r) in &item.records {
-                                if !categories.contains(&r.category.as_str()) {
-                                    categories.push(&r.category);
-                                }
-                            }
-                            ui.horizontal_wrapped(|ui| {
-                                for category in &categories {
-                                    badge(
+                            item_header.show_header(ui, |ui| {
+                                let mut toggle = false;
+                                ui.horizontal_top(|ui| {
+                                    self.item_icon(ui, data, root, item.tech);
+                                    let reserved =
+                                        crate::ui_polish::small_button_width(ui, "Find on Map")
+                                            + ui.spacing().item_spacing.x;
+                                    let display =
+                                        crate::identifiers::tech_label(item.name, item.tech);
+                                    toggle = crate::ui_polish::list_label(
                                         ui,
-                                        &crate::identifiers::id_label(
-                                            &pretty(category),
-                                            category,
-                                        ),
-                                        match *category {
-                                            "unknown" => MUTED(),
-                                            "consumed" => GOLD(),
-                                            _ => ACCENT(),
-                                        },
-                                    );
-                                }
-                            });
-                            let renewable = categories
-                                .iter()
-                                .any(|c| !matches!(*c, "unknown" | "consumed"));
-                            let consumed = categories.contains(&"consumed");
-                            // A missing tech in available counts is a
-                            // real zero, not an unavailable count.
-                            let placed = counts.as_ref().map(|counts| {
-                                counts.get(item.tech).copied().unwrap_or(0)
-                            });
-                            ui.label(finite_total_label(renewable, consumed, placed));
-                            for (_, r) in item.records.iter() {
-                                if item.records.len() > 1 {
-                                    ui.separator();
-                                    badge(
-                                        ui,
-                                        &crate::identifiers::id_label(
-                                            &pretty(&r.category),
-                                            &r.category,
-                                        ),
-                                        match r.category.as_str() {
-                                            "unknown" => MUTED(),
-                                            "consumed" => GOLD(),
-                                            _ => ACCENT(),
-                                        },
-                                    );
-                                }
-                                ui.label(&r.rule);
-                                if !r.inputs.is_empty() || !r.outputs.is_empty() {
-                                    let link_text =
-                                        |links: &[crate::companion_data::ResourceLink]| {
-                                            links
-                                                .iter()
-                                                .map(|l| {
-                                                    let mut text =
-                                                        crate::identifiers::tech_label(
-                                                            &l.name, &l.tech,
-                                                        );
-                                                    if let Some(q) =
-                                                        l.quantity.filter(|q| *q != 1.0)
-                                                    {
-                                                        text = format!("{q:.0} × {text}");
-                                                    }
-                                                    if let Some(h) = l.hardness {
-                                                        text = format!("{text} (hardness {h})");
-                                                    }
-                                                    text
-                                                })
-                                                .collect::<Vec<_>>()
-                                                .join(", ")
-                                        };
-                                    let mut parts = Vec::new();
-                                    if !r.inputs.is_empty() {
-                                        parts.push(format!("Uses: {}", link_text(&r.inputs)));
-                                    }
-                                    if !r.outputs.is_empty() {
-                                        parts
-                                            .push(format!("Produces: {}", link_text(&r.outputs)));
-                                    }
-                                    ui.weak(parts.join(", "));
-                                }
-                                if let Some(trigger) = &r.trigger {
-                                    ui.weak(format!("Trigger: {trigger}"));
-                                }
-                                ui.weak(if r.source.is_empty() {
-                                    "Source: none recovered".to_owned()
-                                } else {
-                                    format!("Source: {}", r.source.join(", "))
-                                });
-                                if !r.statistics.is_empty() {
-                                    crate::ui_polish::collapsing_header(ui, "Details")
-                                        .id_salt(("renewal", &r.tech, &r.category, &r.rule))
-                                        .show(ui, |ui| {
-                                            crate::ui_polish::stat_grid(
-                                                ui,
-                                                ("renewal-stats", &r.tech, &r.category, &r.rule),
-                                                |ui| {
-                                                    for (key, value) in &r.statistics {
-                                                        let name = match key.as_str() {
-                                                            "growth_seconds" => {
-                                                                "Growth Time".into()
-                                                            }
-                                                            "maturity_seconds" => {
-                                                                "Time to Maturity".into()
-                                                            }
-                                                            "interval_seconds"
-                                                            | "breeding_interval_seconds" => {
-                                                                "Interval".into()
-                                                            }
-                                                            "plant_tech" => "Plant Grown".into(),
-                                                            "output_tech" => "Produces".into(),
-                                                            "harvest_output_tech" => {
-                                                                "Harvest Output".into()
-                                                            }
-                                                            "egg_tech" => "Egg".into(),
-                                                            "hatch_seconds" => "Hatch Time".into(),
-                                                            "knife_cuts" => {
-                                                                "Survival Knife Cuts".into()
-                                                            }
-                                                            "thermoblade_cuts" => {
-                                                                "Thermoblade Cuts".into()
-                                                            }
-                                                            "knife_damage" => {
-                                                                "Survival Knife Damage".into()
-                                                            }
-                                                            "thermoblade_damage" => {
-                                                                "Thermoblade Damage".into()
-                                                            }
-                                                            "plant_health" => {
-                                                                "Plant Health".into()
-                                                            }
-                                                            "final_cut_bonus" => {
-                                                                "Final Cut Bonus".into()
-                                                            }
-                                                            "containment_slots" => {
-                                                                "Containment Slots".into()
-                                                            }
-                                                            "containment_capacity" => {
-                                                                "Containment Capacity".into()
-                                                            }
-                                                            "containment_capacity_large" => {
-                                                                "Large Containment Capacity".into()
-                                                            }
-                                                            "chance_multiplier" => {
-                                                                "Chance Multiplier".into()
-                                                            }
-                                                            "maximum_fruits" => {
-                                                                "Maximum Fruits".into()
-                                                            }
-                                                            "regrowth_enabled_by_default" => {
-                                                                "Regrowth by Default".into()
-                                                            }
-                                                            _ => pretty(key),
-                                                        };
-                                                        ui.weak(name);
-                                                        ui.label(if key.ends_with("_seconds") {
-                                                            crate::format::duration_optional(
-                                                                value.as_f64(),
-                                                            )
-                                                        } else {
-                                                            match value {
-                                                                Value::Null => "Unknown".into(),
-                                                                Value::Bool(b) => {
-                                                                    if *b { "Yes" } else { "No" }
-                                                                        .into()
-                                                                }
-                                                                Value::String(s) => {
-                                                                    if key.ends_with("_tech") {
-                                                                        crate::identifiers::tech_label(
-                                                                            &pretty(s),
-                                                                            s,
-                                                                        )
-                                                                    } else {
-                                                                        pretty(s)
-                                                                    }
-                                                                }
-                                                                Value::Array(items) => items
-                                                                    .iter()
-                                                                    .map(|item| match item {
-                                                                        Value::String(s) => {
-                                                                            if key
-                                                                                .ends_with("_tech")
-                                                                            {
-                                                                                crate::identifiers::tech_label(
-                                                                                    &pretty(s),
-                                                                                    s,
-                                                                                )
-                                                                            } else {
-                                                                                pretty(s)
-                                                                            }
-                                                                        }
-                                                                        other => {
-                                                                            other.to_string()
-                                                                        }
-                                                                    })
-                                                                    .collect::<Vec<_>>()
-                                                                    .join(", "),
-                                                                _ => value.to_string(),
-                                                            }
-                                                        });
-                                                        ui.end_row();
-                                                    }
-                                                },
-                                            );
+                                        (ui.available_width() - reserved).max(60.0),
+                                        egui::RichText::new(&display).strong(),
+                                        &display,
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked();
+                                    if ui.small_button("Find on Map").clicked() {
+                                        *action = Some(Action::Map {
+                                            tech: Some(item.tech.to_owned()),
+                                            position: None,
                                         });
-                                }
+                                    }
+                                });
+                                toggle
+                            });
+                            if item_header.toggled()
+                                && !self.resource_open_items.remove(item.tech)
+                            {
+                                self.resource_open_items.insert(item.tech.to_owned());
                             }
+                            item_header.body(ui, |ui| {
+                                // One badge per distinct state, in
+                                // catalogue order, wrapping instead of
+                                // widening the card.
+                                let mut categories: Vec<&str> = Vec::new();
+                                for (_, r) in &item.records {
+                                    if !categories.contains(&r.category.as_str()) {
+                                        categories.push(&r.category);
+                                    }
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    for category in &categories {
+                                        badge(
+                                            ui,
+                                            &crate::identifiers::id_label(
+                                                &pretty(category),
+                                                category,
+                                            ),
+                                            match *category {
+                                                "unknown" => MUTED(),
+                                                "consumed" => GOLD(),
+                                                _ => ACCENT(),
+                                            },
+                                        );
+                                    }
+                                });
+                                let renewable = categories
+                                    .iter()
+                                    .any(|c| !matches!(*c, "unknown" | "consumed"));
+                                let consumed = categories.contains(&"consumed");
+                                // A missing tech in available counts is a
+                                // real zero, not an unavailable count.
+                                let placed = counts.as_ref().map(|counts| {
+                                    counts.get(item.tech).copied().unwrap_or(0)
+                                });
+                                ui.label(finite_total_label(renewable, consumed, placed));
+                                for (_, r) in item.records.iter() {
+                                    if item.records.len() > 1 {
+                                        ui.separator();
+                                        badge(
+                                            ui,
+                                            &crate::identifiers::id_label(
+                                                &pretty(&r.category),
+                                                &r.category,
+                                            ),
+                                            match r.category.as_str() {
+                                                "unknown" => MUTED(),
+                                                "consumed" => GOLD(),
+                                                _ => ACCENT(),
+                                            },
+                                        );
+                                    }
+                                    ui.label(&r.rule);
+                                    if !r.inputs.is_empty() || !r.outputs.is_empty() {
+                                        let link_text =
+                                            |links: &[crate::companion_data::ResourceLink]| {
+                                                links
+                                                    .iter()
+                                                    .map(|l| {
+                                                        let mut text =
+                                                            crate::identifiers::tech_label(
+                                                                &l.name, &l.tech,
+                                                            );
+                                                        if let Some(q) =
+                                                            l.quantity.filter(|q| *q != 1.0)
+                                                        {
+                                                            text = format!("{q:.0} × {text}");
+                                                        }
+                                                        if let Some(h) = l.hardness {
+                                                            text = format!("{text} (hardness {h})");
+                                                        }
+                                                        text
+                                                    })
+                                                    .collect::<Vec<_>>()
+                                                    .join(", ")
+                                            };
+                                        let mut parts = Vec::new();
+                                        if !r.inputs.is_empty() {
+                                            parts.push(format!("Uses: {}", link_text(&r.inputs)));
+                                        }
+                                        if !r.outputs.is_empty() {
+                                            parts
+                                                .push(format!("Produces: {}", link_text(&r.outputs)));
+                                        }
+                                        ui.weak(parts.join(", "));
+                                    }
+                                    if let Some(trigger) = &r.trigger {
+                                        ui.weak(format!("Trigger: {trigger}"));
+                                    }
+                                    ui.weak(if r.source.is_empty() {
+                                        "Source: none recovered".to_owned()
+                                    } else {
+                                        format!("Source: {}", r.source.join(", "))
+                                    });
+                                    if !r.statistics.is_empty() {
+                                        crate::ui_polish::collapsing_header(ui, "Details")
+                                            .id_salt(("renewal", &r.tech, &r.category, &r.rule))
+                                            .show(ui, |ui| {
+                                                crate::ui_polish::stat_grid(
+                                                    ui,
+                                                    ("renewal-stats", &r.tech, &r.category, &r.rule),
+                                                    |ui| {
+                                                        for (key, value) in &r.statistics {
+                                                            let name = match key.as_str() {
+                                                                "growth_seconds" => {
+                                                                    "Growth Time".into()
+                                                                }
+                                                                "maturity_seconds" => {
+                                                                    "Time to Maturity".into()
+                                                                }
+                                                                "interval_seconds"
+                                                                | "breeding_interval_seconds" => {
+                                                                    "Interval".into()
+                                                                }
+                                                                "plant_tech" => "Plant Grown".into(),
+                                                                "output_tech" => "Produces".into(),
+                                                                "harvest_output_tech" => {
+                                                                    "Harvest Output".into()
+                                                                }
+                                                                "egg_tech" => "Egg".into(),
+                                                                "hatch_seconds" => "Hatch Time".into(),
+                                                                "knife_cuts" => {
+                                                                    "Survival Knife Cuts".into()
+                                                                }
+                                                                "thermoblade_cuts" => {
+                                                                    "Thermoblade Cuts".into()
+                                                                }
+                                                                "knife_damage" => {
+                                                                    "Survival Knife Damage".into()
+                                                                }
+                                                                "thermoblade_damage" => {
+                                                                    "Thermoblade Damage".into()
+                                                                }
+                                                                "plant_health" => {
+                                                                    "Plant Health".into()
+                                                                }
+                                                                "final_cut_bonus" => {
+                                                                    "Final Cut Bonus".into()
+                                                                }
+                                                                "containment_slots" => {
+                                                                    "Containment Slots".into()
+                                                                }
+                                                                "containment_capacity" => {
+                                                                    "Containment Capacity".into()
+                                                                }
+                                                                "containment_capacity_large" => {
+                                                                    "Large Containment Capacity".into()
+                                                                }
+                                                                "chance_multiplier" => {
+                                                                    "Chance Multiplier".into()
+                                                                }
+                                                                "maximum_fruits" => {
+                                                                    "Maximum Fruits".into()
+                                                                }
+                                                                "regrowth_enabled_by_default" => {
+                                                                    "Regrowth by Default".into()
+                                                                }
+                                                                _ => pretty(key),
+                                                            };
+                                                            ui.weak(name);
+                                                            ui.label(if key.ends_with("_seconds") {
+                                                                crate::format::duration_optional(
+                                                                    value.as_f64(),
+                                                                )
+                                                            } else {
+                                                                match value {
+                                                                    Value::Null => "Unknown".into(),
+                                                                    Value::Bool(b) => {
+                                                                        if *b { "Yes" } else { "No" }
+                                                                            .into()
+                                                                    }
+                                                                    Value::String(s) => {
+                                                                        if key.ends_with("_tech") {
+                                                                            crate::identifiers::tech_label(
+                                                                                &pretty(s),
+                                                                                s,
+                                                                            )
+                                                                        } else {
+                                                                            pretty(s)
+                                                                        }
+                                                                    }
+                                                                    Value::Array(items) => items
+                                                                        .iter()
+                                                                        .map(|item| match item {
+                                                                            Value::String(s) => {
+                                                                                if key
+                                                                                    .ends_with("_tech")
+                                                                                {
+                                                                                    crate::identifiers::tech_label(
+                                                                                        &pretty(s),
+                                                                                        s,
+                                                                                    )
+                                                                                } else {
+                                                                                    pretty(s)
+                                                                                }
+                                                                            }
+                                                                            other => {
+                                                                                other.to_string()
+                                                                            }
+                                                                        })
+                                                                        .collect::<Vec<_>>()
+                                                                        .join(", "),
+                                                                    _ => value.to_string(),
+                                                                }
+                                                            });
+                                                            ui.end_row();
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                    }
+                                }
+                            });
                         });
                     }
                 });
