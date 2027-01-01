@@ -552,7 +552,7 @@ def _tool_closure(root: Path, entry_names) -> set[Path]:
         path = _locate_code_file(root, name)
         if path is None:
             continue
-        key = str(path.relative_to(root))
+        key = path.relative_to(root).as_posix()
         if key in seen:
             continue
         seen[key] = path
@@ -644,7 +644,7 @@ def code_fingerprint_files(registry: dict, script_id: str, root: Path | None = N
         candidate = root / relative
         if candidate.is_file():
             files.add(candidate)
-    return sorted(files, key=lambda path: str(path.relative_to(root)))
+    return sorted(files, key=lambda path: path.relative_to(root).as_posix())
 
 
 def compute_code_fingerprint(registry: dict, script_id: str, root: Path | None = None) -> str:
@@ -654,7 +654,7 @@ def compute_code_fingerprint(registry: dict, script_id: str, root: Path | None =
     digest.update(script_id.encode())
     for path in code_fingerprint_files(registry, script_id, root):
         digest.update(b"\0")
-        digest.update(str(path.relative_to(root)).encode())
+        digest.update(path.relative_to(root).as_posix().encode())
         digest.update(b"\0")
         file_key = ("file", str(path))
         file_digest = _fingerprint_memo.get(file_key)
@@ -675,7 +675,7 @@ def write_code_fingerprints(path: Path | None = None) -> None:
     for script in registry["scripts"]:
         script["code_fingerprint"] = compute_code_fingerprint(registry, script["id"])
     # Align the one intermediate whose script inputs had drifted.
-    path.write_text(json.dumps(registry, indent=2) + "\n", encoding="utf-8")
+    path.write_text(json.dumps(registry, indent=2) + "\n", encoding="utf-8", newline="\n")
 
 
 # Registry artifact estimates are the measured Full Terrain 1 m

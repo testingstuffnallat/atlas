@@ -27,6 +27,13 @@ class RegistryAuditTests(unittest.TestCase):
                 script["id"],
             )
 
+    def test_fingerprint_paths_are_posix_on_every_platform(self):
+        # Windows str(Path) uses backslashes; hashing that made every
+        # stored fingerprint mismatch on windows-2022 CI.
+        source = (BASE / "lib/registry.py").read_text(encoding="utf-8")
+        self.assertNotIn("str(path.relative_to(root))", source)
+        self.assertIn("path.relative_to(root).as_posix()", source)
+
     def test_validation_rejects_registry_typos(self):
         mutations = [
             lambda r: r["checkboxes"][0]["sections"].append("nope"),
