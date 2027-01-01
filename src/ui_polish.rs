@@ -5227,6 +5227,15 @@ pub fn resizable_section_enabled<R>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn animated_group_row_height_never_negative() {
+        // Events/Commands/Food/Blueprints closed rows: zero, not
+        // negative spacing, or virtual-list extents panic.
+        assert_eq!(super::animated_group_row_height(40.0, 0.0, 4.0), 0.0);
+        assert_eq!(super::animated_group_row_height(40.0, 1.0, 4.0), 40.0);
+        assert!(super::animated_group_row_height(40.0, 0.05, 4.0) >= 0.0);
+        assert_eq!(super::animated_group_row_height(-1.0, 0.0, -2.0), 0.0);
+    }
     use super::*;
     #[test]
     fn checkbox_top_label_aligns_with_plain_checkbox() {
