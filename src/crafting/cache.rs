@@ -11,10 +11,11 @@ pub(super) struct BrowseIndex {
     text: BTreeMap<String, Vec<String>>,
     /// Rows hidden by default and grouped under Legacy Recipes when
     /// shown: classified unused, or flagged legacy while evidence is
-    /// incomplete (the flag is then the only signal). A legacy flag
-    /// with positive route evidence and complete evidence is not in
-    /// this set, so current items an older import mis-flagged stay
-    /// in their normal category.
+    /// incomplete with no strong route (definite or potential) to
+    /// rescue them. A legacy flag with route evidence is not in
+    /// this set, so current items an older import mis-flagged (and
+    /// scan-route rows awaiting fragment evidence) stay in their
+    /// normal category, under the reimport notice.
     legacy_group: BTreeSet<String>,
     cached: Option<(FilterKey, Arc<BrowseResult>)>,
 }
@@ -36,12 +37,11 @@ impl BrowseIndex {
         let mut index = Self::default();
         for item in catalog.items.values() {
             let legacy_signal = item.legacy || item.blacklisted;
-            let unused = evidence.recipe_is_unused(
+            let legacy_group = evidence.recipe_groups_as_legacy(
                 &item.tech_type,
                 legacy_signal,
                 !item.ingredients.is_empty(),
             );
-            let legacy_group = unused || (legacy_signal && !evidence.is_complete());
             if legacy_group {
                 index.legacy_group.insert(item.id.clone());
             }
@@ -294,6 +294,12 @@ mod tests {
         );
         let selected_only = incomplete.filter(&p, "".into(), true, true, true);
         assert!(selected_only.items.is_empty());
+        // A sourced legacy row (Below Zero cooked/cured shape)
+        // stays in its normal category even while evidence is
+        // incomplete: the flag alone does not group it.
+        let sourced = crate::reachability::Evidence::sourced_incomplete_for_test(&["OldThing"]);
+        let index = BrowseIndex::new(&c, &sourced);
+        assert!(!index.is_legacy_group("old"));
     }
 
     #[test]

@@ -1394,19 +1394,28 @@ fn tool_route(ui: &mut egui::Ui, nodes: &[(String, String)], color: Color32) {
     }
 }
 /// Display name for a blueprint list row. Duplicate names (two
-/// "Battery charger" entries) get their unlock source in parentheses
-/// so the rows are distinguishable; unique names stay plain.
+/// "Battery charger" entries) get their localised unlock source
+/// in parentheses so the rows are distinguishable; unique names
+/// stay plain, and so do duplicates whose source is missing or
+/// has no localised name, rather than showing a raw TechType.
 fn blueprint_label(data: &Data, tech: &str, duplicate: bool) -> String {
     let name = data.name(tech);
     if !duplicate {
         return name.to_owned();
     }
-    let source = data
+    let Some(source) = data
         .blueprints
         .get(tech)
         .and_then(|routes| routes.iter().find(|route| !route.tech.is_empty()))
-        .map(|route| data.name(&route.tech).to_owned())
-        .unwrap_or_else(|| tech.to_owned());
+        .map(|route| (route.tech.as_str(), data.name(&route.tech)))
+        // `Data::name` falls back to the TechType itself when no
+        // localised name was imported; that raw identifier is
+        // not a label worth showing.
+        .filter(|(source_tech, source)| !source.is_empty() && source != source_tech)
+        .map(|(_, source)| source)
+    else {
+        return name.to_owned();
+    };
     format!("{name} ({source})")
 }
 
@@ -1948,6 +1957,7 @@ impl Tools {
                     {
                         self.show_unused = true;
                     }
+                    crate::ui_polish::classification_reimport_badge(ui, &evidence);
                     let query = crate::ui_polish::normalised_query(&self.search);
                     let filtered: Vec<String> = all
                         .iter()
@@ -5593,9 +5603,12 @@ mod tests {
         assert_eq!(data.all_blueprints.len(), 2);
         assert!(data.default_set.contains("Free"));
         assert_eq!(data.sources("Part"), vec![BlueprintSource::FragmentScan]);
-        // Duplicate names get their source in the label, and search
-        // matches label or tech without rebuilding text per frame.
-        assert!(data.blueprint_label("Part").contains("Battery charger ("));
+        // Duplicate names get their localised source in the
+        // label; PartFragment has no localised name here, so the
+        // label stays plain rather than showing the raw TechType.
+        // Search still matches label or tech without rebuilding
+        // text per frame.
+        assert_eq!(data.blueprint_label("Part"), "Battery charger");
         assert!(data.blueprint_matches("Part", "battery"));
         assert!(data.blueprint_matches("Part", "part"));
         assert!(!data.blueprint_matches("Part", "seamoth"));
@@ -5759,11 +5772,18 @@ mod tests {
             blueprint_label(&data, "ChargerA", true),
             "Battery charger (Battery charger fragment)"
         );
-        // No route source: fall back to the tech id, still distinct.
-        assert_eq!(
-            blueprint_label(&data, "ChargerB", true),
-            "Battery charger (ChargerB)"
+        // No route source: plain name, never the raw TechType.
+        assert_eq!(blueprint_label(&data, "ChargerB", true), "Battery charger");
+        // A source with no localised name is just as raw.
+        data.blueprints.insert(
+            "ChargerB".into(),
+            vec![BlueprintRoute {
+                kind: "scan".into(),
+                tech: "UnlocalisedFragment".into(),
+                ..Default::default()
+            }],
         );
+        assert_eq!(blueprint_label(&data, "ChargerB", true), "Battery charger");
         assert_eq!(blueprint_label(&data, "ChargerA", false), "Battery charger");
     }
     #[test]

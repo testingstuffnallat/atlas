@@ -751,6 +751,54 @@ def append_wall_geometry(geometry, parts):
     return start
 
 
+def cell_geometry_prefabs(base):
+    """Prefabs Base.Build<Cell>Geometry instantiates beside the cell piece.
+
+    The scanner room is the case that matters: BuildMapRoomGeometry
+    spawns the MapRoom generator piece (the shell) and separately
+    instantiates mapRoomFunctionalityPrefab at the same transform.
+    That prefab carries the interior console/fabricator geometry, so
+    assembling only generator pieces leaves the room hollow. Derive
+    the mapping from the decompiled Base code rather than naming a
+    prefab: Addressables loads assign request fields, the loaded
+    prefab fields take ``request.Result``, and a Build*Geometry body
+    instantiating such a field marks it as cell geometry. The ghost
+    cell prefab is loaded the same way but instantiated outside any
+    Build*Geometry body, so it is not picked up.
+    """
+    requests = dict(
+        re.findall(
+            r"(\w+)\s*=\s*AddressablesUtility\.LoadAsync<GameObject>\("
+            r'"([^"]+\.prefab)"\)',
+            base,
+        )
+    )
+    fields = {}
+    for field, request in re.findall(
+        r"(\w+)\s*=\s*(\w+)\.Result(?:\.transform)?\s*;", base
+    ):
+        if request in requests:
+            fields[field] = requests[request]
+    result = {}
+    for match in re.finditer(r"private void Build(\w+)Geometry\([^)]*\)\s*\{", base):
+        depth = 1
+        index = match.end()
+        while index < len(base) and depth:
+            if base[index] == "{":
+                depth += 1
+            elif base[index] == "}":
+                depth -= 1
+            index += 1
+        body = base[match.end() : index]
+        for field in re.findall(
+            r"(?:InstantiateWrap|Instantiate)\((\w+)[,)]", body
+        ):
+            path = fields.get(field)
+            if path and path not in result.setdefault(match[1], []):
+                result[match[1]].append(path)
+    return {cell: paths for cell, paths in result.items() if paths}
+
+
 def construction_root(folder, tech, numeric, hierarchy):
     """Derived Constructable components take precedence over duplicate child names.
 
@@ -1743,6 +1791,9 @@ def _extract(args):
     enum = evidence / "TechType.cs"
     craft = (evidence / "CraftData.cs").read_text(encoding="utf-8-sig")
     base = (evidence / "Base.cs").read_text(encoding="utf-8-sig")
+    # Cell geometry the game instantiates beside the generator
+    # piece (the scanner room's MapRoomFunctionality console).
+    cell_prefabs = cell_geometry_prefabs(base)
     order = catalog_order(craft)
     # The menu displays KnownTech Available/Locked entries, not every legacy
     # entry still listed in CraftData. Retain every normal unlock route (without
@@ -2030,6 +2081,8 @@ def _extract(args):
     }
     paths = {}
     names = {}
+    cell_prefab_names = {}
+    cell_prefab_models = {}
     constructors = {}
     construction_names = {}
     hierarchy = {}
@@ -2043,6 +2096,11 @@ def _extract(args):
         }
         names = {
             key: prefab_dependencies(catalog, path, deps) for key, path in paths.items()
+        }
+        cell_prefab_names = {
+            path: prefab_dependencies(catalog, path, deps)
+            for cell_paths in cell_prefabs.values()
+            for path in cell_paths
         }
         from base_planner_physics import (
             physics,
@@ -2096,6 +2154,9 @@ def _extract(args):
                 for values in [
                     *names.values(),
                     *construction_names.values(),
+                    # Cell geometry prefabs are visible model
+                    # geometry, so every split mode prepares them.
+                    *cell_prefab_names.values(),
                     # Reactor module components feed placement
                     # power rules only; models mode skips them.
                     *([] if only == "builder-models" else module_names.values()),
@@ -2257,10 +2318,50 @@ def _extract(args):
                 }
         return components
 
-    early_jobs = [("model", key, path) for key, path in paths.items()] + (
-        []
-        if only == "builder-models"
-        else [("module", tech, path) for tech, path in module_paths.items()]
+    def cell_prefab_job(path):
+        # Geometry Base.Build<Cell>Geometry instantiates beside the
+        # generator piece at the piece transform (the scanner
+        # room's console). Missing geometry here is the hollow-room
+        # failure, so fail loudly instead of assembling the shell
+        # alone.
+        stem = Path(path).stem
+        folder = work / "cell-prefab-views" / stem
+        links, primary = view_store.materialise(
+            cache, cell_prefab_names[path], folder, path
+        )
+        roots = generator_roots(folder, stem, primary)
+        if len(roots) != 1:
+            raise ValueError("Cell geometry prefab root not resolved: " + path)
+        target = work / "cell-prefab-models" / (stem + ".bin")
+        appearance = {}
+        result = build_model(
+            folder,
+            folder,
+            stem,
+            -1,
+            target,
+            links,
+            appearance=appearance,
+            root_override=roots[0],
+            surface_filter=planner_surface,
+            active_overrides=underwater_models(folder, primary),
+            posed_vertices=prepare_skin(args, folder, roots[0], links),
+        )
+        if not result:
+            raise ValueError("Cell geometry prefab has no visible model: " + path)
+        write_bindings(target, appearance, cell_prefab_names[path])
+        return target, physics(
+            folder, root_override=roots[0], links=links, hierarchy=hierarchy
+        )
+
+    early_jobs = (
+        [("model", key, path) for key, path in paths.items()]
+        + [("cell_prefab", path, path) for path in cell_prefab_names]
+        + (
+            []
+            if only == "builder-models"
+            else [("module", tech, path) for tech, path in module_paths.items()]
+        )
     )
     prefabs = {}
     job_counts = {"model": 0, "prefab": 0}
@@ -2271,11 +2372,13 @@ def _extract(args):
             return generator_job(key, payload)
         if kind == "prefab":
             return prefab_job(key, payload)
+        if kind == "cell_prefab":
+            return cell_prefab_job(payload)
         return module_job(key, payload)
 
     def job_progress(_completed, job, result, error):
         kind, key, _payload = job
-        if kind == "module" or error is not None:
+        if kind in ("module", "cell_prefab") or error is not None:
             return
         job_counts[kind] += 1
         if kind == "model":
@@ -2310,6 +2413,11 @@ def _extract(args):
                 if doc is not None:
                     prefabs[key] = doc
                     prefab_physics[key] = model_physics
+            elif kind == "cell_prefab":
+                target, model_physics = result
+                cell_prefab_models[key] = target
+                if model_physics is not None:
+                    generator_physics[str(target)] = model_physics
             else:
                 built_components[key] = result
     # Generator models and reactor modules read only game files, so
@@ -2751,6 +2859,17 @@ def _extract(args):
         if wall_start is None:
             wall_start = len(geometry) - len(walls)
         cover_metadata = {}
+        # Cell geometry instantiated beside the generator piece at
+        # the piece transform (BuildMapRoomGeometry places the
+        # MapRoomFunctionality console at the MapRoom piece's
+        # position/rotation, which is the cell centre here). It is
+        # fixed interior geometry, never a replaceable wall, so it
+        # appends after the wall range with role "other".
+        for prefab_path in cell_prefabs.get(cell, []):
+            model = cell_prefab_models.get(prefab_path)
+            if model:
+                cover_metadata[len(geometry)] = dict(role="other")
+                geometry.append((model, center, 0))
         for file, position, yaw, direction in corridor_panels:
             cover_metadata[len(geometry)] = dict(
                 role="ceiling_cover"

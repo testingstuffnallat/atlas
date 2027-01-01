@@ -469,6 +469,31 @@ def assemble_map_objects(context, node):
     ])
 
 
+def _container_size_stems(game_id):
+    """(bundle prefix, host TechType) for non-EntTech container hosts.
+
+    The alien-containment planter, scanner-room functionality and
+    filtration module live in their own prefab bundles in both
+    games; the Cyclops built-in lockers and lifepod locker live in
+    the Subnautica Cyclops/escapepod scenes, which Below Zero does
+    not have. The save reader records these host TechTypes, so
+    their serialized StorageContainer sizes join tech-info under
+    exactly these names.
+    """
+    stems = [
+        ("waterpark.prefab_", "BaseWaterPark"),
+        ("waterparklarge.prefab_", "BaseWaterPark"),
+        ("maproomfunctionality.prefab_", "BaseMapRoom"),
+        ("filtrationmachine.prefab_", "BaseFiltrationMachine"),
+    ]
+    if game_id == "subnautica":
+        stems += [
+            ("cyclops.unity_", "CyclopsLocker"),
+            ("escapepod.unity_", "EscapePod"),
+        ]
+    return stems
+
+
 def extract_item_data(context, node):
     importer = _imp(context)
     _ensure_catalog_chain(context)
@@ -489,12 +514,27 @@ def extract_item_data(context, node):
     # Serialized container sizes and prefab identities also belong
     # to this section; the tool fails the section when prefab data
     # proves no container sizes, rather than publishing grids
-    # Inspect cannot draw.
+    # Inspect cannot draw. Non-EntTech hosts are dumped by bundle
+    # stem: bundle() fails loudly when a stem is missing or
+    # ambiguous, and the tool fails when a dump proves no size.
+    stem_dumps = []
+    for prefix, tech in _container_size_stems(context.game_id):
+        stem = prefix.rstrip("_")
+        folder = importer.build / "work/container-sizes" / stem
+        importer.asset(
+            importer.bundle(prefix), folder,
+            "-m", "dump", "-t", "monoBehaviour",
+            "--filter-by-name", "StorageContainer",
+            "-g", "none", "-f", "assetName_pathID",
+            expect_nonempty=True,
+        )
+        stem_dumps += ["--stem-dump", f"{stem}={tech}={folder}"]
     importer.tool(
         "container_sizes.py",
         "--tech-info", staging / "tech-info.json",
         "--prefab-data", _data(context) / "encyclopedia-prefab-data.json",
         "--identifiers", staging / "entity-identifiers.json",
+        *stem_dumps,
     )
     return staging
 

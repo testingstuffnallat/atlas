@@ -388,6 +388,18 @@ def extract(a):
             material["texture"] = name
         if not any(m.get("texture") for m in binding["materials"]):
             raise ValueError("Aurora has no resolved albedo textures")
+        # Never emit (or preview) a classification that discards
+        # every sampled fragment of a batch.
+        from model_materials import guard_alpha_classification
+
+        guard_alpha_classification(
+            binding,
+            lambda material: (
+                textures_folder / material["texture"]
+                if material.get("texture")
+                else None
+            ),
+        )
         (textures_folder / (state + ".json")).write_text(
             json.dumps(binding, separators=(",", ":")), encoding="utf-8"
         )

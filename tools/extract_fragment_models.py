@@ -296,6 +296,9 @@ def publish_models(built, omitted, output, texture_resolver, provenance=None, re
     # counts reflect surviving variants and a bad record cannot
     # leave a half-published dataset.
     publishable = []
+    from model_materials import AlphaSampler, guard_alpha_classification
+
+    sampler = AlphaSampler()
     for record in sorted(
         built,
         key=lambda r: (
@@ -354,6 +357,17 @@ def publish_models(built, omitted, output, texture_resolver, provenance=None, re
                         "Missing texture " + str(material["texture_id"])
                     )
                 images[position] = Path(source)
+            # Never emit a classification that discards every
+            # sampled fragment of a batch. Cloned materials keep
+            # their texture_id/source, resolved again at write time.
+            by_identity = {
+                id(material): images[position]
+                for position, material in enumerate(materials)
+                if position in images
+            }
+            guard_alpha_classification(
+                appearance, lambda material: by_identity.get(id(material)), sampler
+            )
         except Exception as error:
             omitted.append(
                 dict(
@@ -420,6 +434,14 @@ def publish_models(built, omitted, output, texture_resolver, provenance=None, re
             sidecar["uv_file"] = uv_name
             for position, material in enumerate(sidecar.get("materials", [])):
                 source = images.get(position)
+                if source is None and material.get("texture_id"):
+                    # Alpha-guard clones are appended after the
+                    # validated positions; resolve their texture
+                    # from the retained source-qualified ID.
+                    resolved = texture_resolver(
+                        material["texture_id"], material.get("texture_source")
+                    )
+                    source = Path(resolved) if resolved is not None else None
                 if source is None:
                     continue
                 image_name = hashlib.sha256(source.read_bytes()).hexdigest() + ".png"
@@ -458,7 +480,7 @@ def publish_models(built, omitted, output, texture_resolver, provenance=None, re
         )
         document = dict(
             schema_version=1,
-            material_version=4,
+            material_version=5,
             models=models,
             omitted=omitted,
             provenance=provenance or {},

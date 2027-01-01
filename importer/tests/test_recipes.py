@@ -55,19 +55,22 @@ class RecipesTests(unittest.TestCase):
         self.assertEqual(by["raw"]["category"], "Raw materials")
         self.assertFalse(by["made"]["legacy"])
 
-    def test_duplicate_legacy_names_disambiguated(self):
+    def test_duplicate_legacy_names_stay_plain(self):
+        # No raw TechType parenthetical is baked into a duplicate
+        # name, legacy or otherwise; the legacy flag and
+        # tech_type exported alongside tell the rows apart.
         result = self.extract(
             [
                 dict(techType=2, ingredients=[dict(techType=1, amount=1)]),
                 dict(techType=4, ingredients=[dict(techType=1, amount=1)]),
             ]
         )
-        visible = [item["name"] for item in result if not item["legacy"]]
-        self.assertEqual(len(visible), len(set(visible)))
-        self.assertEqual(
-            next(item for item in result if item["id"] == "old")["name"],
-            "Made (Old, legacy)",
-        )
+        by_id = {item["id"]: item for item in result}
+        self.assertEqual(by_id["made"]["name"], "Made")
+        self.assertFalse(by_id["made"]["legacy"])
+        self.assertEqual(by_id["old"]["name"], "Made")
+        self.assertTrue(by_id["old"]["legacy"])
+        self.assertEqual(by_id["old"]["tech_type"], "Old")
 
     def test_below_zero_shaped_categories_are_not_legacy(self):
         # Exclusion set declared first, several dictionary entries on

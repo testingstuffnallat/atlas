@@ -498,6 +498,7 @@ impl Encyclopedia {
                         {
                             self.show_unused = true;
                         }
+                        crate::ui_polish::classification_reimport_badge(ui, &self.reachability);
                         let pda_matches = &matches.pda;
                         let reference_matches = &matches.reference;
                         crate::ui_polish::resizable_section_state(

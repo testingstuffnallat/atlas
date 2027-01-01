@@ -73,6 +73,9 @@ pub struct Crafting {
     stock_source: Option<Arc<serde_json::Value>>,
     stock_revision: u64,
     browse: cache::BrowseIndex,
+    /// Reachability evidence behind the browse index, kept for
+    /// the reimport notice when classification is incomplete.
+    evidence: crate::reachability::Evidence,
     calculation: cache::CalculationCache,
     checklist: cache::ChecklistCache,
     stock: std::collections::BTreeMap<String, u64>,
@@ -177,6 +180,7 @@ impl Crafting {
             stock_source: None,
             stock_revision: 0,
             browse: Default::default(),
+            evidence: Default::default(),
             calculation: Default::default(),
             checklist: Default::default(),
             stock: Default::default(),
@@ -336,6 +340,7 @@ impl Crafting {
                 }
                 let evidence = crate::reachability::Evidence::load(&self.data_dir);
                 self.browse = cache::BrowseIndex::new(&catalog, &evidence);
+                self.evidence = evidence;
                 self.catalog = catalog;
                 self.error = None;
                 self.plan.selected.retain(|id, quantity| {
@@ -1224,6 +1229,7 @@ impl Crafting {
                             {
                                 self.show_legacy = true;
                             }
+                            crate::ui_polish::classification_reimport_badge(ui, &self.evidence);
                         },
                     );
                     let query = crate::ui_polish::normalised_query(&self.search);

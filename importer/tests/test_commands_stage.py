@@ -156,5 +156,26 @@ class CommandsStageTests(unittest.TestCase):
         )
 
 
+class ContainerSizeStemTests(unittest.TestCase):
+    def test_stems_by_game(self):
+        # Guardrail: non-EntTech container hosts dump by stem in
+        # both games, except the Subnautica-only Cyclops/escapepod
+        # scenes Below Zero does not have.
+        sn = stages._container_size_stems("subnautica")
+        self.assertEqual(
+            sn,
+            [
+                ("waterpark.prefab_", "BaseWaterPark"),
+                ("waterparklarge.prefab_", "BaseWaterPark"),
+                ("maproomfunctionality.prefab_", "BaseMapRoom"),
+                ("filtrationmachine.prefab_", "BaseFiltrationMachine"),
+                ("cyclops.unity_", "CyclopsLocker"),
+                ("escapepod.unity_", "EscapePod"),
+            ],
+        )
+        bz = stages._container_size_stems("below-zero")
+        self.assertEqual(bz, sn[:4])
+
+
 if __name__ == "__main__":
     unittest.main()

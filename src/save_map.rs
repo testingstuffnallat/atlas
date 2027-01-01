@@ -1004,7 +1004,14 @@ impl Cache {
                 if !object.active
                     || object.stored
                     || object.attached
-                    || object.owner_id.is_some()
+                    // An owner that is not a structure does not
+                    // veto standalone display; the ancestor
+                    // structure match below still excludes
+                    // pieces inside a base or vehicle.
+                    || object
+                        .owner_id
+                        .as_deref()
+                        .is_some_and(|owner| structure_ids.contains(owner))
                     || self.represented_objects.contains(&object.index)
                     || structure_ids.contains(object.id.as_str())
                     || owner_structure(object).is_some()
@@ -1154,7 +1161,13 @@ pub(crate) fn is_freestanding_piece(
         || object.attached
         || object.is_storage()
         || !is_player_built_object(object)
-        || object.owner_id.is_some()
+        // Only a structure owner vetoes freestanding; a
+        // non-structure owner link does not, and the parent
+        // chain check below still excludes vehicle/base pieces.
+        || object
+            .owner_id
+            .as_deref()
+            .is_some_and(|owner| structure_ids.contains(owner))
         || structure_ids.contains(object.id.as_str())
     {
         return false;
@@ -2280,13 +2293,27 @@ mod tests {
                 object("cyclops-fabricator", "Fabricator", "Base / constructed", Some("cyclops-1")),
                 object("locker", "Locker", "Storage", None),
                 object("filtration", "BaseFiltrationMachine", "Storage", None),
-                object("base-locker", "Locker", "Storage", Some("base-1"))
+                object("base-locker", "Locker", "Storage", Some("base-1")),
+                // A non-structure owner link does not veto
+                // freestanding display.
+                object("thermal-2", "ThermalPlant", "Base / constructed", Some("inner-node")),
+                // Inside the Cyclops by parent chain, whatever
+                // the owner link says: not freestanding.
+                {
+                    "id": "cyclops-chair", "parent_id": "cyclops-1",
+                    "owner_id": "cyclops-inner", "tech": "Chair",
+                    "name": "Chair", "category": "Base / constructed",
+                    "object_kind": "Base / constructed",
+                    "position": [0,0,0], "rotation": [0,0,0,1],
+                    "scale": [1,1,1], "active": true, "stored": false,
+                    "attached": false, "components": ["Constructable"]
+                }
             ],
             "signals": []
         });
         let mut cache = Cache::default();
         cache.set_snapshot(Some(&snapshot), |_| MapLayer::Surface);
-        assert_eq!(cache.freestanding_objects, HashSet::from([0, 1]));
+        assert_eq!(cache.freestanding_objects, HashSet::from([0, 1, 8]));
     }
 
     #[test]

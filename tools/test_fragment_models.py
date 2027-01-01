@@ -316,6 +316,46 @@ class FragmentModelsTests(unittest.TestCase):
             self.assertIn("UV table", document["omitted"][0]["reason"])
         self.assertEqual(mesh_name("../Evil Fragment"), "Evil-Fragment.bin")
 
+    def test_publish_reclassifies_discarding_cutout_and_keeps_texture(self):
+        # Stale _EnableCutOff without _Mode over a low-alpha
+        # texture: the published batch must not discard everything,
+        # and the guard's cloned material keeps its texture.
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            mesh = write_mesh(root / "built.bin")
+            image = root / "42.png"
+            Image.new("RGBA", (2, 2), (200, 200, 200, 26)).save(image)
+            stale = appearance()
+            stale["materials"][0].update(
+                alpha_mode=1,
+                cutoff=0.5,
+                blend_src=1,
+                blend_dst=0,
+                authored_mode=None,
+                authored_enable_cutoff=1.0,
+                authored_cutoff=0.5,
+            )
+            document = publish_models(
+                [dict(tech="SeamothFragment", name="Seamoth fragment", mesh=mesh, appearance=stale)],
+                [],
+                root / "out",
+                lambda ident, source: image,
+            )
+            self.assertEqual(document["material_version"], 5)
+            sidecar = json.loads(
+                (root / "out/textures/SeamothFragment.json").read_text()
+            )
+            batch = sidecar["batches"][0]
+            clone = sidecar["materials"][batch["material"]]
+            self.assertEqual(clone["alpha_mode"], 0)
+            self.assertIsNone(clone["source_policy"]["_Mode"])
+            self.assertEqual(clone["source_policy"]["_EnableCutOff"], 1.0)
+            self.assertTrue(clone["texture"].endswith(".png"))
+            self.assertTrue((root / "out/textures" / clone["texture"]).is_file())
+            self.assertNotIn("authored_mode", clone)
+
 
 if __name__ == "__main__":
     unittest.main()

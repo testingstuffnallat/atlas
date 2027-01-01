@@ -930,7 +930,13 @@ fn temperature_map_controls_are_gated_by_unfinished_temperature() {
             .any(|key| key == "temperature-rules")
     );
     let readme = include_str!("../README.md");
-    let unfinished_features = readme.split("### Unfinished features").nth(1).unwrap();
+    // Heading capitalisation is editorial; match it case-insensitively
+    // so a README revision doesn't break this gate check.
+    let heading = readme
+        .to_lowercase()
+        .find("### unfinished features")
+        .expect("README lists unfinished features");
+    let unfinished_features = &readme[heading..];
     assert!(unfinished_features.contains("**Temperature**"));
 }
 

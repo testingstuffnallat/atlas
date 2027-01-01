@@ -10,6 +10,7 @@ from extract_base_planner import (
     underwater_models,
     cell_face_records,
     append_wall_geometry,
+    cell_geometry_prefabs,
 )
 
 
@@ -45,6 +46,48 @@ class PlannerGeometryTests(unittest.TestCase):
             [[0, 0, 5], [10, 0, 5]],
         )
         self.assertEqual(geometry[-1][0], "ControlRoomModuleGeometry")
+
+    def test_scanner_console_prefab_is_cell_geometry_not_ghost(self):
+        # BuildMapRoomGeometry spawns the MapRoom shell piece and
+        # separately instantiates the MapRoomFunctionality prefab
+        # (the interior console) at the same transform; assembling
+        # only generator pieces leaves the scanner room hollow.
+        # The ghost cell prefab is loaded the same way but
+        # instantiated outside Build*Geometry, so it stays out.
+        source = """
+        private static GameObject mapRoomFunctionalityPrefab;
+        private static Transform cellPrefab;
+        private IEnumerator LoadAsync()
+        {
+            mapRoomFunctionalityPrefabRequest = AddressablesUtility.LoadAsync<GameObject>("Submarine/Build/MapRoomFunctionality.prefab");
+            yield return mapRoomFunctionalityPrefabRequest;
+            mapRoomFunctionalityPrefab = mapRoomFunctionalityPrefabRequest.Result;
+            cellLoadRequest = AddressablesUtility.LoadAsync<GameObject>("Base/Ghosts/BaseCell.prefab");
+            yield return cellLoadRequest;
+            cellPrefab = cellLoadRequest.Result.transform;
+        }
+        private void BuildMapRoomGeometry(Int3 cell, int index, CellType cellType)
+        {
+            Transform transform = SpawnPiece(Piece.MapRoom, cell, position, rotation);
+            if (!isGhost)
+            {
+                GameObject gameObject = UWE.Utils.InstantiateWrap(mapRoomFunctionalityPrefab);
+                gameObject.transform.SetPositionAndRotation(transform.position, transform.rotation);
+            }
+        }
+        private void BuildRoomGeometry(Int3 cell)
+        {
+            SpawnPiece(Piece.Room, cell, position, rotation);
+        }
+        private Transform MakeGhost(Int3 cell)
+        {
+            return UnityEngine.Object.Instantiate(cellPrefab, position, rotation);
+        }
+        """
+        self.assertEqual(
+            cell_geometry_prefabs(source),
+            {"MapRoom": ["Submarine/Build/MapRoomFunctionality.prefab"]},
+        )
 
     def test_flood_and_water_mask_volumes_are_not_base_surfaces(self):
         for name, shader in [

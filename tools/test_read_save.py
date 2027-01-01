@@ -1032,15 +1032,18 @@ class InspectSnapshotTests(unittest.TestCase):
                              "Battery": {2: [50.0], 3: [100.0]}}),
             _obj("scanner-piece", parent="base"),
             _obj("scanner-func", parent="scanner-piece",
-                 components={"MapRoomFunctionality": {},
-                             "StorageContainer": {}}),
-            _obj("scan-module", parent="scanner-func",
+                 components={"MapRoomFunctionality": {}}),
+            _obj("scanner-storage", parent="scanner-func",
+                 components={"StorageContainer": {}}),
+            _obj("scan-module", parent="scanner-storage",
                  class_id="module-class",
                  components={"Pickupable": {}}),
             _obj("park", parent="base",
                  components={"LargeRoomWaterPark": {}}),
+            # No Planter component: it never serializes, so the
+            # planter is structural from the WaterPark ancestor.
             _obj("park-planter", parent="park",
-                 components={"Planter": {}, "StorageContainer": {}}),
+                 components={"StorageContainer": {}}),
             _obj("seed", parent="park-planter", class_id="ore-class",
                  components={"Pickupable": {}}),
             _obj("loose-tool", class_id="tool-class",
@@ -1082,7 +1085,7 @@ class InspectSnapshotTests(unittest.TestCase):
         self.assertIn("loose-battery", by_id)
         self.assertEqual(by_id["loose-battery"]["scope"], "nested")
         self.assertEqual(
-            by_id["scan-module"]["container_id"], "scanner-func")
+            by_id["scan-module"]["container_id"], "scanner-storage")
         self.assertEqual(by_id["seed"]["container_id"], "park-planter")
         self.assertEqual(by_id["locker-ore"]["owner_id"], "cyclops")
         self.assertIn("cyclops", by_id["locker-ore"]["ancestor_ids"])
@@ -1091,15 +1094,22 @@ class InspectSnapshotTests(unittest.TestCase):
             for c in reader.extract_containers(objects, labels, items)
         }
         self.assertEqual(
-            containers["scanner-func"]["ancestor_ids"],
-            ["scanner-piece", "base"],
+            containers["scanner-storage"]["ancestor_ids"],
+            ["scanner-func", "scanner-piece", "base"],
         )
         self.assertEqual(
-            containers["scanner-func"]["item_ids"], ["scan-module"])
+            containers["scanner-storage"]["item_ids"], ["scan-module"])
+        # Host techs from ancestors, matching the imported sizes.
+        self.assertEqual(containers["scanner-storage"]["tech"],
+                         "BaseMapRoom")
         self.assertTrue(containers["park-planter"]["planter"])
+        self.assertEqual(containers["park-planter"]["tech"],
+                         "BaseWaterPark")
         self.assertNotIn("planter", containers["park"])
         self.assertEqual(containers["builtin-locker"]["owner_id"],
                          "cyclops")
+        self.assertEqual(containers["builtin-locker"]["tech"],
+                         "CyclopsLocker")
         equipment = reader.extract_host_equipment(objects, labels)
         self.assertEqual(len(equipment), 1)
         self.assertEqual(equipment[0]["host_id"], "charger")
@@ -1212,6 +1222,121 @@ class InspectSnapshotTests(unittest.TestCase):
         self.assertEqual(containers["park-high"]["capacity"], 20)
         ledger = reader.inventory_ledger(objects, kinds, labels, [])
         self.assertNotIn("fish", {row["id"] for row in ledger})
+
+    def test_container_host_techs_from_ancestors(self):
+        # Guardrail: the lifepod's serialized child locker takes
+        # the EscapePod host tech from its ancestor (its imported
+        # 4x8 size), while a locker the player built inside a
+        # Cyclops keeps its Locker tech and size.
+        objects = {o["id"]: o for o in [
+            _obj("pod", components={"EscapePod": {}}),
+            _obj("pod-locker", parent="pod",
+                 components={"StorageContainer": {}}),
+            _obj("pod-ore", parent="pod-locker", class_id="ore-class",
+                 components={"Pickupable": {}}),
+            _obj("cyclops", class_id="cyclops-class",
+                 components={"SubRoot": {}, "CyclopsMotorMode": {}}),
+            _obj("built-locker", parent="cyclops",
+                 class_id="locker-class",
+                 components={"StorageContainer": {},
+                             "Constructable": {}}),
+            _obj("built-ore", parent="built-locker",
+                 class_id="ore-class",
+                 components={"Pickupable": {}}),
+        ]}
+        labels = {
+            "ore-class": {"tech": "Titanium", "name": "Titanium"},
+            "cyclops-class": {"tech": "Cyclops", "name": "Cyclops"},
+            "locker-class": {"tech": "Locker", "name": "Locker"},
+        }
+        kinds = {uid: reader.object_kind(o, labels)
+                 for uid, o in objects.items()}
+        _contents, stored = reader.inventory_ownership(
+            objects, kinds, labels)
+        items = reader.extract_inspect_items(
+            objects, labels, kinds, stored, [], None)
+        containers = {
+            c["id"]: c
+            for c in reader.extract_containers(
+                objects, labels, items, {"EscapePod": "Escape pod"})
+        }
+        self.assertNotIn("pod", containers)
+        self.assertEqual(containers["pod-locker"]["tech"], "EscapePod")
+        self.assertEqual(containers["pod-locker"]["name"], "Escape pod")
+        self.assertEqual(containers["pod-locker"]["owner_id"], "pod")
+        self.assertEqual(containers["built-locker"]["tech"], "Locker")
+        self.assertEqual(containers["built-locker"]["owner_id"],
+                         "cyclops")
+
+    def test_cyclops_root_from_subroot_and_descendants_empty_labels(self):
+        # Guardrail: a Cyclops root whose class id resolves no
+        # label is still the Cyclops structure (SubRoot, no Base,
+        # Cyclops descendants), owner collapse reaches the root,
+        # and a docked vehicle's contents stay owned by it.
+        objects = {o["id"]: o for o in [
+            _obj("cyclops-root",
+                 components={"SubRoot": {2: [b"Nautilus"]},
+                             "LiveMixin": {1: [1500.0]}}),
+            _obj("cyclops-inner", parent="cyclops-root",
+                 components={"CyclopsHelmHUDManager": {}}),
+            _obj("cyclops-motor", parent="cyclops-root",
+                 components={"CyclopsMotorMode": {}}),
+            _obj("builtin-locker", parent="cyclops-inner",
+                 components={"StorageContainer": {}}),
+            _obj("locker-ore", parent="builtin-locker",
+                 class_id="ore-class",
+                 components={"Pickupable": {}}),
+            _obj("docked", parent="cyclops-root",
+                 components={"SeaMoth": {}, "Vehicle": {}}),
+            _obj("docked-module", parent="docked",
+                 class_id="module-class",
+                 components={"Pickupable": {},
+                             "SeamothStorageContainer": {}}),
+            _obj("docked-fish", parent="docked-module",
+                 class_id="fish-class",
+                 components={"Pickupable": {}}),
+            _obj("base-root",
+                 components={"Base": {}, "SubRoot": {}}),
+            _obj("base-console", parent="base-root",
+                 components={"UpgradeConsole": {}}),
+        ]}
+        labels = {
+            "ore-class": {"tech": "Titanium", "name": "Titanium"},
+            "module-class": {"tech": "VehicleStorageModule",
+                             "name": "Storage module"},
+            "fish-class": {"tech": "Peeper", "name": "Peeper"},
+        }
+        structures = {
+            s["id"]: s
+            for s in reader.extract_structures(objects, {}, {})
+        }
+        self.assertEqual(
+            {uid: s["kind"] for uid, s in structures.items()},
+            {"cyclops-root": "Cyclops", "docked": "Seamoth"},
+        )
+        self.assertEqual(structures["cyclops-root"]["tech"], "Cyclops")
+        self.assertEqual(structures["cyclops-root"]["name"], "Nautilus")
+        self.assertEqual(structures["cyclops-root"]["health"], 1500.0)
+        self.assertEqual(structures["docked"]["owner_id"], "cyclops-root")
+        kinds = {uid: reader.object_kind(o, labels)
+                 for uid, o in objects.items()}
+        _contents, stored = reader.inventory_ownership(
+            objects, kinds, labels)
+        items = reader.extract_inspect_items(
+            objects, labels, kinds, stored, [], None)
+        by_id = {item["id"]: item for item in items}
+        self.assertEqual(by_id["locker-ore"]["owner_id"], "cyclops-root")
+        self.assertEqual(by_id["docked-fish"]["owner_id"], "docked")
+        containers = {
+            c["id"]: c
+            for c in reader.extract_containers(objects, labels, items)
+        }
+        self.assertEqual(containers["builtin-locker"]["owner_id"],
+                         "cyclops-root")
+        self.assertEqual(containers["builtin-locker"]["tech"],
+                         "CyclopsLocker")
+        self.assertEqual(containers["docked-module"]["owner_id"],
+                         "docked")
 
     def test_structure_health_energy_class_and_signal_custom(self):
         objects, labels, _kinds = self._world()

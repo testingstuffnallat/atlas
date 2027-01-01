@@ -61,9 +61,15 @@ def planner_material(material):
         "premultiply",
         "cull_mode",
     )
+    # An alpha-guard source_policy already records the authored
+    # classification inputs; it wins over the post-guard policy
+    # recorded here, which only adds fields the guard did not set.
     result["source_policy"] = {
-        field: result[field] for field in fields if field in result
+        **{field: result[field] for field in fields if field in result},
+        **(result.get("source_policy") or {}),
     }
+    for field in ("authored_mode", "authored_enable_cutoff", "authored_cutoff"):
+        result.pop(field, None)
     if not glass:
         result.update(
             blend_src=5,
@@ -377,6 +383,10 @@ def export_textures(args, output: Path, work: Path, workers=4):
                 cull_cache[original] = hit
         return hit
 
+    from model_materials import AlphaSampler, guard_alpha_classification
+
+    sampler = AlphaSampler()
+
     def write_doc(item):
         model, doc = item
         for material in doc.get("materials", []):
@@ -389,6 +399,21 @@ def export_textures(args, output: Path, work: Path, workers=4):
             if ident:
                 image = images[(str(ident), material.get("texture_source"))]
                 material["texture"] = copied[str(image)]
+        # A stale cutout/blend classification must not discard a
+        # whole batch (the hollow scanner-room fabricator); judge
+        # each batch against its sampled texture alpha first, then
+        # apply the glass/additive preview approximation.
+        guard_alpha_classification(
+            doc,
+            lambda material: (
+                images.get(
+                    (str(material["texture_id"]), material.get("texture_source"))
+                )
+                if material.get("texture_id")
+                else None
+            ),
+            sampler,
+        )
         doc["materials"] = [
             planner_material(material) for material in doc.get("materials", [])
         ]
@@ -401,6 +426,9 @@ def export_textures(args, output: Path, work: Path, workers=4):
                 "texture_id",
                 "material_source",
                 "material_id",
+                "authored_mode",
+                "authored_enable_cutoff",
+                "authored_cutoff",
             ):
                 material.pop(field, None)
         (texture_root / (model.stem + ".json")).write_text(

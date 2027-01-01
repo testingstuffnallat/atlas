@@ -501,6 +501,9 @@ def extract(a):
     tex.prepare(tex_bundles, textures)
     output_tex = a.output / "textures"
     ensure_dir(output_tex, exist_ok=True)
+    from model_materials import AlphaSampler, guard_alpha_classification
+
+    sampler = AlphaSampler()
     for _, _, appearance in templates.values():
         for material in appearance["materials"]:
             if not material.get("texture_id"):
@@ -622,7 +625,10 @@ def extract(a):
             )
             used_materials = sorted({b["material"] for b in batches})
             remap = {old: new for new, old in enumerate(used_materials)}
-            materials = [materials[i] for i in used_materials]
+            # Copy: template material dicts are shared across
+            # chunks, and the alpha guard strips authored
+            # provenance fields from the copies it emits.
+            materials = [dict(materials[i]) for i in used_materials]
             for batch in batches:
                 batch["material"] = remap[batch["material"]]
             appearance = dict(
@@ -631,6 +637,17 @@ def extract(a):
                 uv=np.vstack(uv),
                 materials=materials,
                 batches=batches,
+            )
+            # Never emit (or preview) a classification that
+            # discards every sampled fragment of a batch.
+            guard_alpha_classification(
+                appearance,
+                lambda material: (
+                    output_tex / material["texture"]
+                    if material.get("texture")
+                    else None
+                ),
+                sampler,
             )
             uv_name = ident + ".uv.bin"
             appearance["uv"].astype("<f4").tofile(output_tex / uv_name)
@@ -812,7 +829,7 @@ def extract(a):
         json.dumps(
             dict(
                 schema_version=1,
-                material_version=4,
+                material_version=5,
                 models=models,
                 omitted=omitted,
                 source="World instances and parent TRS from the selected world (Build18/Expansion); authored prefab renderers, UVs and albedo. Static poses, highest visible top projection; no animated shaders or web data.",

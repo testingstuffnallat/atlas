@@ -132,6 +132,31 @@ class PlannerTextureTests(unittest.TestCase):
         opaque = dict(hologram, alpha_mode=0)
         self.assertEqual(planner_material(opaque), opaque)
 
+    def test_guard_source_policy_survives_glass_approximation(self):
+        # The alpha guard reclassified a stale cutout glass batch to
+        # blended and recorded the authored inputs; the glass
+        # preview approximation must not overwrite that provenance.
+        glass = dict(
+            material_name="Base_window_glass",
+            color=[1, 1, 1, 0.1],
+            alpha_mode=2,
+            blend_src=1,
+            blend_dst=1,
+            depth_write=False,
+            premultiply=False,
+            authored_mode=None,
+            source_policy=dict(
+                alpha_mode=1, _Mode=None, _EnableCutOff=1.0, _Cutoff=0.5
+            ),
+        )
+        preview = planner_material(glass)
+        self.assertEqual((preview["blend_src"], preview["blend_dst"]), (5, 10))
+        self.assertEqual(preview["source_policy"]["alpha_mode"], 1)
+        self.assertIsNone(preview["source_policy"]["_Mode"])
+        self.assertEqual(preview["source_policy"]["_EnableCutOff"], 1.0)
+        self.assertEqual(preview["source_policy"]["blend_src"], 1)
+        self.assertNotIn("authored_mode", preview)
+
     def test_decal_cutout_policy_is_preserved(self):
         decal = dict(
             material_name="submarine_decal_02",

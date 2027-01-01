@@ -21,8 +21,27 @@
 //! identifiers, and winnable TechFragment rolls from tech-info.
 //! That roll evidence is complete only when the extractor scanned
 //! every host dump and parsed every TechFragment component; an
-//! import without that coverage marker is incomplete evidence and
-//! hides nothing until Item Properties and Filters is reimported.
+//! import without that coverage marker is incomplete evidence
+//! until Item Properties and Filters is reimported.
+//!
+//! Completeness is per leg, not all-or-nothing. Each leg is one
+//! imported route source (world placement, recipes, field-guide
+//! sources, blueprint records, fragment placements, tech-info
+//! shape), and a classification by absence may run when every leg
+//! it actually reads is complete. A crafted row with no blueprint
+//! record at all, no default blueprint, no field-guide source and
+//! no routed ingredient use is therefore unused even without
+//! fragment evidence: fragment rolls could only have rescued it
+//! through a blueprint record it does not have, or through a
+//! routed user, and potential routed use (a user whose own route
+//! fragment evidence could still prove) keeps it visible. A row
+//! with a scan route stays visible until the fragment leg is
+//! complete, because its fragment may be placed by a roll the
+//! old import never recorded. Raw rows likewise stay visible
+//! while placement evidence is incomplete. Every incomplete leg
+//! records why (file, marker, import section) so Crafting,
+//! Encyclopedia and Blueprints can show a reimport notice instead
+//! of presenting unclassified rows as current.
 
 use serde_json::{Map, Value};
 use std::{
@@ -49,9 +68,52 @@ const EVIDENCE_FILES: [&str; 8] = [
 ];
 const MAX_CACHED_ROOTS: usize = 4;
 
+/// Why one evidence leg is incomplete: the import section that
+/// produces it, and the file or marker that is missing, stale or
+/// malformed. Screens name the section in a reimport notice and
+/// carry the detail on hover.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EvidenceGap {
+    pub(crate) section: String,
+    pub(crate) detail: String,
+}
+
+/// One completeness flag per evidence leg. `complete` on
+/// [`Evidence`] is every leg; the crafted-row classification
+/// reads only the recipe, sourced and blueprint legs.
+#[derive(Clone, Copy, Debug, Default)]
+struct Legs {
+    placement: bool,
+    recipes: bool,
+    sourced: bool,
+    blueprint: bool,
+    fragment: bool,
+    tech_info_shape: bool,
+}
+
+impl Legs {
+    fn all(self) -> bool {
+        self.placement
+            && self.recipes
+            && self.sourced
+            && self.blueprint
+            && self.fragment
+            && self.tech_info_shape
+    }
+    /// The legs a crafted row's absence proof reads: its recipe,
+    /// field-guide sources, and blueprint records (including the
+    /// databox context marker, without which a databox route may
+    /// be missing rather than absent).
+    fn crafted(self) -> bool {
+        self.recipes && self.sourced && self.blueprint
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Evidence {
     complete: bool,
+    legs: Legs,
+    gaps: Vec<EvidenceGap>,
     placed_techs: BTreeSet<String>,
     current_recipe_techs: BTreeSet<String>,
     current_crafted_techs: BTreeSet<String>,
@@ -61,6 +123,21 @@ pub(crate) struct Evidence {
     sourced_techs: BTreeSet<String>,
     blueprint_techs: BTreeSet<String>,
     reachable_blueprint_techs: BTreeSet<String>,
+    /// Every TechType with a blueprint route record, reachable or
+    /// not, and every default blueprint. A crafted row in neither
+    /// set has no unlock route fragment evidence could prove.
+    blueprint_record_techs: BTreeSet<String>,
+    default_blueprint_techs: BTreeSet<String>,
+    /// Over-approximation of routed ingredient use and staged
+    /// Constructor routing while evidence is incomplete: a user
+    /// counts when fragment evidence could still prove its route
+    /// (a scan or analysis record), so absence of potential use
+    /// is proof no completed evidence would route the row.
+    potential_reachable_blueprint_techs: BTreeSet<String>,
+    potential_recipe_uses: BTreeSet<String>,
+    potential_staged_techs: BTreeSet<String>,
+    /// TechTypes with any crafted recipe, legacy or current.
+    crafted_recipe_techs: BTreeSet<String>,
     constructor_techs: BTreeSet<String>,
     staged_techs: BTreeSet<String>,
 }
@@ -117,7 +194,6 @@ impl Evidence {
             crate::split_data::merge_field_guide(value(3), value(4), value(5));
         let (planning, planning_parts) =
             crate::split_data::merge_planning(value(6), None, None, None);
-        let parts_complete = guide_parts.all() && planning_parts.blueprint;
         let mut evidence = Self::from_values_complete(
             value(0),
             value(1),
@@ -125,30 +201,42 @@ impl Evidence {
             (!field_guide.is_null()).then_some(&field_guide),
             (!planning.is_null()).then_some(&planning),
             value(7),
-            parts_complete,
+            (guide_parts, planning_parts),
         );
         // Manifest coherence covers exactly the files the merged
-        // evidence relied on.
-        let mut used: Vec<(&str, Option<&LoadedJson>)> = vec![
-            (EVIDENCE_FILES[0], loaded[0].as_ref()),
-            (EVIDENCE_FILES[1], loaded[1].as_ref()),
-            (EVIDENCE_FILES[2], loaded[2].as_ref()),
-            (EVIDENCE_FILES[7], loaded[7].as_ref()),
-        ];
-        for index in [3, 4, 5, 6] {
-            if loaded[index].is_some() {
-                used.push((EVIDENCE_FILES[index], loaded[index].as_ref()));
-            }
+        // evidence relied on, leg by leg: a stale tech-info file
+        // breaks only the legs that read it, a stale recipes file
+        // only the recipe leg, and so on. A manifest that does not
+        // describe this dataset at all breaks every leg.
+        let (manifest_gaps, incoherent, manifest_self_incoherent) =
+            manifest_coherence(manifest.as_ref(), stamps[0].is_some(), value(0), &loaded);
+        if manifest_self_incoherent {
+            evidence.legs = Legs::default();
+        } else {
+            let coherent = |name: &str| !incoherent.contains(name);
+            evidence.legs.placement &=
+                coherent("metadata.json") && coherent("entity-identifiers.json");
+            evidence.legs.recipes &= coherent("recipes.json");
+            evidence.legs.sourced &= coherent("food-rules.json")
+                && coherent("garden-rules.json")
+                && coherent("renewable-rules.json");
+            evidence.legs.blueprint &= coherent("blueprint-rules.json");
+            evidence.legs.fragment &= coherent("tech-info.json");
+            evidence.legs.tech_info_shape &= coherent("tech-info.json");
         }
-        if !manifest_coherent(manifest.as_ref(), stamps[0].is_some(), value(0), &used) {
-            evidence.complete = false;
-        }
+        evidence.gaps.extend(manifest_gaps);
+        evidence.complete = evidence.legs.all();
         // If any file changed while the snapshot was being read, the
         // values may come from different generations. Fail safe and do
         // not cache the unstable snapshot.
         let stable = evidence_stamps(root) == stamps;
         if !stable {
+            evidence.legs = Legs::default();
             evidence.complete = false;
+            evidence.gaps.push(EvidenceGap {
+                section: "Import Data".into(),
+                detail: "Evidence files changed while they were being read".into(),
+            });
         }
         let evidence = Arc::new(evidence);
         if stable {
@@ -173,7 +261,17 @@ impl Evidence {
             field_guide,
             planning,
             tech_info,
-            true,
+            (
+                crate::split_data::FieldGuideParts {
+                    food: true,
+                    garden: true,
+                    renewable: true,
+                },
+                crate::split_data::PlanningParts {
+                    blueprint: true,
+                    ..Default::default()
+                },
+            ),
         )
     }
 
@@ -184,18 +282,24 @@ impl Evidence {
         field_guide: Option<&Value>,
         planning: Option<&Value>,
         tech_info: Option<&Value>,
-        parts_complete: bool,
+        parts: (
+            crate::split_data::FieldGuideParts,
+            crate::split_data::PlanningParts,
+        ),
     ) -> Self {
+        let (legs, gaps) = validate_evidence(
+            metadata,
+            identifiers,
+            recipes,
+            field_guide,
+            planning,
+            tech_info,
+            parts,
+        );
         let mut evidence = Self {
-            complete: parts_complete
-                && validate_evidence(
-                    metadata,
-                    identifiers,
-                    recipes,
-                    field_guide,
-                    planning,
-                    tech_info,
-                ),
+            complete: legs.all(),
+            legs,
+            gaps,
             ..Self::default()
         };
 
@@ -323,6 +427,9 @@ impl Evidence {
                 if ingredients.is_some_and(|ingredients| ingredients.is_empty()) {
                     evidence.raw_recipe_techs.insert(tech.to_owned());
                 }
+                if ingredients.is_some_and(|ingredients| !ingredients.is_empty()) {
+                    evidence.crafted_recipe_techs.insert(tech.to_owned());
+                }
             }
         }
 
@@ -413,6 +520,7 @@ impl Evidence {
             {
                 evidence.blueprint_techs.insert(tech.to_owned());
                 evidence.reachable_blueprint_techs.insert(tech.to_owned());
+                evidence.default_blueprint_techs.insert(tech.to_owned());
             }
             if let Some(blueprints) = planning["blueprints"].as_object() {
                 // A blueprint route in the PDA tables is not proof the
@@ -489,7 +597,63 @@ impl Evidence {
                 evidence
                     .blueprint_techs
                     .extend(evidence.reachable_blueprint_techs.iter().cloned());
+                evidence
+                    .blueprint_record_techs
+                    .extend(blueprints.keys().filter(|tech| !tech.is_empty()).cloned());
+                // Potential reachability over-approximates what
+                // completing the fragment leg could prove: any
+                // scan or analysis record naming a target could
+                // turn out to be placed by a fragment roll, and
+                // compound routes chain through potential
+                // prerequisites. Event routes without a mode are
+                // potential only while the blueprint leg itself is
+                // incomplete; with that leg complete the missing
+                // mode is known-unknown, not a route.
+                let mut potential = evidence.reachable_blueprint_techs.clone();
+                loop {
+                    let mut progressed = false;
+                    for (tech, routes) in blueprints {
+                        if tech.is_empty() || potential.contains(tech) {
+                            continue;
+                        }
+                        let unlocks = routes.as_array().is_some_and(|routes| {
+                            routes.iter().any(|route| match route["kind"].as_str() {
+                                Some("scan" | "analysis") => route["tech"]
+                                    .as_str()
+                                    .is_some_and(|target| !target.is_empty()),
+                                Some("location") => true,
+                                Some("event") => {
+                                    route["mode"].as_i64() == Some(1)
+                                        || (route["mode"].is_null() && !evidence.legs.blueprint)
+                                }
+                                Some("compound") => {
+                                    route["requires"].as_array().is_some_and(|requires| {
+                                        !requires.is_empty()
+                                            && requires.iter().all(|required| {
+                                                required.as_str().is_some_and(|required| {
+                                                    potential.contains(required)
+                                                })
+                                            })
+                                    })
+                                }
+                                _ => false,
+                            })
+                        });
+                        if unlocks {
+                            potential.insert(tech.clone());
+                            progressed = true;
+                        }
+                    }
+                    if !progressed {
+                        break;
+                    }
+                }
+                evidence.potential_reachable_blueprint_techs = potential;
             }
+        }
+        if evidence.potential_reachable_blueprint_techs.is_empty() {
+            evidence.potential_reachable_blueprint_techs =
+                evidence.reachable_blueprint_techs.clone();
         }
         // No tech-info leg: a scanner record ("Blueprint
         // unlocked" / "Fragments to unlock") survives for cut
@@ -515,6 +679,45 @@ impl Evidence {
             evidence.staged_techs = evidence.constructor_techs.clone();
         }
         evidence.current_recipe_uses = routed_uses(&evidence);
+        // Potential routed use and staged routing, the same
+        // fixpoints seeded with potential blueprint reachability.
+        // A crafted row with no potential use cannot gain a routed
+        // user when the fragment leg completes, which is what
+        // makes its absence proof independent of that leg.
+        let potential_uses = |evidence: &Evidence, staged: &BTreeSet<String>| {
+            let mut routed: BTreeSet<String> = evidence
+                .sourced_techs
+                .union(&evidence.potential_reachable_blueprint_techs)
+                .chain(staged.iter())
+                .cloned()
+                .collect();
+            let mut uses = BTreeSet::new();
+            loop {
+                let mut progressed = false;
+                for (user, ingredient) in &recipe_use_edges {
+                    if routed.contains(user) && uses.insert(ingredient.clone()) {
+                        routed.insert(ingredient.clone());
+                        progressed = true;
+                    }
+                }
+                if !progressed {
+                    break;
+                }
+            }
+            uses
+        };
+        evidence.potential_staged_techs = evidence.staged_techs.clone();
+        evidence.potential_recipe_uses =
+            potential_uses(&evidence, &evidence.potential_staged_techs.clone());
+        if evidence.constructor_techs.iter().any(|tech| {
+            evidence.potential_recipe_uses.contains(tech)
+                || evidence.sourced_techs.contains(tech)
+                || evidence.potential_reachable_blueprint_techs.contains(tech)
+        }) {
+            evidence.potential_staged_techs = evidence.constructor_techs.clone();
+            evidence.potential_recipe_uses =
+                potential_uses(&evidence, &evidence.potential_staged_techs.clone());
+        }
         evidence
     }
 
@@ -543,6 +746,47 @@ impl Evidence {
             || self.current_recipe_uses.contains(tech)
     }
 
+    /// Strong route fragment evidence could still prove: sourced
+    /// already, a blueprint record whose scan target a fragment
+    /// roll could place, or use by a recipe routed that way.
+    fn has_potential_strong_route(&self, tech: &str) -> bool {
+        self.sourced_techs.contains(tech)
+            || self.potential_reachable_blueprint_techs.contains(tech)
+            || self.potential_recipe_uses.contains(tech)
+    }
+
+    /// The crafted-row absence proof that does not read fragment
+    /// or placement evidence: the recipe, sourced and blueprint
+    /// legs are complete, and the row has no blueprint record at
+    /// all, is not a default blueprint, is not field-guide
+    /// sourced, has no potential routed ingredient use, and is
+    /// not potentially staged. Completing the fragment leg
+    /// cannot rescue such a row, because every route fragment
+    /// rolls feed (a scan target, a routed user, a staged
+    /// platform) is already excluded. A row with a scan record
+    /// fails this test and stays visible until evidence is
+    /// complete.
+    fn crafted_row_is_unused_without_fragment_evidence(&self, tech: &str) -> bool {
+        self.legs.crafted()
+            && !tech.is_empty()
+            && !self.blueprint_record_techs.contains(tech)
+            && !self.default_blueprint_techs.contains(tech)
+            && !self.sourced_techs.contains(tech)
+            && !self.potential_recipe_uses.contains(tech)
+            && !self.potential_staged_techs.contains(tech)
+    }
+
+    /// TechType-level form of the crafted-row proof: the TechType
+    /// is represented by a current crafted recipe or only by
+    /// legacy crafted recipes, and the row proof above holds.
+    fn crafted_tech_is_unused_without_fragment_evidence(&self, tech: &str) -> bool {
+        self.crafted_recipe_techs.contains(tech)
+            && (self.current_crafted_techs.contains(tech)
+                || (self.legacy_recipe_techs.contains(tech)
+                    && !self.current_recipe_techs.contains(tech)))
+            && self.crafted_row_is_unused_without_fragment_evidence(tech)
+    }
+
     /// A resource with a scanner/prefab record but no recovered normal
     /// route into the world or current crafting graph.
     pub(crate) fn resource_is_unobtainable(&self, tech: &str) -> bool {
@@ -560,18 +804,22 @@ impl Evidence {
     /// cured fish carry field-guide food records and ingredient
     /// transformations even when an older import marked their
     /// recipes legacy, and labelling them unused was wrong.
-    /// Classification also requires complete evidence, because the
-    /// legacy flag itself can be an artefact of a stale or partial
-    /// import. A TechType with no recipe record at all (creature,
-    /// fragment, story object) is never classified here.
+    /// With incomplete evidence only the crafted-row proof that
+    /// does not read the incomplete legs classifies here; a
+    /// legacy flag alone does not, because the flag itself can be
+    /// an artefact of a stale or partial import. A TechType with
+    /// no recipe record at all (creature, fragment, story object)
+    /// is never classified here.
     pub(crate) fn tech_is_unused(&self, tech: &str) -> bool {
-        self.complete
-            && ((self.legacy_recipe_techs.contains(tech)
-                && !self.current_recipe_techs.contains(tech)
-                && !self.has_strong_route(tech))
-                || (self.raw_recipe_techs.contains(tech) && self.resource_is_unobtainable(tech))
-                || (self.current_crafted_techs.contains(tech)
-                    && !self.has_route_besides_own_recipe(tech)))
+        if !self.complete {
+            return self.crafted_tech_is_unused_without_fragment_evidence(tech);
+        }
+        (self.legacy_recipe_techs.contains(tech)
+            && !self.current_recipe_techs.contains(tech)
+            && !self.has_strong_route(tech))
+            || (self.raw_recipe_techs.contains(tech) && self.resource_is_unobtainable(tech))
+            || (self.current_crafted_techs.contains(tech)
+                && !self.has_route_besides_own_recipe(tech))
     }
 
     /// Whether a blueprint route to this TechType is actually
@@ -605,11 +853,15 @@ impl Evidence {
     /// Whether a material offered in a picker is unused/legacy: a
     /// legacy-only record, a raw record with no recovered route, or
     /// a crafted resource with no route besides its own recipe
-    /// existing. Positive route evidence wins, and incomplete
-    /// evidence hides nothing.
+    /// existing. Positive route evidence wins. With incomplete
+    /// evidence only the crafted-row proof that does not read the
+    /// incomplete legs hides a material.
     pub(crate) fn material_is_unused(&self, tech: &str) -> bool {
-        if !self.complete || tech.is_empty() {
+        if tech.is_empty() {
             return false;
+        }
+        if !self.complete {
+            return self.crafted_tech_is_unused_without_fragment_evidence(tech);
         }
         if self.legacy_recipe_techs.contains(tech)
             && !self.current_recipe_techs.contains(tech)
@@ -624,10 +876,35 @@ impl Evidence {
         }
     }
 
-    /// Whether the evidence snapshot is complete enough to classify
-    /// by absence at all.
+    /// Whether every evidence leg is complete.
     pub(crate) fn is_complete(&self) -> bool {
         self.complete
+    }
+
+    /// Short reimport notice for screens that classify by this
+    /// evidence, or `None` when evidence is complete. The badge
+    /// label is fixed; this is its hover text: the sections to
+    /// reimport, then the file or marker behind each gap. No
+    /// explainer paragraph on the screen itself.
+    pub(crate) fn reimport_notice(&self) -> Option<String> {
+        if self.complete {
+            return None;
+        }
+        if self.gaps.is_empty() {
+            return Some("Unused classification is incomplete.\nReimport in Import Data.".into());
+        }
+        let mut sections: Vec<&str> = Vec::new();
+        for gap in &self.gaps {
+            if !sections.contains(&gap.section.as_str()) {
+                sections.push(&gap.section);
+            }
+        }
+        let details: Vec<&str> = self.gaps.iter().map(|gap| gap.detail.as_str()).collect();
+        Some(format!(
+            "Unused classification is incomplete.\nReimport {}.\n{}",
+            sections.join(", "),
+            details.join("\n")
+        ))
     }
 
     /// A route to this TechType other than its own recipe existing:
@@ -657,14 +934,21 @@ impl Evidence {
 
     /// Crafting rows carry their own legacy flag; a current raw row can
     /// still be unused when the reachability graph finds no route to it.
-    /// As above, positive route evidence wins over the legacy flag, and
-    /// incomplete evidence never hides a row as legacy-only. A crafted
-    /// row with no route besides its own recipe is unused whether or
-    /// not the extractor flagged it legacy, matching Blueprints,
-    /// which already hide rows with no recovered unlock route.
+    /// As above, positive route evidence wins over the legacy flag. A
+    /// crafted row with no route besides its own recipe is unused
+    /// whether or not the extractor flagged it legacy, matching
+    /// Blueprints, which already hide rows with no recovered unlock
+    /// route. With incomplete evidence a crafted row still hides
+    /// when the absence proof does not read the incomplete legs
+    /// (no blueprint record, not default, not sourced, no
+    /// potential routed use); a scan-route row and every raw row
+    /// stay visible until evidence is complete.
     pub(crate) fn recipe_is_unused(&self, tech: &str, legacy: bool, has_ingredients: bool) -> bool {
-        if !self.complete || tech.is_empty() {
+        if tech.is_empty() {
             return false;
+        }
+        if !self.complete {
+            return has_ingredients && self.crafted_row_is_unused_without_fragment_evidence(tech);
         }
         if legacy && !self.has_strong_route(tech) {
             return true;
@@ -676,6 +960,23 @@ impl Evidence {
         }
     }
 
+    /// Whether a Crafting row belongs in the hidden Legacy group:
+    /// classified unused, or flagged legacy while evidence is
+    /// incomplete and no strong route (definite or potential)
+    /// rescues it. The flag alone groups only then, so a sourced
+    /// legacy row (Below Zero cooked and cured fish) and a
+    /// scan-route legacy row stay visible until evidence is
+    /// complete, under the screen's reimport notice.
+    pub(crate) fn recipe_groups_as_legacy(
+        &self,
+        tech: &str,
+        legacy: bool,
+        has_ingredients: bool,
+    ) -> bool {
+        self.recipe_is_unused(tech, legacy, has_ingredients)
+            || (legacy && !self.complete && !self.has_potential_strong_route(tech))
+    }
+
     #[cfg(test)]
     pub(crate) fn complete_for_test(
         world_techs: &[&str],
@@ -683,22 +984,40 @@ impl Evidence {
         sourced_techs: &[&str],
         blueprint_techs: &[&str],
     ) -> Self {
+        let set = |techs: &[&str]| {
+            techs
+                .iter()
+                .map(|tech| (*tech).to_owned())
+                .collect::<BTreeSet<String>>()
+        };
         Self {
             complete: true,
-            placed_techs: world_techs.iter().map(|tech| (*tech).to_owned()).collect(),
-            current_recipe_uses: current_recipe_uses
-                .iter()
-                .map(|tech| (*tech).to_owned())
-                .collect(),
+            legs: Legs {
+                placement: true,
+                recipes: true,
+                sourced: true,
+                blueprint: true,
+                fragment: true,
+                tech_info_shape: true,
+            },
+            placed_techs: set(world_techs),
+            current_recipe_uses: set(current_recipe_uses),
+            potential_recipe_uses: set(current_recipe_uses),
+            sourced_techs: set(sourced_techs),
+            blueprint_techs: set(blueprint_techs),
+            reachable_blueprint_techs: set(blueprint_techs),
+            potential_reachable_blueprint_techs: set(blueprint_techs),
+            blueprint_record_techs: set(blueprint_techs),
+            ..Self::default()
+        }
+    }
+
+    /// Incomplete evidence carrying only field-guide sources, for
+    /// screens testing that a sourced legacy row stays visible.
+    #[cfg(test)]
+    pub(crate) fn sourced_incomplete_for_test(sourced_techs: &[&str]) -> Self {
+        Self {
             sourced_techs: sourced_techs
-                .iter()
-                .map(|tech| (*tech).to_owned())
-                .collect(),
-            blueprint_techs: blueprint_techs
-                .iter()
-                .map(|tech| (*tech).to_owned())
-                .collect(),
-            reachable_blueprint_techs: blueprint_techs
                 .iter()
                 .map(|tech| (*tech).to_owned())
                 .collect(),
@@ -776,73 +1095,130 @@ fn read_bounded_bytes(path: &Path, limit: u64) -> Option<Vec<u8>> {
     (bytes.len() as u64 <= limit).then_some(bytes)
 }
 
+/// Import section that produces one evidence file, named in
+/// reimport notices. Labels match the Import Data sections.
+fn section_for_file(name: &str) -> &'static str {
+    match name {
+        "metadata.json" => "Objects and Biomes",
+        "entity-identifiers.json" | "tech-info.json" => "Item Properties and Filters",
+        "recipes.json" => "Recipes",
+        "food-rules.json" => "Food/Water",
+        "garden-rules.json" => "Garden",
+        "renewable-rules.json" => "Resource Renewal",
+        "blueprint-rules.json" => "Blueprints",
+        _ => "Import Data",
+    }
+}
+
+fn gap(section: &str, detail: String) -> EvidenceGap {
+    EvidenceGap {
+        section: section.into(),
+        detail,
+    }
+}
+
 /// When a manifest is present it must describe this dataset: supported
 /// schema, the same game as the world metadata, and, when it carries a
 /// file index, the exact size and SHA-256 of every evidence file the
-/// merged snapshot relied on. That
-/// is what stops evidence files left over from another import or game
-/// being joined as if they were one generation. A dataset with no
-/// manifest at all (an older import) is judged by schema and
-/// cross-reference coherence alone.
-fn manifest_coherent(
+/// merged snapshot relied on. That is what stops evidence files left
+/// over from another import or game being joined as if they were one
+/// generation. A dataset with no manifest at all (an older import) is
+/// judged by schema and cross-reference coherence alone. Returns the
+/// gaps to show, the evidence files that do not match the manifest
+/// (only their legs fail), and whether the manifest itself does not
+/// describe this dataset (every leg fails).
+fn manifest_coherence(
     manifest: Option<&LoadedJson>,
     manifest_present: bool,
     metadata: Option<&Value>,
-    used: &[(&str, Option<&LoadedJson>)],
-) -> bool {
+    loaded: &[Option<LoadedJson>],
+) -> (Vec<EvidenceGap>, BTreeSet<&'static str>, bool) {
     if !manifest_present {
-        return true;
+        return (Vec::new(), BTreeSet::new(), false);
     }
+    let self_gap = || {
+        (
+            vec![gap(
+                "Import Data",
+                "manifest.json does not describe this imported data".into(),
+            )],
+            BTreeSet::new(),
+            true,
+        )
+    };
     let Some(manifest) = manifest.and_then(|file| file.value.as_object()) else {
-        return false;
+        return self_gap();
     };
     if manifest.get("format_version").and_then(Value::as_u64) != Some(2) {
-        return false;
+        return self_gap();
     }
     let Some(game_id) = manifest.get("game_id").and_then(Value::as_str) else {
-        return false;
+        return self_gap();
     };
     if !matches!(game_id, "subnautica" | "below-zero") {
-        return false;
+        return self_gap();
     }
     let metadata_game = match metadata.and_then(|value| value.get("game_id")) {
         None => "subnautica",
         Some(Value::String(id)) if id.is_empty() => "subnautica",
         Some(Value::String(id)) => id.as_str(),
-        Some(_) => return false,
+        Some(_) => return self_gap(),
     };
     if metadata_game != game_id {
-        return false;
+        return self_gap();
     }
     if let Some(source) = manifest.get("source_assembly_sha256")
         && !source.as_str().is_some_and(is_sha256_hex)
     {
-        return false;
+        return self_gap();
     }
     if let Some(created) = manifest.get("created_unix")
         && created.as_u64().is_none()
     {
-        return false;
+        return self_gap();
     }
     let Some(files) = manifest.get("files") else {
-        return true;
+        return (Vec::new(), BTreeSet::new(), false);
     };
     let Some(files) = files.as_object() else {
-        return false;
+        return self_gap();
     };
-    used.iter().all(|(name, file)| {
-        let Some(file) = file else {
-            return false;
-        };
-        let Some(entry) = files.get(*name).and_then(Value::as_object) else {
-            return false;
-        };
-        entry.get("bytes").and_then(Value::as_u64) == Some(file.len)
-            && entry
-                .get("sha256")
-                .and_then(Value::as_str)
-                .is_some_and(|hash| hash.eq_ignore_ascii_case(&file.sha256))
-    })
+    // Files the merged evidence relied on: the four single files
+    // always, each split part only when present (a missing part
+    // already gaps its own section).
+    let mut gaps = Vec::new();
+    let mut incoherent = BTreeSet::new();
+    for (index, name) in EVIDENCE_FILES.iter().enumerate() {
+        let file = loaded[index].as_ref();
+        if file.is_none() && (3..=6).contains(&index) {
+            continue;
+        }
+        let matches = file.is_some_and(|file| {
+            files
+                .get(*name)
+                .and_then(Value::as_object)
+                .is_some_and(|entry| {
+                    entry.get("bytes").and_then(Value::as_u64) == Some(file.len)
+                        && entry
+                            .get("sha256")
+                            .and_then(Value::as_str)
+                            .is_some_and(|hash| hash.eq_ignore_ascii_case(&file.sha256))
+                })
+        });
+        if !matches {
+            incoherent.insert(*name);
+            // A missing file already gaps its section in
+            // validation; only a present-but-stale file needs the
+            // manifest mismatch named.
+            if file.is_some() {
+                gaps.push(gap(
+                    section_for_file(name),
+                    format!("{name} does not match manifest.json"),
+                ));
+            }
+        }
+    }
+    (gaps, incoherent, false)
 }
 
 fn is_sha256_hex(value: &str) -> bool {
@@ -908,10 +1284,15 @@ fn optional_u64(value: Option<&Value>) -> bool {
     matches!(value, None | Some(Value::Null)) || value.and_then(Value::as_u64).is_some()
 }
 
-/// Complete evidence means every file is present and every record the
-/// classifier reads has the shape its producer writes, with references
-/// between files resolving. Anything less is incomplete and hides
-/// nothing, however plausible the top-level containers look.
+/// A leg is complete only when its file is present and every
+/// record the classifier reads has the shape its producer writes,
+/// with references to the other legs resolving. Anything less is
+/// incomplete for that leg, however plausible the top-level
+/// containers look, and records why: the file or marker at fault
+/// and the import section that produces it. A leg whose
+/// cross-references cannot even be checked because the blueprint
+/// leg's TechType table is missing records no gap of its own;
+/// the blueprint gap is the remedy to show first.
 fn validate_evidence(
     metadata: Option<&Value>,
     identifiers: Option<&Value>,
@@ -919,39 +1300,170 @@ fn validate_evidence(
     field_guide: Option<&Value>,
     planning: Option<&Value>,
     tech_info: Option<&Value>,
-) -> bool {
-    let (
-        Some(metadata),
-        Some(identifiers),
-        Some(recipes),
-        Some(field_guide),
-        Some(planning),
-        Some(tech_info),
-    ) = (
-        metadata,
-        identifiers,
-        recipes,
-        field_guide,
-        planning,
-        tech_info,
-    )
-    else {
-        return false;
+    parts: (
+        crate::split_data::FieldGuideParts,
+        crate::split_data::PlanningParts,
+    ),
+) -> (Legs, Vec<EvidenceGap>) {
+    let (guide_parts, planning_parts) = parts;
+    let mut legs = Legs::default();
+    let mut gaps = Vec::new();
+    let missing = |name: &str| {
+        gap(
+            section_for_file(name),
+            format!("{name} is missing or unreadable"),
+        )
     };
-    let Some(metadata_info) = validate_metadata(metadata) else {
-        return false;
+    let invalid = |name: &str| {
+        gap(
+            section_for_file(name),
+            format!("{name} is incomplete or out of date"),
+        )
     };
-    let Some(tech_ids) = validate_planning(planning) else {
-        return false;
+
+    let metadata_info = match metadata {
+        None => {
+            gaps.push(missing("metadata.json"));
+            None
+        }
+        Some(metadata) => match validate_metadata(metadata) {
+            Some(info) => Some(info),
+            None => {
+                gaps.push(invalid("metadata.json"));
+                None
+            }
+        },
     };
-    metadata_info
-        .techs
-        .iter()
-        .all(|tech| tech_ids.contains(tech))
-        && validate_identifiers(identifiers, &metadata_info.ids, &tech_ids)
-        && validate_recipes(recipes, &tech_ids)
-        && validate_field_guide(field_guide, &tech_ids)
-        && validate_tech_info(tech_info, &metadata_info.ids, &tech_ids)
+    // The TechType table is read by every other leg's
+    // cross-references, so planning structure is validated apart
+    // from the databox marker that completes the blueprint leg.
+    let (tech_ids, databox_context) = match planning {
+        None => {
+            if planning_parts.blueprint {
+                gaps.push(invalid("blueprint-rules.json"));
+            } else {
+                gaps.push(missing("blueprint-rules.json"));
+            }
+            (None, false)
+        }
+        Some(planning) => {
+            let (tech_ids, databox_context) = validate_planning(planning);
+            if tech_ids.is_none() {
+                gaps.push(invalid("blueprint-rules.json"));
+            } else if !databox_context {
+                gaps.push(gap(
+                    section_for_file("blueprint-rules.json"),
+                    "blueprint-rules.json has no databox_sites_present marker".into(),
+                ));
+            }
+            (tech_ids, databox_context)
+        }
+    };
+    legs.blueprint = planning_parts.blueprint && tech_ids.is_some() && databox_context;
+
+    legs.placement = match (identifiers, &metadata_info, &tech_ids) {
+        (None, _, _) => {
+            gaps.push(missing("entity-identifiers.json"));
+            false
+        }
+        (Some(identifiers), Some(metadata_info), Some(tech_ids)) => {
+            let covered = metadata_info
+                .techs
+                .iter()
+                .all(|tech| tech_ids.contains(tech));
+            if !covered {
+                gaps.push(gap(
+                    section_for_file("blueprint-rules.json"),
+                    "blueprint-rules.json tech_ids do not cover metadata.json".into(),
+                ));
+            }
+            let valid = validate_identifiers(identifiers, &metadata_info.ids, tech_ids);
+            if !valid {
+                gaps.push(invalid("entity-identifiers.json"));
+            }
+            covered && valid
+        }
+        _ => false,
+    };
+
+    legs.recipes = match (recipes, &tech_ids) {
+        (None, _) => {
+            gaps.push(missing("recipes.json"));
+            false
+        }
+        (Some(recipes), Some(tech_ids)) => {
+            let valid = validate_recipes(recipes, tech_ids);
+            if !valid {
+                gaps.push(invalid("recipes.json"));
+            }
+            valid
+        }
+        _ => false,
+    };
+
+    for (present, name) in [
+        (guide_parts.food, "food-rules.json"),
+        (guide_parts.garden, "garden-rules.json"),
+        (guide_parts.renewable, "renewable-rules.json"),
+    ] {
+        if !present {
+            gaps.push(missing(name));
+        }
+    }
+    legs.sourced = guide_parts.all()
+        && match (field_guide, &tech_ids) {
+            (Some(field_guide), Some(tech_ids)) => {
+                let valid = validate_field_guide(field_guide, tech_ids);
+                if !valid {
+                    gaps.push(gap(
+                        "Food/Water, Garden, Resource Renewal",
+                        "food-rules.json, garden-rules.json and renewable-rules.json are incomplete or out of date"
+                            .into(),
+                    ));
+                }
+                valid
+            }
+            _ => false,
+        };
+
+    match tech_info {
+        None => gaps.push(missing("tech-info.json")),
+        Some(tech_info) => {
+            legs.tech_info_shape = match (&metadata_info, &tech_ids) {
+                (Some(metadata_info), Some(_)) => {
+                    let valid = validate_tech_info_shape(tech_info, &metadata_info.ids);
+                    if !valid {
+                        gaps.push(invalid("tech-info.json"));
+                    }
+                    valid
+                }
+                _ => false,
+            };
+            legs.fragment = match (&metadata_info, &tech_ids) {
+                (Some(metadata_info), Some(tech_ids)) => {
+                    match validate_fragment_placements(tech_info, &metadata_info.ids, tech_ids) {
+                        FragmentPlacements::Complete => true,
+                        FragmentPlacements::MarkerMissing => {
+                            gaps.push(gap(
+                                section_for_file("tech-info.json"),
+                                "tech-info.json has no fragment_placements marker".into(),
+                            ));
+                            false
+                        }
+                        FragmentPlacements::Incomplete => {
+                            gaps.push(gap(
+                                section_for_file("tech-info.json"),
+                                "tech-info.json fragment_placements coverage is incomplete".into(),
+                            ));
+                            false
+                        }
+                    }
+                }
+                _ => false,
+            };
+        }
+    }
+    (legs, gaps)
 }
 
 struct MetadataInfo {
@@ -1087,7 +1599,15 @@ fn validate_identifiers(
     resolved > 0
 }
 
-fn validate_planning(value: &Value) -> Option<BTreeSet<String>> {
+/// Planning structure and, separately, the databox context
+/// marker. The TechType table cross-checks the other legs even
+/// when the marker is missing; only the blueprint leg needs it.
+fn validate_planning(value: &Value) -> (Option<BTreeSet<String>>, bool) {
+    let databox_context = value.get("databox_sites_present").and_then(Value::as_bool) == Some(true);
+    (validate_planning_structure(value), databox_context)
+}
+
+fn validate_planning_structure(value: &Value) -> Option<BTreeSet<String>> {
     let planning = object(value)?;
     if planning.get("schema_version").and_then(Value::as_u64) != Some(1) {
         return None;
@@ -1130,15 +1650,8 @@ fn validate_planning(value: &Value) -> Option<BTreeSet<String>> {
         return None;
     }
     // Without overlay databox context, databox unlock routes may
-    // be missing rather than absent, so the evidence cannot prove
-    // a menu-listed upgrade unobtainable.
-    if planning
-        .get("databox_sites_present")
-        .and_then(Value::as_bool)
-        != Some(true)
-    {
-        return None;
-    }
+    // be missing rather than absent; that marker completes the
+    // blueprint leg in validate_planning, not this structure.
     let blueprints = planning.get("blueprints")?.as_object()?;
     if blueprints.is_empty() {
         return None;
@@ -1454,11 +1967,10 @@ fn validate_field_guide(value: &Value, tech_ids: &BTreeSet<String>) -> bool {
     true
 }
 
-fn validate_tech_info(
-    value: &Value,
-    metadata_ids: &BTreeSet<String>,
-    tech_ids: &BTreeSet<String>,
-) -> bool {
+/// Tech-info record shape, apart from fragment placements: an
+/// old import's by_entity/by_tech tables are this leg, and it
+/// can be complete while the fragment marker is absent.
+fn validate_tech_info_shape(value: &Value, metadata_ids: &BTreeSet<String>) -> bool {
     let Some(info) = object(value) else {
         return false;
     };
@@ -1502,14 +2014,43 @@ fn validate_tech_info(
             .is_some_and(|sizes| sizes.len() >= 2 && sizes.iter().all(&size_pair)),
         _ => scalar(value),
     };
-    // Fragment placement coverage, like databox_sites_present in
-    // planning evidence: without it, rolled placement may be
-    // missing rather than absent, so the evidence is incomplete
-    // and hides nothing. An old import has no marker at all and
-    // fails safe the same way until reimport. The counts must
-    // cover this metadata generation exactly.
+    by_entity.values().chain(by_tech.values()).all(|record| {
+        record.as_object().is_some_and(|record| {
+            record.iter().all(|(field, value)| {
+                !field.is_empty()
+                    && field_shape(field, value)
+                    && (!matches!(field.as_str(), "Blueprint unlocked" | "Fragments to unlock")
+                        || nonempty_string(Some(value)))
+            })
+        })
+    }) && by_tech.keys().all(|tech| !tech.is_empty())
+}
+
+enum FragmentPlacements {
+    Complete,
+    /// No fragment_placements object at all: tech-info predates
+    /// the marker, so rolled placement was never recorded.
+    MarkerMissing,
+    /// Marker present but coverage or records do not cover this
+    /// metadata generation exactly.
+    Incomplete,
+}
+
+/// Fragment placement coverage, like databox_sites_present in
+/// planning evidence: without it, rolled placement may be
+/// missing rather than absent, so scan-route and raw rows stay
+/// visible until Item Properties and Filters is reimported. The
+/// counts must cover this metadata generation exactly.
+fn validate_fragment_placements(
+    value: &Value,
+    metadata_ids: &BTreeSet<String>,
+    tech_ids: &BTreeSet<String>,
+) -> FragmentPlacements {
+    let Some(info) = object(value) else {
+        return FragmentPlacements::Incomplete;
+    };
     let Some(placements) = info.get("fragment_placements").and_then(Value::as_object) else {
-        return false;
+        return FragmentPlacements::MarkerMissing;
     };
     if placements.get("coverage_complete").and_then(Value::as_bool) != Some(true)
         || placements.get("hosts_total").and_then(Value::as_u64) != Some(metadata_ids.len() as u64)
@@ -1521,10 +2062,10 @@ fn validate_tech_info(
             .and_then(Value::as_array)
             .is_none_or(|failures| !failures.is_empty())
     {
-        return false;
+        return FragmentPlacements::Incomplete;
     }
     let Some(records) = placements.get("records").and_then(Value::as_array) else {
-        return false;
+        return FragmentPlacements::Incomplete;
     };
     let outcome = |value: &Value| {
         let Some(outcome) = value.as_object() else {
@@ -1536,7 +2077,7 @@ fn validate_tech_info(
                 .and_then(Value::as_str)
                 .is_some_and(|tech| tech_ids.contains(tech))
     };
-    if !records.iter().all(|record| {
+    if records.iter().all(|record| {
         let Some(record) = record.as_object() else {
             return false;
         };
@@ -1562,18 +2103,10 @@ fn validate_tech_info(
                 None => false,
             }
     }) {
-        return false;
+        FragmentPlacements::Complete
+    } else {
+        FragmentPlacements::Incomplete
     }
-    by_entity.values().chain(by_tech.values()).all(|record| {
-        record.as_object().is_some_and(|record| {
-            record.iter().all(|(field, value)| {
-                !field.is_empty()
-                    && field_shape(field, value)
-                    && (!matches!(field.as_str(), "Blueprint unlocked" | "Fragments to unlock")
-                        || nonempty_string(Some(value)))
-            })
-        })
-    }) && by_tech.keys().all(|tech| !tech.is_empty())
 }
 
 /// SHA-256 for manifest coherence. Atlas has no hashing dependency, and
@@ -1957,37 +2490,207 @@ mod tests {
     }
 
     #[test]
-    fn missing_fragment_coverage_hides_nothing() {
+    fn missing_fragment_coverage_hides_only_no_blueprint_crafted_rows() {
         // An old import has no fragment_placements marker; an
         // incomplete-coverage import has one saying so. Both are
-        // incomplete evidence: nothing is classified by absence
-        // until Item Properties and Filters is reimported.
-        for mutate in [
-            |values: &mut [Value; 6]| {
-                values[5]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("fragment_placements");
-            },
-            |values: &mut [Value; 6]| {
-                values[5]["fragment_placements"]["coverage_complete"] = serde_json::json!(false);
-            },
-            |values: &mut [Value; 6]| {
-                values[5]["fragment_placements"]["hosts_scanned"] = serde_json::json!(1);
-            },
-            |values: &mut [Value; 6]| {
-                values[5]["fragment_placements"]["records"][0]["host"] =
-                    serde_json::json!("other-game-host");
-            },
+        // incomplete evidence naming Item Properties and Filters
+        // for reimport. Raw rows stay visible, because a fragment
+        // roll could place them. Crafted rows with no blueprint
+        // record at all still hide: completing the fragment leg
+        // cannot rescue a row with no unlock route, no source
+        // and no routed user.
+        for (mutate, detail) in [
+            (
+                (|values: &mut [Value; 6]| {
+                    values[5]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("fragment_placements");
+                }) as fn(&mut [Value; 6]),
+                "tech-info.json has no fragment_placements marker",
+            ),
+            (
+                |values: &mut [Value; 6]| {
+                    values[5]["fragment_placements"]["coverage_complete"] =
+                        serde_json::json!(false);
+                },
+                "tech-info.json fragment_placements coverage is incomplete",
+            ),
+            (
+                |values: &mut [Value; 6]| {
+                    values[5]["fragment_placements"]["hosts_scanned"] = serde_json::json!(1);
+                },
+                "tech-info.json fragment_placements coverage is incomplete",
+            ),
+            (
+                |values: &mut [Value; 6]| {
+                    values[5]["fragment_placements"]["records"][0]["host"] =
+                        serde_json::json!("other-game-host");
+                },
+                "tech-info.json fragment_placements coverage is incomplete",
+            ),
         ] {
             let mut values = valid_values();
             mutate(&mut values);
             let evidence = evidence_from(&values);
             assert!(!evidence.complete);
+            assert_eq!(
+                evidence.gaps,
+                [EvidenceGap {
+                    section: "Item Properties and Filters".into(),
+                    detail: detail.into(),
+                }]
+            );
+            let notice = evidence.reimport_notice().unwrap();
+            assert!(
+                notice.contains("Reimport Item Properties and Filters."),
+                "{notice}"
+            );
+            assert!(notice.contains(detail), "{notice}");
             assert!(!evidence.resource_is_unobtainable("OrphanOre"));
-            assert!(!evidence.tech_is_unused("LegacyThing"));
-            assert!(!evidence.recipe_is_unused("CraftedOre", false, true));
+            assert!(!evidence.recipe_is_unused("OrphanOre", false, false));
+            assert!(evidence.recipe_is_unused("CraftedOre", false, true));
+            assert!(evidence.tech_is_unused("CraftedOre"));
+            assert!(evidence.material_is_unused("CraftedOre"));
+            assert!(evidence.recipe_is_unused("LegacyThing", true, true));
+            assert!(evidence.tech_is_unused("LegacyThing"));
+            // Routed and sourced rows are untouched.
+            assert!(!evidence.recipe_is_unused("CurrentThing", false, true));
+            assert!(!evidence.recipe_is_unused("SourcedOre", false, false));
         }
+        // Complete evidence carries no notice.
+        assert!(evidence().reimport_notice().is_none());
+    }
+
+    #[test]
+    fn old_shape_tech_info_keeps_scan_default_sourced_and_potentially_used_rows() {
+        // Old-shape tech-info fixture: by_entity/by_tech present,
+        // no fragment_placements marker. Only the crafted row
+        // with no blueprint record, no default, no source and no
+        // potential routed use hides.
+        let mut values = valid_values();
+        // Scan-route crafted row and a crafted ingredient only it
+        // uses: fragment evidence could place the scan target,
+        // routing both.
+        for (tech, id) in [
+            ("ScanThing", 20),
+            ("ScanIngredient", 21),
+            ("ScanFragment", 22),
+        ] {
+            values[4]["tech_ids"][tech] = serde_json::json!(id);
+            values[4]["names"][tech] = serde_json::json!(tech);
+        }
+        values[2].as_array_mut().unwrap().extend([
+            serde_json::json!({"id": "scan_ingredient", "name": "Scan Ingredient",
+                "tech_type": "ScanIngredient", "category": "Materials", "legacy": false,
+                "ingredients": [{"item": "placed", "quantity": 1}]}),
+            serde_json::json!({"id": "scan_thing", "name": "Scan Thing",
+                "tech_type": "ScanThing", "category": "Tools", "legacy": false,
+                "ingredients": [{"item": "scan_ingredient", "quantity": 1}]}),
+        ]);
+        values[4]["blueprints"]["ScanThing"] = serde_json::json!([
+            {"kind": "scan", "tech": "ScanFragment", "is_fragment": true}
+        ]);
+        // Default-blueprint and sourced crafted rows.
+        values[4]["default_blueprints"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!("CraftedOre"));
+        let mut old_shape = values.clone();
+        old_shape[5]
+            .as_object_mut()
+            .unwrap()
+            .remove("fragment_placements");
+        let evidence = evidence_from(&old_shape);
+        assert!(!evidence.complete);
+        assert!(!evidence.recipe_is_unused("ScanThing", false, true));
+        assert!(!evidence.tech_is_unused("ScanThing"));
+        assert!(!evidence.recipe_is_unused("ScanIngredient", false, true));
+        assert!(!evidence.tech_is_unused("ScanIngredient"));
+        assert!(!evidence.material_is_unused("ScanIngredient"));
+        // Default blueprint rescues the otherwise-unrouted row.
+        assert!(!evidence.recipe_is_unused("CraftedOre", false, true));
+        // With the marker restored and the fragment placed
+        // nowhere, both scan rows classify unused.
+        let evidence = evidence_from(&values);
+        assert!(evidence.complete);
+        assert!(evidence.recipe_is_unused("ScanThing", false, true));
+        assert!(evidence.recipe_is_unused("ScanIngredient", false, true));
+
+        // A sourced crafted row stays even with no blueprint
+        // record: drop the default again and source CraftedOre.
+        let mut sourced = old_shape;
+        sourced[4]["default_blueprints"] = serde_json::json!(["PlacedOre"]);
+        sourced[3]["resources"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "tech": "CraftedOre", "name": "Crafted Ore",
+                "category": "regrow", "source": ["FruitPlant"]
+            }));
+        sourced[3]["coverage"]["resources"] = serde_json::json!(3);
+        sourced[3]["coverage"]["resource_rules"] = serde_json::json!(2);
+        let evidence = evidence_from(&sourced);
+        assert!(!evidence.complete);
+        assert!(!evidence.recipe_is_unused("CraftedOre", false, true));
+        assert!(!evidence.tech_is_unused("CraftedOre"));
+    }
+
+    #[test]
+    fn incomplete_legs_name_their_import_sections() {
+        // Missing databox marker: blueprint leg incomplete, so
+        // even a no-record crafted row stays visible, and the
+        // gap names Blueprints and the marker.
+        let mut values = valid_values();
+        values[4]["databox_sites_present"] = serde_json::json!(false);
+        let evidence = evidence_from(&values);
+        assert!(!evidence.complete);
+        assert_eq!(
+            evidence.gaps,
+            [EvidenceGap {
+                section: "Blueprints".into(),
+                detail: "blueprint-rules.json has no databox_sites_present marker".into(),
+            }]
+        );
+        assert!(!evidence.recipe_is_unused("CraftedOre", false, true));
+
+        // Missing field-guide part: sourced leg incomplete, gap
+        // names that part's section, crafted rows stay visible.
+        let values = valid_values();
+        let evidence = Evidence::from_values_complete(
+            Some(&values[0]),
+            Some(&values[1]),
+            Some(&values[2]),
+            Some(&values[3]),
+            Some(&values[4]),
+            Some(&values[5]),
+            (
+                crate::split_data::FieldGuideParts {
+                    food: true,
+                    garden: true,
+                    renewable: false,
+                },
+                crate::split_data::PlanningParts {
+                    blueprint: true,
+                    ..Default::default()
+                },
+            ),
+        );
+        assert!(!evidence.complete);
+        assert_eq!(
+            evidence.gaps,
+            [EvidenceGap {
+                section: "Resource Renewal".into(),
+                detail: "renewable-rules.json is missing or unreadable".into(),
+            }]
+        );
+        assert!(!evidence.recipe_is_unused("CraftedOre", false, true));
+        assert!(
+            evidence
+                .reimport_notice()
+                .unwrap()
+                .contains("Reimport Resource Renewal.")
+        );
     }
 
     #[test]
@@ -2076,56 +2779,128 @@ mod tests {
         assert!(!evidence.tech_is_unused("LegacyThing"));
         assert!(!evidence.recipe_is_unused("LegacyThing", true, true));
 
-        let mutations: Vec<fn(&mut [Value; 6])> = vec![
-            |values| values[0]["types"][0]["tech"] = serde_json::json!(7),
-            |values| values[0]["candidates"]["0"][0]["entity"] = serde_json::json!(99),
-            |values| values[1]["placed"]["tech_name"] = serde_json::json!(["PlacedOre"]),
-            |values| values[2][0]["ingredients"] = serde_json::json!([{"item": "placed"}]),
-            |values| values[2][0]["legacy"] = serde_json::json!("false"),
-            |values| values[3]["foods"][0]["tech"] = serde_json::json!(null),
-            |values| values[3]["coverage"]["foods"] = serde_json::json!(99),
-            |values| {
-                values[4]["blueprints"]["CurrentThing"][0]["kind"] = serde_json::json!("future")
-            },
-            |values| values[4]["schema_version"] = serde_json::json!(2),
-            |values| values[5]["by_tech"]["FragmentOre"] = serde_json::json!(["nested"]),
+        // Per leg: malformation in a leg the crafted-row proof
+        // reads (recipes, field guide, blueprints) keeps crafted
+        // rows visible; malformation only in placement or
+        // tech-info shape does not, because that proof never
+        // reads those legs. Raw rows stay visible either way.
+        type Mutation = (fn(&mut [Value; 6]), bool);
+        let mutations: Vec<Mutation> = vec![
+            (
+                |values| values[0]["types"][0]["tech"] = serde_json::json!(7),
+                true,
+            ),
+            (
+                |values| values[0]["candidates"]["0"][0]["entity"] = serde_json::json!(99),
+                true,
+            ),
+            (
+                |values| values[1]["placed"]["tech_name"] = serde_json::json!(["PlacedOre"]),
+                true,
+            ),
+            (
+                |values| values[2][0]["ingredients"] = serde_json::json!([{"item": "placed"}]),
+                false,
+            ),
+            (
+                |values| values[2][0]["legacy"] = serde_json::json!("false"),
+                false,
+            ),
+            (
+                |values| values[3]["foods"][0]["tech"] = serde_json::json!(null),
+                false,
+            ),
+            (
+                |values| values[3]["coverage"]["foods"] = serde_json::json!(99),
+                false,
+            ),
+            (
+                |values| {
+                    values[4]["blueprints"]["CurrentThing"][0]["kind"] = serde_json::json!("future")
+                },
+                false,
+            ),
+            (
+                |values| values[4]["schema_version"] = serde_json::json!(2),
+                false,
+            ),
+            (
+                |values| values[5]["by_tech"]["FragmentOre"] = serde_json::json!(["nested"]),
+                true,
+            ),
         ];
-        for mutate in mutations {
+        for (mutate, crafted_hides) in mutations {
             let mut values = valid_values();
             mutate(&mut values);
             let evidence = evidence_from(&values);
             assert!(!evidence.complete);
+            assert!(!evidence.gaps.is_empty());
             assert!(!evidence.resource_is_unobtainable("OrphanOre"));
-            assert!(!evidence.tech_is_unused("LegacyThing"));
+            assert_eq!(evidence.tech_is_unused("LegacyThing"), crafted_hides);
+            assert_eq!(
+                evidence.recipe_is_unused("CraftedOre", false, true),
+                crafted_hides
+            );
         }
     }
 
     #[test]
     fn stale_cross_references_are_incomplete() {
-        let mutations: Vec<fn(&mut [Value; 6])> = vec![
-            |values| {
-                values[1].as_object_mut().unwrap().remove("candidate");
-            },
-            |values| values[1]["placed"]["tech_name"] = serde_json::json!("OtherGameTech"),
-            |values| values[2][5]["ingredients"][0]["item"] = serde_json::json!("missing"),
-            |values| values[2][0]["tech_type"] = serde_json::json!("OtherGameTech"),
-            |values| values[3]["resources"][0]["tech"] = serde_json::json!("OtherGameTech"),
-            |values| {
-                values[4]["blueprints"]["OtherGameTech"] =
-                    serde_json::json!([{"kind": "scan", "tech": "PlacedOre"}]);
-            },
-            |values| {
-                values[5]["by_entity"]["other-game-entity"] =
-                    serde_json::json!({"Harvest method": "Pick"});
-            },
+        // Same per-leg rule as malformation: a stale reference in
+        // a leg the crafted-row proof reads keeps crafted rows
+        // visible; one only in placement or tech-info shape does
+        // not. Raw rows stay visible either way.
+        type Mutation = (fn(&mut [Value; 6]), bool);
+        let mutations: Vec<Mutation> = vec![
+            (
+                |values| {
+                    values[1].as_object_mut().unwrap().remove("candidate");
+                },
+                true,
+            ),
+            (
+                |values| values[1]["placed"]["tech_name"] = serde_json::json!("OtherGameTech"),
+                true,
+            ),
+            (
+                |values| values[2][5]["ingredients"][0]["item"] = serde_json::json!("missing"),
+                false,
+            ),
+            (
+                |values| values[2][0]["tech_type"] = serde_json::json!("OtherGameTech"),
+                false,
+            ),
+            (
+                |values| values[3]["resources"][0]["tech"] = serde_json::json!("OtherGameTech"),
+                false,
+            ),
+            (
+                |values| {
+                    values[4]["blueprints"]["OtherGameTech"] =
+                        serde_json::json!([{"kind": "scan", "tech": "PlacedOre"}]);
+                },
+                false,
+            ),
+            (
+                |values| {
+                    values[5]["by_entity"]["other-game-entity"] =
+                        serde_json::json!({"Harvest method": "Pick"});
+                },
+                true,
+            ),
         ];
-        for mutate in mutations {
+        for (mutate, crafted_hides) in mutations {
             let mut values = valid_values();
             mutate(&mut values);
             let evidence = evidence_from(&values);
             assert!(!evidence.complete);
+            assert!(!evidence.gaps.is_empty());
             assert!(!evidence.resource_is_unobtainable("OrphanOre"));
-            assert!(!evidence.tech_is_unused("LegacyThing"));
+            assert_eq!(evidence.tech_is_unused("LegacyThing"), crafted_hides);
+            assert_eq!(
+                evidence.recipe_is_unused("CraftedOre", false, true),
+                crafted_hides
+            );
         }
     }
 
@@ -2211,6 +2986,35 @@ mod tests {
         // A legacy recipe with no positive route stays unused.
         assert!(evidence.tech_is_unused("OldThing"));
         assert!(evidence.recipe_is_unused("OldThing", true, true));
+
+        // Old-shape tech-info (no fragment_placements marker):
+        // sourced cooked and cured fish stay visible and out of
+        // the Legacy group, while the unrouted legacy crafted
+        // row hides on the legs that are complete.
+        let mut old_tech_info = tech_info.clone();
+        old_tech_info
+            .as_object_mut()
+            .unwrap()
+            .remove("fragment_placements");
+        let evidence = Evidence::from_values(
+            Some(&metadata),
+            Some(&identifiers),
+            Some(&recipes),
+            Some(&field_guide),
+            Some(&planning),
+            Some(&old_tech_info),
+        );
+        assert!(!evidence.complete);
+        for tech in ["CookedFish", "CuredFish"] {
+            assert!(!evidence.tech_is_unused(tech), "{tech}");
+            assert!(!evidence.recipe_is_unused(tech, true, true), "{tech}");
+            assert!(
+                !evidence.recipe_groups_as_legacy(tech, true, true),
+                "{tech}"
+            );
+        }
+        assert!(evidence.tech_is_unused("OldThing"));
+        assert!(evidence.recipe_groups_as_legacy("OldThing", true, true));
     }
 
     #[test]
@@ -2400,8 +3204,66 @@ mod tests {
             assert!(!evidence.material_is_unused(tech), "{tech}");
         }
 
-        // Malformed size shapes are still incomplete evidence:
-        // classification by absence hides nothing on them.
+        // The same import with old-shape tech-info (no
+        // fragment_placements marker): the unflagged cut recipes
+        // with no blueprint record hide now, the scan-route cut
+        // recipe and the raw materials stay visible until Item
+        // Properties and Filters is reimported, and every routed
+        // control stays visible.
+        let mut old_shape = values.clone();
+        old_shape[5]
+            .as_object_mut()
+            .unwrap()
+            .remove("fragment_placements");
+        let evidence = evidence_from(&old_shape);
+        assert!(!evidence.complete);
+        assert_eq!(
+            evidence.gaps,
+            [EvidenceGap {
+                section: "Item Properties and Filters".into(),
+                detail: "tech-info.json has no fragment_placements marker".into(),
+            }]
+        );
+        for tech in [
+            "PowerGlide",
+            "LithiumIonBattery",
+            "Thermometer",
+            "Terraformer",
+            "Centrifuge",
+        ] {
+            assert!(evidence.recipe_is_unused(tech, false, true), "{tech}");
+            assert!(
+                evidence.recipe_groups_as_legacy(tech, false, true),
+                "{tech}"
+            );
+            assert!(evidence.tech_is_unused(tech), "{tech}");
+            assert!(evidence.material_is_unused(tech), "{tech}");
+        }
+        // Scan record: its fragment may be roll-placed in the
+        // evidence the old import never recorded.
+        assert!(!evidence.recipe_is_unused("Transfuser", false, true));
+        assert!(!evidence.recipe_groups_as_legacy("Transfuser", false, true));
+        assert!(!evidence.tech_is_unused("Transfuser"));
+        for tech in ["ReefbackShell", "ReefbackAdvancedStructure"] {
+            assert!(!evidence.recipe_is_unused(tech, false, false), "{tech}");
+            assert!(!evidence.tech_is_unused(tech), "{tech}");
+        }
+        for tech in [
+            "UltraGlideFins",
+            "SwimChargeFins",
+            "PlasteelTank",
+            "HighCapacityTank",
+            "RocketBase",
+            "RocketStage1",
+            "RocketStage2",
+            "RocketStage3",
+        ] {
+            assert!(!evidence.recipe_is_unused(tech, false, true), "{tech}");
+            assert!(!evidence.tech_is_unused(tech), "{tech}");
+        }
+
+        // Malformed size shapes are still incomplete evidence for
+        // the tech-info shape leg.
         for malformed in [
             serde_json::json!({"item_size": [0, 2]}),
             serde_json::json!({"item_size": "2x2"}),
@@ -2510,6 +3372,17 @@ mod tests {
         assert!(!Arc::ptr_eq(&first, &stale));
         assert!(!stale.complete);
         assert!(!stale.resource_is_unobtainable("OrphanOre"));
+        // The stale file is recipes.json, so the recipe leg
+        // fails and crafted rows stay visible; the gap names
+        // the Recipes section and the manifest mismatch.
+        assert_eq!(
+            stale.gaps,
+            [EvidenceGap {
+                section: "Recipes".into(),
+                detail: "recipes.json does not match manifest.json".into(),
+            }]
+        );
+        assert!(!stale.recipe_is_unused("CraftedOre", false, true));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2534,11 +3407,18 @@ mod tests {
         let evidence = Evidence::load_cached(&root);
         assert!(evidence.complete);
         assert!(evidence.resource_is_unobtainable("OrphanOre"));
-        // A missing part hides nothing, however coherent the rest.
+        // A missing part breaks its leg, however coherent the
+        // rest: sourced evidence is incomplete, so crafted rows
+        // stay visible and the gap names the missing section.
         std::fs::remove_file(root.join("renewable-rules.json")).unwrap();
         let evidence = Evidence::load_cached(&root);
         assert!(!evidence.complete);
         assert!(!evidence.resource_is_unobtainable("OrphanOre"));
+        assert!(!evidence.recipe_is_unused("CraftedOre", false, true));
+        assert!(evidence.gaps.iter().any(|gap| {
+            gap.section == "Resource Renewal"
+                && gap.detail == "renewable-rules.json is missing or unreadable"
+        }));
         std::fs::remove_dir_all(root).unwrap();
     }
 

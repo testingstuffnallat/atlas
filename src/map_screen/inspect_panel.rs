@@ -501,7 +501,11 @@ impl Atlas {
                 .default_open(default_open)
                 .show(ui, |ui| body(ui, self));
         } else {
-            ui.strong(&title);
+            // An empty title is a grid under a shared heading
+            // (merged planter sections); no heading of its own.
+            if !title.is_empty() {
+                ui.strong(&title);
+            }
             body(ui, self);
         }
         clicked
@@ -521,23 +525,24 @@ impl Atlas {
         if host_id.is_empty() {
             return Vec::new();
         }
+        let structure_ids: BTreeSet<&str> = self
+            .save_map
+            .structures
+            .iter()
+            .map(|structure| structure.id.as_str())
+            .collect();
         let containers: Vec<&Value> = self
             .snapshot_containers()
             .iter()
             .filter(|container| {
-                // Host itself or a descendant host node (scanner
-                // functionality, containment planter). For a
-                // structure, only containers it owns: a docked
-                // vehicle's storage has the Cyclops in its
-                // ancestor chain but belongs to the vehicle.
-                let host_match = text(container, "host_id") == host_id
-                    || ancestor_ids(container).iter().any(|id| id == host_id);
-                if owner_match {
-                    let owner = text(container, "owner_id");
-                    owner == host_id || (host_match && owner.is_empty())
-                } else {
-                    host_match
-                }
+                container_belongs_to_host(
+                    &text(container, "host_id"),
+                    &ancestor_ids(container),
+                    &text(container, "owner_id"),
+                    host_id,
+                    owner_match,
+                    &structure_ids,
+                )
             })
             .collect();
         let all_items = self.snapshot_items();
@@ -562,7 +567,7 @@ impl Atlas {
                 .find(|object| object.id == host_id)
                 .map(|object| object.tech.clone())
                 .unwrap_or_default();
-            let code = size_override.or_else(|| code_container(&tech, ""));
+            let code = code_size(&tech, "", size_override);
             let size = resolve_container_size(&self.tech_info, &tech, code);
             return vec![StorageSection {
                 title: "Storage".to_owned(),
@@ -603,7 +608,7 @@ impl Atlas {
                     .collect();
                 let tech = text(container, "tech");
                 let component = text(container, "component");
-                let code = size_override.or_else(|| code_container(&tech, &component));
+                let code = code_size(&tech, &component, size_override);
                 let capacity = container["capacity"].as_u64();
                 let size = if capacity.is_some() {
                     None
@@ -642,29 +647,55 @@ impl Atlas {
     ) {
         let mut clicked = None;
         // Creature capacity first, then plant placement, then
-        // ordinary storage (alien containment shows both).
-        let mut ordered: Vec<&StorageSection> = sections.iter().collect();
-        ordered.sort_by_key(|section| {
-            if section.capacity.is_some() {
-                0
-            } else if section.planter {
-                1
-            } else {
-                2
+        // ordinary storage (alien containment shows both). The
+        // large-room containment has two planter containers:
+        // one Plants heading over both grids, never two headings.
+        for group in storage_render_groups(sections) {
+            let merged_planter = group.len() > 1 && sections[group[0]].planter;
+            if merged_planter {
+                let salt = sections[group[0]].salt.clone();
+                let mut grids = |ui: &mut egui::Ui, this: &mut Self| {
+                    for index in &group {
+                        let section = &sections[*index];
+                        if let Some(id) = this.container_section(
+                            ui,
+                            "",
+                            &section.items,
+                            section.size,
+                            section.capacity,
+                            &section.salt,
+                            false,
+                            true,
+                        ) {
+                            clicked = Some(id);
+                        }
+                    }
+                };
+                if expandable {
+                    crate::ui_polish::collapsing_header(ui, "Plants")
+                        .id_salt(("inspect-planter", salt))
+                        .default_open(default_open)
+                        .show(ui, |ui| grids(ui, self));
+                } else {
+                    ui.strong("Plants");
+                    grids(ui, self);
+                }
+                continue;
             }
-        });
-        for section in ordered {
-            if let Some(id) = self.container_section(
-                ui,
-                &section.title,
-                &section.items,
-                section.size,
-                section.capacity,
-                &section.salt,
-                expandable,
-                default_open,
-            ) {
-                clicked = Some(id);
+            for index in group {
+                let section = &sections[index];
+                if let Some(id) = self.container_section(
+                    ui,
+                    &section.title,
+                    &section.items,
+                    section.size,
+                    section.capacity,
+                    &section.salt,
+                    expandable,
+                    default_open,
+                ) {
+                    clicked = Some(id);
+                }
             }
         }
         if let Some(id) = clicked {
@@ -2193,18 +2224,93 @@ impl Atlas {
     }
 }
 
+/// Whether one container record belongs to the inspected host.
+/// Host itself or a descendant host node (scanner functionality,
+/// containment planter) matches by ancestry. With `owner_match`
+/// (structures), a container owned by a different structure is
+/// excluded even when this host is in its ancestor chain: a
+/// docked vehicle's storage belongs to the vehicle, not the
+/// Cyclops. An owner that is not a structure at all (an
+/// intermediate Cyclops child node in an older snapshot) does
+/// not veto the ancestor match.
+fn container_belongs_to_host(
+    container_host: &str,
+    container_ancestors: &[String],
+    container_owner: &str,
+    host_id: &str,
+    owner_match: bool,
+    structure_ids: &BTreeSet<&str>,
+) -> bool {
+    let host_match =
+        container_host == host_id || container_ancestors.iter().any(|id| id == host_id);
+    if !owner_match {
+        return host_match;
+    }
+    container_owner == host_id
+        || (host_match && (container_owner.is_empty() || !structure_ids.contains(container_owner)))
+}
+
 fn code_container(tech: &str, component: &str) -> Option<CodeContainer> {
-    match (tech, component) {
-        ("BaseBioReactor", _) => Some(CodeContainer::BioReactor),
-        ("BaseFiltrationMachine" | "FiltrationMachine", _) => Some(CodeContainer::Filtration),
-        ("EscapePod", _) => Some(CodeContainer::EscapePod),
-        ("TimeCapsule", _) => Some(CodeContainer::TimeCapsule),
-        // Torpedo modules share SeamothStorageContainer but
-        // carry their own serialized 3x2 in tech-info; only the
-        // vehicle storage module is the code-sized 4x4.
-        ("VehicleStorageModule", _) => Some(CodeContainer::SeamothStorage),
+    // Only containers the game builds in code with no serialized
+    // size anywhere. Filtration, lifepod, scanner room,
+    // containment planter, Cyclops lockers and vehicle storage
+    // modules resolve from imported tech-info sizes.
+    let _ = component;
+    match tech {
+        "BaseBioReactor" => Some(CodeContainer::BioReactor),
+        "TimeCapsule" => Some(CodeContainer::TimeCapsule),
         _ => None,
     }
+}
+
+/// Code size for one container section. A Prawn size override
+/// from the structure applies only to the suit's own storage
+/// (tech Exosuit): other containers the suit owns, such as a
+/// torpedo arm module, keep their imported serialized size, and
+/// the suit's serialized 6x2 is never imported to compete.
+fn code_size(
+    tech: &str,
+    component: &str,
+    size_override: Option<CodeContainer>,
+) -> Option<CodeContainer> {
+    match size_override {
+        Some(CodeContainer::Prawn { .. }) if tech != "Exosuit" => code_container(tech, component),
+        Some(code) => Some(code),
+        None => code_container(tech, component),
+    }
+}
+
+/// Render groups for storage sections: creature capacity first,
+/// then every planter section as one group under a single Plants
+/// heading, then ordinary storage one section at a time. Indexes
+/// keep their original order inside each class.
+fn storage_render_groups(sections: &[StorageSection]) -> Vec<Vec<usize>> {
+    let class = |section: &StorageSection| {
+        if section.capacity.is_some() {
+            0
+        } else if section.planter {
+            1
+        } else {
+            2
+        }
+    };
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for wanted in 0..=2 {
+        let indexes: Vec<usize> = sections
+            .iter()
+            .enumerate()
+            .filter(|(_, section)| class(section) == wanted)
+            .map(|(index, _)| index)
+            .collect();
+        if wanted == 1 {
+            if !indexes.is_empty() {
+                groups.push(indexes);
+            }
+        } else {
+            groups.extend(indexes.into_iter().map(|index| vec![index]));
+        }
+    }
+    groups
 }
 
 /// Catalogue power record summary rows.
@@ -2370,6 +2476,10 @@ mod tests {
 
     #[test]
     fn code_containers_match_game_construction() {
+        // Guardrail: only code-built containers with no serialized
+        // size keep a code size. Filtration, lifepod, vehicle
+        // storage and ordinary lockers resolve through imported
+        // tech-info, never a hardcode here.
         assert_eq!(
             code_container("BaseBioReactor", ""),
             Some(CodeContainer::BioReactor)
@@ -2378,26 +2488,106 @@ mod tests {
             code_container("TimeCapsule", "ItemsContainer"),
             Some(CodeContainer::TimeCapsule)
         );
+        for tech in [
+            "VehicleStorageModule",
+            "SeamothTorpedoModule",
+            "BaseFiltrationMachine",
+            "EscapePod",
+            "BaseMapRoom",
+            "BaseWaterPark",
+            "CyclopsLocker",
+            "Locker",
+            "BasePlanter",
+        ] {
+            assert_eq!(code_container(tech, "StorageContainer"), None, "{tech}");
+        }
+        // The Prawn override sizes only the suit's own storage;
+        // a torpedo arm container keeps its imported size.
+        let prawn = Some(CodeContainer::Prawn { storage_modules: 1 });
+        assert_eq!(code_size("Exosuit", "StorageContainer", prawn), prawn);
         assert_eq!(
-            code_container("VehicleStorageModule", "SeamothStorageContainer"),
-            Some(CodeContainer::SeamothStorage)
-        );
-        assert_eq!(
-            code_container("SeamothTorpedoModule", "SeamothStorageContainer"),
+            code_size("ExosuitTorpedoArmModule", "SeamothStorageContainer", prawn),
             None
         );
+    }
+
+    #[test]
+    fn planter_sections_merge_under_one_heading() {
+        // Guardrail: two containment planter grids render as one
+        // Plants group after creature capacity, before storage.
+        let section = |title: &str, capacity: Option<u64>, planter: bool| StorageSection {
+            title: title.to_owned(),
+            salt: title.to_owned(),
+            items: Vec::new(),
+            size: Some([4, 4]),
+            host_id: String::new(),
+            tech: "BaseWaterPark".to_owned(),
+            position: None,
+            capacity,
+            planter,
+        };
+        let sections = vec![
+            section("Plants", None, true),
+            section("Storage", None, false),
+            section("Capacity", Some(20), false),
+            section("Plants", None, true),
+        ];
         assert_eq!(
-            code_container("BaseFiltrationMachine", "StorageContainer"),
-            Some(CodeContainer::Filtration)
+            storage_render_groups(&sections),
+            vec![vec![2], vec![0, 3], vec![1]]
         );
-        assert_eq!(
-            code_container("EscapePod", "EscapePod"),
-            Some(CodeContainer::EscapePod)
-        );
-        // Ordinary lockers resolve through tech-info, not a
-        // code default.
-        assert_eq!(code_container("Locker", "StorageContainer"), None);
-        assert_eq!(code_container("BasePlanter", ""), None);
+    }
+
+    #[test]
+    fn container_owner_guard_keeps_docked_vehicle_storage_out() {
+        // Guardrail: a non-structure owner does not veto the
+        // ancestor match, but a docked vehicle's storage (owned
+        // by that vehicle structure) never shows under the
+        // Cyclops it is docked in.
+        let structures: BTreeSet<&str> = ["cyclops-1", "moth-1"].into_iter().collect();
+        let ancestors = vec!["cyclops-inner".to_owned(), "cyclops-1".to_owned()];
+        assert!(container_belongs_to_host(
+            "builtin-locker",
+            &ancestors,
+            "cyclops-inner",
+            "cyclops-1",
+            true,
+            &structures,
+        ));
+        assert!(container_belongs_to_host(
+            "builtin-locker",
+            &ancestors,
+            "cyclops-1",
+            "cyclops-1",
+            true,
+            &structures,
+        ));
+        let docked_ancestors = vec!["moth-1".to_owned(), "cyclops-1".to_owned()];
+        assert!(!container_belongs_to_host(
+            "storage-module",
+            &docked_ancestors,
+            "moth-1",
+            "cyclops-1",
+            true,
+            &structures,
+        ));
+        assert!(container_belongs_to_host(
+            "storage-module",
+            &docked_ancestors,
+            "moth-1",
+            "moth-1",
+            true,
+            &structures,
+        ));
+        // Host-match-only surfaces (base pieces) ignore owner.
+        assert!(!container_belongs_to_host(
+            "locker",
+            &ancestors,
+            "cyclops-1",
+            "piece-1",
+            false,
+            &structures,
+        ));
     }
 
     #[test]

@@ -716,6 +716,7 @@ def extract_host_equipment(objects, labels):
     claim equipment hosted on a descendant node.
     """
     records = []
+    cyclops_roots = _cyclops_root_ids(objects)
     for uid, obj in objects.items():
         for component, field in EQUIPMENT_SLOT_FIELDS.items():
             payload = obj.get("components", {}).get(component)
@@ -730,7 +731,7 @@ def extract_host_equipment(objects, labels):
                     {
                         "host_id": uid,
                         "ancestor_ids": _ancestor_ids(obj, objects),
-                        "owner_id": owner_id(obj, objects, labels),
+                        "owner_id": owner_id(obj, objects, labels, cyclops_roots),
                         "component": component,
                         "slot": slot,
                         "id": item_id,
@@ -801,18 +802,24 @@ CONTAINER_COMPONENTS = (
 # host object id, for the UI to size from game rules. EscapePod
 # storage is code-built on the pod itself; a serialized child
 # locker, when a save has one, is nearer and wins as host.
-CODE_CONTAINER_COMPONENTS = ("BaseBioReactor", "Planter", "EscapePod")
+# Planter is not here: it has no ProtoMember and never serializes,
+# so a saved planter is its serialized StorageContainer host,
+# detected structurally from its ancestors below.
+CODE_CONTAINER_COMPONENTS = ("BaseBioReactor", "EscapePod")
 
 # Explicit component -> TechType identities for container hosts
 # whose class id proves no tech (base generator children and
-# code-built hosts). Names still come from imported blueprint
-# names for these techs, never from this table.
+# code-built hosts). The component may sit on the host node or an
+# ancestor: scanner storage is a child of the functionality node,
+# the lifepod locker a child of the pod. Names still come from
+# imported blueprint names for these techs, never from this table.
 HOST_COMPONENT_TECHS = {
     "FiltrationMachine": "BaseFiltrationMachine",
     "BaseBioReactor": "BaseBioReactor",
     "BaseNuclearReactor": "BaseNuclearReactor",
     "MapRoomFunctionality": "BaseMapRoom",
     "EscapePod": "EscapePod",
+    "CyclopsLocker": "CyclopsLocker",
 }
 
 
@@ -829,29 +836,104 @@ def _waterpark_component(obj):
     return None
 
 
-def _host_tech_name(obj, labels, names):
-    """(tech, name) for a container host from imported labels.
+def _host_tech_name(obj, objects, labels, names, owner=None):
+    """(tech, name, planter) for a container host.
 
-    Label identity first; a known host component supplies the
-    tech only when the class id resolved none or a generator
-    tech the base piece does not carry (FiltrationMachine).
+    The Planter component never serializes, so plant-placement
+    storage is detected structurally: a StorageContainer host
+    under a WaterPark/LargeRoomWaterPark ancestor is the alien
+    containment planter (tech BaseWaterPark, whose imported
+    container size grids it), distinct from the containment
+    capacity record on the WaterPark node itself. A Planter
+    component in the chain, when one is present, also marks a
+    planter without overriding a labelled planter tech.
+
+    Other host techs come from a known host component on the host
+    or an ancestor (scanner functionality, lifepod, filtration),
+    which wins over a generic label tech for a built-in host; a
+    player-built host (Constructable) keeps its label tech, so a
+    locker built inside a Cyclops stays a Locker. A built-in
+    Cyclops locker carries no serialized CyclopsLocker component
+    either, so a techless, non-constructable storage host owned
+    by a Cyclops is the built-in locker.
     """
     meta = labels.get(obj.get("class_id"), {})
     tech = meta.get("tech") or ""
     comp = obj.get("components", {})
-    if _waterpark_component(obj):
+    chain = _ancestor_chain(obj, objects) or [obj]
+    ancestors = chain[1:]
+    constructable = any(
+        name in comp for name in ("Constructable", "ConstructableBase")
+    )
+    waterpark_ancestor = any(
+        _waterpark_component(node) for node in ancestors
+    )
+    planter = bool(
+        not _waterpark_component(obj)
+        and (
+            waterpark_ancestor
+            or any(
+                "Planter" in node.get("components", {})
+                or "LargeRoomWaterParkPlanter" in node.get("components", {})
+                for node in chain
+            )
+        )
+    )
+    if _waterpark_component(obj) or waterpark_ancestor:
         tech = "BaseWaterPark"
-    else:
-        for component, component_tech in HOST_COMPONENT_TECHS.items():
-            if component in comp and (
-                not tech or tech == component
-            ):
-                tech = component_tech
+    elif not constructable:
+        for node in chain:
+            node_comp = node.get("components", {})
+            host_tech = next(
+                (
+                    HOST_COMPONENT_TECHS[component]
+                    for component in HOST_COMPONENT_TECHS
+                    if component in node_comp
+                ),
+                None,
+            )
+            if host_tech:
+                tech = host_tech
                 break
+        else:
+            owner_node = objects.get(owner) if owner else None
+            if (
+                not tech
+                and "StorageContainer" in comp
+                and owner_node is not None
+                and (
+                    structure_kind(owner_node, labels) == "Cyclops"
+                    or (
+                        "SubRoot" in owner_node.get("components", {})
+                        and "Base" not in owner_node.get("components", {})
+                    )
+                )
+            ):
+                tech = "CyclopsLocker"
     name = (names or {}).get(tech) or display_name(
         {"tech": tech, "name": meta.get("name") or ""}, ""
     )
-    return tech, name
+    if tech == "CyclopsLocker" and not (names or {}).get(tech):
+        # A component identity used as the size key, not a
+        # TechType with an imported name; the section title
+        # falls back to Storage in the UI.
+        name = meta.get("name") or ""
+        if name == tech:
+            name = ""
+    return tech, name, planter
+
+
+def _has_host_ancestor(obj, objects):
+    """Whether an ancestor carries a container-host identity."""
+    chain = _ancestor_chain(obj, objects) or []
+    return any(
+        _waterpark_component(node)
+        or any(
+            component in node.get("components", {})
+            for component in HOST_COMPONENT_TECHS
+        )
+        for node in chain[1:]
+    )
 
 
 def _sibling_orders(objs):
@@ -959,6 +1041,7 @@ def extract_containers(objects, labels, inspect_items=(), names=None):
         if container_id and not any(a in item_ids for a in ancestors):
             direct.setdefault(container_id, []).append(item["id"])
     capacities = _waterpark_capacities(objects, labels)
+    cyclops_roots = _cyclops_root_ids(objects)
     # Lifepods whose storage is a serialized descendant host
     # need no synthetic record; the descendant is the host and
     # the pod its owner.
@@ -978,7 +1061,9 @@ def extract_containers(objects, labels, inspect_items=(), names=None):
         if record_id in seen_ids:
             record_id = f"{uid}:{component}"
         seen_ids.add(record_id)
-        tech, name = _host_tech_name(obj, labels, names)
+        tech, name, planter = _host_tech_name(
+            obj, objects, labels, names, owner
+        )
         record = {
             "id": record_id,
             "host_id": uid,
@@ -990,10 +1075,9 @@ def extract_containers(objects, labels, inspect_items=(), names=None):
             "position": world_position(obj, objects),
             "item_ids": direct.get(record_id, []),
         }
-        if "Planter" in obj.get("components", {}):
-            # Plant-placement storage (growbeds, plant pots, the
-            # containment planter): seeds/planted items, distinct
-            # from a creature capacity list on the same host.
+        if planter and component in CONTAINER_COMPONENTS:
+            # Plant-placement storage: seeds/planted items,
+            # distinct from a creature capacity list.
             record["planter"] = True
         if uid in capacities and component.endswith("WaterPark"):
             record["capacity"] = capacities[uid]
@@ -1003,10 +1087,16 @@ def extract_containers(objects, labels, inspect_items=(), names=None):
         comp = obj.get("components", {})
         for component in CONTAINER_COMPONENTS:
             if component in comp:
-                add(uid, obj, component, owner_id(obj, objects, labels))
+                add(
+                    uid, obj, component,
+                    owner_id(obj, objects, labels, cyclops_roots),
+                )
         waterpark = _waterpark_component(obj)
         if waterpark:
-            add(uid, obj, waterpark, owner_id(obj, objects, labels))
+            add(
+                uid, obj, waterpark,
+                owner_id(obj, objects, labels, cyclops_roots),
+            )
         if "EscapePod" in comp and uid not in pods_with_serialized:
             add(uid, obj, "EscapePod", uid)
     return containers
@@ -1024,6 +1114,7 @@ def extract_inspect_items(objects, labels, kinds, stored, groups, player_id):
     """
     result = []
     seen = set()
+    cyclops_roots = _cyclops_root_ids(objects)
     world_orders = _sibling_orders(objects.values())
     # Parent map across the player trees and the world objects,
     # for ancestor chains of tree items whose parents are not
@@ -1086,7 +1177,7 @@ def extract_inspect_items(objects, labels, kinds, stored, groups, player_id):
             scope = "storage"
         else:
             continue
-        owner = owner_id(obj, objects, labels)
+        owner = owner_id(obj, objects, labels, cyclops_roots)
         if owner is None:
             owner = host["id"] if host is not None else None
         if owner is None:
@@ -1126,7 +1217,7 @@ def extract_inspect_items(objects, labels, kinds, stored, groups, player_id):
             if not any(ancestor in pickupable_ids for ancestor in ancestors):
                 continue
             host = _container_host(obj, objects)
-            owner = owner_id(obj, objects, labels)
+            owner = owner_id(obj, objects, labels, cyclops_roots)
             if owner is None:
                 owner = host["id"] if host is not None else None
             add(
@@ -1399,8 +1490,42 @@ def _is_active_in_hierarchy(obj, objects):
     return bool(chain) and all(node.get("active", True) for node in chain)
 
 
-def structure_kind(obj, labels=None):
-    """Seamoth/PrawnSuit/Cyclops/Lifepod from saved components/metadata."""
+# Serialized components that only a Cyclops carries. The root's
+# own isCyclops flag does not serialize, and its class id may
+# resolve no label at all, so the root is proven structurally:
+# a SubRoot node with no Base component and Cyclops descendants.
+CYCLOPS_COMPONENTS = frozenset({
+    "CyclopsDestructionEvent",
+    "CyclopsMotorMode",
+    "CyclopsHelmHUDManager",
+    "CyclopsExternalDamageManager",
+    "CyclopsDecoyLoadingTube",
+    "UpgradeConsole",
+})
+
+
+def _cyclops_root_ids(objects):
+    """Ids of SubRoot nodes proven Cyclops by their descendants."""
+    roots = set()
+    for obj in objects.values():
+        if not obj.get("components", {}).keys() & CYCLOPS_COMPONENTS:
+            continue
+        chain = _ancestor_chain(obj, objects) or []
+        for node in chain[1:]:
+            comp = node.get("components", {})
+            if "SubRoot" in comp and "Base" not in comp:
+                roots.add(node["id"])
+    return roots
+
+
+def structure_kind(obj, labels=None, cyclops_roots=None):
+    """Seamoth/PrawnSuit/Cyclops/Lifepod from saved components/metadata.
+
+    cyclops_roots is _cyclops_root_ids(objects) when the caller
+    has the whole object set; without it a label-less Cyclops
+    root cannot be proven and only its component-carrying child
+    nodes qualify.
+    """
     comp = obj.get("components", {})
     if "EscapePod" in comp:
         return "Lifepod"
@@ -1414,18 +1539,12 @@ def structure_kind(obj, labels=None):
     signature = f"{tech} {prefab} {meta.get('name') or ''}".lower()
     if "Base" in comp:
         return None
-    cyclops_components = {
-        "CyclopsDestructionEvent",
-        "CyclopsMotorMode",
-        "CyclopsHelmHUDManager",
-        "CyclopsExternalDamageManager",
-        "CyclopsDecoyLoadingTube",
-        "UpgradeConsole",
-    }
-    if comp.keys() & cyclops_components:
+    if comp.keys() & CYCLOPS_COMPONENTS:
         return "Cyclops"
     if "SubRoot" in comp and (
-        tech == "Cyclops" or "cyclops" in signature.replace("_", "")
+        tech == "Cyclops"
+        or "cyclops" in signature.replace("_", "")
+        or (cyclops_roots is not None and obj.get("id") in cyclops_roots)
     ):
         return "Cyclops"
     if tech == "Seamoth":
@@ -1437,31 +1556,38 @@ def structure_kind(obj, labels=None):
     return None
 
 
-def _is_owner_node(obj, labels):
+def _is_owner_node(obj, labels, cyclops_roots=None):
     return bool(
-        structure_kind(obj, labels)
+        structure_kind(obj, labels, cyclops_roots)
         or "Base" in obj.get("components", {})
     )
 
 
-def owner_id(obj, objects, labels):
+def owner_id(obj, objects, labels, cyclops_roots=None):
     """Owning base/vehicle/lifepod ancestor id, or None.
 
     The nearest owner ancestor, except that child nodes of one
     structure can themselves carry that structure's components
     (Cyclops helm/decoy/upgrade-console nodes qualify as
     Cyclops), so same-kind owner ancestors collapse to the
-    outermost one: the structure record the UI lists. A
-    different-kind owner in between (a docked vehicle inside a
-    Cyclops) is the owner and stops the walk.
+    outermost one: the structure record the UI lists, which for
+    a Cyclops is its SubRoot root even when that root resolves
+    no label. A different-kind owner in between (a docked
+    vehicle inside a Cyclops) is the owner and stops the walk.
     """
     chain = _ancestor_chain(obj, objects)
     if not chain:
         return None
+    if cyclops_roots is None and any(
+        "SubRoot" in node.get("components", {})
+        and "Base" not in node.get("components", {})
+        for node in chain[1:]
+    ):
+        cyclops_roots = _cyclops_root_ids(objects)
     owner = None
     owner_kind = None
     for node in chain[1:]:
-        kind = structure_kind(node, labels)
+        kind = structure_kind(node, labels, cyclops_roots)
         if kind is None and "Base" in node.get("components", {}):
             kind = "Base"
         if kind is None:
@@ -1538,7 +1664,7 @@ def _ping_label(chain, ping_type, save_map, labels):
     return _localised(save_map, f"Ping{ping_type}", ping_type)
 
 
-def _fallback_ping_type(chain, labels):
+def _fallback_ping_type(chain, labels, cyclops_roots=None):
     for node in chain:
         comp = node.get("components", {})
         if "SignalPing" in comp or "Signal" in comp:
@@ -1555,7 +1681,7 @@ def _fallback_ping_type(chain, labels):
             return "Rocket"
         if "MapRoomCamera" in comp:
             return "MapRoomCamera"
-        if structure_kind(node, labels) == "Cyclops":
+        if structure_kind(node, labels, cyclops_roots) == "Cyclops":
             return "Cyclops"
         if "Base" in comp:
             return "Base"
@@ -1605,6 +1731,7 @@ def extract_signals(objects, labels, stored, save_map, coverage, equipment_objec
     not save a PingInstance for them.
     """
     signals = []
+    cyclops_roots = _cyclops_root_ids(objects)
     seen_guids = set()
     seen_ids = set()
     unknown = 0
@@ -1660,7 +1787,7 @@ def extract_signals(objects, labels, stored, save_map, coverage, equipment_objec
             # component metadata the chain also matches.
             ping_type, ping_value = "Signal", PING_TYPE_VALUES["Signal"]
         if ping_type is None:
-            ping_type = _fallback_ping_type(chain, labels)
+            ping_type = _fallback_ping_type(chain, labels, cyclops_roots)
             ping_value = PING_TYPE_VALUES.get(ping_type)
         if ping_type is None or ping_value is None or ping_type == "None":
             unknown += 1
@@ -1708,7 +1835,7 @@ def extract_signals(objects, labels, stored, save_map, coverage, equipment_objec
                     n
                     for n in chain
                     if n.get("components", {}).keys() & owner_components
-                    or structure_kind(n, labels)
+                    or structure_kind(n, labels, cyclops_roots)
                 ),
                 obj,
             )
@@ -1861,9 +1988,10 @@ def _module_records(obj, objects, labels):
 
 def extract_structures(objects, labels, contents, names=None):
     structures = []
+    cyclops_roots = _cyclops_root_ids(objects)
     for uid in sorted(objects):
         obj = objects[uid]
-        kind = structure_kind(obj, labels)
+        kind = structure_kind(obj, labels, cyclops_roots)
         if kind is None:
             continue
         # Cyclops child nodes (helm HUD, decoy tube, upgrade console)
@@ -1871,7 +1999,7 @@ def extract_structures(objects, labels, contents, names=None):
         # Cyclops. Only the outermost node of a kind is the structure;
         # a different-kind vehicle docked inside still counts.
         if any(
-            structure_kind(node, labels) == kind
+            structure_kind(node, labels, cyclops_roots) == kind
             or (kind == "Cyclops" and "SubRoot" in node.get("components", {}))
             for node in _chain_objects(obj, objects)[1:]
         ):
@@ -1904,7 +2032,7 @@ def extract_structures(objects, labels, contents, names=None):
             "rotation": transform["rotation"],
             "scale": transform["scale"],
             "parent_id": obj.get("parent") or None,
-            "owner_id": owner_id(obj, objects, labels),
+            "owner_id": owner_id(obj, objects, labels, cyclops_roots),
             # Contents are emitted once, on the structure's
             # map object; duplicating the name list here
             # doubled that part of the snapshot.
@@ -2200,6 +2328,7 @@ display_name(labels.get(obj["class_id"], {}))
         "rotation": player_transform.get("rotation"),
         "condition": dict(result["condition"]),
     }
+    cyclops_roots = _cyclops_root_ids(object_index)
     for uid, obj in object_index.items():
         comp = obj["components"]
         for name, payload in comp.items():
@@ -2297,9 +2426,9 @@ display_name(labels.get(obj["class_id"], {}))
             host_tech = host_name = ""
             if _waterpark_component(obj) or any(
                 component in comp for component in HOST_COMPONENT_TECHS
-            ):
-                host_tech, host_name = _host_tech_name(
-                    obj, labels, blueprint_names
+            ) or _has_host_ancestor(obj, object_index):
+                host_tech, host_name, _planter = _host_tech_name(
+                    obj, object_index, labels, blueprint_names
                 )
             name = host_name or display_name(meta, kind or "Unknown object")
             own_inventory = contents.get(uid, [])
@@ -2345,7 +2474,7 @@ display_name(labels.get(obj["class_id"], {}))
                 record["scale"] = transform["scale"]
             if not _is_active_in_hierarchy(obj, object_index):
                 record["active"] = False
-            owner = owner_id(obj, object_index, labels)
+            owner = owner_id(obj, object_index, labels, cyclops_roots)
             if owner:
                 record["owner_id"] = owner
             if _attached(obj):

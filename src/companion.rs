@@ -871,12 +871,14 @@ impl Dashboard {
                             // Each item is its own collapsible
                             // card, collapsed by default, with
                             // the shared header/animation. The
-                            // icon, name, badges and Find on Map
-                            // stay in the header; searching
-                            // force-opens matching items without
-                            // touching the remembered open set.
-                            // One badge per distinct state, in
-                            // catalogue order.
+                            // icon, name and Find on Map stay in
+                            // the header and the badges sit
+                            // between header and body, so both
+                            // stay visible while collapsed;
+                            // searching force-opens matching
+                            // items without touching the
+                            // remembered open set. One badge per
+                            // distinct state, in catalogue order.
                             let mut categories: Vec<&str> = Vec::new();
                             for (_, r) in &item.records {
                                 if !categories.contains(&r.category.as_str()) {
@@ -894,6 +896,20 @@ impl Dashboard {
                                     ),
                                     !searching,
                                 );
+                            // Keep the gap the badge row had
+                            // inside the header (its content
+                            // spacing), not the card's wider row
+                            // spacing, so the card's total height
+                            // is unchanged. Egui advances the
+                            // cursor past a row by the spacing in
+                            // force when the row is laid out, so
+                            // this is set before the header and
+                            // restored before the badge row.
+                            let card_spacing = ui.spacing().item_spacing;
+                            if !categories.is_empty() {
+                                ui.spacing_mut().item_spacing.y =
+                                    crate::ui_polish::ITEM_SPACING.y;
+                            }
                             item_header.show_header(ui, |ui| {
                                 let mut toggle = false;
                                 ui.horizontal_top(|ui| {
@@ -918,31 +934,46 @@ impl Dashboard {
                                         });
                                     }
                                 });
-                                // Badges stay visible while the
-                                // item is collapsed, wrapping
-                                // instead of widening the card.
-                                ui.horizontal_wrapped(|ui| {
-                                    for category in &categories {
-                                        badge(
-                                            ui,
-                                            &crate::identifiers::id_label(
-                                                &pretty(category),
-                                                category,
-                                            ),
-                                            match *category {
-                                                "unknown" => MUTED(),
-                                                "consumed" => GOLD(),
-                                                _ => ACCENT(),
-                                            },
-                                        );
-                                    }
-                                });
                                 toggle
                             });
+                            ui.spacing_mut().item_spacing = card_spacing;
                             if item_header.toggled()
                                 && !self.resource_open_items.remove(item.tech)
                             {
                                 self.resource_open_items.insert(item.tech.to_owned());
+                            }
+                            // Badges stay visible while the item
+                            // is collapsed, between the header
+                            // and the body, indented to the
+                            // header content and wrapping instead
+                            // of widening the card. Inside the
+                            // header closure they made the header
+                            // taller than the name row, so the
+                            // triangle centred on name-plus-badges
+                            // instead of on the name.
+                            if !categories.is_empty() {
+                                ui.horizontal_top(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    ui.add_space(crate::ui_polish::COLLAPSING_INDENT);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing =
+                                            crate::ui_polish::ITEM_SPACING;
+                                        for category in &categories {
+                                            badge(
+                                                ui,
+                                                &crate::identifiers::id_label(
+                                                    &pretty(category),
+                                                    category,
+                                                ),
+                                                match *category {
+                                                    "unknown" => MUTED(),
+                                                    "consumed" => GOLD(),
+                                                    _ => ACCENT(),
+                                                },
+                                            );
+                                        }
+                                    });
+                                });
                             }
                             item_header.body(ui, |ui| {
                                 let renewable = categories

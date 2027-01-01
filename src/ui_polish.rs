@@ -3127,6 +3127,19 @@ pub fn classification_badge(ui: &mut egui::Ui, text: &str) -> egui::Response {
     badge(ui, text, GOLD())
 }
 
+/// Reimport notice for screens classifying rows by reachability
+/// evidence: one short badge naming the remedy on hover (the
+/// import sections to reimport and the file or marker behind
+/// each incomplete evidence leg), instead of presenting
+/// unclassified rows as current. Nothing when evidence is
+/// complete. Shared by Crafting, Encyclopedia and Blueprints so
+/// the notice cannot drift between them.
+pub fn classification_reimport_badge(ui: &mut egui::Ui, evidence: &crate::reachability::Evidence) {
+    if let Some(notice) = evidence.reimport_notice() {
+        badge_hover(ui, "Reimport Required", GOLD(), &notice);
+    }
+}
+
 /// Width a `value_box` showing `text` needs, so callers can reserve
 /// it beside a truncating name and right-align the box.
 pub fn value_box_width(ui: &egui::Ui, text: &str) -> f32 {
@@ -4907,15 +4920,11 @@ impl CollapsingCustomHeader {
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             let height = row_height(ui);
-            let (rect, response) =
-                ui.allocate_exact_size(egui::vec2(COLLAPSING_INDENT, height), egui::Sense::click());
-            if self.toggle_allowed && response.clicked() {
-                toggle_requested = true;
-                response.surrender_focus();
-            }
-            let openness = self.state.openness(ui.ctx());
-            let color = ui.style().interact(&response).text_color();
-            self.header_response = Some(response.on_hover_cursor(egui::CursorIcon::PointingHand));
+            // Reserve the triangle slot without interacting yet:
+            // the header content decides how tall the slot's
+            // click target is, and that is only known once the
+            // content has been laid out beside it.
+            let (_id, rect) = ui.allocate_space(egui::vec2(COLLAPSING_INDENT, height));
             let content = ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing = ITEM_SPACING;
                 ui.set_width(ui.available_width().max(0.0));
@@ -4927,7 +4936,12 @@ impl CollapsingCustomHeader {
             // the standard row height: a taller header row (the
             // crafting hierarchy root, whose icon slot makes it
             // taller than a child row) otherwise leaves the
-            // triangle sitting above its checkbox and name.
+            // triangle sitting above its checkbox and name. The
+            // click target is that same full-height slot, so the
+            // painted triangle is always inside it: allocating
+            // the click rect up front at the standard row height
+            // left the triangle's centre unclickable whenever
+            // the content was more than twice as tall.
             let triangle_rect = egui::Rect::from_min_size(
                 rect.min,
                 egui::vec2(
@@ -4935,6 +4949,14 @@ impl CollapsingCustomHeader {
                     content.response.rect.height().max(height),
                 ),
             );
+            let response = ui.interact(triangle_rect, self.state.id(), egui::Sense::click());
+            if self.toggle_allowed && response.clicked() {
+                toggle_requested = true;
+                response.surrender_focus();
+            }
+            let openness = self.state.openness(ui.ctx());
+            let color = ui.style().interact(&response).text_color();
+            self.header_response = Some(response.on_hover_cursor(egui::CursorIcon::PointingHand));
             if ui.is_rect_visible(triangle_rect) {
                 paint_collapsing_triangle(ui, triangle_rect, openness, color);
             }
@@ -5849,6 +5871,119 @@ mod tests {
             "triangle centre {triangle_centre_y}, content centre {}",
             content_rect.center().y
         );
+    }
+
+    #[test]
+    fn custom_header_triangle_centre_click_toggles_tall_header() {
+        // The painted triangle centres on the whole header
+        // content; its click target must cover that centre even
+        // when the content is far taller than a standard row
+        // (the Renewables card, whose badge row once sat inside
+        // the header, painted its triangle below the old
+        // row-height click rect and clicking it did nothing).
+        let ctx = egui::Context::default();
+        crate::apply_atlas_theme(&ctx, 18.0);
+        let mut content_rect = egui::Rect::NOTHING;
+        let mut standard_row = 0.0;
+        let mut toggled = false;
+        let mut body_shown = false;
+        let frame = |events: Vec<egui::Event>,
+                     content_rect: &mut egui::Rect,
+                     standard_row: &mut f32,
+                     toggled: &mut bool,
+                     body_shown: &mut bool| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(300.0, 300.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            ui.set_width(300.0);
+                            *standard_row = row_height(ui);
+                            let mut header = CollapsingCustomHeader::new(ui, "tall-click", false);
+                            header.show_header(ui, |ui| {
+                                *content_rect = ui
+                                    .allocate_exact_size(
+                                        egui::vec2(200.0, 72.0),
+                                        egui::Sense::hover(),
+                                    )
+                                    .0;
+                                false
+                            });
+                            *toggled = header.toggled();
+                            *body_shown = header
+                                .body(ui, |ui| {
+                                    ui.label("body");
+                                })
+                                .is_some();
+                        });
+                },
+            )
+        };
+        let output = frame(
+            Vec::new(),
+            &mut content_rect,
+            &mut standard_row,
+            &mut toggled,
+            &mut body_shown,
+        );
+        assert!(!body_shown);
+        let triangle_centre = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Path(path) if path.points.len() == 3 => {
+                    let bounds = path.points.iter().fold(egui::Rect::NOTHING, |rect, point| {
+                        rect.union(egui::Rect::from_min_max(*point, *point))
+                    });
+                    Some(bounds.center())
+                }
+                _ => None,
+            })
+            .expect("collapsing triangle painted");
+        // The centre sits below a standard row, where the old
+        // click rect ended, and level with the content centre.
+        assert!(
+            triangle_centre.y > standard_row,
+            "triangle centre {} within standard row {standard_row}",
+            triangle_centre.y
+        );
+        assert!((triangle_centre.y - content_rect.center().y).abs() < 1.0);
+        for pressed in [true, false] {
+            frame(
+                vec![
+                    egui::Event::PointerMoved(triangle_centre),
+                    egui::Event::PointerButton {
+                        pos: triangle_centre,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::default(),
+                    },
+                ],
+                &mut content_rect,
+                &mut standard_row,
+                &mut toggled,
+                &mut body_shown,
+            );
+        }
+        assert!(toggled, "triangle-centre click did not toggle");
+        // The body appears as the opening animation starts, on
+        // the frame after the click toggles the state.
+        frame(
+            Vec::new(),
+            &mut content_rect,
+            &mut standard_row,
+            &mut toggled,
+            &mut body_shown,
+        );
+        assert!(body_shown, "triangle-centre click did not open the body");
     }
 
     #[test]
