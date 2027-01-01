@@ -7,7 +7,7 @@ use std::{
 };
 const MAX_ENTRIES: usize = 512;
 const MAX_BYTES: usize = 32 * 1024 * 1024;
-const MAX_PENDING: usize = 2;
+const MAX_PENDING: usize = 8;
 struct Entry {
     image: Option<egui::TextureHandle>,
     bytes: usize,
@@ -15,9 +15,15 @@ struct Entry {
 }
 #[derive(Default)]
 pub struct Cache {
-    entries: HashMap<PathBuf, Entry>,
-    pending: HashMap<PathBuf, mpsc::Receiver<Result<egui::ColorImage, String>>>,
-    revision: Option<u64>,
+    // Keyed by (path, revision): one cache serves callers whose
+    // icons come from different datasets (an Inspect base-piece
+    // header at revision 0 beside its inventory grid at the
+    // crafting-icons revision). A single cache-wide revision
+    // cleared every entry and pending decode whenever the two
+    // alternated within a frame, so grid icons never finished
+    // decoding and cells stayed blank.
+    entries: HashMap<(PathBuf, u64), Entry>,
+    pending: HashMap<(PathBuf, u64), mpsc::Receiver<Result<egui::ColorImage, String>>>,
     clock: u64,
     bytes: usize,
 }
@@ -25,7 +31,8 @@ impl Cache {
     #[cfg(test)]
     pub(crate) fn was_requested(&self, root: &Path, name: &str) -> bool {
         let key = root.join(name);
-        self.entries.contains_key(&key) || self.pending.contains_key(&key)
+        self.entries.keys().any(|(path, _)| path == &key)
+            || self.pending.keys().any(|(path, _)| path == &key)
     }
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
@@ -35,9 +42,10 @@ impl Cache {
     /// callers can tell a missing file from a pending decode
     /// instead of leaving the slot blank indefinitely.
     pub fn is_failed(&self, root: &Path, name: &str) -> bool {
+        let key = root.join(name);
         self.entries
-            .get(&root.join(name))
-            .is_some_and(|entry| entry.image.is_none())
+            .iter()
+            .any(|((path, _), entry)| path == &key && entry.image.is_none())
     }
     pub fn clear(&mut self) {
         self.entries.clear();
@@ -59,7 +67,7 @@ impl Cache {
         for (key, result) in ready {
             self.pending.remove(&key);
             let image = result.ok().map(|image| {
-                ctx.load_texture(key.to_string_lossy(), image, egui::TextureOptions::LINEAR)
+                ctx.load_texture(key.0.to_string_lossy(), image, egui::TextureOptions::LINEAR)
             });
             let bytes = image
                 .as_ref()
@@ -76,6 +84,9 @@ impl Cache {
                 };
                 self.bytes -= self.entries.remove(&old).unwrap().bytes;
             }
+            if let Some(old) = self.entries.remove(&key) {
+                self.bytes -= old.bytes;
+            }
             self.bytes += bytes;
             self.entries.insert(
                 key,
@@ -90,7 +101,9 @@ impl Cache {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
     }
-    /// Revision is supplied by the imported icon dataset or a caller's reload event.
+    /// Revision is supplied by the imported icon dataset or a caller's reload event,
+    /// and scopes only this icon: a changed revision re-decodes
+    /// that file, other revisions' entries stay cached.
     /// A cached hit performs no metadata calls and failed files are remembered too.
     pub fn get(
         &mut self,
@@ -99,17 +112,13 @@ impl Cache {
         name: &str,
         revision: u64,
     ) -> Option<egui::TextureHandle> {
-        if self.revision != Some(revision) {
-            self.clear();
-            self.revision = Some(revision);
-        }
         self.clock = self.clock.wrapping_add(1);
         self.poll(ctx);
         let path = Path::new(name);
         if path.as_os_str().is_empty() || !crate::common::all_components_normal(path) {
             return None;
         }
-        let key = root.join(path);
+        let key = (root.join(path), revision);
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.used = self.clock;
             return entry.image.clone();
@@ -204,10 +213,44 @@ mod tests {
             first.id()
         );
         assert!(cache.get(&ctx, &root, "icon.png", 2).is_none());
-        assert!(cache.entries.is_empty());
+        // The revision-1 entry survives beside the pending
+        // revision-2 decode of the same file.
+        assert_eq!(cache.entries.len(), 1);
         assert!(decode(&root, "../icon.png").is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn alternating_revisions_in_one_cache_both_decode() {
+        // Regression: an Inspect base-piece header (revision 0)
+        // beside its inventory grid (crafting-icons revision)
+        // alternated revisions every frame; a cache-wide revision
+        // cleared pending decodes each time and grid cells stayed
+        // blank. Both revisions must finish.
+        let root = crate::common::unique_test_dir("icon-cache-alternating");
+        std::fs::create_dir_all(&root).unwrap();
+        for name in ["header.png", "grid.png"] {
+            image::RgbaImage::from_pixel(64, 64, image::Rgba([0, 255, 0, 255]))
+                .save(root.join(name))
+                .unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut cache = Cache::default();
+        let started = std::time::Instant::now();
+        loop {
+            let header = cache.get(&ctx, &root, "header.png", 0);
+            let grid = cache.get(&ctx, &root, "grid.png", 7);
+            if header.is_some() && grid.is_some() {
+                break;
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(30),
+                "alternating revisions did not decode"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn jpeg_screenshots_decode_and_failures_are_reported() {
         // Regression: the `image` crate was built PNG-only, so
@@ -242,12 +285,12 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             tx.send(Ok(egui::ColorImage::filled([1, 1], egui::Color32::WHITE)))
                 .unwrap();
-            cache.pending.insert(PathBuf::from(i.to_string()), rx);
+            cache.pending.insert((PathBuf::from(i.to_string()), 0), rx);
             cache.poll(&ctx);
             cache.clock += 1;
         }
         assert_eq!(cache.entries.len(), MAX_ENTRIES);
-        assert!(!cache.entries.contains_key(Path::new("0")));
+        assert!(!cache.entries.contains_key(&(PathBuf::from("0"), 0)));
         assert!(cache.bytes <= MAX_BYTES);
     }
 }

@@ -1642,7 +1642,8 @@ impl Atlas {
         ui.horizontal(|ui| {
             if !icon.is_empty() {
                 let root = crate::storage::data_dir();
-                if let Some(texture) = self.inspect_icons.get(ui.ctx(), &root, &icon, 0) {
+                let revision = crate::planning::load(&root, ui.ctx()).icons_revision;
+                if let Some(texture) = self.inspect_icons.get(ui.ctx(), &root, &icon, revision) {
                     let (rect, _) = ui.allocate_exact_size(
                         egui::vec2(crate::ui_polish::ICON_SLOT, crate::ui_polish::ICON_SLOT),
                         egui::Sense::hover(),
