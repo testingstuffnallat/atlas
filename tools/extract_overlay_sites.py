@@ -37,6 +37,8 @@ def local_point(transforms, tid, root):
         if not (tid not in seen):
             raise ValueError('Unexpected game data: tid not in seen')
         seen.add(tid)
+        if tid not in transforms:
+            raise ValueError(f"Transform {tid} missing from dump index")
         t = transforms[tid]
         if not (t["m_Father"]["m_FileID"] == 0):
             raise ValueError('Unexpected game data: t["m_Father"]["m_FileID"] == 0')
@@ -150,6 +152,10 @@ def run():
                 used.add(p)
         if root_go is None:
             continue
+        if root_go not in go_to_t:
+            raise ValueError(
+                f"Root GameObject {root_go} has no Transform in {folder}"
+            )
         rt = go_to_t[root_go]
         targets = []
         for name, text, p in monos:
@@ -162,7 +168,13 @@ def run():
             k = kind(prefabs[child])
             if k not in ["PDA", "DataBox"]:
                 continue
-            tid = go_to_t[goid(text)]
+            placeholder_go = goid(text)
+            if placeholder_go not in go_to_t:
+                raise ValueError(
+                    f"Placeholder GameObject {placeholder_go} has no "
+                    f"Transform in {folder}"
+                )
+            tid = go_to_t[placeholder_go]
             position = local_point(transforms, tid, rt)
             targets.append(
                 dict(

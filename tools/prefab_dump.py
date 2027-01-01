@@ -144,14 +144,17 @@ def dump_has_exported(folder, kind):
 def dump_usable(folder):
     """True when ``folder`` holds a readable index with exported files.
 
-    A bundle with no assets of the requested types exports an empty
-    folder with no ``assets.xml`` at all (scenery bundles holding only
-    meshes/materials do this). That is an incomplete dump, not a
+    A direct AssetStudio run on a bundle with no assets of the
+    requested types exports an empty folder with no ``assets.xml``
+    at all; ExportCache-produced dumps instead keep an info listing,
+    so they are listing-only. Either is incomplete here, not a
     reason to abort the whole import: consumers check this before
     parsing and record the prefab unresolved instead. A corrupt or
     truncated index is likewise unusable rather than fatal here, as
     is an index listing assets none of which were exported: parsing
-    it would resolve no components and publish empty scalars.
+    it would resolve no components and publish empty scalars. Note
+    usable means any listed asset file exists; it is not by itself
+    component evidence.
     """
     folder = Path(folder)
     virtual = folder / "asset-index.json"
@@ -181,4 +184,52 @@ def dump_usable(folder):
         _file_present(folder, name, ident, stems=stems)
         for name, _kind, ident, _source in entries
         if ident is not None
+    )
+
+
+def dump_scanned(folder):
+    """True when ``folder`` proves the prefab was actually scanned.
+
+    Selection test for consumers choosing among dump roots: a
+    listing-only dump (parseable index, MonoBehaviours listed, no
+    component file exported) must not shadow a complete dump in a
+    later root, and alone it counts as unscanned rather than
+    component-free.  A dump listing no MonoBehaviour at all does
+    prove scanned (the listing is the evidence), preserving the
+    no-component prefab case.  Partial dumps (some component files
+    present) count scanned, matching dump_complete's threshold.
+    Virtual ``asset-index.json`` dumps use
+    ``[path_id, name, kind, source, file]`` rows.
+    """
+    folder = Path(folder)
+    virtual = folder / "asset-index.json"
+    if virtual.is_file():
+        try:
+            rows = json.loads(virtual.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(rows, list) or not rows:
+            return False
+        mono = [
+            row for row in rows
+            if isinstance(row, (list, tuple)) and len(row) > 4
+            and row[2] == "MonoBehaviour"
+        ]
+        return not mono or any(
+            row[4] and Path(row[4]).is_file() for row in mono
+        )
+    entries = _entries(folder)
+    if not entries:
+        return False
+    mono = [
+        (name, ident)
+        for name, kind, ident, _source in entries
+        if kind == "MonoBehaviour" and ident is not None
+    ]
+    if not mono:
+        return True
+    stems = _exported_stems(folder)
+    return any(
+        _file_present(folder, name, ident, stems=stems)
+        for name, ident in mono
     )

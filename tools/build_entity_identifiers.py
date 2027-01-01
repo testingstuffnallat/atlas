@@ -3,6 +3,7 @@
 from pathlib import Path
 import json, re, hashlib
 from extract_object_capabilities import dump, scalar, goid, ent_tech_map
+from prefab_dump import dump_scanned
 
 BASE = Path(__file__).resolve().parents[1]
 ROOT = BASE
@@ -49,7 +50,7 @@ def build():
                     "tech-prefabs",
                 ]:
                     folder = ROOT / "work" / name / stem
-                    if (folder / "assets.xml").exists():
+                    if dump_scanned(folder):
                         components = dump(folder) or []
                         break
                 cache[stem] = components

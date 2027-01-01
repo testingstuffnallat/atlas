@@ -558,7 +558,7 @@ def _aurora_dump(context, *, meshes=False):
             importer.asset(
                 aurora, importer.build / "work/aurora-dump",
                 "-m", "dump", "--load-all",
-                "-t", "monoBehaviour,gameObject,transform,meshFilter",
+                "-t", "gameObject,monoBehaviour,transform,meshFilter",
                 "--export-asset-list", "xml", "-g", "none",
             )
             _state(context, "_catalog_state").add("aurora-dump")

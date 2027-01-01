@@ -6,6 +6,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from dump_parse import dump_scalar, jsonc, numeric_scalar
 from tech_fragment import dump_components
+from prefab_dump import dump_scanned
 
 
 class DumpParseTests(unittest.TestCase):
@@ -96,3 +97,66 @@ class DumpComponentsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DumpScannedTests(unittest.TestCase):
+    def write(self, folder, entries, files=()):
+        folder.mkdir(parents=True)
+        body = "".join(
+            "<Asset><Name>{}</Name><Type>{}</Type>"
+            "<PathID>{}</PathID><Source>CAB-x</Source></Asset>".format(*e)
+            for e in entries
+        )
+        (folder / "assets.xml").write_text(f"<Assets>{body}</Assets>")
+        for name in files:
+            (folder / name).write_text("MonoBehaviour Base\n")
+        return folder
+
+    def test_listing_only_is_not_scanned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = self.write(
+                Path(tmp) / "d", [("TechTag", "MonoBehaviour", 2)]
+            )
+            self.assertFalse(dump_scanned(folder))
+
+    def test_no_monobehaviour_listing_is_scanned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = self.write(
+                Path(tmp) / "d", [("authored", "GameObject", 1)]
+            )
+            self.assertTrue(dump_scanned(folder))
+
+    def test_exported_component_is_scanned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = self.write(
+                Path(tmp) / "d",
+                [("TechTag", "MonoBehaviour", 2)],
+                files=["2.txt"],
+            )
+            self.assertTrue(dump_scanned(folder))
+
+    def test_empty_and_corrupt_are_not_scanned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "d"
+            folder.mkdir()
+            (folder / "assets.xml").write_text("<Assets></Assets>")
+            self.assertFalse(dump_scanned(folder))
+            (folder / "assets.xml").write_text("<Assets><Asset>")
+            self.assertFalse(dump_scanned(folder))
+            self.assertFalse(dump_scanned(Path(tmp) / "missing"))
+
+    def test_virtual_index_variants(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "d"
+            folder.mkdir()
+            component = folder / "2.txt"
+            rows = [[2, "TechTag", "MonoBehaviour", "CAB-x", str(component)]]
+            (folder / "asset-index.json").write_text(json.dumps(rows))
+            self.assertFalse(dump_scanned(folder))
+            component.write_text("MonoBehaviour Base\n")
+            self.assertTrue(dump_scanned(folder))
+            rows = [[1, "authored", "GameObject", "CAB-x", ""]]
+            (folder / "asset-index.json").write_text(json.dumps(rows))
+            self.assertTrue(dump_scanned(folder))

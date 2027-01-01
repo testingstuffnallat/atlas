@@ -219,6 +219,50 @@ def split_document(result, only):
     return result
 
 
+DUMP_OPTIONS = [
+    "-m", "dump", "--load-all", "-g", "none", "-f", "pathID",
+    "--export-asset-list", "xml",
+]
+
+
+def marker_valid(folder, dump_key):
+    """True when a retained world-features dump is provably current.
+
+    Marker existence alone once skipped re-export forever: game or
+    tool updates served stale dumps, and a listing-only dump raised
+    identically on every rerun until manual deletion.  The marker
+    now records the ExportCache key of the dump request and the
+    BoxCollider ids whose raw geometry was exported; it validates
+    only when the key still matches, the asset list parses, every
+    Transform/MonoBehaviour file load_template reads exists, and
+    every raw collider file is present.  Legacy ``{}`` markers
+    fail and re-export once through the cache.
+    """
+    folder = Path(folder)
+    try:
+        marker = json.loads(
+            (folder / "complete.json").read_text(encoding="utf-8-sig")
+        )
+        records = list(ET.parse(folder / "assets.xml").getroot())
+    except (OSError, ValueError, ET.ParseError):
+        return False
+    if not isinstance(marker, dict) or marker.get("dump_key") != dump_key:
+        return False
+    box_ids = [
+        e.findtext("PathID") for e in records
+        if e.findtext("Type") == "BoxCollider"
+    ]
+    if marker.get("box_colliders") != box_ids:
+        return False
+    for record in records:
+        if record.findtext("Type") in ("Transform", "MonoBehaviour"):
+            if not (folder / (record.findtext("PathID") + ".txt")).is_file():
+                return False
+    return all(
+        (folder / "raw" / (ident + ".dat")).is_file() for ident in box_ids
+    )
+
+
 def run(args):
     only = getattr(args, "only", None)
     if only not in (None, "alien-arch-links", "brine-pools"):
@@ -233,9 +277,9 @@ def run(args):
     bundles = bundle_dir(args.game)
     used = set()
 
-    # Batched AssetStudio loads shared with the other prefab stages; the
-    # dump options match prepare_overlay_sites.py so exports are reused.
-    from asset_export_cache import ExportCache
+    # Unfiltered load-all dump: load_template reads Transform and
+    # MonoBehaviour files plus BoxCollider listing/raw geometry.
+    from asset_export_cache import ExportCache, cache_key
 
     cache = ExportCache(
         args.work.parent / "asset-export-cache",
@@ -256,32 +300,23 @@ def run(args):
             raise ValueError("Expected one prefab bundle: " + stem)
         used.add(matches[0])
         folder = args.work / stem
-        if not (folder / "complete.json").is_file():
-            pending[cid] = (stem, matches[0], folder)
+        dump_key = cache_key(matches[0], DUMP_OPTIONS, cache.extra)
+        if not marker_valid(folder, dump_key):
+            pending[cid] = (stem, matches[0], folder, dump_key)
     if pending:
         jobs = [
             dict(
                 source=bundle,
                 destination=folder,
-                options=[
-                    "-m",
-                    "dump",
-                    "--load-all",
-                    "-g",
-                    "none",
-                    "-f",
-                    "pathID",
-                    "--export-asset-list",
-                    "xml",
-                ],
+                options=DUMP_OPTIONS,
                 stem=stem,
                 log=folder.parent / (stem + ".log"),
             )
-            for stem, bundle, folder in pending.values()
+            for stem, bundle, folder, _key in pending.values()
         ]
         identified = cache.export_many(jobs)
         raw_jobs = []
-        for stem, bundle, folder in pending.values() if only != "alien-arch-links" else []:
+        for stem, bundle, folder, _key in pending.values() if only != "alien-arch-links" else []:
             ids = [
                 e.findtext("PathID")
                 for e in ET.parse(folder / "assets.xml").getroot()
@@ -314,8 +349,18 @@ def run(args):
         # Arch-only runs skipped the raw collider export, so they
         # must not mark folders complete for a later brine run.
         if only != "alien-arch-links":
-            for stem, bundle, folder in pending.values():
-                (folder / "complete.json").write_text("{}", encoding="utf-8")
+            for stem, bundle, folder, dump_key in pending.values():
+                box_ids = [
+                    e.findtext("PathID")
+                    for e in ET.parse(folder / "assets.xml").getroot()
+                    if e.findtext("Type") == "BoxCollider"
+                ]
+                (folder / "complete.json").write_text(
+                    json.dumps(
+                        {"dump_key": dump_key, "box_colliders": box_ids}
+                    ),
+                    encoding="utf-8",
+                )
     # Target selection stays the union in split modes: a prefab
     # matched for one part could in principle carry the other, so
     # only derivation (not census) is guarded by ``only``.

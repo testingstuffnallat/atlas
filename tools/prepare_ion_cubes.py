@@ -30,8 +30,8 @@ selected = [
 ]
 
 # Export dependencies with each prefab so nested placeholder references can be
-# resolved offline.  One batched AssetStudio load covers every pedestal;
-# identical exports are reused across consumers and reimports.
+# resolved offline.  Transform dumps go through ExportCache's per-bundle
+# PathID route; identical exports are reused across consumers and reimports.
 jobs = []
 for p in selected:
     stem = p.name.split(".prefab_")[0]
@@ -46,11 +46,11 @@ for p in selected:
                 "-m",
                 "dump",
                 "--load-all",
-                # GameObject assets keep the dump complete for
-                # component extraction downstream; Transform and
-                # MonoBehaviour serve the ion-cube consumers.
+                # The asset list names GameObjects for identity
+                # downstream; Transform and MonoBehaviour files
+                # serve the ion-cube consumers.
                 "-t",
-                "gameObject,transform,monoBehaviour",
+                "transform,monoBehaviour",
                 "-g",
                 "none",
                 "-f",

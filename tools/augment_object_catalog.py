@@ -9,6 +9,7 @@ from pathlib import Path
 import json, re, struct, hashlib
 import extract_world as w
 from extract_overlay_sites import load_dump, local_point, goid
+from prefab_dump import dump_scanned
 from game_profile import profile_from_metadata
 
 BASE = Path(__file__).resolve().parents[1]
@@ -84,7 +85,7 @@ def run():
                 tech = ""
                 for folder in ["capability-prefabs", "poi-targets", "tech-prefabs"]:
                     path = ROOT / "work" / folder / stem
-                    if (path / "assets.xml").exists():
+                    if dump_scanned(path):
                         tech = root_tech(path, cid)
                         break
             ids[cid] = len(meta["types"])

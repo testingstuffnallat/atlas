@@ -28,8 +28,8 @@ for _ in range(count):
 
 
 # Keep each source export in its own directory to avoid colliding AssetStudio
-# path IDs, but load the bundles in batches: one AssetStudio process per
-# chunk instead of one per prefab, reusing identical exports across stages.
+# path IDs.  Transform dumps go through ExportCache's per-bundle PathID
+# route; identical exports are reused across stages.
 _by_stem = {}
 for _bundle in BUNDLES.glob("*.prefab_*.bundle"):
     _by_stem.setdefault(_bundle.name.split(".prefab_")[0].lower(), _bundle)
@@ -62,11 +62,11 @@ def dump(items):
                     "-m",
                     "dump",
                     "--load-all",
-                    # GameObject assets keep the dump complete for
-                    # component extraction downstream; Transform and
-                    # MonoBehaviour serve the overlay consumers.
+                    # The asset list names GameObjects for identity
+                    # downstream; Transform and MonoBehaviour files
+                    # serve the overlay consumers.
                     "-t",
-                    "gameObject,transform,monoBehaviour",
+                    "transform,monoBehaviour",
                     "-g",
                     "none",
                     "-f",

@@ -13,6 +13,7 @@ import json, re, sys, hashlib
 from breakable_resource import breakable_yield_ids, parse_breakable_resource
 from tech_fragment import dump_components, parse_tech_fragment, structured_record
 from dump_parse import dump_scalar, goid, strip_json_comments
+from prefab_dump import dump_scanned
 from tech_sizes import (
     container_size,
     enum_names,
@@ -298,10 +299,7 @@ for entity in META["types"]:
                 "ion-prefabs",
             )
             if (candidate := ROOT / "work" / family / stem).is_dir()
-            and (
-                (candidate / "assets.xml").exists()
-                or (candidate / "asset-index.json").exists()
-            )
+            and dump_scanned(candidate)
         ),
         None,
     )

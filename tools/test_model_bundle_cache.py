@@ -199,7 +199,7 @@ if __name__ == "__main__":
 
 
 class OnePassDumpTests(unittest.TestCase):
-    def prepare(self, root, fail_type_dump=False):
+    def prepare(self, root):
         import model_bundle_cache
 
         bundles = root / "bundles"
@@ -232,17 +232,6 @@ class OnePassDumpTests(unittest.TestCase):
                     [("Root", "GameObject", 1), ("Box", "BoxCollider", 2),
                      ("Mesh", "Mesh", 3)],
                 )
-            elif "-t" in options and "mesh" not in options:
-                if fail_type_dump:
-                    raise RuntimeError("unknown type")
-                asset_list(
-                    destination,
-                    [("Root", "GameObject", 1), ("Box", "BoxCollider", 2)],
-                )
-                folder = destination / "CAB-a"
-                folder.mkdir(parents=True, exist_ok=True)
-                (folder / "1.txt").write_text("{}")
-                (folder / "2.txt").write_text("{}")
             elif "--filter-by-pathid" in options:
                 asset_list(
                     destination,
@@ -272,13 +261,17 @@ class OnePassDumpTests(unittest.TestCase):
             model_bundle_cache.run_child = original
         return cache, calls
 
-    def test_cold_batch_dumps_union_types_in_one_pass(self):
+    def test_cold_batch_dumps_pathids_in_one_pass(self):
         with tempfile.TemporaryDirectory() as t:
             cache, calls = self.prepare(Path(t))
             dumps = [c for c in calls if c[:2] == ["-m", "dump"]]
             self.assertEqual(len(dumps), 1)
-            self.assertIn("boxCollider", dumps[0][dumps[0].index("-t") + 1])
-            self.assertFalse(any("--filter-by-pathid" in c for c in calls))
+            self.assertNotIn("-t", dumps[0])
+            # GameObject 1 and BoxCollider 2 from the info listing;
+            # Mesh 3 goes through the separate mesh export.
+            self.assertEqual(
+                dumps[0][dumps[0].index("--filter-by-pathid") + 1], "1,2"
+            )
             # info + dump + meshes via run(), plus the two probes
             # counted directly (run() itself is mocked here).
             self.assertEqual(len(calls), 3)
@@ -342,9 +335,37 @@ class OnePassDumpTests(unittest.TestCase):
                 model_bundle_cache.run_child = original
             self.assertGreater(len(calls), before)
 
-    def test_type_dump_failure_falls_back_to_pathid_chunks(self):
+    def test_dump_types_mismatch_reexports_instead_of_extending(self):
         with tempfile.TemporaryDirectory() as t:
-            cache, calls = self.prepare(Path(t), fail_type_dump=True)
-            self.assertTrue(any("--filter-by-pathid" in c for c in calls))
+            root = Path(t)
+            cache, calls = self.prepare(root)
+            folder = next((root / "cache").iterdir())
+            marker = folder / "complete.json"
+            recorded = json.loads(marker.read_text())
+            recorded["dump_types"] = ["GameObject"]
+            marker.write_text(json.dumps(recorded))
+            before = len(calls)
+            import model_bundle_cache
+
+            original = model_bundle_cache.run_child
+
+            def probe(command, **kwargs):
+                Path(command[4]).write_text(
+                    json.dumps(
+                        {"CAB-a": {}} if "state" in command[2] else {"CAB-a": []}
+                    )
+                )
+
+            model_bundle_cache.run_child = probe
+            try:
+                cache.prepare(["a.bundle"])
+            finally:
+                model_bundle_cache.run_child = original
+            self.assertGreater(len(calls), before)
+            self.assertFalse((folder / "dump-extension").exists())
+            self.assertEqual(
+                json.loads(marker.read_text())["dump_types"],
+                sorted(cache.dump_types),
+            )
             assets = cache.entries["a.bundle"][0]
             self.assertTrue(any(row[2] == "BoxCollider" and row[4] for row in assets))

@@ -32,8 +32,9 @@ def prepare(game, assetstudio, skip_stems=()):
             counts["skipped"] += 1
         elif any(
             # Only a complete dump counts as existing: a retained
-            # MonoBehaviour-only dump cannot resolve prefabs without
-            # a TechTag downstream and must refresh once.
+            # dump lacking GameObject listing entries or an exported
+            # MonoBehaviour (e.g. a pre-fix empty export) cannot
+            # resolve prefabs downstream and must refresh once.
             dump_complete(ROOT / "work" / folder / stem)
             for folder in roots
         ):

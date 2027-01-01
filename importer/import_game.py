@@ -1752,7 +1752,8 @@ class Importer:
         started = time.monotonic()
         cache.export(source, destination, options, stats=stats)
         if expect_nonempty and not any(
-            path.is_file() for path in destination.rglob("*")
+            path.is_file() and path.name != "assets.xml"
+            for path in destination.rglob("*")
         ):
             # An empty export cached as success once masked a
             # filter that matched nothing across every reimport.
@@ -3013,6 +3014,8 @@ class Importer:
                 "sunbeameventlocalvolume.prefab_",
                 "precursor_gun.prefab_",
             ):
+                # GameObject files are read here (component pointers,
+                # no asset list in this export), unlike other dumps.
                 dump_options = (
                     "-t",
                     "monoBehaviour,gameObject,transform",

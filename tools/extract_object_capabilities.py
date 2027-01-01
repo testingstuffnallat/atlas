@@ -10,6 +10,7 @@ from game_layout import game_root
 import json, re, collections, hashlib, xml.etree.ElementTree as ET
 from build_catalog import category
 from dump_parse import dump_scalar, goid
+from prefab_dump import dump_scanned
 
 BASE = Path(__file__).resolve().parents[1]
 ROOT = BASE
@@ -206,7 +207,7 @@ def run():
                 "tech-prefabs",
             ]:
                 candidate = ROOT / "work" / name / stem
-                if (candidate / "assets.xml").exists():
+                if dump_scanned(candidate):
                     folder = candidate
                     components = dump(folder)
                     break

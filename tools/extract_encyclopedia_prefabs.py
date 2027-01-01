@@ -1860,17 +1860,19 @@ def extract(
     def existing_dump(stem):
         for root in existing_roots:
             candidate = root / stem
-            # A dump without GameObject assets cannot resolve prefabs
-            # that have no TechTag (mature plants especially), so it
-            # is not complete here however usable it is elsewhere;
-            # fall through to an own export instead of trusting it.
+            # A dump without GameObject listing entries cannot
+            # resolve prefabs that have no TechTag (mature plants
+            # especially), so it is not complete here however usable
+            # it is elsewhere; fall through to an own export instead
+            # of trusting it.
             if dump_complete(candidate):
                 return candidate
         return None
 
     def existing_usable_dump(stem):
-        # Best-effort fallback: an incomplete (e.g. MonoBehaviour-only)
-        # dump still resolves prefabs carrying a TechTag, so it beats
+        # Best-effort fallback: an incomplete dump (MonoBehaviour
+        # files without GameObject listing) still resolves prefabs
+        # carrying a TechTag, so it beats
         # recording the prefab unresolved when a fresh export of its
         # bundle produces no usable dump at all.
         for root in existing_roots:
@@ -1881,12 +1883,6 @@ def extract(
 
     stem_locks = {}
     stem_locks_guard = threading.Lock()
-    # Fresh-export shape that last resolved a prefab.  If one export
-    # shape systematically produces empty dumps on a given
-    # AssetStudio/game combination, learning the working shape from
-    # the first records avoids paying every shape for every prefab.
-    fresh_shape_preference = {"index": 0}
-
     def stem_lock(stem):
         with stem_locks_guard:
             return stem_locks.setdefault(stem, threading.Lock())
@@ -1978,9 +1974,9 @@ def extract(
                 # the shared export cache (and the shared
                 # capability-prefabs work link) serves this stage
                 # instead of re-exporting every prefab all-types.
-                # GameObject assets are required: read_components
-                # resolves prefabs without a TechTag by their
-                # authored GameObject name.
+                # GameObject listing entries are required:
+                # read_components resolves prefabs without a TechTag
+                # by their authored GameObject name in assets.xml.
                 options=[
                     "-m",
                     "dump",
@@ -2134,55 +2130,40 @@ def extract(
                 return None, attempts
             # No candidate resolved: export the bundle directly,
             # bypassing retained dumps and the shared export cache.
-            # One export shape is not trusted: a type-filtered,
-            # non-load-all dump can produce an empty/unreadable dump
-            # for a bundle whose components live in dependencies, so
-            # escalate through load-all and unfiltered shapes until
-            # one resolves.  The working shape is remembered for the
-            # remaining records.  A scenery bundle with no readable
-            # components still records unresolved below instead of
-            # aborting the whole import.
-            shapes = [
-                ("fresh", ["-m", "dump", "-t", PREFAB_DUMP_TYPES]),
-                (
-                    "fresh-load-all",
-                    ["-m", "dump", "--load-all", "-t", PREFAB_DUMP_TYPES],
-                ),
-                ("fresh-load-all-all-types", ["-m", "dump", "--load-all"]),
-            ]
-            preferred = fresh_shape_preference["index"]
-            order = [preferred] + [
-                index for index in range(len(shapes)) if index != preferred
-            ]
+            # Load-all MonoBehaviour is the superset of the evidence
+            # read_components uses (own components plus dependency
+            # components, GameObject identity from the asset list),
+            # so one retry shape suffices.  A scenery bundle with no
+            # readable components still records unresolved below
+            # instead of aborting the whole import.
+            label = "fresh-load-all"
+            options = ["-m", "dump", "--load-all", "-t", PREFAB_DUMP_TYPES]
             try:
-                for index in order:
-                    label, options = shapes[index]
-                    fresh = folder / ("dump-" + label)
-                    if fresh.exists():
-                        shutil.rmtree(resolve_path(fresh))
-                    try:
-                        run(options, fresh)
-                    except Exception as error:
-                        attempts.append(
-                            {
-                                "candidate": label,
-                                "reason": "export-error",
-                                "error": (
-                                    f"{type(error).__name__}: {error}"
-                                )[:300],
-                                "assetstudio_log_tail": _log_tail(
-                                    work / (stem + ".log")
-                                ),
-                            }
-                        )
-                        continue
-                    outcome = attempt(fresh, label)
-                    if outcome is not None:
-                        fresh_shape_preference["index"] = index
-                        return outcome, attempts
-                    attempts[-1]["assetstudio_log_tail"] = _log_tail(
-                        work / (stem + ".log")
+                fresh = folder / ("dump-" + label)
+                if fresh.exists():
+                    shutil.rmtree(resolve_path(fresh))
+                try:
+                    run(options, fresh)
+                except Exception as error:
+                    attempts.append(
+                        {
+                            "candidate": label,
+                            "reason": "export-error",
+                            "error": (
+                                f"{type(error).__name__}: {error}"
+                            )[:300],
+                            "assetstudio_log_tail": _log_tail(
+                                work / (stem + ".log")
+                            ),
+                        }
                     )
+                    return None, attempts
+                outcome = attempt(fresh, label)
+                if outcome is not None:
+                    return outcome, attempts
+                attempts[-1]["assetstudio_log_tail"] = _log_tail(
+                    work / (stem + ".log")
+                )
                 return None, attempts
             finally:
                 shutil.rmtree(resolve_path(folder), ignore_errors=True)

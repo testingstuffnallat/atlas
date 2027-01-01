@@ -10,7 +10,7 @@ stale dumps until someone bumps a version string.
 
 import concurrent.futures, json, os, subprocess, xml.etree.ElementTree as ET
 from pathlib import Path
-from fs_utils import ensure_dir, exclusive_lock, normalize_command, normalize_env, resolve_path, run_child
+from fs_utils import ensure_dir, exclusive_lock, normalize_command, normalize_env, run_child
 import cache_key
 
 DUMP_TYPES = {
@@ -22,25 +22,11 @@ DUMP_TYPES = {
     "Material",
     "MonoBehaviour",
 }
-# Colliders are dumped with every batch now: one union-type dump pass
-# replaces the info-driven PathID chunks plus the later physics
-# extension pass that reloaded the same bundles.
+# Colliders are dumped with every batch: the info-driven PathID
+# chunks cover them alongside the hierarchy/material/gameplay types,
+# so no later physics extension pass reloads the same bundles.
 COLLIDER_TYPES = {"BoxCollider", "SphereCollider", "CapsuleCollider", "MeshCollider"}
 ALL_DUMP_TYPES = DUMP_TYPES | COLLIDER_TYPES
-# AssetStudio -t names (camelCase ClassIDType) for the union dump.
-TYPE_OPTIONS = {
-    "GameObject": "gameObject",
-    "Transform": "transform",
-    "MeshFilter": "meshFilter",
-    "MeshRenderer": "meshRenderer",
-    "SkinnedMeshRenderer": "skinnedMeshRenderer",
-    "Material": "material",
-    "MonoBehaviour": "monoBehaviour",
-    "BoxCollider": "boxCollider",
-    "SphereCollider": "sphereCollider",
-    "CapsuleCollider": "capsuleCollider",
-    "MeshCollider": "meshCollider",
-}
 
 
 def batches(paths, max_bytes=32 * 1024 * 1024, max_files=24):
@@ -141,30 +127,6 @@ def rows_and_containers(folder):
     return result, containers
 
 
-def merge_asset_list(target, extra):
-    """Merge ``extra/assets.xml`` entries into ``target/assets.xml``."""
-    target_file = Path(target) / "assets.xml"
-    extra_file = Path(extra) / "assets.xml"
-    if not extra_file.is_file():
-        return
-    if not target_file.is_file():
-        ensure_dir(target_file.parent, parents=True, exist_ok=True)
-        target_file.write_bytes(extra_file.read_bytes())
-        return
-    document = ET.parse(target_file)
-    root = document.getroot()
-    seen = {
-        (a.findtext("Source"), a.findtext("PathID"), a.findtext("Type"))
-        for a in root
-    }
-    for asset in ET.parse(extra_file).getroot():
-        identity = (asset.findtext("Source"), asset.findtext("PathID"), asset.findtext("Type"))
-        if identity not in seen:
-            root.append(asset)
-            seen.add(identity)
-    document.write(target_file, encoding="utf-8", xml_declaration=True)
-
-
 class BundleCache:
     def __init__(
         self,
@@ -230,31 +192,12 @@ class BundleCache:
                 check=True, retry_transient=True, logger=lambda m: print(m, flush=True),
             )
 
-    def _dump_types(self, group, folder, types, log, items=None):
-        """One AssetStudio dump pass for ``types`` into ``folder/dump``.
+    def _dump_pathids(self, group, folder, types, log, items=None):
+        """Dump ``types`` into ``folder/dump`` by info-driven PathID chunks.
 
-        Falls back to the legacy info-driven PathID chunks when the
-        type-filtered pass fails or produces no asset list, so an
-        AssetStudio build rejecting a type name cannot break import.
+        AssetStudio rejects most of these type names for ``-t``, so
+        the info listing selects the matching PathIDs instead.
         """
-        options = [
-            "-m",
-            "dump",
-            "--load-all",
-            "-t",
-            ",".join(TYPE_OPTIONS[name] for name in sorted(types)),
-        ]
-        try:
-            self.run(group, folder / "dump", options, log)
-            if not (folder / "dump/assets.xml").is_file():
-                raise RuntimeError("type-filtered dump produced no assets.xml")
-            return
-        except Exception as error:  # noqa: BLE001 - legacy fallback below
-            print(
-                "[bundle-cache] type-filtered dump failed "
-                f"({error}); falling back to PathID chunks",
-                flush=True,
-            )
         if items is None:
             items = rows(folder / "info")
         ids = sorted({str(r[0]) for r in items if r[2] in types})
@@ -330,6 +273,7 @@ class BundleCache:
                     and recorded.get("universe")
                     == (UNIVERSE if self.canonical else None)
                     and recorded.get("bundles") == [p.name for p in group]
+                    and recorded.get("dump_types") == sorted(self.dump_types)
                     and (folder / "info/assets.xml").is_file()
                     and (folder / "dump/assets.xml").is_file()
                     and (folder / "sources.json").is_file()
@@ -338,7 +282,7 @@ class BundleCache:
                 log = folder / "export.log"
                 self.run(group, folder / "info", ["-m", "info", "--load-all"], log)
                 items = rows(folder / "info")
-                self._dump_types(group, folder, self.dump_types, log, items)
+                self._dump_pathids(group, folder, self.dump_types, log, items)
                 if any(r[2] == "Mesh" for r in items):
                     self.run(group, folder / "meshes", ["-t", "mesh"], log)
                 stage = folder / "bundles"
@@ -368,45 +312,6 @@ class BundleCache:
                         "dump_types": sorted(self.dump_types),
                     },
                 )
-            # Batches cached before the union dump lack collider
-            # types. Extend an existing batch in place with one
-            # type-filtered pass: do not re-export meshes/textures
-            # or invalidate unrelated model caches. The extension
-            # dump lands beside the original so its assets.xml can
-            # be merged instead of replacing the original list.
-            manifest = json.loads(marker.read_text(encoding="utf-8-sig"))
-            missing = self.dump_types - set(manifest.get("dump_types", DUMP_TYPES))
-            if missing:
-                extension = folder / "dump-extension"
-                self._dump_types(
-                    group,
-                    extension,
-                    missing,
-                    folder / "export.log",
-                    rows(folder / "info"),
-                )
-                # _dump_types writes below <folder>/dump; move its
-                # files into the batch dump and merge asset lists.
-                produced = extension / "dump"
-                if produced.is_dir():
-                    for path in produced.rglob("*"):
-                        if path.is_file() and path.name != "assets.xml":
-                            target = folder / "dump" / path.relative_to(produced)
-                            ensure_dir(target.parent, parents=True, exist_ok=True)
-                            if not target.exists():
-                                try:
-                                    os.link(path, target)
-                                except OSError:
-                                    import shutil
-
-                                    shutil.copy2(path, target)
-                    merge_asset_list(folder / "dump", produced)
-                    merge_asset_list(folder / "info", produced)
-                    import shutil
-
-                    shutil.rmtree(resolve_path(extension), ignore_errors=True)
-                manifest["dump_types"] = sorted(self.dump_types)
-                _atomic_json(marker, manifest)
             state_file = folder / (
                 "physics-state.json" if self.physics else "render-state.json"
             )
@@ -432,7 +337,7 @@ class BundleCache:
             # Sidecar index: a cache hit otherwise re-parses assets.xml
             # and recursively walks dump/meshes for every batch, which
             # is the warm-reimport cost on Windows.  Keyed by the dump
-            # type set so a collider extension rebuilds it.
+            # type set so a changed dump set rebuilds it.
             sidecar = folder / "prepared-index.json"
             if sidecar.is_file():
                 try:

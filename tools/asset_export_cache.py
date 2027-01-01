@@ -258,8 +258,7 @@ def _key_options(options):
 # Dump consumers still need those assets (Transform hierarchy,
 # GameObject identity), so an unsupported dump type is produced by
 # listing the source (``-m info``) and dumping the matching PathIDs
-# without a type filter, the fallback model_bundle_cache already
-# uses.  A lone gameObject beside supported types needs no files:
+# without a type filter, the route model_bundle_cache uses.  A lone gameObject beside supported types needs no files:
 # the asset list names every GameObject regardless of the filter.
 SUPPORTED_ASSET_TYPES = {
     "tex2d",
@@ -430,7 +429,9 @@ def _valid_entry(folder):
         recorded = json.loads(marker.read_text(encoding="utf-8-sig"))["files"]
     except (ValueError, KeyError, OSError):
         return False
-    return recorded == _manifest(folder)
+    # An empty manifest is a poisoned entry (zero-exit empty export
+    # cached as valid), never a hit: re-export and replace it.
+    return bool(recorded) and recorded == _manifest(folder)
 
 
 def _remove_destination(destination):
@@ -848,23 +849,84 @@ class ExportCache:
             self._run(self._command(source, info, info_options), log)
             listing = info / "assets.xml"
             ids = []
+            seen_ids = set()
             if listing.is_file():
                 for entry in ET.parse(listing).getroot():
                     if entry.findtext("Type") in kinds:
                         ident = entry.findtext("PathID")
-                        if ident is not None:
+                        # PathIDs repeat across loaded sources;
+                        # dumping an id twice only rewrites files.
+                        if ident is not None and ident not in seen_ids:
+                            seen_ids.add(ident)
                             ids.append(ident)
             if not ids:
                 if listing.is_file():
                     shutil.copy2(listing, produced / "assets.xml")
                 return
+            # Each chunk dumps into its own folder, then files and
+            # asset lists merge.  Dumping chunks into one folder
+            # left only one chunk's assets.xml standing (the list
+            # is filter-scoped and later chunks overwrite or skip
+            # it), so consumers indexing by that list saw a
+            # truncated dump: Aurora shape/hazards and overlay
+            # sites failed on fresh imports with missing
+            # MeshFilters and Transforms that were on disk but
+            # unlisted.  Separate folders also keep a transient
+            # retry's partial-clear from wiping earlier chunks.
+            entries = []
+            seen_entries = set()
             for start in range(0, len(ids), 700):
                 chunk = [
                     *base,
                     "--filter-by-pathid",
                     ",".join(ids[start : start + 700]),
                 ]
-                self._run(self._command(source, produced, chunk), log)
+                folder = _unique_dir(self.root, ".chunk-")
+                try:
+                    self._run(self._command(source, folder, chunk), log)
+                    for path in sorted(folder.rglob("*")):
+                        if not path.is_file():
+                            continue
+                        relative = path.relative_to(folder)
+                        if relative == Path("assets.xml"):
+                            for entry in ET.parse(path).getroot():
+                                key = (
+                                    entry.findtext("Source"),
+                                    entry.findtext("PathID"),
+                                    entry.findtext("Type"),
+                                    entry.findtext("Name"),
+                                )
+                                if key not in seen_entries:
+                                    seen_entries.add(key)
+                                    entries.append(entry)
+                            continue
+                        target = produced / relative
+                        if target.is_file():
+                            if target.read_bytes() != path.read_bytes():
+                                raise RuntimeError(
+                                    "PathID dump chunks produced "
+                                    f"conflicting {relative} for "
+                                    + source.name
+                                )
+                            continue
+                        ensure_dir(target.parent, parents=True,
+                                   exist_ok=True)
+                        shutil.copy2(path, target)
+                finally:
+                    shutil.rmtree(folder, ignore_errors=True)
+            if entries:
+                document = ET.Element("Assets")
+                for entry in entries:
+                    document.append(entry)
+                ET.ElementTree(document).write(
+                    produced / "assets.xml",
+                    encoding="utf-8",
+                    xml_declaration=True,
+                )
+            elif listing.is_file():
+                # No chunk wrote a list; the info listing at least
+                # names every requested asset.
+                shutil.copy2(listing, produced / "assets.xml")
         finally:
             shutil.rmtree(info, ignore_errors=True)
 
@@ -878,8 +940,6 @@ class ExportCache:
         MonoBehaviour stayed unscanned for fragment coverage
         forever.  The listing proves which kinds the source holds.
         """
-        if "--export-asset-list" not in options:
-            return
         if any(path.is_file() for path in produced.rglob("*")):
             return
         info = _unique_dir(self.root, ".info-")
@@ -895,8 +955,17 @@ class ExportCache:
 
     def _store(self, key, produced):
         """Validate and atomically publish a produced export directory."""
+        manifest = _manifest(produced)
+        if not manifest:
+            # Export and info listing both produced nothing: broken
+            # tool or source.  Fail loudly instead of caching an
+            # empty entry every later lookup would trust.
+            raise RuntimeError(
+                "AssetStudio export produced no files and no asset "
+                f"listing (cache key {key}); refusing to cache it"
+            )
         (produced / MANIFEST).write_text(
-            json.dumps({"files": _manifest(produced)}) + "\n",
+            json.dumps({"files": manifest}) + "\n",
             encoding="utf-8",
         )
         entry = self.root / key

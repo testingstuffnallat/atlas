@@ -108,6 +108,48 @@ class PlaceholderCensusTests(unittest.TestCase):
             self.assertEqual(len(report["candidates"]), 1)
             self.assertEqual(report["candidates"][0]["target"], "child-1")
 
+    def test_listing_only_dump_does_not_shadow_complete(self):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp) / "work"
+            listing = work / "capability-prefabs/root_a"
+            listing.mkdir(parents=True)
+            (listing / "assets.xml").write_text(
+                "<Assets><Asset><Name>PrefabPlaceholder</Name>"
+                "<Type>MonoBehaviour</Type><PathID>100</PathID>"
+                "<Source>root.bundle</Source></Asset></Assets>"
+            )
+            write_dump(
+                work / "poi-prefabs/root_a",
+                [("PrefabPlaceholder", "child-1")],
+            )
+            meta = {"types": [{
+                "id": "root-a", "name": "Root A",
+                "prefab": "WorldEntities/Environment/root_a.prefab",
+                "tech": "",
+            }]}
+            prefabs = {"child-1": "WorldEntities/Tools/knife.prefab"}
+            report = census(meta, prefabs, work_root=work)
+            self.assertEqual(report["scanned_types"], 1)
+            self.assertEqual(report["counts"], {"candidate": 1})
+
+    def test_listing_only_alone_is_unscanned(self):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp) / "work"
+            listing = work / "capability-prefabs/root_a"
+            listing.mkdir(parents=True)
+            (listing / "assets.xml").write_text(
+                "<Assets><Asset><Name>PrefabPlaceholder</Name>"
+                "<Type>MonoBehaviour</Type><PathID>100</PathID>"
+                "<Source>root.bundle</Source></Asset></Assets>"
+            )
+            meta = {"types": [{
+                "id": "root-a", "name": "Root A",
+                "prefab": "WorldEntities/Environment/root_a.prefab",
+                "tech": "",
+            }]}
+            report = census(meta, {}, work_root=work)
+            self.assertEqual(report["scanned_types"], 0)
+
     def test_scan_dump_missing(self):
         with tempfile.TemporaryDirectory() as temp:
             self.assertEqual(scan_dump(Path(temp) / "nope"), [])

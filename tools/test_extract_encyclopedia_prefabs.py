@@ -353,10 +353,9 @@ class IncompleteDumpTests(unittest.TestCase):
                 ).read_text(encoding="utf-8")
             )
             self.assertEqual(report["bundles_found"], 1)
-            # All three fresh-export shapes are attempted before a
-            # scenery bundle is recorded unresolved.
-            self.assertEqual(report["fresh_retry_attempted"], 3)
-            self.assertEqual(report["reasons"]["fresh:unusable-dump"], 1)
+            # One fresh-load-all retry is attempted before a scenery
+            # bundle is recorded unresolved.
+            self.assertEqual(report["fresh_retry_attempted"], 1)
             self.assertEqual(
                 report["reasons"]["fresh-load-all:unusable-dump"], 1
             )
@@ -438,11 +437,10 @@ class IncompleteDumpTests(unittest.TestCase):
                 self.assertEqual(data["scalars"]["Eatable"]["foodValue"], 20)
                 self.assertNotIn("unresolved_prefabs", data)
 
-    def test_fresh_retry_escalates_to_load_all(self):
+    def test_fresh_retry_uses_load_all(self):
         # A type-filtered non-load-all dump can be empty for a
-        # bundle whose components live in dependencies; the retry
-        # must escalate export shapes instead of recording every
-        # such prefab unresolved.
+        # bundle whose components live in dependencies; the single
+        # fresh retry is load-all so such prefabs still resolve.
         def behaviour(destination):
             if destination.name != "dump-fresh-load-all":
                 return

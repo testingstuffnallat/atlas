@@ -76,7 +76,10 @@ def mesh_transform(mesh_name, transforms, filters, objects):
     matrix = local_matrix(t)
     chain = [t]
     while t["m_Father"]["m_PathID"]:
-        t = transforms[t["m_Father"]["m_PathID"]]
+        father = t["m_Father"]["m_PathID"]
+        if father not in transforms:
+            raise ValueError(f"Father Transform {father} missing from Aurora dump index")
+        t = transforms[father]
         chain.append(t)
         matrix = local_matrix(t) @ matrix
     if not (any(t["m_GameObject"]["Name"] == "Aurora" for t in chain)):

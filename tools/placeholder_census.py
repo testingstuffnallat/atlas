@@ -1,7 +1,7 @@
 """Prefab-wide placeholder census over every placed type's prefab dump.
 
 The capability stage already dumps every placed metadata type's prefab
-(gameObject,monoBehaviour). This module scans those dumps -- plus the
+(monoBehaviour, with GameObjects named in the asset list). This module scans those dumps -- plus the
 overlay/tech dump roots -- for every MonoBehaviour whose name ends in
 "Placeholder" (PrefabPlaceholder, EntitySlotsPlaceholder,
 PlantPlaceholder, PiecePlaceholder, CoralOldPlaceholder,
@@ -26,6 +26,8 @@ import collections
 import json
 import re
 import xml.etree.ElementTree as ET
+
+from prefab_dump import dump_scanned
 
 BASE = Path(__file__).resolve().parents[1]
 ROOT = BASE
@@ -161,7 +163,7 @@ def census(meta, prefabs, work_root=None):
         folder = None
         for root_name in DUMP_ROOTS:
             candidate = work / root_name / stem
-            if (candidate / "assets.xml").is_file():
+            if dump_scanned(candidate):
                 folder = candidate
                 break
         if folder is None:

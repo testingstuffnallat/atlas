@@ -208,6 +208,130 @@ class ExportCacheTests(unittest.TestCase):
             self.assertNotIn("gameObject,transform,monoBehaviour", calls[1])
             self.assertTrue((root / "work" / "alpha" / "1.txt").is_file())
 
+    def test_pathid_chunks_merge_asset_lists(self):
+        # Regression: chunks dumped into one folder left a single
+        # chunk's filter-scoped assets.xml standing, truncating
+        # the index consumers read (Aurora/overlay fresh-import
+        # failures).  The merged list must name every chunk.
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            bundles, cache = self.make(root, [])
+            total = 1500
+
+            def runner(command):
+                destination = Path(command[command.index("-o") + 1])
+                destination.mkdir(parents=True, exist_ok=True)
+                if "info" in command:
+                    ids = range(1, total + 1)
+                else:
+                    ids = [
+                        int(value)
+                        for value in command[
+                            command.index("--filter-by-pathid") + 1
+                        ].split(",")
+                    ]
+                document = ET.Element("Assets")
+                for ident in ids:
+                    entry = ET.SubElement(document, "Asset")
+                    for tag, value in [
+                        ("Name", f"asset{ident}"),
+                        ("Type", "Transform"),
+                        ("PathID", str(ident)),
+                        ("Source", "CAB-alpha"),
+                    ]:
+                        ET.SubElement(entry, tag).text = value
+                    if "info" not in command:
+                        (destination / f"{ident}.txt").write_text(
+                            str(ident), encoding="utf-8"
+                        )
+                ET.ElementTree(document).write(
+                    destination / "assets.xml", encoding="utf-8"
+                )
+
+            cache.runner = runner
+            cache.export(
+                bundles / "alpha.prefab_abc.bundle",
+                root / "work" / "alpha",
+                ["-m", "dump", "--load-all", "-t", "transform",
+                 "-g", "none", "-f", "pathID",
+                 "--export-asset-list", "xml"],
+            )
+            listed = {
+                entry.findtext("PathID")
+                for entry in ET.parse(
+                    root / "work" / "alpha" / "assets.xml"
+                ).getroot()
+            }
+            self.assertEqual(listed, {str(i) for i in range(1, total + 1)})
+            self.assertTrue((root / "work" / "alpha" / "1.txt").is_file())
+            self.assertTrue(
+                (root / "work" / "alpha" / f"{total}.txt").is_file()
+            )
+
+    def test_empty_export_without_asset_list_keeps_listing(self):
+        # Zero-file export with no --export-asset-list requested
+        # still stores the info listing, so legitimately empty
+        # results are listing-only, never a cached empty folder.
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            calls = []
+            bundles, cache = self.make(root, calls)
+            def runner(command):
+                calls.append(command)
+                destination = Path(command[command.index("-o") + 1])
+                destination.mkdir(parents=True, exist_ok=True)
+                if "info" in command:
+                    (destination / "assets.xml").write_text(
+                        "<Assets />", encoding="utf-8"
+                    )
+            cache.runner = runner
+            cache.export(
+                bundles / "alpha.prefab_abc.bundle",
+                root / "work" / "alpha",
+                ["-m", "dump", "-t", "monoBehaviour"],
+            )
+            self.assertTrue(
+                (root / "work" / "alpha" / "assets.xml").is_file()
+            )
+
+    def test_double_empty_export_raises_and_caches_nothing(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            bundles, cache = self.make(root, [])
+            def runner(command):
+                destination = Path(command[command.index("-o") + 1])
+                destination.mkdir(parents=True, exist_ok=True)
+            cache.runner = runner
+            with self.assertRaises(RuntimeError):
+                cache.export(
+                    bundles / "alpha.prefab_abc.bundle",
+                    root / "work" / "alpha",
+                    ["-m", "dump", "-t", "monoBehaviour"],
+                )
+            self.assertFalse(
+                cache.cached(
+                    bundles / "alpha.prefab_abc.bundle",
+                    ["-m", "dump", "-t", "monoBehaviour"],
+                )
+            )
+
+    def test_poisoned_empty_entry_is_reexported(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            calls = []
+            bundles, cache = self.make(root, calls)
+            source = bundles / "alpha.prefab_abc.bundle"
+            options = ["-m", "dump", "-t", "monoBehaviour"]
+            key = cache._cache_key(source, options)
+            entry = cache.root / key
+            entry.mkdir(parents=True)
+            (entry / asset_export_cache.MANIFEST).write_text(
+                '{"files": {}}\n', encoding="utf-8"
+            )
+            cache.export(source, root / "work" / "alpha", options)
+            self.assertEqual(len(calls), 1)
+            self.assertTrue((root / "work" / "alpha" / "1.txt").is_file())
+
     def test_many_bundles_one_process_split_to_per_bundle_layout(self):
         with tempfile.TemporaryDirectory() as t:
             root = Path(t)

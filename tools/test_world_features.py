@@ -6,7 +6,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from extract_world_features import collider, box_corners, local_point, pointer, vector
+from extract_world_features import collider, box_corners, local_point, marker_valid, pointer, vector
 
 
 class WorldFeatureTests(unittest.TestCase):
@@ -49,3 +49,55 @@ class WorldFeatureTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MarkerValidTests(unittest.TestCase):
+    def make(self, root):
+        import json
+        folder = Path(root) / "stem"
+        (folder / "raw").mkdir(parents=True)
+        (folder / "assets.xml").write_text(
+            "<Assets>"
+            "<Asset><Name>t</Name><Type>Transform</Type>"
+            "<PathID>1</PathID><Source>CAB-x</Source></Asset>"
+            "<Asset><Name>m</Name><Type>MonoBehaviour</Type>"
+            "<PathID>2</PathID><Source>CAB-x</Source></Asset>"
+            "<Asset><Name>b</Name><Type>BoxCollider</Type>"
+            "<PathID>3</PathID><Source>CAB-x</Source></Asset>"
+            "</Assets>"
+        )
+        (folder / "1.txt").write_text("{}")
+        (folder / "2.txt").write_text("MonoBehaviour Base\n")
+        (folder / "raw" / "3.dat").write_bytes(b"raw")
+        (folder / "complete.json").write_text(
+            json.dumps({"dump_key": "key", "box_colliders": ["3"]})
+        )
+        return folder
+
+    def test_valid_marker(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertTrue(marker_valid(self.make(tmp), "key"))
+
+    def test_legacy_and_stale_markers_rejected(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = self.make(tmp)
+            self.assertFalse(marker_valid(folder, "other-key"))
+            (folder / "complete.json").write_text("{}")
+            self.assertFalse(marker_valid(folder, "key"))
+
+    def test_missing_files_rejected(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = self.make(tmp)
+            (folder / "raw" / "3.dat").unlink()
+            self.assertFalse(marker_valid(folder, "key"))
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = self.make(tmp)
+            (folder / "2.txt").unlink()
+            self.assertFalse(marker_valid(folder, "key"))
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = self.make(tmp)
+            (folder / "assets.xml").unlink()
+            self.assertFalse(marker_valid(folder, "key"))

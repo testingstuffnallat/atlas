@@ -59,7 +59,7 @@ def prepare(game, assetstudio):
                     "dump",
                     "--load-all",
                     "-t",
-                    "gameObject,transform,monoBehaviour",
+                    "transform,monoBehaviour",
                     "-g",
                     "none",
                     "-f",
