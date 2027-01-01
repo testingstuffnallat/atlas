@@ -25,7 +25,7 @@ impl TypeFilters {
             ("DataBox", "Data Boxes"),
             ("Fauna", "Fauna"),
             ("Flora", "Flora"),
-            ("SceneryTechnical", "Scenery, Technical"),
+            ("SceneryTechnical", "Scenery & Technical"),
         ];
         for k in Kind::ALL {
             if !matches!(
