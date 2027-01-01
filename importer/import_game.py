@@ -248,7 +248,7 @@ def child_failure_detail(text):
     for line in reversed(lines):
         if line.startswith(('File "', "COMMAND ", "[")) or set(line) <= {"^", "~", " "}:
             continue
-        if re.match(r"^[A-Za-z_][\w.]*(Error|Exception|Exit|Interrupt)\b", line) or "Error:" in line:
+        if re.match(r"^[A-Za-z_][\w.]*(Error|Exception|Exit|Interrupt)\b", line) or "Error:" in line or ": error:" in line:
             return concise_failure_message(line)
         if line.startswith("You must install or update .NET"):
             return line

@@ -793,6 +793,16 @@ ModuleNotFoundError: No module named 'fs_utils'
             "ModuleNotFoundError: No module named 'fs_utils'",
         )
 
+    def test_child_failure_detail_names_argparse_error(self):
+        tail = (
+            "usage: extract_field_guide.py [-h] [--only ONLY]\n"
+            "extract_field_guide.py: error: unrecognized arguments: --work /tmp\n"
+        )
+        self.assertIn(
+            "unrecognized arguments: --work",
+            module.child_failure_detail(tail),
+        )
+
     def test_child_failure_detail_survives_parallel_log_noise(self):
         text = (
             "Traceback (most recent call last):\n"
