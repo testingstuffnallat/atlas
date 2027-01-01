@@ -151,6 +151,7 @@ impl Atlas {
         }
         if view.is_none() {
             self.ensure_save_map_imported();
+            self.map_planner.keys(ctx, self.center);
         }
         if self.object_renders_enabled
             && self.aurora_visible
@@ -1263,7 +1264,21 @@ impl Atlas {
                 let mid = rect.center();
                 let base = rect.width().min(rect.height()) / self.meta.world_size;
                 let mut scale = base * self.zoom;
-                if response.dragged() {
+                let planner_root = self.map_data_root.clone();
+                let planner_screen = |x: f32, z: f32| {
+                    let p = project([x, z], self.center, scale);
+                    mid + Vec2::new(p[0], p[1])
+                };
+                let planner_consumed = self.map_planner.pointer(
+                    ctx,
+                    &response,
+                    &planner_root,
+                    mid,
+                    self.center,
+                    scale,
+                    &planner_screen,
+                );
+                if response.dragged() && !planner_consumed {
                     let d = ctx.input(|i| i.pointer.delta());
                     self.center[0] -= d.x / scale;
                     self.center[1] += d.y / scale;
@@ -1541,6 +1556,8 @@ impl Atlas {
                 let mouse = response.hover_pos();
                 let (floor_candidate, label_obstacles, labelled_ids) =
                     self.paint_save_floor_plans(&painter, rect, screen, scale, mouse);
+                let planner_root = self.map_data_root.clone();
+                self.map_planner.paint(&painter, &planner_root, &screen);
                 let (site_nearest, site_count, site_objects) = self.overlays.paint_sites(
                     &painter,
                     screen,
@@ -1851,7 +1868,7 @@ impl Atlas {
                         crate::ui_polish::map_caption_at(&painter, label_rect, label, font);
                     }
                 }
-                if response.clicked() && self.placing_site {
+                if response.clicked() && !planner_consumed && self.placing_site {
                     if let Some(mouse) = mouse {
                         let xz = unproject([(mouse - mid).x, (mouse - mid).y], self.center, scale);
                         let y = map_index(&self.meta, xz[0], xz[1])
@@ -1862,7 +1879,7 @@ impl Atlas {
                         self.picked_site = Some([xz[0], y, xz[1]]);
                         self.placing_site = false;
                     }
-                } else if response.clicked() && self.planning.placing {
+                } else if response.clicked() && !planner_consumed && self.planning.placing {
                     if let Some(mouse) = mouse {
                         let xz = unproject([(mouse - mid).x, (mouse - mid).y], self.center, scale);
                         let height = map_index(&self.meta, xz[0], xz[1])
@@ -1872,7 +1889,7 @@ impl Atlas {
                             .unwrap_or(0.);
                         self.planning.add([xz[0], height, xz[1]]);
                     }
-                } else if response.clicked() && self.placing_pin {
+                } else if response.clicked() && !planner_consumed && self.placing_pin {
                     if let Some(mouse) = mouse {
                         let position =
                             unproject([(mouse - mid).x, (mouse - mid).y], self.center, scale);
@@ -1885,7 +1902,7 @@ impl Atlas {
                         self.navigate_pick(Some(Pick::Pin(self.pins.len() - 1)));
                         self.placing_pin = false;
                     }
-                } else if response.clicked() {
+                } else if response.clicked() && !planner_consumed {
                     let target =
                         hover_candidate.map(|(_, _, pick, _)| self.resolve_candidate(pick));
                     self.navigate_pick(target);
@@ -2348,10 +2365,17 @@ impl Atlas {
         {
             self.legend_panel = None;
         }
-        let size = Vec2::new(PADDING * 2.0 + BUTTON * 2.0 + GAP, PADDING * 2.0 + BUTTON);
+        let size = Vec2::new(
+            PADDING * 2.0 + BUTTON * 3.0 + GAP * 2.0,
+            PADDING * 2.0 + BUTTON,
+        );
         let outer_min = (rect.max - Vec2::splat(MARGIN) - size).max(rect.min);
         let outer = egui::Rect::from_min_size(outer_min, size);
-        let panels = [LegendPanel::BiomeLegend, LegendPanel::MarkerColours];
+        let panels = [
+            LegendPanel::BiomeLegend,
+            LegendPanel::MarkerColours,
+            LegendPanel::Planner,
+        ];
         let icons = self.legend_icons.as_ref().unwrap();
         let mut clicked = None;
         egui::Area::new(egui::Id::new("map-legend-buttons"))
@@ -2406,16 +2430,46 @@ impl Atlas {
                         },
                     );
                     let icon_rect = button.shrink(6.0);
-                    painter.image(
-                        icons[index].id(),
-                        icon_rect,
-                        egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        if open {
+                    if panel == LegendPanel::Planner {
+                        // Drawn floor-plan squares; no supplied icon.
+                        let colour = if open {
                             crate::ui_polish::ACCENT()
                         } else {
                             crate::ui_polish::TEXT()
-                        },
-                    );
+                        };
+                        for rect in [
+                            egui::Rect::from_min_size(
+                                icon_rect.min,
+                                Vec2::new(icon_rect.width() * 0.62, icon_rect.height() * 0.62),
+                            ),
+                            egui::Rect::from_min_size(
+                                icon_rect.min
+                                    + Vec2::new(
+                                        icon_rect.width() * 0.45,
+                                        icon_rect.height() * 0.45,
+                                    ),
+                                Vec2::new(icon_rect.width() * 0.55, icon_rect.height() * 0.55),
+                            ),
+                        ] {
+                            painter.rect_stroke(
+                                rect,
+                                2.0,
+                                Stroke::new(1.6_f32, colour),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                    } else {
+                        painter.image(
+                            icons[index].id(),
+                            icon_rect,
+                            egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            if open {
+                                crate::ui_polish::ACCENT()
+                            } else {
+                                crate::ui_polish::TEXT()
+                            },
+                        );
+                    }
                     if open {
                         painter.rect_stroke(
                             button.expand(2.0),
@@ -2478,6 +2532,11 @@ impl Atlas {
                             .show(ui, |ui| match panel {
                                 LegendPanel::BiomeLegend => self.biome_legend_content(ui),
                                 LegendPanel::MarkerColours => self.marker_colours_content(ui),
+                                LegendPanel::Planner => {
+                                    let root = self.map_data_root.clone();
+                                    let centre = self.center;
+                                    self.map_planner.panel(ui, &root, centre);
+                                }
                             });
                     });
             });

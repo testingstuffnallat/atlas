@@ -3,6 +3,7 @@ use super::*;
 use crate::ui_polish::HoverTextOnce as _;
 mod inspect_panel;
 mod interaction;
+pub(crate) mod planner;
 /// Full-depth Y range (metres) the map inventory/filter covers: below the
 /// deepest authored terrain to above the surface. One definition so the
 /// inventory range, the view-change reset and the restored-view clamp
@@ -189,12 +190,14 @@ type ScannerCoverageCache = Option<(Vec<([f32; 2], f32)>, Vec<crate::grids::Deri
 pub(crate) enum LegendPanel {
     BiomeLegend,
     MarkerColours,
+    Planner,
 }
 impl LegendPanel {
     pub(crate) fn title(self) -> &'static str {
         match self {
             Self::BiomeLegend => "Biome Legend",
             Self::MarkerColours => "Marker Colours",
+            Self::Planner => "Base Planner",
         }
     }
 }
@@ -371,6 +374,7 @@ pub(crate) struct Atlas {
     /// Open floating legend panel (Biome Legend / Marker
     /// Colours), toggled by the bottom-right map buttons.
     pub(crate) legend_panel: Option<LegendPanel>,
+    pub(crate) map_planner: planner::MapPlanner,
     pub(crate) legend_icons: Option<[egui::TextureHandle; 2]>,
     pub(crate) left_panel: crate::ui_polish::HideablePanel,
     pub(crate) right_panel: crate::ui_polish::HideablePanel,
@@ -937,6 +941,7 @@ impl Atlas {
             // controls such as the Aurora Before/After explosion
             // buttons fit on one line without wrapping.
             legend_panel: None,
+            map_planner: planner::MapPlanner::load(),
             legend_icons: None,
             left_panel: crate::ui_polish::HideablePanel::new(360.0),
             right_panel: crate::ui_polish::HideablePanel::new(
@@ -2563,6 +2568,7 @@ impl eframe::App for Atlas {
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         if let Some(path) = state_path() {
             persistence::save(&path.with_file_name("markers.json"), &self.pins);
+            self.map_planner.save();
             persistence::save(&path, &self.visited);
         }
     }

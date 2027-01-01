@@ -1,0 +1,728 @@
+//! Saved base-plan overlays on the Map: frozen snapshots of saved
+//! plans, placed at world scale, movable and rotatable (never
+//! resized), persistent across sessions. Interior pieces always
+//! show. No selection box is drawn around a placed plan.
+use super::*;
+use crate::base_planner_rules::{
+    Attachment, FloorplanClass, FreePlacement, PieceCatalog, Placement,
+};
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct MapPlanPlacement {
+    pub(crate) name: String,
+    /// World X/Z of the plan's local centre.
+    pub(crate) position: [f32; 2],
+    pub(crate) rotation_deg: f32,
+    /// Local X/Z centre of the composed footprint, frozen with
+    /// the snapshot so later catalogue changes cannot shift it.
+    pub(crate) origin: [f32; 2],
+    // Frozen snapshot: editing the saved plan afterwards does
+    // not change this placement.
+    pub(crate) placements: Vec<Placement>,
+    pub(crate) attachments: Vec<Attachment>,
+    #[serde(default)]
+    pub(crate) free_placements: Vec<FreePlacement>,
+}
+
+struct CachedPlan {
+    /// (exterior ring, interior) in local X/Z.
+    polygons: Vec<(Vec<[f32; 2]>, bool, bool)>,
+    bounds: [f32; 4],
+}
+
+#[derive(Default)]
+pub(crate) struct MapPlanner {
+    pub(crate) placements: Vec<MapPlanPlacement>,
+    pub(crate) selected: Option<usize>,
+    clipboard: Option<MapPlanPlacement>,
+    pieces: PieceCatalog,
+    floorplan_version: u64,
+    catalogue_stamp: Option<(std::path::PathBuf, Option<std::time::SystemTime>, u64)>,
+    cache: Vec<Option<CachedPlan>>,
+    dragging: Option<DragKind>,
+    pub(crate) dirty: bool,
+    status: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DragKind {
+    Move,
+    Rotate,
+}
+
+pub(crate) fn snap_rotation(degrees: f32, shift: bool) -> f32 {
+    let normalized = degrees.rem_euclid(360.0);
+    if shift {
+        (normalized / 15.0).round() * 15.0 % 360.0
+    } else {
+        normalized
+    }
+}
+
+impl MapPlanPlacement {
+    fn local_to_world(&self, point: [f32; 2]) -> [f32; 2] {
+        let (sin, cos) = self.rotation_deg.to_radians().sin_cos();
+        let local = [point[0] - self.origin[0], point[1] - self.origin[1]];
+        [
+            self.position[0] + local[0] * cos - local[1] * sin,
+            self.position[1] + local[0] * sin + local[1] * cos,
+        ]
+    }
+    fn world_to_local(&self, point: [f32; 2]) -> [f32; 2] {
+        let (sin, cos) = self.rotation_deg.to_radians().sin_cos();
+        let world = [point[0] - self.position[0], point[1] - self.position[1]];
+        [
+            self.origin[0] + world[0] * cos + world[1] * sin,
+            self.origin[1] - world[0] * sin + world[1] * cos,
+        ]
+    }
+}
+
+fn point_in_ring(point: [f32; 2], ring: &[[f32; 2]]) -> bool {
+    let mut inside = false;
+    for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+        if (a[1] > point[1]) != (b[1] > point[1])
+            && point[0] < (b[0] - a[0]) * (point[1] - a[1]) / (b[1] - a[1]) + a[0]
+        {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+impl MapPlanner {
+    pub(crate) fn load() -> Self {
+        let placements = state_path()
+            .map(|path| {
+                persistence::load_state(&path.with_file_name("map-base-plans.json"), Vec::new())
+            })
+            .unwrap_or_default();
+        Self {
+            placements,
+            ..Default::default()
+        }
+    }
+    pub(crate) fn save(&mut self) {
+        if let Some(path) = state_path() {
+            persistence::save(
+                &path.with_file_name("map-base-plans.json"),
+                &self.placements,
+            );
+        }
+        self.dirty = false;
+    }
+    fn ensure_catalogue(&mut self, root: &std::path::Path) {
+        let path = root.join("builder-catalogue.json");
+        let metadata = std::fs::metadata(&path).ok();
+        let stamp = (
+            path.clone(),
+            metadata.as_ref().and_then(|meta| meta.modified().ok()),
+            metadata.map(|meta| meta.len()).unwrap_or(0),
+        );
+        if self.catalogue_stamp.as_ref() == Some(&stamp) {
+            return;
+        }
+        self.catalogue_stamp = Some(stamp);
+        let read = |path: &std::path::Path| {
+            std::fs::read(path)
+                .ok()
+                .filter(|bytes| bytes.len() <= 32 * 1024 * 1024)
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        };
+        let prepared = read(&path).and_then(|catalogue| {
+            let placement = read(&root.join("placement-rules.json"));
+            crate::base_planner_rules::prepare_catalogue_documents(&catalogue, placement.as_ref())
+                .ok()
+        });
+        self.floorplan_version = prepared
+            .as_ref()
+            .map_or(0, |prepared| prepared.floorplan_version);
+        self.pieces = prepared.map_or_else(Default::default, |prepared| prepared.pieces);
+        self.cache.clear();
+    }
+    fn cached(&mut self, index: usize) -> Option<&CachedPlan> {
+        if self.cache.len() != self.placements.len() {
+            self.cache.resize_with(self.placements.len(), || None);
+        }
+        if self.cache[index].is_none() {
+            let placement = &self.placements[index];
+            // Interior always shown on the Map planner.
+            let composed = crate::base_floorplan::compose(
+                &self.pieces,
+                &placement.placements,
+                &placement.attachments,
+                &placement.free_placements,
+                true,
+                self.floorplan_version,
+            );
+            let mut polygons = Vec::new();
+            let mut bounds = [
+                f32::INFINITY,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+            ];
+            for entry in &composed.entries {
+                for (exterior, _holes) in &entry.polygons {
+                    for point in exterior {
+                        bounds[0] = bounds[0].min(point[0]);
+                        bounds[1] = bounds[1].min(point[1]);
+                        bounds[2] = bounds[2].max(point[0]);
+                        bounds[3] = bounds[3].max(point[1]);
+                    }
+                    polygons.push((
+                        exterior.clone(),
+                        entry.class == FloorplanClass::Interior,
+                        entry.class == FloorplanClass::Exterior,
+                    ));
+                }
+            }
+            if !bounds[0].is_finite() {
+                bounds = [
+                    placement.origin[0] - 5.0,
+                    placement.origin[1] - 5.0,
+                    placement.origin[0] + 5.0,
+                    placement.origin[1] + 5.0,
+                ];
+            }
+            self.cache[index] = Some(CachedPlan { polygons, bounds });
+        }
+        self.cache[index].as_ref()
+    }
+    fn bounds_world(&mut self, index: usize) -> [f32; 4] {
+        let local = self.cached(index).map(|cached| cached.bounds);
+        let placement = &self.placements[index];
+        let Some(local) = local else {
+            return [
+                placement.position[0],
+                placement.position[1],
+                placement.position[0],
+                placement.position[1],
+            ];
+        };
+        let corners = [
+            [local[0], local[1]],
+            [local[2], local[1]],
+            [local[2], local[3]],
+            [local[0], local[3]],
+        ];
+        let mut bounds = [
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for corner in corners {
+            let world = placement.local_to_world(corner);
+            bounds[0] = bounds[0].min(world[0]);
+            bounds[1] = bounds[1].min(world[1]);
+            bounds[2] = bounds[2].max(world[0]);
+            bounds[3] = bounds[3].max(world[1]);
+        }
+        bounds
+    }
+    fn hit(&mut self, world: [f32; 2]) -> Option<usize> {
+        for index in (0..self.placements.len()).rev() {
+            let local = self.placements[index].world_to_local(world);
+            let hit = self.cached(index).is_some_and(|cached| {
+                cached
+                    .polygons
+                    .iter()
+                    .any(|(ring, _, _)| point_in_ring(local, ring))
+                    || (cached.polygons.is_empty()
+                        && local[0] >= cached.bounds[0]
+                        && local[0] <= cached.bounds[2]
+                        && local[1] >= cached.bounds[1]
+                        && local[1] <= cached.bounds[3])
+            });
+            if hit {
+                return Some(index);
+            }
+        }
+        None
+    }
+    pub(crate) fn delete_selected(&mut self) {
+        if let Some(index) = self.selected.take()
+            && index < self.placements.len()
+        {
+            self.placements.remove(index);
+            self.cache.clear();
+            self.dirty = true;
+        }
+    }
+    pub(crate) fn copy_selected(&mut self, cut: bool) {
+        if let Some(index) = self.selected
+            && let Some(placement) = self.placements.get(index)
+        {
+            self.clipboard = Some(placement.clone());
+            if cut {
+                self.delete_selected();
+            }
+        }
+    }
+    pub(crate) fn paste(&mut self, centre: [f32; 2]) {
+        if let Some(mut placement) = self.clipboard.clone() {
+            placement.position = centre;
+            self.placements.push(placement);
+            self.selected = Some(self.placements.len() - 1);
+            self.cache.clear();
+            self.dirty = true;
+        }
+    }
+    fn add_snapshot(&mut self, name: String, plan: &serde_json::Value, centre: [f32; 2]) {
+        fn parse<T: serde::de::DeserializeOwned + Default>(
+            plan: &serde_json::Value,
+            key: &str,
+        ) -> T {
+            plan.get(key)
+                .cloned()
+                .and_then(|value| serde_json::from_value(value).ok())
+                .unwrap_or_default()
+        }
+        let placements: Vec<Placement> = parse(plan, "placements");
+        let attachments: Vec<Attachment> = parse(plan, "attachments");
+        let free_placements: Vec<FreePlacement> = parse(plan, "free_placements");
+        if placements.is_empty() && free_placements.is_empty() {
+            self.status = "That saved plan is empty.".into();
+            return;
+        }
+        let composed = crate::base_floorplan::compose(
+            &self.pieces,
+            &placements,
+            &attachments,
+            &free_placements,
+            true,
+            self.floorplan_version,
+        );
+        let mut bounds = [
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for entry in &composed.entries {
+            for (exterior, _) in &entry.polygons {
+                for point in exterior {
+                    bounds[0] = bounds[0].min(point[0]);
+                    bounds[1] = bounds[1].min(point[1]);
+                    bounds[2] = bounds[2].max(point[0]);
+                    bounds[3] = bounds[3].max(point[1]);
+                }
+            }
+        }
+        let origin = if bounds[0].is_finite() {
+            [(bounds[0] + bounds[2]) * 0.5, (bounds[1] + bounds[3]) * 0.5]
+        } else {
+            [0.0, 0.0]
+        };
+        self.placements.push(MapPlanPlacement {
+            name,
+            position: centre,
+            rotation_deg: 0.0,
+            origin,
+            placements,
+            attachments,
+            free_placements,
+        });
+        self.selected = Some(self.placements.len() - 1);
+        self.cache.clear();
+        self.dirty = true;
+        self.status.clear();
+    }
+
+    /// Bottom-right planner panel content: saved plans as plain
+    /// rows (no box), then placed plans with red X removal.
+    pub(crate) fn panel(&mut self, ui: &mut egui::Ui, root: &std::path::Path, centre: [f32; 2]) {
+        self.ensure_catalogue(root);
+        if self.pieces.is_empty() {
+            ui.weak("Reimport Base Planning to place saved plans.");
+        }
+        let folder = crate::game_profile::state_dir().join("base-plans");
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&folder)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.path())
+                    .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        files.sort();
+        if files.is_empty() {
+            ui.weak("No saved plans. Save one in Base Planning first.");
+        }
+        for path in files {
+            let name = path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if ui
+                .add(egui::Button::new(&name).frame(false))
+                .on_hover_text("Place a frozen copy at the map centre")
+                .clicked()
+            {
+                match std::fs::read(&path)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                {
+                    Some(value) => {
+                        let plan = value.get("plan").cloned().unwrap_or(value.clone());
+                        let display = value
+                            .get("name")
+                            .and_then(|name| name.as_str())
+                            .unwrap_or(&name)
+                            .to_owned();
+                        self.add_snapshot(display, &plan, centre);
+                    }
+                    None => self.status = format!("Cannot read {name}."),
+                }
+            }
+        }
+        if !self.status.is_empty() {
+            ui.colored_label(crate::ui_polish::GOLD(), &self.status);
+        }
+        if !self.placements.is_empty() {
+            ui.separator();
+            ui.weak("Placed on Map");
+            let mut delete = None;
+            for index in 0..self.placements.len() {
+                ui.horizontal(|ui| {
+                    let selected = self.selected == Some(index);
+                    if ui
+                        .selectable_label(selected, &self.placements[index].name)
+                        .clicked()
+                    {
+                        self.selected = Some(index);
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("×").color(Color32::from_rgb(235, 80, 80)),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text("Remove from Map")
+                        .clicked()
+                    {
+                        delete = Some(index);
+                    }
+                });
+            }
+            if let Some(index) = delete {
+                self.selected = Some(index);
+                self.delete_selected();
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Copy").clicked() {
+                    self.copy_selected(false);
+                }
+                if ui.button("Cut").clicked() {
+                    self.copy_selected(true);
+                }
+                if ui.button("Paste").clicked() {
+                    self.paste(centre);
+                }
+            });
+            ui.weak("Drag to move, drag the handle to rotate (Shift snaps 15°).");
+        }
+    }
+
+    /// Keyboard: Esc deselects, Backspace/Delete removes the
+    /// selected plan, copy/cut/paste use the command modifier.
+    /// Returns true when a key was consumed.
+    pub(crate) fn keys(&mut self, ctx: &egui::Context, centre: [f32; 2]) -> bool {
+        if ctx.memory(|memory| memory.focused().is_some()) {
+            return false;
+        }
+        if self.selected.is_some()
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.selected = None;
+            return true;
+        }
+        if self.selected.is_some()
+            && ctx.input_mut(|input| {
+                input.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)
+                    || input.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
+            })
+        {
+            self.delete_selected();
+            return true;
+        }
+        let command = egui::Modifiers::COMMAND;
+        if ctx.input_mut(|input| input.consume_key(command, egui::Key::C)) {
+            self.copy_selected(false);
+            return true;
+        }
+        if ctx.input_mut(|input| input.consume_key(command, egui::Key::X)) {
+            self.copy_selected(true);
+            return true;
+        }
+        if ctx.input_mut(|input| input.consume_key(command, egui::Key::V)) {
+            self.paste(centre);
+            return true;
+        }
+        false
+    }
+
+    fn handle_screen_pos(
+        &mut self,
+        index: usize,
+        screen: &impl Fn(f32, f32) -> egui::Pos2,
+    ) -> (egui::Pos2, egui::Pos2) {
+        let bounds = self.bounds_world(index);
+        let top_left = screen(bounds[0], bounds[3]);
+        let bottom_right = screen(bounds[2], bounds[1]);
+        let rect = egui::Rect::from_min_max(
+            egui::pos2(
+                top_left.x.min(bottom_right.x),
+                top_left.y.min(bottom_right.y),
+            ),
+            egui::pos2(
+                top_left.x.max(bottom_right.x),
+                top_left.y.max(bottom_right.y),
+            ),
+        );
+        (
+            egui::pos2(rect.center().x, rect.top() - 24.0),
+            egui::pos2(rect.right() + 14.0, rect.top() - 14.0),
+        )
+    }
+
+    /// Pointer handling before map pan/pick. Returns true when
+    /// the planner consumed the drag or click.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pointer(
+        &mut self,
+        ctx: &egui::Context,
+        response: &egui::Response,
+        root: &std::path::Path,
+        mid: egui::Pos2,
+        centre: [f32; 2],
+        scale: f32,
+        screen: &impl Fn(f32, f32) -> egui::Pos2,
+    ) -> bool {
+        self.ensure_catalogue(root);
+        let Some(mouse) = response.hover_pos().or_else(|| ctx.pointer_latest_pos()) else {
+            return false;
+        };
+        let world = unproject([(mouse - mid).x, (mouse - mid).y], centre, scale);
+        if response.drag_started()
+            && let Some(index) = self.selected
+            && index < self.placements.len()
+        {
+            let (rotate, delete) = self.handle_screen_pos(index, screen);
+            if mouse.distance(delete) <= 12.0 {
+                self.delete_selected();
+                return true;
+            }
+            if mouse.distance(rotate) <= 12.0 {
+                self.dragging = Some(DragKind::Rotate);
+                return true;
+            }
+        }
+        if response.drag_started()
+            && let Some(index) = self.hit(world)
+        {
+            self.selected = Some(index);
+            self.dragging = Some(DragKind::Move);
+            return true;
+        }
+        if response.dragged()
+            && let Some(kind) = self.dragging
+            && let Some(index) = self.selected
+            && index < self.placements.len()
+        {
+            match kind {
+                DragKind::Move => {
+                    let delta = ctx.input(|input| input.pointer.delta());
+                    self.placements[index].position[0] += delta.x / scale;
+                    self.placements[index].position[1] -= delta.y / scale;
+                }
+                DragKind::Rotate => {
+                    let position = self.placements[index].position;
+                    let angle = (world[1] - position[1])
+                        .atan2(world[0] - position[0])
+                        .to_degrees()
+                        + 90.0;
+                    let shift = ctx.input(|input| input.modifiers.shift);
+                    self.placements[index].rotation_deg = snap_rotation(angle, shift);
+                }
+            }
+            self.dirty = true;
+            return true;
+        }
+        if response.drag_stopped() && self.dragging.take().is_some() {
+            self.save();
+            return true;
+        }
+        if response.clicked() {
+            if let Some(index) = self.selected
+                && index < self.placements.len()
+            {
+                let (_, delete) = self.handle_screen_pos(index, screen);
+                if mouse.distance(delete) <= 12.0 {
+                    self.delete_selected();
+                    self.save();
+                    return true;
+                }
+            }
+            if let Some(index) = self.hit(world) {
+                // Reselect by clicking any placed plan.
+                self.selected = Some(index);
+                return true;
+            }
+            if self.selected.is_some() {
+                // Empty map click deselects.
+                self.selected = None;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn paint(
+        &mut self,
+        painter: &egui::Painter,
+        root: &std::path::Path,
+        screen: &impl Fn(f32, f32) -> egui::Pos2,
+    ) {
+        self.ensure_catalogue(root);
+        for index in 0..self.placements.len() {
+            let selected = self.selected == Some(index);
+            let placement = self.placements[index].clone();
+            let Some(cached) = self.cached(index).map(|cached| {
+                cached
+                    .polygons
+                    .iter()
+                    .map(|(ring, interior, exterior)| (ring.clone(), *interior, *exterior))
+                    .collect::<Vec<_>>()
+            }) else {
+                continue;
+            };
+            for (ring, interior, exterior) in cached {
+                let base = if interior {
+                    crate::ui_polish::PINK()
+                } else if exterior {
+                    crate::ui_polish::GOLD()
+                } else {
+                    crate::ui_polish::ACCENT()
+                };
+                let alpha = if selected { 190 } else { 130 };
+                let fill = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha);
+                let points: Vec<egui::Pos2> = ring
+                    .iter()
+                    .map(|point| {
+                        let world = placement.local_to_world(*point);
+                        screen(world[0], world[1])
+                    })
+                    .collect();
+                if points.len() >= 3 {
+                    let triangles = crate::aurora::triangulate_checked(&[ring
+                        .iter()
+                        .map(|point| {
+                            let world = placement.local_to_world(*point);
+                            [world[0], world[1]]
+                        })
+                        .collect::<Vec<_>>()])
+                    .0;
+                    let mut mesh = egui::Mesh::default();
+                    for triangle in triangles {
+                        let base_index = mesh.vertices.len() as u32;
+                        for point in triangle {
+                            mesh.colored_vertex(screen(point[0], point[1]), fill);
+                        }
+                        mesh.indices
+                            .extend([base_index, base_index + 1, base_index + 2]);
+                    }
+                    if !mesh.indices.is_empty() {
+                        painter.add(egui::Shape::mesh(mesh));
+                    }
+                    for (a, b) in points.iter().zip(points.iter().cycle().skip(1)) {
+                        painter.line_segment(
+                            [*a, *b],
+                            Stroke::new(
+                                if selected { 1.8_f32 } else { 1.2_f32 },
+                                Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 235),
+                            ),
+                        );
+                    }
+                }
+            }
+            if selected {
+                // Rotate handle and red X; no selection box.
+                let (rotate, delete) = self.handle_screen_pos(index, screen);
+                let centre = screen(placement.position[0], placement.position[1]);
+                painter.line_segment(
+                    [centre, rotate],
+                    Stroke::new(1.2_f32, crate::ui_polish::ACCENT()),
+                );
+                painter.circle_filled(rotate, 7.0, crate::ui_polish::WIDGET_FILL());
+                painter.circle_stroke(
+                    rotate,
+                    7.0,
+                    Stroke::new(1.6_f32, crate::ui_polish::ACCENT()),
+                );
+                let red = Color32::from_rgb(235, 80, 80);
+                painter.circle_filled(delete, 10.0, crate::ui_polish::WIDGET_FILL());
+                for (a, b) in [
+                    (egui::vec2(-4.0, -4.0), egui::vec2(4.0, 4.0)),
+                    (egui::vec2(-4.0, 4.0), egui::vec2(4.0, -4.0)),
+                ] {
+                    painter.line_segment([delete + a, delete + b], Stroke::new(2.2_f32, red));
+                }
+            }
+        }
+        if self.dirty {
+            self.save();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn placement() -> MapPlanPlacement {
+        MapPlanPlacement {
+            name: "Test".into(),
+            position: [100.0, 200.0],
+            rotation_deg: 90.0,
+            origin: [10.0, 20.0],
+            placements: Vec::new(),
+            attachments: Vec::new(),
+            free_placements: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn transform_round_trips_and_shift_snaps_to_15() {
+        let placement = placement();
+        let world = placement.local_to_world([15.0, 20.0]);
+        let local = placement.world_to_local(world);
+        assert!((local[0] - 15.0).abs() < 0.001 && (local[1] - 20.0).abs() < 0.001);
+        assert_eq!(snap_rotation(22.0, true), 15.0);
+        assert_eq!(snap_rotation(23.0, true), 30.0);
+        assert_eq!(snap_rotation(23.0, false), 23.0);
+        assert_eq!(snap_rotation(-8.0, true), 345.0);
+    }
+
+    #[test]
+    fn copy_cut_paste_and_delete_keep_selection_valid() {
+        let mut planner = MapPlanner {
+            placements: vec![placement()],
+            selected: Some(0),
+            ..Default::default()
+        };
+        planner.copy_selected(false);
+        planner.paste([0.0, 0.0]);
+        assert_eq!(planner.placements.len(), 2);
+        assert_eq!(planner.selected, Some(1));
+        planner.copy_selected(true);
+        assert_eq!(planner.placements.len(), 1);
+        assert_eq!(planner.selected, None);
+        planner.paste([5.0, 5.0]);
+        assert_eq!(planner.placements.len(), 2);
+        planner.delete_selected();
+        assert_eq!(planner.placements.len(), 1);
+    }
+}
