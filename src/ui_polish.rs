@@ -5919,8 +5919,8 @@ mod tests {
             .y;
         assert!(
             badge_bottoms
-                .iter()
-                .all(|bottom| *bottom <= second_label_y + 30.),
+                .first()
+                .is_some_and(|bottom| *bottom <= second_label_y + 2.),
             "badge overlaps next row: {badge_bottoms:?} vs {second_label_y}"
         );
     }
