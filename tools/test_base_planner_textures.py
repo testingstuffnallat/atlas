@@ -76,25 +76,19 @@ class PlannerTextureTests(unittest.TestCase):
         self.assertEqual(preview["color"][3], 0.1)
         self.assertEqual(preview["source_policy"]["blend_src"], 1)
         self.assertNotIn("source_policy", glass)
-        # Two-sided preview, alpha clamped visible: authored
-        # back-face culling hid domes/aquariums from outside, and
-        # authored alpha 0 or 1 is not preview opacity. Authored
-        # values stay recorded in source_policy.
+        # Authored cull and alpha are preserved exactly.
         opaque = planner_material(
             dict(glass, color=[1, 1, 1, 0.5], cull_mode=2)
         )
-        self.assertEqual(opaque["cull_mode"], 0)
-        self.assertEqual(opaque["color"][3], 0.4)
+        self.assertEqual(opaque["cull_mode"], 2)
+        self.assertEqual(opaque["color"][3], 0.5)
         self.assertEqual(opaque["source_policy"]["cull_mode"], 2)
-        self.assertEqual(opaque["source_policy"]["color_alpha"], 0.5)
-        invisible = planner_material(dict(glass, color=[1, 1, 1, 0.0]))
-        self.assertEqual(invisible["color"][3], 0.1)
         # Shader-identified glass counts; frames and waterfix do not.
-        self.assertEqual(
+        self.assertNotIn(
+            "cull_mode",
             planner_material(
                 dict(material_name="pane", shader_name="UWE/Glass")
-            )["cull_mode"],
-            0,
+            ),
         )
         self.assertNotIn(
             "cull_mode",

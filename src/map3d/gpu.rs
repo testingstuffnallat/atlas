@@ -397,7 +397,6 @@ impl Gpu {
                         &m.shader_name,
                         m.policy,
                     );
-                    m.color[3] = super::planner::glass_preview_alpha(m.color[3]);
                     materials.push((None, m.color, m.policy));
                     continue;
                 }

@@ -1012,18 +1012,13 @@ fn hit_box(origin: V3, direction: V3, instance: &Instance) -> Option<f32> {
 }
 /// Unity's glass shaders implement reflections and custom alpha math that this
 /// compact viewer does not reproduce. Preview the imported tint with ordinary
-/// alpha blending, while preserving opaque frames and decals. Glass
-/// is two-sided in preview and its tint alpha is clamped into a
-/// visible range: authored culling hid single-shell domes,
-/// observatories, scanner rooms and aquariums from outside after
-/// the camera reflection reversed their winding, and authored tint
-/// alpha is not preview opacity (the native shader derives opacity
-/// from fresnel/reflection terms, so alpha 0 or 1 both occur).
-/// Window panes keep their authored 0.1 to 0.4 range. Only the
-/// blend equation is approximated: authored ONE/ONE additive in
-/// this simple shader would add the full tint, so ordinary alpha
-/// compositing stands in for the native reflection shader, which
-/// is not executed.
+/// alpha blending, while preserving opaque frames and decals. Authored
+/// cull mode and tint alpha are kept exactly as imported (the interior
+/// room pane is already two-sided at alpha 0.1; the exterior pane is
+/// back-face culled at alpha 0.5). Only the blend equation is
+/// approximated: authored ONE/ONE additive in this simple shader would
+/// add the full tint, so ordinary alpha compositing stands in for the
+/// native reflection shader, which is not executed.
 pub(crate) fn planner_material_policy(
     name: &str,
     shader: &str,
@@ -1047,20 +1042,8 @@ pub(crate) fn planner_material_policy(
         policy.blend_dst = 10;
         policy.depth_write = false;
         policy.premultiply = false;
-        policy.cull_mode = 0;
     }
     policy
-}
-
-/// Preview opacity for glass: authored tint alpha clamped so no
-/// glass piece is invisible (alpha 0) or opaque (alpha 1) in the
-/// tint-only preview. Authored window opacities pass through.
-pub(crate) fn glass_preview_alpha(alpha: f32) -> f32 {
-    if alpha.is_finite() {
-        alpha.clamp(0.1, 0.4)
-    } else {
-        0.25
-    }
 }
 
 pub(crate) fn preview_glass(name: &str, shader: &str, hidden: bool) -> bool {
@@ -1105,7 +1088,6 @@ impl Geometry {
                 m.policy = planner_material_policy(&m.material_name, &m.shader_name, m.policy);
                 if preview_glass(&m.material_name, &m.shader_name, m.policy.hidden) {
                     self.glass_materials.insert(index);
-                    m.color[3] = glass_preview_alpha(m.color[3]);
                 }
                 let cached = m
                     .texture
@@ -2568,9 +2550,8 @@ mod material_policy_tests {
                 (2, 5, 10)
             );
             assert!(!preview.depth_write);
-            // Two-sided: authored back-face culling hid domes,
-            // observatories, scanner rooms and aquariums outside.
-            assert_eq!(preview.cull_mode, 0);
+            // Authored culling is preserved, never forced two-sided.
+            assert_eq!(preview.cull_mode, source.cull_mode);
         }
     }
     #[test]
@@ -2588,13 +2569,6 @@ mod material_policy_tests {
             "UWE/Glass",
             false
         ));
-        // No glass is invisible or opaque in tint preview; authored
-        // window opacities pass through unchanged.
-        assert_eq!(glass_preview_alpha(0.), 0.1);
-        assert_eq!(glass_preview_alpha(1.), 0.4);
-        assert_eq!(glass_preview_alpha(0.1), 0.1);
-        assert_eq!(glass_preview_alpha(0.25), 0.25);
-        assert_eq!(glass_preview_alpha(f32::NAN), 0.25);
         assert_eq!(
             effective_alpha(
                 MaterialPolicy {
