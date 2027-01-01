@@ -909,7 +909,7 @@ impl Atlas {
             ui.label("Colour");
             ui.color_edit_button_srgb(&mut pin.color);
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.add(egui::DragValue::new(&mut pin.position[0]).prefix("X "));
             if let Some(y) = pin.height.as_mut() {
                 ui.add(egui::DragValue::new(y).prefix("Y "));

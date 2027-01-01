@@ -739,7 +739,39 @@ fn hideable_side_panel_inner<R>(
         PanelSide::Left => egui::SidePanel::left(id),
         PanelSide::Right => egui::SidePanel::right(id),
     };
-    let response = panel.exact_width(width).resizable(false).show(ctx, content);
+    let response = panel.exact_width(width).resizable(false).show(ctx, |ui| {
+        // Pin the content to the panel's exact inner size.
+        // A panel frame paints only around its content's
+        // min_rect, so content that lays out narrower than
+        // the exact width (stale scroll viewport, wrapped
+        // rows) left an unpainted black strip between the
+        // sidebar and the central panel, with the rows
+        // clipped at the narrower width.
+        let inner_width = (width - 16.0).max(0.0);
+        let inner_height = ui.available_height().max(0.0);
+        ui.set_min_width(inner_width);
+        ui.set_width(inner_width);
+        ui.set_max_width(inner_width);
+        ui.set_min_height(inner_height);
+        // Allocate the exact inner rect and clip to it: a row
+        // reporting a wider minimum otherwise expands the panel
+        // frame (and pushes the central panel) past the exact
+        // width, leaving the extra width allocated but unpainted.
+        let clip =
+            egui::Rect::from_min_size(ui.cursor().min, egui::vec2(inner_width, inner_height));
+        ui.allocate_exact_size(egui::vec2(inner_width, inner_height), egui::Sense::hover());
+        // Child Ui bounded to the clip rect: its min_rect is not
+        // unioned into the panel, so an over-wide row is clipped
+        // instead of expanding the frame.
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(clip)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        child.set_clip_rect(clip);
+        child.set_max_width(inner_width);
+        content(&mut child)
+    });
     let rect = response.response.rect;
     // Drag handle straddling the panel's inner edge.
     let handle_x = match side {
@@ -5523,6 +5555,50 @@ mod tests {
         frame(&mut rebuilt, vec![]);
         assert!(rebuilt.open);
         assert!((rebuilt.width - 360.0).abs() < 2.0, "{}", rebuilt.width);
+    }
+    #[test]
+    fn hideable_panel_content_fills_exact_width() {
+        // Regression: narrow/wrapped sidebar content left an
+        // unpainted black strip between the panel and the map.
+        let ctx = egui::Context::default();
+        crate::apply_atlas_theme(&ctx, 16.0);
+        let mut state = HideablePanel::new(405.0);
+        let mut content_width = 0.0;
+        let mut central_left = 0.0;
+        for _ in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1450.0, 900.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    hideable_side_panel(
+                        ctx,
+                        egui::Id::new("controls-fill"),
+                        PanelSide::Left,
+                        &mut state,
+                        176.0..=520.0,
+                        "Show Display Panel",
+                        |ui| {
+                            content_width = ui.available_width();
+                            ui.label("Display");
+                            // An over-wide row must not expand the
+                            // panel frame past its exact width.
+                            ui.allocate_exact_size(egui::vec2(800.0, 20.0), egui::Sense::hover());
+                        },
+                    );
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        central_left = ui.max_rect().left();
+                    });
+                },
+            );
+        }
+        assert!((content_width - 389.0).abs() < 1.0, "{content_width}");
+        // Central max_rect sits inside its own 8pt frame margin.
+        assert!((central_left - 413.0).abs() < 1.0, "{central_left}");
     }
     #[test]
     fn every_theme_has_dark_and_light_variants() {

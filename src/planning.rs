@@ -4879,7 +4879,7 @@ impl MapTools {
                             remove = Some(i);
                         }
                     });
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         for axis in 0..3 {
                             ui.label(["X", "Y", "Z"][axis]);
                             self.dirty |= ui
