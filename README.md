@@ -108,7 +108,7 @@ The **Imported Data Folder** choice in Basic Setup and Settings can change this 
 
 ### Unfinished Features
 
-Off by default under **Settings → Unfinished**: **3D Map**, **Object Renders** (import models first), **Precursor Arches**, **Brine Pools**, **Blueprint Fragments**, **Mesh Depth** ([docs](docs/MESH_DEPTH.md)), and **Temperature**. Precursor Arches, Brine Pools and Mesh Depth also need their Unfinished imports. **MCP** ([docs](docs/MCP.md)) is off by default under **Settings → Debug**. These may be laggy or glitchy. **Progression** is also unfinished and off by default: enable it under **Settings → Unfinished → Progression** to show it in Tools. Events import either way.
+Off by default under **Settings → Unfinished**: **3D Map**, **Object Renders** (import models first), **Precursor Arches**, **Brine Pools**, **Blueprint Fragments**, **Mesh Depth** ([docs](docs/MESH_DEPTH.md)), **Mesh Depth GPU** (desktop 2D prototype under Mesh Depth, no sidecar needed), and **Temperature**. Precursor Arches, Brine Pools and Mesh Depth also need their Unfinished imports. **MCP** ([docs](docs/MCP.md)) is off by default under **Settings → Debug**. These may be laggy or glitchy. **Progression** is also unfinished and off by default: enable it under **Settings → Unfinished → Progression** to show it in Tools. Events import either way.
 
 ### Debug Settings
 
