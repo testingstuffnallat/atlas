@@ -762,11 +762,6 @@ impl Overlays {
                 .hover_text_once(
                     "Red is excluded for Cyclops and Neptune rocket launches; Seamoth and Prawn Suit bypass this.",
                 );
-            if self.build_area {
-                ui.horizontal(|ui| {
-                    ui.colored_label(crate::ui_polish::RED(), "Excluded");
-                });
-            }
         }
     }
     pub fn paint_sites(
