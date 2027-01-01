@@ -1572,7 +1572,7 @@ impl Atlas {
             &[
                 (
                     "Integrity".to_owned(),
-                    Some("Reconstructed"),
+                    None,
                     if known {
                         fmt_number(f64::from(integrity))
                     } else {
@@ -1581,7 +1581,7 @@ impl Atlas {
                 ),
                 (
                     "Power Production".to_owned(),
-                    Some("Reconstructed"),
+                    None,
                     if (production.0 - production.1).abs() < 0.001 {
                         fmt_number(f64::from(production.0))
                     } else {
@@ -1594,12 +1594,12 @@ impl Atlas {
                 ),
                 (
                     "Power Consumption".to_owned(),
-                    Some("Reconstructed"),
+                    None,
                     fmt_number(f64::from(consumption)),
                 ),
                 (
                     "Power Capacity".to_owned(),
-                    Some("Reconstructed"),
+                    None,
                     fmt_number(f64::from(capacity)),
                 ),
             ],

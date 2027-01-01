@@ -2633,8 +2633,7 @@ pub fn group_openness(ui: &egui::Ui, id_salt: impl std::hash::Hash, open: bool) 
 /// after it shrink together to zero when closed. Never negative:
 /// virtual-list extents and allocations panic on negative heights.
 pub fn animated_group_row_height(base: f32, openness: f32, spacing_y: f32) -> f32 {
-    ((base.max(0.0) + spacing_y.max(0.0)) * openness.clamp(0.0, 1.0) - spacing_y.max(0.0))
-        .max(0.0)
+    ((base.max(0.0) + spacing_y.max(0.0)) * openness.clamp(0.0, 1.0) - spacing_y.max(0.0)).max(0.0)
 }
 pub fn group_header_row(
     ui: &mut egui::Ui,
@@ -3562,7 +3561,10 @@ pub fn stat_rows(ui: &mut egui::Ui, rows: &[(String, Option<&str>, String)]) {
             } else {
                 egui::Rect::from_min_size(
                     egui::pos2(inner.left(), inner.top() + label_height + SPACE_XS),
-                    egui::vec2(badge_width.unwrap_or(label_width).min(label_width), badge_height),
+                    egui::vec2(
+                        badge_width.unwrap_or(label_width).min(label_width),
+                        badge_height,
+                    ),
                 )
             };
             let mut child = ui.new_child(
@@ -5809,7 +5811,7 @@ mod tests {
     fn stat_rows_keep_two_word_labels_on_one_line_at_narrow_width() {
         // Guardrail: Inspect's unequal label/value columns must
         // keep "Power Production" on one line in a narrow panel,
-        // with the Reconstructed badge and the value still inside
+        // with the Estimated badge and the value still inside
         // the panel. Shapes are checked, not a screenshot.
         let ctx = egui::Context::default();
         crate::apply_atlas_theme(&ctx, 18.0);
@@ -5830,12 +5832,12 @@ mod tests {
                             &[
                                 (
                                     "Power Production".to_owned(),
-                                    Some("Reconstructed"),
+                                    Some("Estimated"),
                                     "-126.2".to_owned(),
                                 ),
                                 (
                                     "Power Consumption".to_owned(),
-                                    Some("Reconstructed"),
+                                    Some("Estimated"),
                                     "10000".to_owned(),
                                 ),
                             ],
@@ -5869,7 +5871,7 @@ mod tests {
         assert_eq!(
             texts
                 .iter()
-                .filter(|(text, _, _)| text == "Reconstructed")
+                .filter(|(text, _, _)| text == "Estimated")
                 .count(),
             2,
             "badge beside each label: {texts:?}"
@@ -5897,7 +5899,7 @@ mod tests {
         }
         let badge_bottoms: Vec<f32> = texts
             .iter()
-            .filter(|(text, _, _)| text == "Reconstructed")
+            .filter(|(text, _, _)| text == "Estimated")
             .map(|(_, pos, size)| pos.y + size.y)
             .collect();
         let second_label_y = texts
@@ -5907,7 +5909,9 @@ mod tests {
             .1
             .y;
         assert!(
-            badge_bottoms.iter().all(|bottom| *bottom <= second_label_y + 30.),
+            badge_bottoms
+                .iter()
+                .all(|bottom| *bottom <= second_label_y + 30.),
             "badge overlaps next row: {badge_bottoms:?} vs {second_label_y}"
         );
     }

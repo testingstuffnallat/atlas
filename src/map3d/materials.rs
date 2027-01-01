@@ -651,14 +651,8 @@ mod glass_duplicate_tests {
         assert_eq!(drop_opaque_glass_duplicates(&mut mesh, &mut surface), 0);
         assert_eq!(mesh.count, 6);
         assert_eq!(surface.batches.len(), 2);
-        assert_eq!(
-            (surface.batches[0].start, surface.batches[0].count),
-            (0, 3)
-        );
-        assert_eq!(
-            (surface.batches[1].start, surface.batches[1].count),
-            (3, 3)
-        );
+        assert_eq!((surface.batches[0].start, surface.batches[0].count), (0, 3));
+        assert_eq!((surface.batches[1].start, surface.batches[1].count), (3, 3));
         assert_eq!(surface.batches[0].center, [1.; 3]);
         assert_eq!(surface.batches[1].bounds, [4.; 6]);
     }
