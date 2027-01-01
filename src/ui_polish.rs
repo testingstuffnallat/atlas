@@ -4498,12 +4498,17 @@ pub fn bounded_variable_virtual_list_scroll_offset<R>(
 /// this reserves the exact rect first, then lays the contents out
 /// inside it. Contents taller than `height` overflow visibly rather
 /// than silently shifting every following row.
-pub fn exact_height_row<R>(
+pub fn exact_height_row<R: Default>(
     ui: &mut egui::Ui,
     id: impl std::hash::Hash,
     height: f32,
     content: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
+    if height <= 0.0 {
+        // Fully closed animated row: paint nothing.
+        ui.allocate_space(egui::vec2(ui.available_width(), 0.0));
+        return R::default();
+    }
     let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), height.max(0.0)));
     // Not `scope_builder`: it advances the parent cursor to the
     // child's used rect, undoing the exact reservation above. The

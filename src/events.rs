@@ -1612,9 +1612,9 @@ mod tests {
         });
         let cache = app.list_cache.as_ref().unwrap();
         assert_eq!(cache.matching, 1200);
-        // Collapsing Telepathy hides its 400 event rows, leaving
-        // 800 events, three headers and the spacer.
-        assert_eq!(cache.rows.len(), 804);
+        // Collapsing Telepathy keeps its 400 rows in the cache
+        // at zero animated height, so the shrink can animate.
+        assert_eq!(cache.rows.len(), 1204);
     }
     #[test]
     fn missing_data_and_selected_details_render() {
