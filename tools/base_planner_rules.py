@@ -126,6 +126,39 @@ def extract_rules(evidence_dir, prefab_data, built_components=None, base_source=
             else None
         )
 
+    # Standard dockable-vehicle battery capacity, from game data:
+    # prefabs carrying EnergyMixin plus a docking component
+    # (Dockable in Below Zero, VehicleUpgradeConsoleInput in
+    # Subnautica) name their default battery TechType; capacity is
+    # that battery prefab's Battery._capacity. Uniform across the
+    # game's dockable vehicles in both games; if they ever differ,
+    # no single standard exists and the planner asks the user.
+    # Fallback is the PowerCell prefab capacity, the cell every
+    # dockable vehicle ships with.
+    tech_by_id = {}
+    for tech, record in prefabs.items():
+        tag = (record.get("scalars") or {}).get("TechTag") or {}
+        if isinstance(tag.get("type"), int):
+            tech_by_id[tag["type"]] = tech
+    vehicle_capacities = set()
+    for tech, record in prefabs.items():
+        scalars = record.get("scalars") or {}
+        if "EnergyMixin" not in scalars:
+            continue
+        if "Dockable" not in scalars and "VehicleUpgradeConsoleInput" not in scalars:
+            continue
+        battery_tech = tech_by_id.get(scalars["EnergyMixin"].get("defaultBattery"))
+        capacity = scalar(battery_tech, "Battery", "_capacity") if battery_tech else None
+        if capacity:
+            vehicle_capacities.add(capacity)
+    standard_vehicle_capacity = (
+        vehicle_capacities.pop()
+        if len(vehicle_capacities) == 1
+        else scalar("PowerCell", "Battery", "_capacity")
+        if not vehicle_capacities
+        else None
+    )
+
     base = code("Base")
     solar = code("SolarPanel")
     thermal = code("ThermalPlant")
@@ -202,12 +235,10 @@ def extract_rules(evidence_dir, prefab_data, built_components=None, base_source=
             "rate_fraction": constant(
                 code("Dockable") or code("Vehicle"), "maxRechargeFraction"
             ),
-            "standard_vehicle_capacity": None
+            "standard_vehicle_capacity": standard_vehicle_capacity,
+            "source": "Dockable.Recharge / VehicleDockingBay (one-second tick), standard dockable vehicle battery capacity; supply total vehicle battery capacity to override"
             if code("BaseControlRoom")
-            else scalar("PowerCell", "Battery", "_capacity"),
-            "source": "Dockable.Recharge / VehicleDockingBay (one-second tick); supply total vehicle battery capacity"
-            if code("BaseControlRoom")
-            else "Vehicle.UpdateEnergyRecharge (one-second tick), standard Seamoth power cell assumption",
+            else "Vehicle.UpdateEnergyRecharge (one-second tick), standard dockable vehicle battery capacity",
         },
         "spotlight": {
             "rate": constant(code("BaseSpotLight"), "powerPerSecond"),
@@ -225,15 +256,16 @@ def extract_rules(evidence_dir, prefab_data, built_components=None, base_source=
         "room_power_control": bool(code("BaseControlRoom") and "SetPowered(" in base),
         "recharge_platform": {
             "rate_fraction": None,
-            "standard_vehicle_capacity": None,
-            "source": "BaseRechargePlatform.Update; one-second tick, vehicle/cell capacity must be supplied",
+            "standard_vehicle_capacity": standard_vehicle_capacity,
+            "source": "BaseRechargePlatform.Update; one-second tick, standard dockable vehicle battery capacity",
         },
     }
     platform = re.search(r"capacity \* ([\d.]+)f", code("BaseRechargePlatform"))
     if platform:
         energy["recharge_platform"]["rate_fraction"] = float(platform[1])
-    # This platform targets a Vehicle with an EnergyMixin. Its actual vehicle
-    # battery is runtime data, so do not assume an unrelated Seamoth power cell.
+    # This platform targets a Vehicle with an EnergyMixin; the
+    # standard capacity above is the dockable vehicles' own
+    # default battery, and the planner can override it.
 
     craft_energy = re.search(
         r"CrafterLogic\.ConsumeEnergy\(powerRelay,\s*([\d.]+)f\)", code("GhostCrafter")
