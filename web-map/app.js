@@ -1820,6 +1820,58 @@ function renderTechnicalDetails(container, entity) {
     }
   });
 }
+// Every placement of the entity's display-name group, matching
+// the type-row count, virtualised with no cap: only rows near
+// the scroll position exist in the DOM.
+function entityPlacements(entity) {
+  const group = state.meta.groups.find((g) => g.ids.includes(entity));
+  const ids = group ? group.ids : [entity];
+  const indices = ids.flatMap((id) => state.byEntity.get(id) || [])
+    .sort((a, b) => a - b);
+  const wrapper = element("div");
+  wrapper.append(element("strong", `Placements (${indices.length})`));
+  if (!indices.length) {
+    wrapper.append(element("div", "No placements.", "note"));
+    return wrapper;
+  }
+  const rowHeight = 92;
+  const list = element("div", undefined, "placement-list");
+  const inner = element("div", undefined, "placement-inner");
+  inner.style.height = `${indices.length * rowHeight}px`;
+  list.append(inner);
+  const renderWindow = () => {
+    const start = Math.max(0, Math.floor(list.scrollTop / rowHeight) - 4);
+    const end = Math.min(indices.length,
+      Math.ceil((list.scrollTop + list.clientHeight) / rowHeight) + 4);
+    inner.textContent = "";
+    for (let row = start; row < end; row++) {
+      const index = indices[row];
+      const object = state.objects[index];
+      const node = element("div", undefined, "placement-row");
+      node.style.top = `${row * rowHeight}px`;
+      node.style.height = `${rowHeight}px`;
+      const coords = element("button",
+        `X ${object.x.toFixed(1)}, Y ${object.y.toFixed(1)}, Z ${object.z.toFixed(1)}`,
+        "placement-coords");
+      coords.type = "button";
+      coords.addEventListener("click", () => {
+        navigateTo({ pick: { type: "object", index }, inspectEntity: object.entity });
+        renderObjectData(); renderObjectList(); scheduleDraw();
+      });
+      const depth = element("div",
+        `${object.y > 0 ? "Elevation" : "Depth"}: ${Math.abs(object.y).toFixed(1)} m`);
+      const actions = element("div", undefined, "button-row");
+      actions.append(copyButton([object.x, object.y, object.z]),
+        visitedCheckbox(`object:${index}`));
+      node.append(coords, depth, actions);
+      inner.append(node);
+    }
+  };
+  list.addEventListener("scroll", renderWindow);
+  wrapper.append(list);
+  requestAnimationFrame(renderWindow);
+  return wrapper;
+}
 function renderObjectData() {
   const container = $("object-data");
   container.textContent = "";
@@ -1939,7 +1991,7 @@ function renderObjectData() {
       button.type = "button";
       if (state.inspectEntity === candidate.entity) button.classList.add("selected");
       button.addEventListener("click", () => {
-        navigateTo({ pick: state.pick, inspectEntity: candidate.entity });
+        navigateTo({ pick: null, inspectEntity: candidate.entity });
         renderObjectData(); renderObjectList(); scheduleDraw();
       });
       container.append(button);
@@ -1951,6 +2003,7 @@ function renderObjectData() {
   } else if (state.inspectEntity !== null) {
     container.append(historyRow("Object Data"),
       element("h3", entityName(state.inspectEntity)));
+    container.append(entityPlacements(state.inspectEntity));
   } else {
     container.append(historyRow());
   }
@@ -2046,7 +2099,7 @@ function objectRowElement(row) {
   name.type = "button";
   name.title = `${label}\nClick name to inspect; checkbox shows or hides on the map`;
   name.addEventListener("click", () => {
-    navigateTo({ pick: state.pick, inspectEntity: row.ids[0] });
+    navigateTo({ pick: null, inspectEntity: row.ids[0] });
     renderObjectData(); renderObjectList(); renderBiome(); scheduleDraw();
   });
   const checkbox = document.createElement("input");

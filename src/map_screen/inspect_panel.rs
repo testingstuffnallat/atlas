@@ -589,19 +589,16 @@ impl Atlas {
                 self.base_piece_data(ui, structure, entry)
             }
             Some(Pick::SaveObject(index)) => self.save_object_data(ui, index),
-            None => {
-                // An entity chosen from search or a slot's
-                // contents is Object Data; Technical Details
-                // below carries its properties.
-                let title = self
-                    .inspect_entity
-                    .and_then(|entity| self.meta.types.get(entity))
-                    .map(|entity| self.names.label(entity));
-                match title {
-                    Some(title) => self.header(ui, &title, "Object Data", None),
-                    None => self.no_selection(ui),
+            None => match self.inspect_entity {
+                // An entity chosen from a type row, search or a
+                // slot's contents is Object Data with its
+                // placements; Technical Details below carries
+                // its properties.
+                Some(entity) if self.meta.types.get(entity).is_some() => {
+                    self.entity_object_data(ui, entity)
                 }
-            }
+                _ => self.no_selection(ui),
+            },
         }
     }
 
@@ -697,6 +694,104 @@ impl Atlas {
         }
     }
 
+    /// Object Data for an entity chosen without a specific
+    /// placement (type row, search Inspect, slot candidate):
+    /// every placement of its display-name group, matching the
+    /// type-row count, each with coordinates, depth/elevation,
+    /// Copy Coordinates and Visited and Collected. Clicking a
+    /// placement selects it through history navigation, so Back
+    /// returns here. The list is virtualised with no cap.
+    fn entity_object_data(&mut self, ui: &mut egui::Ui, entity: usize) {
+        let title = self.names.label(&self.meta.types[entity]);
+        self.header(ui, &title, "Object Data", None);
+        let group_ids: Vec<usize> = self
+            .groups
+            .iter()
+            .find(|(_, _, ids, _, _)| ids.contains(&entity))
+            .map(|(_, _, ids, _, _)| ids.clone())
+            .unwrap_or_else(|| vec![entity]);
+        let placements: Vec<usize> = self
+            .objects
+            .iter()
+            .enumerate()
+            .filter(|(_, placement)| group_ids.contains(&placement.entity))
+            .map(|(index, _)| index)
+            .collect();
+        ui.strong(format!("Placements ({})", placements.len()));
+        if placements.is_empty() {
+            ui.weak("No placements.");
+            return;
+        }
+        let row_height = crate::ui_polish::row_height(ui);
+        let spacing = ui.spacing().item_spacing.y;
+        // Coordinates line, depth line, actions line.
+        let heights = vec![row_height * 3.0 + spacing * 2.0; placements.len()];
+        let objects = &self.objects;
+        let visited = &self.visited;
+        let (clicked, toggles) = crate::ui_polish::bounded_variable_virtual_list_scroll(
+            ui,
+            ("inspect-entity-placements", entity),
+            &heights,
+            |ui, range| {
+                let mut clicked = None;
+                let mut toggles: Vec<(usize, bool)> = Vec::new();
+                for row in range {
+                    let index = placements[row];
+                    let position = objects[index].position;
+                    crate::ui_polish::exact_height_row(
+                        ui,
+                        ("inspect-placement", index),
+                        heights[row],
+                        |ui| {
+                            let label = format!(
+                                "X {:.1}, Y {:.1}, Z {:.1}",
+                                position[0], position[1], position[2]
+                            );
+                            if ui.selectable_label(false, label).clicked() {
+                                clicked = Some(index);
+                            }
+                            crate::ui_polish::stat(
+                                ui,
+                                if position[1] > 0. {
+                                    "Elevation"
+                                } else {
+                                    "Depth"
+                                },
+                                format!("{:.1} m", position[1].abs()),
+                                crate::ui_polish::ACCENT(),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("Copy Coordinates").clicked() {
+                                    ui.ctx().copy_text(format!(
+                                        "{:.1} {:.1} {:.1}",
+                                        position[0], position[1], position[2]
+                                    ));
+                                }
+                                let key = atlas_core::assets::object_key(index);
+                                let mut seen = visited.contains(&key);
+                                if ui.checkbox(&mut seen, "Visited and Collected").changed() {
+                                    toggles.push((index, seen));
+                                }
+                            });
+                        },
+                    );
+                }
+                (clicked, toggles)
+            },
+        );
+        for (index, seen) in toggles {
+            let key = atlas_core::assets::object_key(index);
+            if seen {
+                self.visited.insert(key);
+            } else {
+                self.visited.remove(&key);
+            }
+        }
+        if let Some(index) = clicked {
+            self.navigate_pick(Some(Pick::Object(index)));
+        }
+    }
+
     fn slot_data(&mut self, ui: &mut egui::Ui, index: usize) {
         let Some(slot) = self.slots.get(index).copied() else {
             self.pick = None;
@@ -745,7 +840,13 @@ impl Atlas {
                     )
                     .clicked()
                 {
-                    self.inspect_entity = Some(candidate.entity);
+                    // Navigate, so Back returns to this slot and
+                    // the entity's placements show in Inspect.
+                    self.navigate_to(NavState {
+                        pick: None,
+                        inspect_entity: Some(candidate.entity),
+                        inspect_item: None,
+                    });
                 }
             }
             if total < 0.999 {

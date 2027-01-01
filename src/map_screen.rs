@@ -2228,7 +2228,16 @@ impl Atlas {
             self.inspect_entity.is_some_and(|i| row.ids.contains(&i)),
             "Counts are placed objects / possible spawn slots, not expected amounts. Click name to inspect; checkbox shows or hides on the map",
         );
-        if clicked || changed {
+        if clicked {
+            // Navigate, so Inspect shows the entity's placements
+            // and Back returns to the previous selection. The
+            // checkbox alone only retargets Technical Details.
+            self.navigate_to(NavState {
+                pick: None,
+                inspect_entity: row.ids.first().copied(),
+                inspect_item: None,
+            });
+        } else if changed {
             self.inspect_entity = row.ids.first().copied();
         }
         if changed {
