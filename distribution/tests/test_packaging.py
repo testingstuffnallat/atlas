@@ -327,7 +327,6 @@ class PackagingTests(unittest.TestCase):
                 "docs/MCP.md",
                 "docs/command-descriptions.json",
                 "docs/command-broken.json",
-                "assets/base-plan-benchmark.json",
                 "assets/base-plan-floor-plan-test.json",
                 "assets/atlas-icon.rgba",
                 "assets/README.md",
@@ -387,7 +386,6 @@ class PackagingTests(unittest.TestCase):
                 # Embedded in the binary via include_bytes!.
                 "biome-legend.png",
                 "marker-colours.png",
-                "base-plan-benchmark.json",
                 "base-plan-floor-plan-test.json",
             },
             "docs": lambda rel: rel.startswith("screenshots/")

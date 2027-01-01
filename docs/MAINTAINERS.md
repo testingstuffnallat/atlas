@@ -190,8 +190,8 @@ records; old raw plans remain loadable. ID/parent checks reject malformed files.
 A saved base is a subset including its attachments. Merges remap object and base
 IDs and shift the incoming footprint onto a free column of the planning grid.
 Replacement first writes a recoverable library snapshot. Files with duplicate
-names receive suffixes rather than overwriting previous saves. The included
-benchmark is synthetic authored placement data, with no game assets.
+names receive suffixes rather than overwriting previous saves. No built-in
+plans are seeded into the library.
 
 `base_planner_edit.rs` holds 100 undo/redo snapshots. The UI records one content
 change per frame; selection changes do not clear redo. Native text fields keep

@@ -12,56 +12,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-struct ExamplePlan {
-    /// Stable marker identity; never rename, or a deleted example
-    /// would be seeded again under the new identity.
-    id: &'static str,
-    file_name: &'static str,
-    contents: &'static str,
-}
-const EXAMPLE_PLANS: &[ExamplePlan] = &[
-    ExamplePlan {
-        id: "performance-benchmark",
-        file_name: "Performance Benchmark - 972 components.json",
-        contents: include_str!("../assets/base-plan-benchmark.json"),
-    },
-    // Same stable id as the original seeding: anyone who already
-    // had (or deleted) Floor Plan Test keeps their marker, so it
-    // is never overwritten or resurrected; fresh libraries get
-    // the game-legal fixture as a loadable plan.
-    ExamplePlan {
-        id: "floor-plan-test",
-        file_name: "Floor Plan Test.json",
-        contents: include_str!("../assets/base-plan-floor-plan-test.json"),
-    },
-];
-
-/// Seed each example plan once. A user's own plan with the same
-/// filename is never overwritten, and deleting a seeded example
-/// does not bring it back: the per-example marker is written either
-/// way.
-fn seed_example_plans(folder: &Path, enabled: bool) -> std::io::Result<()> {
-    std::fs::create_dir_all(folder)?;
-    for example in EXAMPLE_PLANS {
-        let marker = folder.join(format!(".example-{}-initialized", example.id));
-        if marker.exists() {
-            continue;
-        }
-        if enabled {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(folder.join(example.file_name))
-            {
-                Ok(mut file) => file.write_all(example.contents.as_bytes())?,
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error),
-            }
-        }
-        std::fs::write(&marker, b"1")?;
-    }
-    Ok(())
-}
 const MAX_SAVE_BYTES: u64 = 64 * 1024 * 1024;
 /// Component cap shared with companion plan sharing. Planner geometry,
 /// energy and grouping work grows faster than linearly in places, so a
@@ -113,12 +63,8 @@ impl Library {
             delete: None,
             status: Default::default(),
         };
-        // Seed each example only once. Never replace a user's copy.
-        let seed = seed_example_plans(
-            &library.folder,
-            crate::game_profile::capabilities().example_plan,
-        );
-        if let Err(error) = seed {
+        // No built-in plans are seeded; the library is the user's.
+        if let Err(error) = std::fs::create_dir_all(&library.folder) {
             library
                 .status
                 .set(format!("Cannot prepare plan saves: {error}"));
@@ -1343,7 +1289,7 @@ mod tests {
 
     #[test]
     fn merge_remaps_and_offsets_free_placements() {
-        let root = seed_dir("merge-free");
+        let root = plan_dir("merge-free");
         let mut planner = Planner::new(root.join("data"), root.join("state"));
         planner.plan = plan_with(vec![placement(1, 10)]);
         planner.next_id = 100;
@@ -1504,9 +1450,9 @@ mod tests {
         );
     }
 
-    fn seed_dir(name: &str) -> PathBuf {
+    fn plan_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "atlas-seed-tests-{}-{name}-{}",
+            "atlas-plan-tests-{}-{name}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1518,72 +1464,8 @@ mod tests {
     }
 
     #[test]
-    fn example_plans_seed_once_without_overwriting_user_plans() {
-        // Fresh library: both examples seed, then deletions stick.
-        let dir = seed_dir("fresh");
-        seed_example_plans(&dir, true).unwrap();
-        for example in EXAMPLE_PLANS {
-            assert!(dir.join(example.file_name).is_file(), "{}", example.id);
-            assert!(
-                dir.join(format!(".example-{}-initialized", example.id))
-                    .is_file(),
-                "{}",
-                example.id
-            );
-        }
-        let (name, _) = Library::read_plan(&dir.join("Floor Plan Test.json")).unwrap();
-        assert_eq!(name, "Floor Plan Test");
-        std::fs::remove_file(dir.join("Floor Plan Test.json")).unwrap();
-        seed_example_plans(&dir, true).unwrap();
-        assert!(
-            !dir.join("Floor Plan Test.json").exists(),
-            "deleted Floor Plan Test must not be seeded again"
-        );
-        std::fs::remove_file(dir.join("Performance Benchmark - 972 components.json")).unwrap();
-        seed_example_plans(&dir, true).unwrap();
-        assert!(
-            !dir.join("Performance Benchmark - 972 components.json")
-                .exists(),
-            "deleted example must not be seeded again"
-        );
-        assert!(!dir.join("Floor Plan Test.json").exists());
-        std::fs::remove_dir_all(&dir).unwrap();
-
-        // A user's existing Floor Plan Test copy is left untouched, and
-        // removing it afterwards does not resurrect a seeded copy.
-        let dir = seed_dir("user-plan");
-        std::fs::write(dir.join("Floor Plan Test.json"), b"user plan").unwrap();
-        seed_example_plans(&dir, true).unwrap();
-        assert_eq!(
-            std::fs::read(dir.join("Floor Plan Test.json")).unwrap(),
-            b"user plan"
-        );
-        assert!(
-            dir.join("Performance Benchmark - 972 components.json")
-                .is_file()
-        );
-        std::fs::remove_file(dir.join("Floor Plan Test.json")).unwrap();
-        seed_example_plans(&dir, true).unwrap();
-        assert!(!dir.join("Floor Plan Test.json").exists());
-        std::fs::remove_dir_all(&dir).unwrap();
-
-        // Examples disabled for this game: nothing seeds, and the
-        // markers record that first use exactly as before.
-        let dir = seed_dir("disabled");
-        seed_example_plans(&dir, false).unwrap();
-        for example in EXAMPLE_PLANS {
-            assert!(!dir.join(example.file_name).exists(), "{}", example.id);
-        }
-        seed_example_plans(&dir, true).unwrap();
-        for example in EXAMPLE_PLANS {
-            assert!(!dir.join(example.file_name).exists(), "{}", example.id);
-        }
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
     fn floor_plan_test_loads_and_every_piece_and_attachment_is_legal() {
-        let dir = seed_dir("floor-plan-test");
+        let dir = plan_dir("floor-plan-test");
         std::fs::write(
             dir.join("Floor Plan Test.json"),
             include_str!("../assets/base-plan-floor-plan-test.json"),

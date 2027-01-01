@@ -41,8 +41,6 @@ pub struct Capabilities {
     pub scanner_terrain: bool,
     /// Water temperatures below freezing need a sub-zero scale.
     pub subzero_temperatures: bool,
-    /// Seed the example base plan on first use.
-    pub example_plan: bool,
     /// World-boundary overlay label.
     pub world_edge_label: &'static str,
     /// Biome name marking outside-the-world cells.
@@ -78,7 +76,6 @@ impl Capabilities {
         lifepod_start: false,
         scanner_terrain: false,
         subzero_temperatures: false,
-        example_plan: false,
         world_edge_label: "Outline World Edge",
         void_biome: "",
         world_folder: "",
@@ -160,7 +157,6 @@ impl Game {
                 lifepod_start: true,
                 scanner_terrain: true,
                 subzero_temperatures: false,
-                example_plan: true,
                 world_edge_label: "Outline Crater",
                 void_biome: "void",
                 world_folder: "Build18",
@@ -186,8 +182,7 @@ impl Game {
                 lifepod_start: false,
                 scanner_terrain: false,
                 subzero_temperatures: true,
-                example_plan: false,
-                world_edge_label: "Outline World Edge",
+                        world_edge_label: "Outline World Edge",
                 void_biome: "waterVoid",
                 world_folder: "Expansion",
                 default_map_profile: "full-1m",
@@ -1804,7 +1799,6 @@ mod capability_tests {
         let sn = Game::Subnautica.capabilities();
         let bz = Game::BelowZero.capabilities();
         assert!(sn.save_files && sn.map_3d && sn.object_renders && sn.scanner_terrain);
-        assert!(sn.example_plan && !bz.example_plan);
         // Fresh setup selections include textures for both games;
         // only Below Zero migrates an unversioned empty texture set,
         // because its texture default arrived after selections were

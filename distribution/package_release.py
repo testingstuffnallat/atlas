@@ -253,7 +253,7 @@ def audit_tree(root, executable=None):
 # - files embedded in the binary (docs/MCP.md,
 #   docs/command-descriptions.json,
 #   docs/command-broken.json, tools/read_save.py,
-#   tools/save_base_plans.py, assets/base-plan-benchmark.json,
+#   tools/save_base_plans.py,
 #   assets/base-plan-floor-plan-test.json,
 #   assets/biome-legend.png, assets/marker-colours.png,
 #   assets/atlas-icon.rgba) are not
