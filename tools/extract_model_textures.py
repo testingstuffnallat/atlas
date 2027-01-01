@@ -48,7 +48,10 @@ def material_bindings(assets, links, surface, model, bykey=None):
         if key not in keys:
             doc, source = resolve(face_source, pointer, "Material")
             material = {"color": [1.0, 1.0, 1.0, 1.0]}
-            if not doc and pointer and pointer.get("m_PathID"):
+            if not doc:
+                # A missing/null material slot is unresolved, not a
+                # silently white opaque surface: consumers expand
+                # dependencies and retry, then fail loudly.
                 unresolved = True
             if doc:
                 from model_materials import render_state
@@ -58,23 +61,35 @@ def material_bindings(assets, links, surface, model, bykey=None):
                     material_source=source, material_id=str(pointer["m_PathID"])
                 )
                 props = doc.get("m_SavedProperties", {})
-                for item in props.get("m_Colors", []):
-                    if item["Key"] in ("_Color", "_BaseColor"):
-                        c = item["Value"]
+                # Colour priority is by property name, not saved
+                # order: a stale _BaseColor after _Color (or the
+                # reverse) must not win by appearing last.
+                colors = {r["Key"]: r["Value"] for r in props.get("m_Colors", [])}
+                for name in ("_Color", "_BaseColor"):
+                    if name in colors:
+                        c = colors[name]
                         material["color"] = [
                             c.get(k, 1.0) for k in ("R", "G", "B", "A")
                         ]
+                        break
                 envs = {r["Key"]: r["Value"] for r in props.get("m_TexEnvs", [])}
-                for name in ("_MainTex", "_BaseMap", "_DiffuseTex"):
+                for name in ("_MainTex", "_MainTexture", "_BaseMap", "_DiffuseTex"):
                     env = envs.get(name, {})
                     tex = env.get("m_Texture", {})
                     if tex.get("m_PathID"):
+                        texture_source = (
+                            source
+                            if not tex.get("m_FileID")
+                            else links.get((source, tex["m_FileID"]), "")
+                        )
+                        if not texture_source:
+                            # Recorded below with an empty source so
+                            # dependency expansion can retry, but the
+                            # binding is unresolved, never silently
+                            # untextured.
+                            unresolved = True
                         material.update(
-                            texture_source=Path(
-                                source
-                                if not tex.get("m_FileID")
-                                else links.get((source, tex["m_FileID"]), "")
-                            ).name,
+                            texture_source=Path(texture_source).name,
                             texture_id=str(tex["m_PathID"]),
                             scale=[
                                 env.get("m_Scale", {}).get(k, 1.0) for k in ("X", "Y")
