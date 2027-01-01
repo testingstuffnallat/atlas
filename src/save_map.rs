@@ -860,10 +860,25 @@ impl Cache {
                     };
                     nearest(&owned[*a]).total_cmp(&nearest(&owned[*b]))
                 });
-                let mut represented_by_plan = HashSet::new();
+                // Sub-hosts (the alien containment planter, scanner
+                // storage, filtration child) carry their host piece's
+                // TechType, derived from the ancestor in the save
+                // reader, and no Constructable of their own. They are
+                // part of the host piece the plan already draws, not
+                // an excess piece: drawing one used the catalogue
+                // default footprint (the round multipurpose-room
+                // containment) over the authored variant shape.
+                let mut represented_by_plan: HashSet<usize> = owned
+                    .iter()
+                    .filter(|object| is_subhost(object, &object_by_id))
+                    .map(|object| object.index)
+                    .collect();
                 if structure.is_base() {
                     for index in owned_order {
                         let object = &owned[index];
+                        if represented_by_plan.contains(&object.index) {
+                            continue;
+                        }
                         if let Some(count) = plan_counts.get_mut(&object.tech)
                             && *count > 0
                         {
@@ -1016,6 +1031,7 @@ impl Cache {
                     || structure_ids.contains(object.id.as_str())
                     || owner_structure(object).is_some()
                     || !is_player_built_object(object)
+                    || is_subhost(object, &object_by_id)
                 {
                     continue;
                 }
@@ -1205,6 +1221,36 @@ fn freestanding_object_indexes(objects: &[SaveObject], structures: &[Structure])
         .filter(|object| is_freestanding_piece(object, &structure_ids, &parent_of))
         .map(|object| object.index)
         .collect()
+}
+
+/// A container sub-host of another saved piece: no Constructable
+/// component of its own, and an ancestor carrying the same
+/// TechType (the save reader derives the sub-host's tech from
+/// that ancestor). It belongs to the host piece's floor-plan
+/// entry and never draws its own.
+fn is_subhost(object: &SaveObject, object_by_id: &HashMap<&str, &SaveObject>) -> bool {
+    if object
+        .components
+        .iter()
+        .any(|component| component == "Constructable" || component == "ConstructableBase")
+    {
+        return false;
+    }
+    let mut current = object.parent_id.as_deref();
+    let mut seen = HashSet::new();
+    while let Some(id) = current {
+        if !seen.insert(id) {
+            break;
+        }
+        let Some(parent) = object_by_id.get(id) else {
+            break;
+        };
+        if tech_matches(&parent.tech, &object.tech) {
+            return true;
+        }
+        current = parent.parent_id.as_deref();
+    }
+    false
 }
 
 fn is_player_built_object(object: &SaveObject) -> bool {
@@ -2332,14 +2378,19 @@ mod tests {
             "structures": [],
             "map_objects": [
                 {"id":"a","parent_id":"base-1","owner_id":"base-1","tech":"Chair","name":"Chair","category":"Base / constructed","object_kind":"Base / constructed","position":[0,0,0],"rotation":[0,0,0,1],"scale":[1,1,1],"active":true,"stored":false,"attached":false,"components":["Constructable"]},
-                {"id":"b","parent_id":"base-1","owner_id":"base-1","tech":"Chair","name":"Chair","category":"Base / constructed","object_kind":"Base / constructed","position":[2,0,0],"rotation":[0,0,0,1],"scale":[1,1,1],"active":true,"stored":false,"attached":false,"components":["Constructable"]}
+                {"id":"b","parent_id":"base-1","owner_id":"base-1","tech":"Chair","name":"Chair","category":"Base / constructed","object_kind":"Base / constructed","position":[2,0,0],"rotation":[0,0,0,1],"scale":[1,1,1],"active":true,"stored":false,"attached":false,"components":["Constructable"]},
+                // Sub-host of "a" (containment planter shape): same
+                // TechType derived from its ancestor, Storage kind,
+                // no Constructable. Represented by the host entry,
+                // never an excess entry of its own.
+                {"id":"c","parent_id":"a","owner_id":"base-1","tech":"Chair","name":"Chair","category":"Storage","object_kind":"Storage","position":[0,0,0],"rotation":[0,0,0,1],"scale":[1,1,1],"active":true,"stored":false,"attached":false,"components":[]}
             ],
             "signals": []
         });
         let mut cache = Cache::default();
         cache.set_snapshot(Some(&snapshot), |_| MapLayer::Surface);
         cache.rebuild_geometry();
-        assert_eq!(cache.represented_objects.len(), 2);
+        assert_eq!(cache.represented_objects.len(), 3);
         assert_eq!(cache.structures[0].entries.len(), 1);
         assert_eq!(cache.structures[0].entries[0].source_object_index, Some(1));
     }
