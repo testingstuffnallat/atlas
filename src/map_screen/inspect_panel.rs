@@ -83,7 +83,10 @@ fn arrow_button(ui: &mut egui::Ui, forward: bool, enabled: bool, tooltip: &str) 
         stroke,
     );
     painter.line_segment(
-        [egui::pos2(tip_x, centre_y), egui::pos2(head_x, rect.bottom())],
+        [
+            egui::pos2(tip_x, centre_y),
+            egui::pos2(head_x, rect.bottom()),
+        ],
         stroke,
     );
     response.clicked()

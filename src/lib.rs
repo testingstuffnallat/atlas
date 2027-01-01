@@ -182,7 +182,7 @@ impl Game {
                 lifepod_start: false,
                 scanner_terrain: false,
                 subzero_temperatures: true,
-                        world_edge_label: "Outline World Edge",
+                world_edge_label: "Outline World Edge",
                 void_biome: "waterVoid",
                 world_folder: "Expansion",
                 default_map_profile: "full-1m",
