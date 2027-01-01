@@ -865,6 +865,7 @@ impl Atlas {
                 .color(crate::ui_polish::GOLD()),
         );
         crate::ui_polish::badge(ui, "Unrestricted, Fresh-World", crate::ui_polish::MUTED());
+        let mut clicked_candidate = None;
         if let Some(candidates) = self.meta.candidates.get(&slot.biome.to_string()) {
             let probabilities = atlas_core::spawn_probabilities(candidates, &slot);
             let total: f64 = probabilities.iter().map(|(_, p)| *p).sum();
@@ -884,18 +885,21 @@ impl Atlas {
                     )
                     .clicked()
                 {
-                    // Navigate, so Back returns to this slot and
-                    // the entity's placements show in Inspect.
-                    self.navigate_to(NavState {
-                        pick: None,
-                        inspect_entity: Some(candidate.entity),
-                        inspect_item: None,
-                    });
+                    clicked_candidate = Some(candidate.entity);
                 }
             }
             if total < 0.999 {
                 ui.weak(format!("Empty, Spawn Chance {:.1}%", (1. - total) * 100.));
             }
+        }
+        if let Some(entity) = clicked_candidate {
+            // Navigate, so Back returns to this slot and the
+            // entity's placements show in Inspect.
+            self.navigate_to(NavState {
+                pick: None,
+                inspect_entity: Some(entity),
+                inspect_item: None,
+            });
         }
     }
 
