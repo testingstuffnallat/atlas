@@ -93,6 +93,12 @@ pub struct ScannerRules {
     /// Techs a scanner room can target (ResourceTracker prefabs).
     #[serde(default)]
     pub targets: Vec<String>,
+    /// Prefab classId -> scanner target techs its ResourceTracker
+    /// registers. Large deposits carry their own Drillable tech
+    /// but register under the small material (DrillableCopper
+    /// tracks as Copper), so coverage matching needs this map.
+    #[serde(default)]
+    pub target_entities: BTreeMap<String, Vec<String>>,
 }
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -4603,6 +4609,68 @@ impl Default for Scanner {
 /// Most scanners a restored preference may carry; placement is manual,
 /// so anything beyond this is a corrupt or hand-edited file.
 const MAX_PERSISTED_SCANNERS: usize = 512;
+/// Entity indexes registering as the selected scanner target:
+/// exact tech, plus every prefab whose ResourceTracker override
+/// maps it to that target (large deposits track as the small
+/// material). Slot candidates use the same set, so expected
+/// coverage includes deposit slots too.
+fn scanner_matching_entities(
+    types: &[atlas_core::Entity],
+    target: &str,
+    target_entities: &BTreeMap<String, Vec<String>>,
+) -> BTreeSet<usize> {
+    types
+        .iter()
+        .enumerate()
+        .filter(|(_, entity)| {
+            entity.tech == target
+                || target_entities
+                    .get(&entity.id)
+                    .is_some_and(|techs| techs.iter().any(|tech| tech == target))
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+/// Every covered scanner target point, with no display cap. A cap
+/// in iteration order silently dropped later points (slots are
+/// collected after placed objects), so increasing range made the
+/// centre of a disc emptier instead of fuller.
+fn collect_scanner_covered(
+    objects: &[atlas_core::Placement],
+    slots: &[atlas_core::Slot],
+    matching: &BTreeSet<usize>,
+    candidates: &BTreeMap<u32, &[atlas_core::Candidate]>,
+    covered: impl Fn([f32; 3]) -> bool,
+) -> (Vec<([f32; 3], bool)>, (usize, f64)) {
+    let mut points = Vec::new();
+    let mut counts = (0, 0.);
+    for object in objects {
+        if matching.contains(&object.entity) && covered(object.position) {
+            counts.0 += 1;
+            points.push((object.position, false));
+        }
+    }
+    for slot in slots {
+        if !covered(slot.position) {
+            continue;
+        }
+        let expected = candidates
+            .get(&slot.biome)
+            .map(|entries| {
+                atlas_core::expected_candidates(entries, slot)
+                    .into_iter()
+                    .filter(|(c, _)| matching.contains(&c.entity))
+                    .map(|(_, n)| n)
+                    .sum::<f64>()
+            })
+            .unwrap_or(0.);
+        if expected > 0. {
+            counts.1 += expected;
+            points.push((slot.position, true));
+        }
+    }
+    (points, counts)
+}
 pub struct MapTools {
     pub placing: bool,
     pub(crate) enabled: bool,
@@ -4916,7 +4984,6 @@ impl MapTools {
                 "Expected in coverage: {}",
                 (self.counts.0 as f64 + self.counts.1 + 1e-7).floor() as u64
             ));
-            crate::ui_polish::badge(ui, "Unrestricted, Fresh-World", crate::ui_polish::MUTED());
         });
     }
     pub fn temperature_controls(&mut self, ui: &mut egui::Ui, meta: &atlas_core::Metadata) {
@@ -5040,49 +5107,15 @@ impl MapTools {
                         .is_some_and(|(r, _)| distance_squared(p, s.position) <= r * r)
                 })
             };
-            let matching: BTreeSet<_> = meta
-                .types
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| e.tech == self.target)
-                .map(|(i, _)| i)
-                .collect();
+            let matching =
+                scanner_matching_entities(&meta.types, &self.target, &data.scanner.target_entities);
             let candidates: BTreeMap<_, _> = meta
                 .candidates
                 .iter()
                 .map(|(id, entries)| (id.parse::<u32>().unwrap_or(u32::MAX), entries.as_slice()))
                 .collect();
-            self.covered.clear();
-            self.counts = (0, 0.);
-            for object in objects {
-                if matching.contains(&object.entity) && covered(object.position) {
-                    self.counts.0 += 1;
-                    if self.covered.len() < 5000 {
-                        self.covered.push((object.position, false));
-                    }
-                }
-            }
-            for slot in slots {
-                if !covered(slot.position) {
-                    continue;
-                }
-                let expected = candidates
-                    .get(&slot.biome)
-                    .map(|entries| {
-                        atlas_core::expected_candidates(entries, slot)
-                            .into_iter()
-                            .filter(|(c, _)| matching.contains(&c.entity))
-                            .map(|(_, n)| n)
-                            .sum::<f64>()
-                    })
-                    .unwrap_or(0.);
-                if expected > 0. {
-                    self.counts.1 += expected;
-                    if self.covered.len() < 5000 {
-                        self.covered.push((slot.position, true));
-                    }
-                }
-            }
+            (self.covered, self.counts) =
+                collect_scanner_covered(objects, slots, &matching, &candidates, covered);
             self.scene_key = scene;
             self.dirty = false;
         }
@@ -5406,6 +5439,77 @@ impl PowerSimulation {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn scanner_covered_points_are_not_capped_before_the_centre() {
+        // More placed objects than the old 5000-point cap, then a
+        // slot at the scanner centre: every point must survive, at
+        // each imported range increment (300 m + 50 m per upgrade).
+        let objects: Vec<_> = (0..6000)
+            .map(|i| atlas_core::Placement {
+                position: [i as f32 * 0.01, 0., 0.],
+                entity: 1,
+                source: 0,
+            })
+            .collect();
+        let slots = [atlas_core::Slot {
+            position: [0., 0., 0.],
+            biome: 7,
+            mask: 1,
+            density: 1.,
+            source: 0,
+        }];
+        let matching = BTreeSet::from([1]);
+        let candidate = [atlas_core::Candidate {
+            entity: 1,
+            count: 1,
+            weight: 1.,
+            slot: 0,
+        }];
+        let candidates = BTreeMap::from([(7, candidate.as_slice())]);
+        for range in [300., 350., 400., 450., 500.] {
+            let (points, counts) =
+                collect_scanner_covered(&objects, &slots, &matching, &candidates, |p| {
+                    distance_squared(p, [0.; 3]) <= range * range
+                });
+            assert_eq!(points.len(), 6001, "range {range}");
+            assert_eq!(points.last(), Some(&([0., 0., 0.], true)));
+            assert_eq!(counts.0, 6000);
+            assert!(counts.1 > 0.);
+        }
+    }
+    #[test]
+    fn scanner_target_includes_large_deposit_override_entities() {
+        // DrillableCopper's own tech differs, but its
+        // ResourceTracker override registers it as Copper.
+        let types = [
+            atlas_core::Entity {
+                id: "small-copper".into(),
+                name: "Copper ore".into(),
+                prefab: "copper.prefab".into(),
+                tech: "Copper".into(),
+            },
+            atlas_core::Entity {
+                id: "large-copper".into(),
+                name: "Copper ore".into(),
+                prefab: "DrillableCopper.prefab".into(),
+                tech: "DrillableCopper".into(),
+            },
+            atlas_core::Entity {
+                id: "large-titanium".into(),
+                name: "Titanium".into(),
+                prefab: "DrillableTitanium.prefab".into(),
+                tech: "DrillableTitanium".into(),
+            },
+        ];
+        let target_entities = BTreeMap::from([
+            ("large-copper".to_owned(), vec!["Copper".to_owned()]),
+            ("large-titanium".to_owned(), vec!["Titanium".to_owned()]),
+        ]);
+        assert_eq!(
+            scanner_matching_entities(&types, "Copper", &target_entities),
+            BTreeSet::from([0, 1])
+        );
+    }
     #[test]
     fn item_icons_ignore_reserved_ui_keys() {
         let icon = format!("crafting-icons/{}.png", "a".repeat(64));

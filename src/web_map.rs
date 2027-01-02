@@ -417,6 +417,10 @@ fn overlays_payload(
                 "interval": scanner["interval"],
                 "upgrade_slots": scanner["upgrade_slots"].as_u64().unwrap_or(0).min(100),
                 "targets": scanner["targets"].as_array().map(|items| items.iter().filter_map(|item| item.as_str()).collect::<Vec<_>>()).unwrap_or_default(),
+                "target_entities": scanner["target_entities"].as_object().map(|entries| entries.iter().filter_map(|(id, techs)| {
+                    let techs = techs.as_array()?.iter().filter_map(|tech| tech.as_str()).collect::<Vec<_>>();
+                    (!techs.is_empty()).then(|| (id.clone(), techs))
+                }).collect::<std::collections::BTreeMap<_, _>>()).unwrap_or_default(),
             })
         })
     });

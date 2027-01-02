@@ -2241,7 +2241,7 @@
     "tools/extract_model_textures.py": "2a1b3bf3321d5cea175f0888f702cf5a9d11447900ca25a884946b4be1c1b722",
     "tools/extract_object_capabilities.py": "756089352b8d504ec7f4ff3de5f8918bb89763d377947541421d182f50156736",
     "tools/extract_overlay_sites.py": "26afbf50b624be8be4ed44600d2d116e3b478edaf699443f436f6bdf737f440b",
-    "tools/extract_planning.py": "0b2fb3ff0a4d344eae565147b2a968ea5c3bab7ac331f540d120dd2be0aa997e",
+    "tools/extract_planning.py": "9b89962cefc4acc1851a880003537f4be180732a0a8021cea43b72efa0209a1f",
     "tools/extract_recipes.py": "0ece80802d6b1996fb311a78dfa635b58d7532a27b87e630d5c1c3bfeed4c0e6",
     "tools/extract_routes_placement.py": "ff224f20367a694edd790beba3a7f2cd84ddeac52437c05041e55627c6ecfaf7",
     "tools/extract_save_floorplans.py": "f2ee31d2024dad9ddf1d68e1ececb4c07c95ba8b16d5b19e25140f72019a380e",

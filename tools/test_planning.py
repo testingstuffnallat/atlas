@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from extract_planning import extract
+from extract_planning import extract, scanner_targets
 
 
 class PlanningExtractionTests(unittest.TestCase):
@@ -98,7 +98,13 @@ class PlanningExtractionTests(unittest.TestCase):
             )
             self.assertEqual(
                 result["scanner"],
-                {"range": [90, 30, 20], "interval": [2, 12, 3], "upgrade_slots": 3, "targets": []},
+                {
+                    "range": [90, 30, 20],
+                    "interval": [2, 12, 3],
+                    "upgrade_slots": 3,
+                    "targets": [],
+                    "target_entities": {},
+                },
             )
             self.assertEqual(result["default_blueprints"], ["Ore"])
             self.assertTrue(result["databox_sites_present"])
@@ -135,6 +141,47 @@ class PlanningExtractionTests(unittest.TestCase):
                 ]["Part"],
                 "Test component",
             )
+
+
+class ScannerTargetTests(unittest.TestCase):
+    def test_large_deposit_tracker_override_maps_entity_to_small_material(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp) / "capability-prefabs" / "drillablecopper"
+            folder.mkdir(parents=True)
+            (folder / "assets.xml").write_text(
+                "<Assets>"
+                "<Asset><Type>MonoBehaviour</Type><Name>ResourceTracker</Name>"
+                "<PathID>11</PathID></Asset>"
+                "<Asset><Type>MonoBehaviour</Type><Name>PrefabIdentifier</Name>"
+                "<PathID>22</PathID></Asset>"
+                "<Asset><Type>MonoBehaviour</Type><Name>TechTag</Name>"
+                "<PathID>33</PathID></Asset>"
+                "</Assets>",
+                encoding="utf-8",
+            )
+            (folder / "11.txt").write_text(
+                "MonoBehaviour Base\n"
+                "\tSInt32 overrideTechType = 7\n"
+                "\tPPtr<PrefabIdentifier> prefabIdentifier\n"
+                "\t\tint m_FileID = 0\n"
+                "\t\tSInt64 m_PathID = 22\n",
+                encoding="utf-8",
+            )
+            (folder / "22.txt").write_text(
+                'MonoBehaviour Base\n\tstring classId = "large-copper"\n',
+                encoding="utf-8",
+            )
+            (folder / "33.txt").write_text(
+                "MonoBehaviour Base\n\tSInt32 type = 72\n",
+                encoding="utf-8",
+            )
+            targets, entities = scanner_targets(
+                Path(temp),
+                {7: "Copper", 72: "DrillableCopper"},
+                {},
+            )
+            self.assertEqual(targets, ["Copper"])
+            self.assertEqual(entities, {"large-copper": ["Copper"]})
 
 
 class PlanningValidationTests(unittest.TestCase):

@@ -38,16 +38,22 @@ def split_document(result, only):
     }
 
 
-def scanner_target_techs(work, enum, ent_tech):
-    """Techs a scanner room can target: prefabs carrying a
-    ResourceTracker, resolved as the game resolves them
-    (overrideTechType, else CraftData tech via root TechTag,
-    else EntTechData stem). Empty when prefab dumps are absent."""
+def scanner_targets(work, enum, ent_tech):
+    """Scanner-room targets and the prefab entities registering them.
+
+    ResourceTracker resolves overrideTechType first, else the
+    CraftData tech (root TechTag, then EntTechData stem). The
+    entity mapping matters: a large copper deposit's own tech is
+    DrillableCopper, but its tracker override registers it as
+    Copper, so exact-tech matching alone misses every deposit.
+    Returns (sorted target techs, classId -> sorted target techs).
+    Empty when prefab dumps are absent."""
     from extract_object_capabilities import dump as prefab_dump
     from dump_parse import dump_scalar
     targets = set()
+    target_entities = {}
     if work is None or not Path(work).is_dir():
-        return []
+        return [], {}
     for root_name in ("poi-prefabs", "poi-targets", "capability-prefabs",
                       "ion-prefabs", "tech-prefabs"):
         root = Path(work) / root_name
@@ -63,24 +69,48 @@ def scanner_target_techs(work, enum, ent_tech):
                         if name == "ResourceTracker"]
             if not trackers:
                 continue
-            tech = None
+            fallback = None
+            for name, text, _ in components:
+                if name == "TechTag":
+                    tag = dump_scalar(text, "type", floats=False)
+                    if isinstance(tag, int) and tag:
+                        fallback = enum.get(tag)
+                        break
+            if not fallback or fallback == "None":
+                fallback = ent_tech.get(folder.name)
+            identifiers = {}
+            for name, text, path in components:
+                if name != "PrefabIdentifier":
+                    continue
+                class_id = dump_scalar(text, "classId", floats=False)
+                if isinstance(class_id, str) and class_id:
+                    identifiers[path.stem.rsplit("_#", 1)[-1]] = class_id
             for text in trackers:
                 override = dump_scalar(text, "overrideTechType", floats=False)
-                if isinstance(override, int) and override:
-                    tech = enum.get(override)
-                    break
-            if not tech or tech == "None":
-                for name, text, _ in components:
-                    if name == "TechTag":
-                        tag = dump_scalar(text, "type", floats=False)
-                        if isinstance(tag, int) and tag:
-                            tech = enum.get(tag)
-                            break
-            if not tech or tech == "None":
-                tech = ent_tech.get(folder.name)
-            if tech and tech != "None":
+                tech = (
+                    enum.get(override)
+                    if isinstance(override, int) and override
+                    else fallback
+                )
+                if not tech or tech == "None":
+                    continue
                 targets.add(tech)
-    return sorted(targets)
+                reference = re.search(
+                    r"PPtr<PrefabIdentifier> prefabIdentifier\s+"
+                    r"int m_FileID = \d+\s+SInt64 m_PathID = (-?\d+)",
+                    text,
+                )
+                class_id = (
+                    identifiers.get(reference[1]) if reference else None
+                )
+                if class_id is None and len(identifiers) == 1:
+                    class_id = next(iter(identifiers.values()))
+                if class_id:
+                    target_entities.setdefault(class_id, set()).add(tech)
+    return sorted(targets), {
+        class_id: sorted(techs)
+        for class_id, techs in sorted(target_entities.items())
+    }
 
 
 def extract(evidence, dump, language, output, context=None, tech_data=None, only=None, work=None):
@@ -391,6 +421,17 @@ def extract(evidence, dump, language, output, context=None, tech_data=None, only
         r"GameObject\[\] upgradeSlots\s+Array Array\s+int size = (\d+)",
         document("MapRoomFunctionality"),
     )
+    scanner_target_list, scanner_target_entities = (
+        scanner_targets(
+            work, enum,
+            __import__("extract_object_capabilities").ent_tech_map(
+                (evidence / "EntTechData.txt").read_text(encoding="utf-8-sig")
+                if (evidence / "EntTechData.txt").is_file() else "",
+                enum,
+            ),
+        )
+        if only in (None, "scanner-rules") else ([], {})
+    )
     result = dict(
         schema_version=1,
         tech_ids={name: n for n, name in enum.items()},
@@ -406,14 +447,8 @@ def extract(evidence, dump, language, output, context=None, tech_data=None, only
             range=values(match),
             interval=values(speed),
             upgrade_slots=int(slots[1]) if slots else None,
-            targets=scanner_target_techs(
-                work, enum,
-                __import__("extract_object_capabilities").ent_tech_map(
-                    (evidence / "EntTechData.txt").read_text(encoding="utf-8-sig")
-                    if (evidence / "EntTechData.txt").is_file() else "",
-                    enum,
-                ),
-            ) if only in (None, "scanner-rules") else [],
+            targets=scanner_target_list,
+            target_entities=scanner_target_entities,
         ),
         fuels=fuels,
         fuel_item_sizes=fuel_item_sizes,

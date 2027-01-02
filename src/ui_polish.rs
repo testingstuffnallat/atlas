@@ -145,17 +145,15 @@ pub enum ThemeName {
     Graphite,
     Midnight,
     Ice,
-    GitHub,
 }
 impl ThemeName {
-    pub const ALL: [ThemeName; 7] = [
+    pub const ALL: [ThemeName; 6] = [
         ThemeName::Atlas,
         ThemeName::PastelPink,
         ThemeName::HotPink,
         ThemeName::Graphite,
         ThemeName::Midnight,
         ThemeName::Ice,
-        ThemeName::GitHub,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -165,7 +163,6 @@ impl ThemeName {
             ThemeName::Graphite => "Graphite",
             ThemeName::Midnight => "Midnight",
             ThemeName::Ice => "Ice",
-            ThemeName::GitHub => "GitHub",
         }
     }
     pub fn key(self) -> &'static str {
@@ -176,7 +173,6 @@ impl ThemeName {
             ThemeName::Graphite => "graphite",
             ThemeName::Midnight => "midnight",
             ThemeName::Ice => "ice",
-            ThemeName::GitHub => "github",
         }
     }
     pub fn from_key(key: &str) -> ThemeName {
@@ -184,6 +180,16 @@ impl ThemeName {
             .into_iter()
             .find(|t| t.key() == key)
             .unwrap_or(ThemeName::Atlas)
+    }
+    /// Resolve a saved theme selection. The removed GitHub theme
+    /// falls back to Atlas Dark in both its variants; other saved
+    /// selections keep their dark/light choice.
+    pub fn from_saved(key: &str, dark: bool) -> (ThemeName, bool) {
+        if key == "github" {
+            (ThemeName::Atlas, true)
+        } else {
+            (ThemeName::from_key(key), dark)
+        }
     }
     /// (panel base, accent) per variant; shades derive by mixing.
     fn seeds(self, dark: bool) -> ([u8; 3], [u8; 3]) {
@@ -200,8 +206,6 @@ impl ThemeName {
             (ThemeName::Midnight, false) => ([245, 247, 255], [40, 70, 180]),
             (ThemeName::Ice, true) => ([10, 34, 48], [150, 225, 245]),
             (ThemeName::Ice, false) => ([238, 249, 253], [0, 130, 170]),
-            (ThemeName::GitHub, true) => ([13, 17, 23], [47, 129, 247]),
-            (ThemeName::GitHub, false) => ([255, 255, 255], [9, 105, 218]),
         }
     }
 }
@@ -3275,14 +3279,17 @@ fn search_field_impl(
 ) -> egui::Response {
     ui.horizontal(|ui| {
         // Reserve the clear button (28), the item gap and the
-        // field's own frame: reserving only 36 made the row 2pt
+        // field's own frame margins (8): TextEdit desired_width is
+        // the inner width, so reserving only 40 made the row 4pt
         // wider than the column once a search showed the clear
-        // button, and that excess expanded the scroll content and
-        // the stored panel width by 2pt every frame.
+        // button. In an auto-sized popup that excess was stored
+        // and offered back as available width, widening the
+        // scanner target search by 4pt every frame.
+        let reserve = 28. + ui.spacing().item_spacing.x + 8.;
         let response = ui.add(
             egui::TextEdit::singleline(query)
                 .hint_text(RichText::new(hint).color(MUTED()))
-                .desired_width((ui.available_width() - 40.).max(48.)),
+                .desired_width((ui.available_width() - reserve).max(48.)),
         );
         if focus_shortcut {
             search_keyboard(ui.ctx(), query, &response);
@@ -5620,6 +5627,17 @@ mod tests {
             Color32::BLACK
         );
         assert_eq!(ThemeName::from_key("unknown"), ThemeName::Atlas);
+        assert_eq!(ThemeName::ALL.len(), 6);
+        assert!(ThemeName::ALL.iter().all(|theme| theme.key() != "github"));
+        assert_eq!(
+            ThemeName::from_saved("github", true),
+            (ThemeName::Atlas, true)
+        );
+        assert_eq!(
+            ThemeName::from_saved("github", false),
+            (ThemeName::Atlas, true)
+        );
+        assert_eq!(ThemeName::from_saved("ice", false), (ThemeName::Ice, false));
         // Accent text meets WCAG 4.5:1 on panel and row fills in
         // every variant.
         fn luminance(c: Color32) -> f64 {
@@ -6587,6 +6605,101 @@ mod tests {
         }
         let width = *widths.last().unwrap();
         assert!(width < 520., "dialog combo width {width}");
+    }
+
+    #[test]
+    fn searchable_combo_search_width_is_stable_across_frames() {
+        // Regression: the scanner target popup widened a few points
+        // every frame once the query showed the clear button. The
+        // search row must fit the popup width it is offered, or the
+        // auto-sized popup stores the excess and offers it back as
+        // more available width next frame.
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| {
+            style.spacing.item_spacing = ITEM_SPACING;
+            style.animation_time = 0.0;
+        });
+        let mut query = "peeper".to_owned();
+        let mut choice = String::new();
+        let mut combo_centre = None;
+        let mut search_widths = Vec::new();
+        for frame in 0..40 {
+            let events = match (frame, combo_centre) {
+                (1, Some(pos)) => vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                (2, Some(pos)) => vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                _ => vec![],
+            };
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200., 800.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::SidePanel::left("scanner-search-creep")
+                        .exact_width(320.)
+                        .show(ctx, |ui| {
+                            let response = combo_box_searchable(
+                                ui,
+                                "scanner-target-test",
+                                "Select resource / object",
+                                |ui| {
+                                    let search = search_field_clear_only(
+                                        ui,
+                                        &mut query,
+                                        "Search scanner targets…",
+                                    );
+                                    search_widths.push(search.rect.width());
+                                    ui.weak("3 targets");
+                                    vertical_scroll_area()
+                                        .auto_shrink([false, false])
+                                        .max_height(scaled_height(ui, 320.))
+                                        .show(ui, |ui| {
+                                            for name in ["Peeper", "Reginald", "Boomerang"] {
+                                                ui.selectable_value(
+                                                    &mut choice,
+                                                    name.to_owned(),
+                                                    name,
+                                                );
+                                            }
+                                        });
+                                },
+                            );
+                            combo_centre = Some(response.response.rect.center());
+                        });
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.label("Centre");
+                    });
+                },
+            );
+        }
+        assert!(
+            search_widths.len() > 30,
+            "popup never opened: {search_widths:?}"
+        );
+        let settled = search_widths[2];
+        assert!(
+            search_widths[2..]
+                .iter()
+                .all(|width| (*width - settled).abs() <= 1.),
+            "search width crept across frames: {search_widths:?}"
+        );
     }
 
     #[test]

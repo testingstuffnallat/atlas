@@ -997,18 +997,18 @@ impl DistributionApp {
             &setup::app_dir().join("appearance.json"),
             serde_json::Map::new(),
         );
-        let theme_name = crate::ui_polish::ThemeName::from_key(
-            appearance
-                .get("theme")
-                .and_then(|v| v.as_str())
-                .or_else(|| preferences["theme"].as_str())
-                .unwrap_or("atlas"),
-        );
-        let theme_dark = appearance
+        let saved_theme = appearance
+            .get("theme")
+            .and_then(|v| v.as_str())
+            .or_else(|| preferences["theme"].as_str())
+            .unwrap_or("atlas");
+        let saved_theme_dark = appearance
             .get("theme_dark")
             .and_then(|v| v.as_bool())
             .or_else(|| preferences["theme_dark"].as_bool())
             .unwrap_or(true);
+        let (theme_name, theme_dark) =
+            crate::ui_polish::ThemeName::from_saved(saved_theme, saved_theme_dark);
         let hide_game_switcher = appearance
             .get("hide_game_switcher")
             .and_then(|v| v.as_bool())

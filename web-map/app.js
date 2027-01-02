@@ -843,9 +843,15 @@ function scannerCovered(position) {
       position[1] - scanner.y, position[2] - scanner.z) <= rules.range;
   });
 }
+function scannerEntityMatches(entity) {
+  const type = state.meta.types[entity];
+  return type?.tech === state.scannerTarget ||
+    (state.overlays?.scanner?.target_entities?.[type?.id] || [])
+      .includes(state.scannerTarget);
+}
 function scannerSlotExpected(slot) {
   const candidates = slotCandidates(slot).filter((candidate) =>
-    state.meta.types[candidate.entity]?.tech === state.scannerTarget &&
+    scannerEntityMatches(candidate.entity) &&
     slotEligible(candidate, slot));
   if (!candidates.length || slot.density <= 0) return 0;
   const all = slotCandidates(slot).filter((candidate) => slotEligible(candidate, slot));
@@ -862,7 +868,7 @@ function scannerData() {
   let expected = 0;
   if (state.scannerTarget && state.scanners.length) {
     for (const [entity, indices] of state.byEntity) {
-      if (state.meta.types[entity]?.tech !== state.scannerTarget) continue;
+      if (!scannerEntityMatches(entity)) continue;
       for (const index of indices) {
         const object = state.objects[index];
         if (scannerCovered([object.x, object.y, object.z])) objects.push(index);
