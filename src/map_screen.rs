@@ -804,7 +804,7 @@ impl Atlas {
             picked_site: None,
             names,
             save: None,
-            save_object_icons: false,
+            save_object_icons: true,
             save_floor_plans: true,
             save_show_interior: true,
             save_pda_signals: true,
@@ -817,7 +817,9 @@ impl Atlas {
             save_lifepod: true,
             save_vehicles: true,
             save_freestanding: true,
-            save_storage: true,
+            // Storage is off by default and session-only, so a
+            // fresh launch always starts with it unticked.
+            save_storage: false,
             selected_loaded_types: BTreeSet::new(),
             loaded_groups: BTreeMap::new(),
             loaded_indices: BTreeMap::new(),

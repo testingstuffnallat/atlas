@@ -394,6 +394,12 @@ pub(crate) struct Cache {
     /// object twice while Floor Plans is also enabled.
     pub(crate) represented_objects: HashSet<usize>,
     pub(crate) represented_interior_objects: HashSet<usize>,
+    /// Container sub-host object ids proven by the snapshot's
+    /// container records (see `container_subhost_ids`): planter
+    /// beds, scanner storage, filtration children and the like.
+    /// They belong to their host piece's plan entry and never
+    /// draw or link as pieces of their own.
+    container_subhost_ids: HashSet<String>,
     /// Map-object indexes classified as freestanding pieces for
     /// the Freestanding Pieces toggle; see
     /// `is_freestanding_piece`.
@@ -426,6 +432,7 @@ impl Cache {
         self.objects.clear();
         self.represented_objects.clear();
         self.represented_interior_objects.clear();
+        self.container_subhost_ids.clear();
         self.freestanding_objects.clear();
         self.geometry_stamp = None;
         let Some(snapshot) = snapshot else {
@@ -477,6 +484,8 @@ impl Cache {
                 layer: layer_for(position),
             });
         }
+
+        self.container_subhost_ids = container_subhost_ids(snapshot, &self.objects);
 
         for base in snapshot["base_plans"].as_array().into_iter().flatten() {
             let Some(position) = vec3(&base["world_origin"]) else {
@@ -745,6 +754,7 @@ impl Cache {
             .map_or(0, |catalogue| catalogue.floorplan_version);
         let footprints = self.footprints.clone();
         let objects = self.objects.clone();
+        let container_subhost_ids = self.container_subhost_ids.clone();
 
         // Resolve owner chains once. A player-built object belongs to
         // the nearest ancestor that is a base plan or a vehicle/Lifepod
@@ -871,7 +881,14 @@ impl Cache {
                 let mut represented_by_plan: HashSet<usize> = owned
                     .iter()
                     .filter(|object| {
-                        is_subhost(object, &object_by_id)
+                        // Container identity first: planter beds
+                        // and other storage sub-hosts are marked
+                        // before plan-count dedupe, so the host
+                        // objects themselves consume the plan
+                        // counts deterministically instead of an
+                        // arbitrary co-located sub-host.
+                        container_subhost_ids.contains(&object.id)
+                            || is_subhost(object, &object_by_id)
                             // The planter host's serialized parent
                             // can be the base root, not the
                             // containment, so the ancestor check
@@ -1015,8 +1032,19 @@ impl Cache {
             }
 
             if let Some(owned) = objects_by_owner.get(&structure.id) {
-                mark_storage_entries(&mut structure.entries, owned);
-                link_source_objects(&mut structure.entries, owned);
+                // Sub-hosts sit co-located with their host piece,
+                // so nearest-match linking could claim a planter
+                // bed or scanner storage as an entry's source
+                // object; Inspect/storage resolution must land on
+                // the host. Storage flagging likewise reads the
+                // host object, not its sub-hosts.
+                let hosts: Vec<SaveObject> = owned
+                    .iter()
+                    .filter(|object| !container_subhost_ids.contains(&object.id))
+                    .cloned()
+                    .collect();
+                mark_storage_entries(&mut structure.entries, &hosts);
+                link_source_objects(&mut structure.entries, &hosts);
             }
             structure
                 .entries
@@ -1057,6 +1085,7 @@ impl Cache {
                     || structure_ids.contains(object.id.as_str())
                     || owner_structure(object).is_some()
                     || !is_player_built_object(object)
+                    || container_subhost_ids.contains(&object.id)
                     || is_subhost(object, &object_by_id)
                 {
                     continue;
@@ -1277,6 +1306,64 @@ fn is_subhost(object: &SaveObject, object_by_id: &HashMap<&str, &SaveObject>) ->
         current = parent.parent_id.as_deref();
     }
     false
+}
+
+/// Container sub-hosts proven by the snapshot's container
+/// records. Each record carries its host object id, the tech
+/// the save reader derived for that host, a planter flag for
+/// alien-containment plant beds, and the host's full ancestor
+/// chain — including intermediate nodes that are not map
+/// objects, which is where the parent walk in `is_subhost`
+/// breaks. A container host is a sub-host when it is a
+/// planter, or when an ancestor is a map object or another
+/// container host carrying the same tech: the reader derives
+/// a sub-host's tech from its host piece (containment
+/// planter, scanner-room storage, filtration child), while a
+/// piece's own container sits under a different-tech ancestor
+/// (a locker in a base or Lifepod, a built-in Cyclops locker,
+/// a vehicle storage module), so those stay pieces. No
+/// TechType or class list is consulted.
+fn container_subhost_ids(snapshot: &Value, objects: &[SaveObject]) -> HashSet<String> {
+    let records: Vec<&Value> = snapshot["containers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .collect();
+    let object_tech: HashMap<&str, &str> = objects
+        .iter()
+        .filter(|object| !object.id.is_empty())
+        .map(|object| (object.id.as_str(), object.tech.as_str()))
+        .collect();
+    let container_tech: HashMap<&str, &str> = records
+        .iter()
+        .filter_map(|record| {
+            let host = record["host_id"].as_str().filter(|id| !id.is_empty())?;
+            Some((host, record["tech"].as_str().unwrap_or_default()))
+        })
+        .collect();
+    records
+        .iter()
+        .filter_map(|record| {
+            let host = record["host_id"].as_str().filter(|id| !id.is_empty())?;
+            let tech = record["tech"].as_str().unwrap_or_default();
+            let planter = record["planter"].as_bool() == Some(true);
+            let same_tech_ancestor = record["ancestor_ids"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|ancestor| *ancestor != host)
+                .any(|ancestor| {
+                    object_tech
+                        .get(ancestor)
+                        .is_some_and(|ancestor_tech| tech_matches(tech, ancestor_tech))
+                        || container_tech
+                            .get(ancestor)
+                            .is_some_and(|ancestor_tech| tech_matches(tech, ancestor_tech))
+                });
+            (planter || same_tech_ancestor).then(|| host.to_owned())
+        })
+        .collect()
 }
 
 fn is_player_built_object(object: &SaveObject) -> bool {
@@ -2368,6 +2455,151 @@ mod tests {
         assert_eq!(cache.represented_objects.len(), 3);
         assert_eq!(cache.structures[0].entries.len(), 1);
         assert_eq!(cache.structures[0].entries[0].source_object_index, Some(1));
+    }
+
+    #[test]
+    fn container_subhosts_never_draw_or_link_as_excess_pieces() {
+        // Real containment shape from slot0003: the host carries
+        // no Constructable, and the planter bed's parent chain
+        // runs through intermediate nodes that are not map
+        // objects, so neither the parent walk nor the
+        // Constructable-host fallback recognised it and the
+        // excess entry drew the round default footprint over
+        // the large-room capsule. Container records prove the
+        // sub-hosts instead. Scanner storage and the filtration
+        // child are the same mechanism; a Lifepod locker under
+        // the pod's synthetic container is a piece, not a
+        // sub-host, because its tech differs from the pod's.
+        use crate::base_planner_rules::{FloorplanPolygon, Piece};
+        let object = |id: &str,
+                      parent: &str,
+                      owner: &str,
+                      tech: &str,
+                      kind: &str,
+                      x: i64,
+                      components: serde_json::Value| {
+            json!({
+                "id": id, "parent_id": parent, "owner_id": owner,
+                "tech": tech, "name": tech, "category": kind,
+                "object_kind": kind, "position": [x, 0, 0],
+                "rotation": [0,0,0,1], "scale": [1,1,1],
+                "active": true, "stored": false, "attached": false,
+                "components": components
+            })
+        };
+        let container = |host: &str,
+                         tech: &str,
+                         component: &str,
+                         ancestors: serde_json::Value,
+                         planter: bool| {
+            let mut record = json!({
+                "id": host, "host_id": host, "tech": tech,
+                "component": component, "ancestor_ids": ancestors,
+                "owner_id": "base-1", "item_ids": []
+            });
+            if planter {
+                record["planter"] = json!(true);
+            }
+            record
+        };
+        let snapshot = json!({
+            "base_plans": [{
+                "id": "base-1", "name": "Home",
+                "plan": {
+                    "placements": [], "attachments": [],
+                    "free_placements": [
+                        {"id": 1, "tech": "BaseWaterPark", "position": [0,0,0]},
+                        {"id": 2, "tech": "BaseMapRoom", "position": [10,0,0]},
+                        {"id": 3, "tech": "BaseFiltrationMachine", "position": [20,0,0]}
+                    ]
+                },
+                "world_origin": [0,0,0], "world_rotation": [0,0,0,1],
+                "world_scale": [1,1,1], "warnings": [], "unsupported_count": 0
+            }],
+            "structures": [],
+            "map_objects": [
+                // Sub-hosts listed before their hosts, co-located,
+                // so order alone cannot save the linking.
+                object("planter-1", "intermediate-1", "base-1",
+                    "BaseWaterPark", "Storage", 0, json!(["StorageContainer"])),
+                object("park-1", "base-1", "base-1",
+                    "BaseWaterPark", "Storage", 0, json!(["LargeRoomWaterPark"])),
+                object("scanner-storage", "scanner-func", "base-1",
+                    "BaseMapRoom", "Storage", 10, json!(["StorageContainer"])),
+                object("scanner-piece", "base-1", "base-1",
+                    "BaseMapRoom", "Base / constructed", 10, json!(["Constructable"])),
+                object("filtration-child", "filtration-piece", "base-1",
+                    "BaseFiltrationMachine", "Storage", 20, json!(["StorageContainer"])),
+                object("filtration-piece", "base-1", "base-1",
+                    "BaseFiltrationMachine", "Storage", 20, json!(["Constructable"])),
+                object("lifepod-locker", "pod", "pod",
+                    "Locker", "Storage", 30, json!(["StorageContainer"]))
+            ],
+            "containers": [
+                container("park-1", "BaseWaterPark", "LargeRoomWaterPark",
+                    json!(["base-1"]), false),
+                container("planter-1", "BaseWaterPark", "StorageContainer",
+                    json!(["intermediate-1", "park-1", "base-1"]), true),
+                container("scanner-storage", "BaseMapRoom", "StorageContainer",
+                    json!(["scanner-func", "scanner-piece", "base-1"]), false),
+                container("filtration-child", "BaseFiltrationMachine",
+                    "StorageContainer", json!(["filtration-piece", "base-1"]), false),
+                container("pod", "EscapePod", "EscapePod", json!([]), false),
+                container("lifepod-locker", "Locker", "StorageContainer",
+                    json!(["pod"]), false)
+            ],
+            "signals": []
+        });
+        let mut cache = Cache::default();
+        cache.set_snapshot(Some(&snapshot), |_| MapLayer::Surface);
+        assert_eq!(
+            cache.container_subhost_ids,
+            HashSet::from([
+                "planter-1".to_owned(),
+                "scanner-storage".to_owned(),
+                "filtration-child".to_owned(),
+            ])
+        );
+        let piece = |tech: &str| Piece {
+            tech: tech.into(),
+            name: tech.into(),
+            floorplan: Floorplan {
+                polygons: vec![FloorplanPolygon {
+                    exterior: vec![[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]],
+                    holes: Vec::new(),
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        cache.catalogue = Some(PreparedCatalogue {
+            floorplan_version: FLOORPLAN_VERSION,
+            pieces: PieceCatalog::from(vec![
+                piece("BaseWaterPark"),
+                piece("BaseMapRoom"),
+                piece("BaseFiltrationMachine"),
+            ]),
+            ..Default::default()
+        });
+        cache.rebuild_geometry();
+        let entries = &cache.structures[0].entries;
+        assert_eq!(
+            entries.len(),
+            3,
+            "plan entries only, no excess: {entries:?}"
+        );
+        let source = |tech: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.tech == tech)
+                .and_then(|entry| entry.source_object_id.as_deref())
+        };
+        assert_eq!(source("BaseWaterPark"), Some("park-1"));
+        assert_eq!(source("BaseMapRoom"), Some("scanner-piece"));
+        assert_eq!(source("BaseFiltrationMachine"), Some("filtration-piece"));
+        // Hosts and sub-hosts are all represented for Object
+        // Icons dedupe; the Lifepod locker is not claimed.
+        assert_eq!(cache.represented_objects, HashSet::from([0, 1, 2, 3, 4, 5]));
     }
 
     #[test]

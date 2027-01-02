@@ -46,6 +46,11 @@ impl Planner {
                 self.history.undo.pop_front();
             }
             self.history.redo.clear();
+            // Autosave the working plan (debounced) so closing
+            // or crashing never loses it; Saved Bases are a
+            // separate explicit save.
+            self.workspace_pending = true;
+            self.flush_workspace_if_due();
         }
     }
     fn restore_history(&mut self, plan: Plan) {

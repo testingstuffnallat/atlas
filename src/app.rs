@@ -415,9 +415,10 @@ pub(crate) struct MapViewState {
     pub(crate) center: [f32; 2],
     pub(crate) zoom: f32,
     pub(crate) scanners: serde_json::Value,
-    /// Off by default: Player, Vehicle and Lifepod markers show
-    /// without it, and the full saved-object cloud is opt-in. A
-    /// saved preference from an earlier build still wins.
+    /// On by default, like the other save overlays. A saved
+    /// preference from an earlier build still wins, so an
+    /// explicit off stays off.
+    #[serde(default = "default_true")]
     pub(crate) save_object_icons: bool,
     #[serde(default = "default_true")]
     pub(crate) save_floor_plans: bool,
@@ -442,7 +443,7 @@ impl Default for MapViewState {
             center: [0.0; 2],
             zoom: 0.0,
             scanners: serde_json::Value::Null,
-            save_object_icons: false,
+            save_object_icons: true,
             save_floor_plans: true,
             save_show_interior: true,
             save_pda_signals: true,
@@ -4547,9 +4548,10 @@ mod game_parity_tests {
         assert_eq!(view.biome_step, 1);
         assert_eq!(view.zoom, 1.0);
         assert_eq!(view.center, [0.0, 0.0]);
-        // Object Icons defaults off; the other save overlays
-        // still default on when the field is absent.
-        assert!(!view.save_object_icons);
+        // Object Icons defaults on with the other save overlays
+        // when the field is absent; an explicitly saved off
+        // below still wins.
+        assert!(view.save_object_icons);
         assert!(view.save_floor_plans);
         assert!(view.save_show_interior);
         assert!(view.save_pda_signals);

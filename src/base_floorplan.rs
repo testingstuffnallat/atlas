@@ -2741,6 +2741,7 @@ fn floorplan_geometry(
 struct ControlLayout {
     height: f32,
     checkbox_row: usize,
+    add_to_map_row: Option<usize>,
     omitted_row: Option<usize>,
     debug_row: Option<usize>,
 }
@@ -2768,6 +2769,7 @@ fn control_layout(
     level_count: usize,
     omitted: usize,
     debug_toggles: bool,
+    add_to_map: bool,
 ) -> ControlLayout {
     let spacing = ui.spacing().item_spacing;
     let width = width.max(1.0);
@@ -2803,7 +2805,12 @@ fn control_layout(
         .x + crate::ui_polish::BADGE_HORIZONTAL_PADDING
     });
 
+    let add_to_map_width = add_to_map.then(|| {
+        measured_text(ui, "Add to Map", egui::TextStyle::Button, false).x
+            + ui.spacing().button_padding.x * 2.0
+    });
     let mut rows: Vec<Vec<f32>> = Vec::new();
+    let mut add_to_map_row = None;
     let mut omitted_row = None;
     let mut debug_row = None;
     let place = |rows: &mut Vec<Vec<f32>>, item_width: f32| -> usize {
@@ -2819,6 +2826,9 @@ fn control_layout(
     };
     place(&mut rows, level_group);
     let checkbox_row = place(&mut rows, checkbox_width);
+    if let Some(add_to_map_width) = add_to_map_width {
+        add_to_map_row = Some(place(&mut rows, add_to_map_width));
+    }
     if let Some(omitted_width) = omitted_width {
         omitted_row = Some(place(&mut rows, omitted_width));
     }
@@ -2872,6 +2882,7 @@ fn control_layout(
     ControlLayout {
         height: row_height * row_count as f32 + spacing.y * row_count.saturating_sub(1) as f32,
         checkbox_row,
+        add_to_map_row,
         omitted_row,
         debug_row,
     }
@@ -2882,7 +2893,7 @@ fn control_layout(
 pub fn total_height(ui: &egui::Ui, plan_height: f32) -> f32 {
     plan_height
         + ui.spacing().item_spacing.y
-        + control_layout(ui, ui.available_width(), 99, 9999, false).height
+        + control_layout(ui, ui.available_width(), 99, 9999, false, false).height
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2894,6 +2905,8 @@ struct ShowLayout {
     checkbox: Rect,
     expand_button: Rect,
     debug_toggles: Rect,
+    add_to_map: Rect,
+    add_to_map_clicked: bool,
 }
 impl Default for ShowLayout {
     fn default() -> Self {
@@ -2904,6 +2917,8 @@ impl Default for ShowLayout {
             checkbox: Rect::NOTHING,
             expand_button: Rect::NOTHING,
             debug_toggles: Rect::NOTHING,
+            add_to_map: Rect::NOTHING,
+            add_to_map_clicked: false,
         }
     }
 }
@@ -2938,6 +2953,7 @@ pub fn show(
         extra_omitted,
         false,
         false,
+        false,
     );
 }
 
@@ -2958,7 +2974,12 @@ pub fn show_expandable(
     // Settings → Debug gate: expanded, the join debug toggle row
     // shows and gates join geometry; collapsed, nothing changes.
     debug_toggles: bool,
-) {
+    // Show the Add to Map button in the controls row under the
+    // plan, in both the floating preview and the expanded view.
+    // Returns true on the frame it is clicked. The caller hides
+    // it for an empty plan.
+    add_to_map: bool,
+) -> bool {
     show_with_layout(
         ui,
         pieces,
@@ -2971,7 +2992,9 @@ pub fn show_expandable(
         extra_omitted,
         true,
         debug_toggles,
-    );
+        add_to_map,
+    )
+    .add_to_map_clicked
 }
 
 #[allow(clippy::too_many_arguments)] // see show
@@ -2987,6 +3010,7 @@ fn show_with_layout(
     extra_omitted: usize,
     expandable: bool,
     debug_toggles: bool,
+    add_to_map: bool,
 ) -> ShowLayout {
     let composed = compose(
         pieces,
@@ -3012,7 +3036,14 @@ fn show_with_layout(
     let debug_toggles = expandable && state.expanded && debug_toggles;
     let width = ui.available_width().max(1.0);
     let omitted = composed.omitted + extra_omitted;
-    let controls = control_layout(ui, width, composed.levels.len(), omitted, debug_toggles);
+    let controls = control_layout(
+        ui,
+        width,
+        composed.levels.len(),
+        omitted,
+        debug_toggles,
+        add_to_map,
+    );
     let gap = ui.spacing().item_spacing.y;
     let total_height = height.max(controls.height + gap + 1.0);
     let plan_height = (total_height - controls.height - gap).max(1.0);
@@ -3183,6 +3214,8 @@ fn show_with_layout(
 
     let mut checkbox_rect = Rect::NOTHING;
     let mut debug_toggles_rect = Rect::NOTHING;
+    let mut add_to_map_rect = Rect::NOTHING;
+    let mut add_to_map_clicked = false;
     ui.scope_builder(egui::UiBuilder::new().max_rect(controls_rect), |ui| {
         ui.set_clip_rect(controls_rect);
         let mut row = 0usize;
@@ -3224,6 +3257,22 @@ fn show_with_layout(
                 .and_then(|index| composed.levels.get(index).copied());
             start_row(ui, controls.checkbox_row);
             checkbox_rect = ui.checkbox(&mut state.show_interior, "Show Interior").rect;
+            if add_to_map {
+                if let Some(add_to_map_row) = controls.add_to_map_row {
+                    start_row(ui, add_to_map_row);
+                }
+                // In the controls row, left-aligned with Level and
+                // Show Interior: inside the floating preview card
+                // when collapsed, and clear of the bottom-right
+                // game switcher when expanded.
+                let button = ui
+                    .button("Add to Map")
+                    .hover_text_once(
+                        "Place a frozen copy of the current plan on the Map at its centre",
+                    );
+                add_to_map_rect = button.rect;
+                add_to_map_clicked = button.clicked();
+            }
             if omitted > 0 {
                 if let Some(omitted_row) = controls.omitted_row {
                     start_row(ui, omitted_row);
@@ -3261,6 +3310,8 @@ fn show_with_layout(
         checkbox: checkbox_rect,
         expand_button,
         debug_toggles: debug_toggles_rect,
+        add_to_map: add_to_map_rect,
+        add_to_map_clicked,
     }
 }
 
@@ -4069,6 +4120,7 @@ mod tests {
                                 0,
                                 true,
                                 debug_toggles,
+                                false,
                             );
                         });
                 },
@@ -4605,6 +4657,7 @@ mod tests {
                                         0,
                                         false,
                                         false,
+                                        false,
                                     );
                                 },
                             );
@@ -4626,6 +4679,91 @@ mod tests {
             assert!(layout.plan.bottom() <= layout.controls.top());
             assert!(layout.controls.bottom() <= layout.total.bottom() + 0.5);
         }
+    }
+
+    #[test]
+    fn add_to_map_button_sits_in_controls_and_clicks() {
+        // The button lives in the controls row under the plan in
+        // both the floating preview and the expanded view,
+        // left-aligned so the expanded view keeps it clear of
+        // the bottom-right game switcher, and wraps inside the
+        // controls at narrow widths instead of overflowing.
+        let pieces = vec![piece("BaseRoom", "BasePieces", "base_cell")];
+        let placements = vec![placed(1, "BaseRoom", [0.0, 0.0, 0.0], 0)];
+        let ctx = egui::Context::default();
+        crate::apply_atlas_theme(&ctx, 16.0);
+        let run =
+            |state: &mut FloorplanState, add_to_map: bool, width: f32, events: Vec<egui::Event>| {
+                let mut layout = ShowLayout::default();
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 600.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE)
+                            .show(ctx, |ui| {
+                                layout = show_with_layout(
+                                    ui,
+                                    &pieces,
+                                    &placements,
+                                    &[],
+                                    &[],
+                                    state,
+                                    400.0,
+                                    FLOORPLAN_VERSION,
+                                    0,
+                                    true,
+                                    false,
+                                    add_to_map,
+                                );
+                            });
+                    },
+                );
+                layout
+            };
+        let mut state = FloorplanState::default();
+        // Not requested (empty plan / Saved Bases): no button.
+        let hidden = run(&mut state, false, 300.0, Vec::new());
+        assert_eq!(hidden.add_to_map, Rect::NOTHING);
+        // Floating preview width: inside the controls, below the
+        // plan, fully within the card.
+        let preview = run(&mut state, true, 300.0, Vec::new());
+        assert!(preview.add_to_map.width() > 0.0, "{preview:?}");
+        assert!(preview.add_to_map.top() >= preview.controls.top() - 0.5);
+        assert!(preview.add_to_map.bottom() <= preview.total.bottom() + 0.5);
+        assert!(preview.add_to_map.right() <= preview.total.right() + 0.5);
+        // Expanded at a narrow width: still left-aligned in the
+        // controls, nowhere near the bottom-right corner.
+        state.expanded = true;
+        let expanded = run(&mut state, true, 320.0, Vec::new());
+        assert!(expanded.add_to_map.left() < expanded.total.center().x);
+        assert!(expanded.add_to_map.right() <= expanded.total.right() + 0.5);
+        // Clicking it reports the click.
+        let click = preview.add_to_map.center();
+        let mut clicked = ShowLayout::default();
+        for pressed in [true, false] {
+            clicked = run(
+                &mut state,
+                true,
+                300.0,
+                vec![
+                    egui::Event::PointerMoved(click),
+                    egui::Event::PointerButton {
+                        pos: click,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert!(clicked.add_to_map_clicked);
     }
 
     #[test]
@@ -4661,6 +4799,7 @@ mod tests {
                                 FLOORPLAN_VERSION,
                                 0,
                                 true,
+                                false,
                                 false,
                             );
                         });
@@ -5430,6 +5569,7 @@ mod tests {
                             260.0,
                             FLOORPLAN_VERSION,
                             0,
+                            false,
                             false,
                             false,
                         );

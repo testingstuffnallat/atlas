@@ -298,6 +298,10 @@ pub struct Planner {
     workspace_path: PathBuf,
     /// Invalid workspace could not be backed up: never checkpoint over it.
     workspace_blocked: bool,
+    /// Plan changed since the last workspace checkpoint; flushed
+    /// debounced during editing and always on exit.
+    workspace_pending: bool,
+    workspace_last_checkpoint: Option<std::time::Instant>,
     dirty: bool,
     invalidated: bool,
     renaming_base: Option<(u64, String)>,
@@ -330,22 +334,30 @@ impl Planner {
         Self::with_loading(root, state_dir, false)
     }
     fn with_loading(root: PathBuf, state_dir: PathBuf, load: bool) -> Self {
-        // Plans remain in memory until the user explicitly saves one.
+        // The working plan autosaves to its own workspace file,
+        // distinct from Saved Bases, and restores on launch.
         let workspace_path = state_dir.join("planner-workspace.json");
         let view_path = state_dir.join("planner-view.json");
-        let view_options = std::fs::read(&view_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
-        let show_floor_plan = view_options
-            .as_ref()
-            .and_then(|value| value["show_floor_plan"].as_bool())
-            .unwrap_or(false);
+        // Corrupt view options are backed up and reported, with
+        // defaults used, never silently overwritten.
+        let view_options = crate::persistence::load_state(&view_path, serde_json::Value::Null);
+        let option_bool = |key: &str, default: bool| view_options[key].as_bool().unwrap_or(default);
+        // Floor plan and interior default on; an explicitly
+        // saved off from an earlier session still wins.
+        let show_floor_plan = option_bool("show_floor_plan", true);
+        let show_interior = option_bool("show_interior", true);
         // Ordered Removal defaults on: attached pieces must be
         // removed first, as in game, until the user opts out.
-        let ordered_removal = view_options
-            .as_ref()
-            .and_then(|value| value["ordered_removal"].as_bool())
-            .unwrap_or(true);
+        let ordered_removal = option_bool("ordered_removal", true);
+        let selected_level = view_options["selected_level"]
+            .as_i64()
+            .and_then(|level| i32::try_from(level).ok());
+        let level = view_options["level"]
+            .as_i64()
+            .and_then(|level| i32::try_from(level).ok())
+            .unwrap_or(0)
+            .clamp(-100, 100);
+        let yaw = view_options["yaw"].as_u64().unwrap_or(0) as u8 % 4;
         // Corrupt or invalid workspace is backed up and reported,
         // not silently replaced with an empty plan that
         // checkpointing then saves over.
@@ -369,16 +381,20 @@ impl Planner {
             search: String::new(),
             selected_piece: None,
             inspect: false,
-            yaw: 0,
-            level: 0,
-            show_ghost: true,
-            show_icons: true,
+            yaw,
+            level,
+            show_ghost: option_bool("show_ghost", true),
+            show_icons: option_bool("show_icons", true),
             show_floor_plan,
             ordered_removal,
-            floorplan_state: Default::default(),
+            floorplan_state: crate::base_floorplan::FloorplanState {
+                selected_level,
+                show_interior,
+                ..Default::default()
+            },
             floorplan_debug_toggles: false,
             view_path,
-            material_steps: false,
+            material_steps: option_bool("material_steps", false),
             material_key: None,
             material_selected: Default::default(),
             material_unknown: Default::default(),
@@ -393,6 +409,8 @@ impl Planner {
             next_id,
             workspace_path,
             workspace_blocked,
+            workspace_pending: false,
+            workspace_last_checkpoint: None,
             dirty: false,
             invalidated: false,
             renaming_base: None,
@@ -416,24 +434,53 @@ impl Planner {
                 crate::ui_polish::INSPECTOR_SIDEBAR.default,
             ),
         };
+        app.view.textures = option_bool("base_textures", true);
+        app.view.transparency = option_bool("transparency", true);
         if load {
             app.reload();
         }
         app
     }
-    pub fn checkpoint_workspace(&self) -> Result<(), String> {
+    pub fn checkpoint_workspace(&mut self) -> Result<(), String> {
         if self.workspace_blocked {
             return Err(format!(
                 "The invalid planner workspace {} was left in place and cannot be overwritten this session.",
                 self.workspace_path.display()
             ));
         }
-        crate::persistence::write_json(&self.workspace_path, &(&self.plan, self.next_id))
-    }
-    pub fn checkpoint_if_resumed(&self) {
-        if !self.workspace_blocked && self.workspace_path.is_file() {
-            crate::persistence::save(&self.workspace_path, &(&self.plan, self.next_id));
+        self.workspace_last_checkpoint = Some(std::time::Instant::now());
+        let result =
+            crate::persistence::write_json(&self.workspace_path, &(&self.plan, self.next_id));
+        if result.is_ok() {
+            self.workspace_pending = false;
         }
+        result
+    }
+    /// Autosave a changed working plan, debounced so a drag does
+    /// not rewrite the workspace every frame. The first change
+    /// after launch checkpoints immediately.
+    pub(crate) fn flush_workspace_if_due(&mut self) {
+        if !self.workspace_pending || self.workspace_blocked {
+            return;
+        }
+        let due = self
+            .workspace_last_checkpoint
+            .is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(1));
+        if due && let Err(error) = self.checkpoint_workspace() {
+            crate::persistence::notice(format!(
+                "The planner workspace could not be autosaved: {error}"
+            ));
+        }
+    }
+    /// Exit/game-switch checkpoint: always write the working
+    /// plan and view options, even in a first session where no
+    /// workspace file exists yet. Saved Bases are untouched.
+    pub fn checkpoint_if_resumed(&mut self) {
+        if !self.workspace_blocked {
+            crate::persistence::save(&self.workspace_path, &(&self.plan, self.next_id));
+            self.workspace_pending = false;
+        }
+        self.save_view_options();
     }
     pub fn ensure_loaded(&mut self) {
         if !self.loaded {
@@ -1067,6 +1114,7 @@ impl Planner {
     }
     pub(crate) fn set_floorplan_show_interior(&mut self, value: bool) {
         self.floorplan_state.show_interior = value;
+        self.save_view_options();
     }
     pub(crate) fn set_floorplan_debug_toggles(&mut self, value: bool) {
         self.floorplan_debug_toggles = value;
@@ -1074,14 +1122,23 @@ impl Planner {
             self.floorplan_state.reset_join_debug_toggles();
         }
     }
+    fn view_options_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "show_floor_plan": self.show_floor_plan,
+            "show_interior": self.floorplan_state.show_interior,
+            "selected_level": self.floorplan_state.selected_level,
+            "level": self.level,
+            "yaw": self.yaw,
+            "show_ghost": self.show_ghost,
+            "show_icons": self.show_icons,
+            "base_textures": self.view.textures,
+            "transparency": self.view.transparency,
+            "material_steps": self.material_steps,
+            "ordered_removal": self.ordered_removal,
+        })
+    }
     fn save_view_options(&self) {
-        crate::persistence::save(
-            &self.view_path,
-            &serde_json::json!({
-                "show_floor_plan": self.show_floor_plan,
-                "ordered_removal": self.ordered_removal,
-            }),
-        );
+        crate::persistence::save(&self.view_path, &self.view_options_value());
     }
     pub(crate) fn set_show_floor_plan(&mut self, value: bool) {
         self.show_floor_plan = value;
@@ -3613,6 +3670,7 @@ impl Planner {
         // Undo runs before taking the frame snapshot, so it never records itself.
         self.history_shortcuts(ctx);
         let before = self.plan.clone();
+        let view_options_before = self.view_options_value();
         // Consume planner keys before sliders/buttons can handle them.
         self.shortcuts(ctx);
         if self.invalidated {
@@ -3656,33 +3714,10 @@ impl Planner {
                     )
                 }
             });
-            // Floating Add to Map button, bottom-right of the
-            // planner viewport; hidden while the plan is empty.
-            // Its rect is excluded from the viewport interaction
-            // below so a click on it cannot place, remove or
-            // orbit a piece underneath.
-            let add_to_map_rect = (!self.plan.placements.is_empty()
-                || !self.plan.free_placements.is_empty())
-            .then(|| {
-                let available = ui.available_rect_before_wrap();
-                let text = ui.painter().layout_no_wrap(
-                    "Add to Map".to_owned(),
-                    egui::TextStyle::Button.resolve(ui.style()),
-                    egui::Color32::PLACEHOLDER,
-                );
-                let size = text.size() + ui.spacing().button_padding * 2.0;
-                egui::Rect::from_min_size(
-                    egui::pos2(
-                        available.right() - size.x - 12.0,
-                        available.bottom() - size.y - 12.0,
-                    ),
-                    size,
-                )
-            });
-            let excluded: Vec<egui::Rect> = [floorplan_rect, add_to_map_rect]
-                .into_iter()
-                .flatten()
-                .collect();
+            // Add to Map lives in the floor plan preview's
+            // controls row (see below), not floating over the
+            // planner viewport.
+            let excluded: Vec<egui::Rect> = floorplan_rect.into_iter().collect();
             let input = self.view.interact_excluding(
                 ui,
                 &instances,
@@ -4121,9 +4156,10 @@ impl Planner {
                     egui::StrokeKind::Inside,
                 );
                 let inner = rect.shrink(8.0);
+                let mut add_to_map_clicked = false;
                 ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
                     ui.set_clip_rect(inner);
-                    crate::base_floorplan::show_expandable(
+                    add_to_map_clicked = crate::base_floorplan::show_expandable(
                         ui,
                         &self.data.pieces,
                         &self.plan.placements,
@@ -4134,18 +4170,15 @@ impl Planner {
                         self.data.floorplan_version,
                         self.plan.disabled_partitions.len(),
                         self.floorplan_debug_toggles,
+                        // Current planner plan only, and only while
+                        // it has pieces to place; Saved Bases never
+                        // show the button.
+                        !self.plan.placements.is_empty() || !self.plan.free_placements.is_empty(),
                     );
                 });
-            }
-            if let Some(rect) = add_to_map_rect
-                && ui
-                    .put(rect, egui::Button::new("Add to Map"))
-                    .hover_text_once(
-                        "Place a frozen copy of the current plan on the Map at its centre",
-                    )
-                    .clicked()
-            {
-                self.queue_map_snapshot();
+                if add_to_map_clicked {
+                    self.queue_map_snapshot();
+                }
             }
             if let Some(message) = self.message.visible(ui.ctx()) {
                 crate::ui_polish::painted_label(
@@ -4165,6 +4198,15 @@ impl Planner {
         self.rename_window(ctx);
         self.saved_plan_windows(ctx);
         self.record_edit(before);
+        // Persist any toggle/level/layer change made this frame,
+        // wherever its control lives.
+        if self.view_options_value() != view_options_before {
+            self.save_view_options();
+        }
+        self.flush_workspace_if_due();
+        if self.workspace_pending {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
         self.dirty = false;
         import
     }
@@ -4366,6 +4408,95 @@ mod tests {
         let other = Planner::new(root.join("data"), root.join("other-game"));
         assert_eq!(other.plan.daylight, 1.0);
         assert_eq!(other.next_id, 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn working_plan_and_view_options_survive_restart() {
+        let root = std::env::temp_dir().join(format!(
+            "atlas-planner-restart-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = root.join("state");
+        // Fresh install defaults: floor plan and interior on.
+        let mut planner = Planner::new(root.join("data"), state.clone());
+        assert!(planner.show_floor_plan);
+        assert!(planner.floorplan_state.show_interior);
+        // First-session plan: no workspace file exists yet, and
+        // the edit autosaves it without an explicit save.
+        let before = planner.plan.clone();
+        planner.plan.placements.push(Placement {
+            id: 1,
+            base_id: 1,
+            tech: "BaseRoom".into(),
+            ..Default::default()
+        });
+        planner.plan.attachments.push(Attachment {
+            id: 2,
+            parent_id: 1,
+            tech: "Fabricator".into(),
+            ..Default::default()
+        });
+        planner.plan.disabled_partitions.push(Attachment {
+            id: 3,
+            parent_id: 1,
+            tech: "BasePartition".into(),
+            ..Default::default()
+        });
+        planner.plan.free_placements.push(FreePlacement {
+            id: 4,
+            base_id: 1,
+            tech: "SolarPanel".into(),
+            ..Default::default()
+        });
+        planner.plan.depth = 123.0;
+        planner.record_edit(before);
+        assert!(state.join("planner-workspace.json").is_file());
+        // Explicit choices, including turning the new defaults
+        // off, persist through the exit checkpoint.
+        planner.set_show_floor_plan(false);
+        planner.set_floorplan_show_interior(false);
+        planner.floorplan_state.selected_level = Some(2);
+        planner.level = -3;
+        planner.yaw = 1;
+        planner.show_ghost = false;
+        planner.view.textures = false;
+        planner.checkpoint_if_resumed();
+        let restored = Planner::new(root.join("data"), state.clone());
+        assert_eq!(restored.plan.placements.len(), 1);
+        // Legacy disabled partitions fold back into attachments
+        // on load, as on every other load path.
+        assert_eq!(restored.plan.attachments.len(), 2);
+        assert!(restored.plan.disabled_partitions.is_empty());
+        assert_eq!(restored.plan.free_placements.len(), 1);
+        assert_eq!(restored.plan.depth, 123.0);
+        assert!(!restored.show_floor_plan);
+        assert!(!restored.floorplan_state.show_interior);
+        assert_eq!(restored.floorplan_state.selected_level, Some(2));
+        assert_eq!(restored.level, -3);
+        assert_eq!(restored.yaw, 1);
+        assert!(!restored.show_ghost);
+        assert!(!restored.view.textures);
+        assert!(restored.view.transparency);
+        // Corrupt view options fall back to defaults and are
+        // backed up, not overwritten in place.
+        std::fs::write(state.join("planner-view.json"), "not json").unwrap();
+        let _ = crate::persistence::take_notices();
+        let fallback = Planner::new(root.join("data"), state.clone());
+        assert!(fallback.show_floor_plan);
+        assert!(fallback.floorplan_state.show_interior);
+        assert!(
+            std::fs::read_dir(&state).unwrap().flatten().any(|e| e
+                .file_name()
+                .to_string_lossy()
+                .contains("planner-view.json.corrupt-")),
+            "corrupt view options must be backed up"
+        );
+        let _ = crate::persistence::take_notices();
         std::fs::remove_dir_all(root).unwrap();
     }
 
