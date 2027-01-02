@@ -432,6 +432,10 @@ pub(crate) struct MapViewState {
     pub(crate) show_compass: bool,
     #[serde(default = "default_true")]
     pub(crate) show_scale_bar: bool,
+    #[serde(default = "default_true")]
+    pub(crate) show_find_in_save: bool,
+    #[serde(default = "default_true")]
+    pub(crate) show_legends: bool,
 }
 impl Default for MapViewState {
     fn default() -> Self {
@@ -450,6 +454,8 @@ impl Default for MapViewState {
             save_show_hidden_signals: true,
             show_compass: true,
             show_scale_bar: true,
+            show_find_in_save: true,
+            show_legends: true,
         }
     }
 }
@@ -492,6 +498,8 @@ impl MapViewState {
             save_show_hidden_signals: atlas.save_show_hidden_signals,
             show_compass: atlas.show_compass,
             show_scale_bar: atlas.show_scale_bar,
+            show_find_in_save: atlas.show_find_in_save,
+            show_legends: atlas.show_legends,
         }
     }
     pub(crate) fn apply(&self, atlas: &mut Atlas) {
@@ -523,6 +531,8 @@ impl MapViewState {
         atlas.save_show_hidden_signals = view.save_show_hidden_signals;
         atlas.show_compass = view.show_compass;
         atlas.show_scale_bar = view.show_scale_bar;
+        atlas.show_find_in_save = view.show_find_in_save;
+        atlas.show_legends = view.show_legends;
         atlas.dirty = true;
     }
 }

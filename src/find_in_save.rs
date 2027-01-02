@@ -7,6 +7,7 @@
 //! instances are indexed once per load/refresh, never per frame.
 
 use crate::map_screen::{Atlas, NavState, Pick};
+use crate::ui_polish::HoverTextOnce as _;
 use eframe::egui;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -380,11 +381,8 @@ impl FindInSave {
             |ui| {
                 ui.set_width(width - 16.0);
                 let query_before = self.query.clone();
-                let field = crate::ui_polish::search_field_clear_only(
-                    ui,
-                    &mut self.query,
-                    "Find in Save",
-                );
+                let field =
+                    crate::ui_polish::search_field_clear_only(ui, &mut self.query, "Find in Save");
                 if self.focus_pending {
                     field.request_focus();
                     self.focus_pending = false;
@@ -804,9 +802,10 @@ fn build_index(atlas: &Atlas) -> (Vec<Entry>, Vec<Entry>) {
             parts.push(&object.category);
         }
         parts.push(&title);
+        let crumb = breadcrumb(&parts);
         top.push(Entry::new(
             title,
-            breadcrumb(&parts),
+            crumb,
             group,
             None,
             &format!(
@@ -1032,6 +1031,7 @@ fn build_index(atlas: &Atlas) -> (Vec<Entry>, Vec<Entry>) {
             parts.push(owner);
         }
         parts.push(&container_name);
+        let crumb = breadcrumb(&parts);
         let title = {
             let name = text(record, "name");
             if name.is_empty() {
@@ -1047,7 +1047,7 @@ fn build_index(atlas: &Atlas) -> (Vec<Entry>, Vec<Entry>) {
             text(record, "tech"),
             text(record, "id"),
             host_for(&host_id, owner_id),
-            breadcrumb(&parts),
+            crumb,
         );
     }
 

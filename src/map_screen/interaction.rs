@@ -425,7 +425,7 @@ impl Atlas {
                             },
                         );
                         crate::ui_polish::resizable_section_state(
-                            ui, "map-layer", "Map", crate::ui_polish::SECTION_HEIGHT_LG, crate::ui_polish::SECTION_MIN_HEIGHT, true, None, |ui| {
+                            ui, "map-layer", "Map Settings", crate::ui_polish::SECTION_HEIGHT_LG, crate::ui_polish::SECTION_MIN_HEIGHT, true, None, |ui| {
                                 let old_layer = self.layer;
                                 let old_mode = self.small_caves;
                                 let old_cave = self.cave_step;
@@ -591,6 +591,10 @@ impl Atlas {
                                     self.reset_map_selection();
                                 }
                                 crate::ui_polish::collapsing_header(ui, "Options").show(ui, |ui| {
+                                    crate::ui_polish::checkbox_top(ui, &mut self.show_find_in_save, "Show Find in Save");
+                                    crate::ui_polish::checkbox_top(ui, &mut self.show_legends, "Show Legends");
+                                });
+                                crate::ui_polish::collapsing_header(ui, "Render").show(ui, |ui| {
                                     let mut biome_map = self.biome_map;
                                     let mut toggles_changed = ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut biome_map, "Biome Map")).changed();
                                     if toggles_changed {
@@ -2283,9 +2287,13 @@ impl Atlas {
             });
         });
         if let Some(rect) = map_rect {
-            self.legend_ui(ctx, rect);
+            if self.show_legends {
+                self.legend_ui(ctx, rect);
+            } else {
+                self.legend_panel = None;
+            }
             if is_2d_map {
-                let save_loaded = self.save.is_some();
+                let save_loaded = self.save.is_some() && self.show_find_in_save;
                 let mut find = std::mem::take(&mut self.find_in_save);
                 find.button_ui(ctx, rect, save_loaded);
                 find.ui(self, ctx);

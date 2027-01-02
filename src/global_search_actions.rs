@@ -30,6 +30,8 @@ pub(crate) enum ToggleId {
     ShowScaleBar,
     FloatingIsland,
     CurrentLayerOnly,
+    ShowFindInSave,
+    ShowLegends,
     BiomeHighlights,
     BiomeBorders,
     WorldEdge,
@@ -313,6 +315,8 @@ pub(crate) fn toggle_state(app: &DistributionApp, id: &ToggleId) -> Option<bool>
         ShowScaleBar => map(&|a| a.show_scale_bar)?,
         FloatingIsland => map(&|a| a.render_floating_island)?,
         CurrentLayerOnly => map(&|a| a.only_current_layer)?,
+        ShowFindInSave => map(&|a| a.show_find_in_save)?,
+        ShowLegends => map(&|a| a.show_legends)?,
         BiomeHighlights => map(&|a| a.biome_highlights)?,
         BiomeBorders => map(&|a| a.biome_borders)?,
         WorldEdge => map(&|a| a.crater_outline)?,
@@ -479,6 +483,15 @@ fn flip_toggle(app: &mut DistributionApp, ctx: &egui::Context, id: &ToggleId) {
         CurrentLayerOnly => map_flip!(|a: &mut crate::map_screen::Atlas| {
             a.only_current_layer = !a.only_current_layer;
             a.reset_map_selection();
+        }),
+        ShowFindInSave => map_flip!(|a: &mut crate::map_screen::Atlas| {
+            a.show_find_in_save = !a.show_find_in_save
+        }),
+        ShowLegends => map_flip!(|a: &mut crate::map_screen::Atlas| {
+            a.show_legends = !a.show_legends;
+            if !a.show_legends {
+                a.legend_panel = None;
+            }
         }),
         BiomeHighlights => {
             if let Some(atlas) = &mut app.atlas {
@@ -1302,7 +1315,24 @@ pub(crate) fn action_entries(app: &mut DistributionApp, ctx: &egui::Context) -> 
     }
 
     if atlas_present {
-        let options = ["Map", "Map", "Options"];
+        let options = ["Map", "Map Settings", "Options"];
+        push_toggle(
+            &mut entries,
+            app,
+            T::ShowFindInSave,
+            "Show Find in Save",
+            &options,
+            false,
+        );
+        push_toggle(
+            &mut entries,
+            app,
+            T::ShowLegends,
+            "Show Legends",
+            &options,
+            false,
+        );
+        let options = ["Map", "Map Settings", "Render"];
         if grids {
             push_toggle(&mut entries, app, T::BiomeMap, "Biome Map", &options, false);
             push_toggle(&mut entries, app, T::DepthMap, "Depth Map", &options, false);
@@ -1388,7 +1418,7 @@ pub(crate) fn action_entries(app: &mut DistributionApp, ctx: &egui::Context) -> 
             false,
         );
 
-        let overlays = ["Map", "Map", "Overlays"];
+        let overlays = ["Map", "Map Settings", "Overlays"];
         push_toggle(
             &mut entries,
             app,
@@ -1515,7 +1545,7 @@ pub(crate) fn action_entries(app: &mut DistributionApp, ctx: &egui::Context) -> 
             );
         }
 
-        let grids_path = ["Map", "Map", "Grids"];
+        let grids_path = ["Map", "Map Settings", "Grids"];
         for (id, label) in [
             (T::Grid, "Grid"),
             (T::BatchGrid, "Batch Grid"),
@@ -1532,7 +1562,7 @@ pub(crate) fn action_entries(app: &mut DistributionApp, ctx: &egui::Context) -> 
         }
 
         if app.unfinished.object_renders && caps.object_renders {
-            let renders = ["Map", "Map", "Object Renders"];
+            let renders = ["Map", "Map Settings", "Object Renders"];
             push_toggle(
                 &mut entries,
                 app,
@@ -1607,7 +1637,7 @@ pub(crate) fn action_entries(app: &mut DistributionApp, ctx: &egui::Context) -> 
         }
 
         if scanner {
-            let path = ["Map", "Map", "Scanner Room Coverage"];
+            let path = ["Map", "Map Settings", "Scanner Room Coverage"];
             push_toggle(
                 &mut entries,
                 app,
@@ -1635,7 +1665,7 @@ pub(crate) fn action_entries(app: &mut DistributionApp, ctx: &egui::Context) -> 
             }
         }
         if app.show_temperature && temperature_data {
-            let path = ["Map", "Map", "Temperature"];
+            let path = ["Map", "Map Settings", "Temperature"];
             push_toggle(
                 &mut entries,
                 app,
@@ -1711,7 +1741,7 @@ pub(crate) fn action_entries(app: &mut DistributionApp, ctx: &egui::Context) -> 
             app,
             S::CaveHeight,
             "Cave Y",
-            &["Map", "Map", "Height Slice"],
+            &["Map", "Map Settings", "Height Slice"],
         );
 
         if caps.save_files {
@@ -1742,7 +1772,7 @@ pub(crate) fn action_entries(app: &mut DistributionApp, ctx: &egui::Context) -> 
                 push_button(
                     &mut entries,
                     format!("Set Map Layer to {name}"),
-                    &["Map", "Map", "Biomes", &name],
+                    &["Map", "Map Settings", "Biomes", &name],
                     &name,
                     SetLayer(layer),
                 );
@@ -1751,7 +1781,7 @@ pub(crate) fn action_entries(app: &mut DistributionApp, ctx: &egui::Context) -> 
                 push_button(
                     &mut entries,
                     format!("Set Map Layer to {name}"),
-                    &["Map", "Map", "Small Caves", name],
+                    &["Map", "Map Settings", "Small Caves", name],
                     name,
                     SetSmallCave(index),
                 );
@@ -1759,7 +1789,7 @@ pub(crate) fn action_entries(app: &mut DistributionApp, ctx: &egui::Context) -> 
             push_button(
                 &mut entries,
                 "Set Map Layer to Height Slice".into(),
-                &["Map", "Map", "Height Slice"],
+                &["Map", "Map Settings", "Height Slice"],
                 "Height Slice",
                 SetSmallCave(atlas.meta.small_cave_names().len()),
             );
@@ -2973,7 +3003,7 @@ mod tests {
     fn entry(target: Target) -> Entry {
         Entry::new(
             "Enable Current Layer Only".into(),
-            crumb(&["Map", "Map", "Options", "Current Layer Only"]),
+            crumb(&["Map", "Map Settings", "Render", "Current Layer Only"]),
             Section::Actions,
             None,
             false,
@@ -2989,7 +3019,7 @@ mod tests {
         )));
         assert_eq!(
             entry.breadcrumb,
-            "Map -> Map -> Options -> Current Layer Only"
+            "Map -> Map Settings -> Render -> Current Layer Only"
         );
     }
 
