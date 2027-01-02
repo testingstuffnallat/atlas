@@ -500,6 +500,38 @@ def library(game):
     )
 
 
+# Bump when rendering changes in a way that makes previously cached
+# WAVs wrong, not merely different. Version 1 raced FMOD's streaming
+# workers in non-realtime mode and cached clips with silent heads and
+# cut tails; those renders must never be served again.
+RENDER_VERSION = 2
+RENDER_SAMPLE_RATE = 24000
+RENDER_DSP_BLOCK_FRAMES = 1024
+# One DSP block is 42.7 ms of audio. Sleeping between update calls is
+# what gives FMOD's asynchronous file/codec workers wall-clock time to
+# refill stream buffers; sleep(0) only yields to runnable threads and
+# let the timeline outrun them, starving voices into silence.
+# Normal pacing still renders roughly 40x realtime for voice/sound
+# and 85x for music; suspect clips re-render at stricter pacing.
+RENDER_PACE_SECONDS = 0.001
+RENDER_MUSIC_PACE_SECONDS = 0.0005
+RENDER_STRICT_PACE_SECONDS = 0.005
+RENDER_SLOWEST_PACE_SECONDS = 0.02
+# Held-paused priming time for streams to open and fill before the
+# timeline is allowed to move.
+RENDER_PRIME_SECONDS = 0.05
+RENDER_STRICT_PRIME_SECONDS = 0.5
+# Extra mixer blocks after the timeline stops so audio still in the
+# stream/DSP pipeline reaches the WAV instead of being discarded on
+# release. 24 blocks is about one second of trailing audio/silence.
+RENDER_DRAIN_BLOCKS = 24
+# Per-stream file buffer. The FMOD default is small enough that a
+# fast NRT timeline can drain it before the file worker refills.
+RENDER_STREAM_BUFFER_BYTES = 4 * 1024 * 1024
+# FMOD.Studio.LOADING_STATE
+LOADING_STATE_LOADING = 2  # UNLOADING, UNLOADED, LOADING, LOADED, ERROR
+
+
 class ParameterId(c.Structure):
     _fields_ = [("data1", c.c_uint), ("data2", c.c_uint)]
 
@@ -542,7 +574,14 @@ class Renderer:
         return call
 
     def render(
-        self, event, destination, depth=None, parameters=None, inspect_only=False
+        self,
+        event,
+        destination,
+        depth=None,
+        parameters=None,
+        inspect_only=False,
+        pace_seconds=None,
+        prime_seconds=None,
     ):
         P, I, U, S = c.c_void_p, c.c_int, c.c_uint, c.c_char_p
         api = self.api
@@ -561,7 +600,16 @@ class Renderer:
             )
             api(prefix + "System_SetOutput", [P, I])(core, 5)  # WAVWRITER_NRT
             api(prefix + "System_SetSoftwareFormat", [P, I, I, I])(core, 24000, 3, 0)
-            api(prefix + "System_SetDSPBufferSize", [P, U, I])(core, 1024, 4)
+            api(prefix + "System_SetDSPBufferSize", [P, U, I])(
+                core, RENDER_DSP_BLOCK_FRAMES, 4
+            )
+            # Large stream buffer before banks load: streamed voice
+            # clips must not drain their file buffer while the NRT
+            # timeline races ahead of the file worker.
+            # TIMEUNIT_RAWBYTES = 8 in the game's FMOD binding.
+            api(prefix + "System_SetStreamBufferSize", [P, U, U])(
+                core, RENDER_STREAM_BUFFER_BYTES, 8
+            )
             name = c.create_string_buffer(os.fsencode(destination))
             api("FMOD_Studio_System_Initialize", [P, I, U, U, P])(
                 system, 64, 20, 3, c.cast(name, P)
@@ -627,10 +675,26 @@ class Renderer:
                     )
                 )
             self.last_parameter_info = parameter_info
+            self.last_event_length_seconds = length.value / 1000
             if inspect_only:
                 return parameter_info
             api("FMOD_Studio_EventDescription_LoadSampleData", [P])(desc)
             api("FMOD_Studio_System_FlushSampleLoading", [P])(system)
+            # Wait until sample loading actually finishes instead of
+            # assuming the flush covered streamed assets. Bounded so a
+            # stuck loader cannot hang the import forever; the span
+            # validation afterwards catches a starved render.
+            loading_state = api(
+                "FMOD_Studio_EventDescription_GetSampleLoadingState",
+                [P, c.POINTER(I)],
+            )
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                state_value = I()
+                loading_state(desc, c.byref(state_value))
+                if state_value.value != LOADING_STATE_LOADING:
+                    break
+                time.sleep(0.005)
             inst = P()
             api("FMOD_Studio_EventDescription_CreateInstance", [P, c.POINTER(P)])(
                 desc, c.byref(inst)
@@ -674,11 +738,13 @@ class Renderer:
             # held paused, flush sample loading again so a slow stream
             # cannot be raced past silently in NRT rendering.
             api("FMOD_Studio_System_FlushSampleLoading", [P])(system)
-            # No fixed priming sleep: FlushCommands plus the per-block
-            # sleep(0) in the update loop let streaming/codec workers refill
-            # while the timeline is held paused, and startup frames are
-            # trimmed from the recording either way.
-            time.sleep(0)
+            # Real priming wait while the timeline is held paused, so
+            # streaming voices open and fill their buffers before any
+            # audio time passes. Startup frames recorded during this
+            # wait are trimmed from the recording either way.
+            time.sleep(
+                RENDER_PRIME_SECONDS if prime_seconds is None else prime_seconds
+            )
             master = P()
             api(prefix + "System_GetMasterChannelGroup", [P, c.POINTER(P)])(
                 core, c.byref(master)
@@ -697,13 +763,20 @@ class Renderer:
                 600, max(600 if _is_music(event) else 10, length.value / 1000 + 2)
             )
             music = _is_music(event)
+            pace = pace_seconds
+            if pace is None:
+                pace = (
+                    RENDER_MUSIC_PACE_SECONDS if music else RENDER_PACE_SECONDS
+                )
             cursor = 4096
             last_sound = None
-            for count in range(int(seconds * 24000 / 1024) + 1):
+            for count in range(
+                int(seconds * RENDER_SAMPLE_RATE / RENDER_DSP_BLOCK_FRAMES) + 1
+            ):
                 update(system)
-                time.sleep(
-                    0
-                )  # Let streaming/codec workers refill between mixer blocks.
+                # Pace the NRT timeline so streaming/codec workers get
+                # wall-clock time to refill between mixer blocks.
+                time.sleep(pace)
                 value = I()
                 state(inst, c.byref(value))
                 if music and count % 24 == 0 and destination.exists():
@@ -717,11 +790,21 @@ class Renderer:
                     # after a complete audible pass and a sustained silent gap.
                     if (
                         last_sound is not None
-                        and (count - last_sound) * 1024 / 24000 > 10
+                        and (count - last_sound)
+                        * RENDER_DSP_BLOCK_FRAMES
+                        / RENDER_SAMPLE_RATE
+                        > 10
                     ):
                         break
                 if count > 5 and value.value == 2:
                     break
+            # Drain: keep mixing after the timeline stops so audio
+            # still in the stream/DSP pipeline reaches the WAV. The
+            # old loop released the system immediately, discarding
+            # the tail of every clip.
+            for _ in range(RENDER_DRAIN_BLOCKS):
+                update(system)
+                time.sleep(pace)
         finally:
             api("FMOD_Studio_System_Release", [P])(system)
         remove_startup_frames(destination, startup_frames)
@@ -812,11 +895,64 @@ def trim_music_wait(file, padding_seconds=1.0):
 
 
 def audible(file):
+    return audible_span(file) is not None
+
+
+def audible_span(file):
+    """(first, last, duration) audible seconds, or None if silent.
+
+    Amplitude threshold matches the old audibility check; the span
+    is what exposes a starved render whose head or tail is silence
+    even though some sample in the middle is audible.
+    """
+    first = None
+    last = None
+    offset = 0
     with wave.open(str(file)) as audio:
-        while block := audio.readframes(24000):
-            if any(abs(value) > 10 for value in array.array("h", block)):
-                return True
-    return False
+        channels = audio.getnchannels()
+        rate = audio.getframerate()
+        total = audio.getnframes()
+        while block := audio.readframes(rate):
+            samples = array.array("h", block)
+            for index, value in enumerate(samples):
+                if abs(value) > 10:
+                    frame = offset + index // channels
+                    if first is None:
+                        first = frame
+                    last = frame
+            offset += len(samples) // channels
+    if first is None:
+        return None
+    return first / rate, last / rate, total / rate
+
+
+def span_is_suspect(span, event_length_seconds, music=False):
+    """Whether an audible span looks starved rather than authored.
+
+    Music is exempt: scheduling waits and loop gaps are authored
+    silence, trimmed separately, so span cannot arbitrate it.
+    Voice/sound events start promptly and run to their authored
+    length; a first sound deep into the clip or a last sound well
+    before the event length is the streaming-starvation signature.
+    Suspect only triggers a stricter re-render for comparison, so
+    authored intro/outro silence that reproduces identically at
+    strict pacing is still accepted.
+    """
+    if span is None or music:
+        return False
+    first, last, _duration = span
+    length = event_length_seconds or 0
+    if length <= 0:
+        return False
+    tolerance = max(2.0, length * 0.25)
+    return first > tolerance or last < length - tolerance
+
+
+def _span_improved(before, after):
+    """Materially earlier first or later last audible sample."""
+    if before is None or after is None:
+        return after is not None and before is None
+    return after[0] < before[0] - 0.25 or after[1] > before[1] + 0.25
 
 
 # Rendered WAVs are cached in retained scratch keyed by the bank/library
@@ -836,6 +972,7 @@ def audio_fingerprint(renderer):
     # re-render), the FMOD library identity and every bank read --
     # not a manual render version.
     payload = {
+        "render_version": RENDER_VERSION,
         "code": cache_key.code_digest([Path(__file__)]),
         "version": renderer.version,
         "library": cache_key.stat_identity(renderer.library_path),
@@ -892,10 +1029,16 @@ class AudioCache:
                     return False, None  # legacy marker: re-probe once
                 age = (time.time() if now is None else now) - stored_at
                 return (True, None) if age < UNAVAILABLE_TTL_SECONDS else (False, None)
+            exported = record["exported"]
+            if (
+                not isinstance(exported, dict)
+                or exported.get("render_version") != RENDER_VERSION
+            ):
+                return False, None
             if not wav.is_file() or not audible(wav):
                 return False, None
             shutil.copy2(wav, destination)
-            return True, record["exported"]
+            return True, exported
         except (ValueError, KeyError, OSError):
             return False, None
 
@@ -1007,29 +1150,74 @@ def parameter_trials(info):
     return trials
 
 
+def _render_validated(renderer, event, file, parameters=None):
+    """Render once, re-rendering suspect spans at stricter pacing.
+
+    A suspect span that reproduces identically at strict pacing is
+    authored silence and is accepted. A span that keeps expanding
+    as pacing slows is still starving; after the slowest attempt
+    it fails loudly instead of caching partial audio.
+    Returns the audible span, or None when the cue is silent.
+    """
+    music = _is_music(event)
+    attempts = [
+        (None, None),
+        (RENDER_STRICT_PACE_SECONDS, RENDER_STRICT_PRIME_SECONDS),
+        (RENDER_SLOWEST_PACE_SECONDS, RENDER_STRICT_PRIME_SECONDS),
+    ]
+    previous = None
+    for index, (pace, prime) in enumerate(attempts):
+        renderer.render(
+            event,
+            file,
+            parameters=parameters,
+            pace_seconds=pace,
+            prime_seconds=prime,
+        )
+        span = audible_span(file)
+        if span is None:
+            return None
+        length = getattr(renderer, "last_event_length_seconds", 0)
+        if not span_is_suspect(span, length, music=music):
+            return span
+        if previous is not None and not _span_improved(previous, span):
+            # Same head/tail at slower pacing: authored silence.
+            return span
+        if index == len(attempts) - 1:
+            raise ValueError(
+                "Partial event audio render (audible "
+                f"{span[0]:.2f}s-{span[1]:.2f}s of {length:.2f}s event) "
+                f"after strict pacing: {event}"
+            )
+        previous = span
+    return previous
+
+
 def render_event(renderer, event, file):
     """Render one event, probing authored parameter ranges if silent.
 
     Returns the exported record, or None when the cue stays silent.
     Probing is bounded by trial count and elapsed time; a cue that
     needs more probing than that stays unavailable rather than
-    multiplying full bank reloads without limit.
+    multiplying full bank reloads without limit. A partial render
+    that keeps expanding under stricter pacing raises instead of
+    being cached as a successful extraction.
     """
     name = hashlib.sha256(event.encode()).hexdigest() + ".wav"
-    renderer.render(event, file)
+    span = _render_validated(renderer, event, file)
     parameters = dict(renderer.last_parameters)
-    if not audible(file):
+    if span is None:
         # Parameter descriptions were captured by the render itself; no
         # separate inspect render (which reloads every bank) is needed.
         deadline = time.monotonic() + PARAMETER_TRIAL_BUDGET_SECONDS
         for trial in parameter_trials(renderer.last_parameter_info):
             if time.monotonic() >= deadline:
                 break
-            renderer.render(event, file, parameters=trial)
-            if audible(file):
+            span = _render_validated(renderer, event, file, parameters=trial)
+            if span is not None:
                 parameters = dict(renderer.last_parameters)
                 break
-    if not audible(file):
+    if span is None:
         return None
     removed = trim_music_wait(file) if _is_music(event) else 0.0
     with wave.open(str(file)) as track:
@@ -1039,8 +1227,13 @@ def render_event(renderer, event, file):
         duration_seconds=duration,
         render_parameters=parameters,
         removed_music_wait_seconds=removed,
+        render_version=RENDER_VERSION,
+        event_length_seconds=getattr(
+            renderer, "last_event_length_seconds", None
+        ),
+        first_audible_seconds=span[0],
+        last_audible_seconds=span[1],
     )
-
 
 _worker_renderer = None
 

@@ -522,11 +522,6 @@ impl MapPlanner {
         }
     }
     pub(crate) fn save(&mut self) {
-        #[cfg(test)]
-        {
-            self.dirty = false;
-            return;
-        }
         #[cfg(not(test))]
         if let Some(path) = state_path() {
             persistence::save(
@@ -891,7 +886,7 @@ impl MapPlanner {
             ui.weak("Reimport Base Planning to place base plans.");
         }
         if self.placements.is_empty() {
-            ui.weak("Use Add to Map in Base Planning to place the current plan here.");
+            ui.weak("No Placed Plans");
         }
         if !self.placements.is_empty() {
             ui.weak("Placed on Map");
@@ -913,11 +908,11 @@ impl MapPlanner {
                     if ui
                         .add(
                             egui::Button::new(
-                                egui::RichText::new("×").color(Color32::from_rgb(235, 80, 80)),
+                                egui::RichText::new("×").color(crate::ui_polish::RED()),
                             )
                             .frame(false),
                         )
-                        .on_hover_text("Remove from Map")
+                        .hover_text_once("Remove from Map")
                         .clicked()
                     {
                         delete = Some(index);
@@ -1357,7 +1352,7 @@ impl MapPlanner {
                     screen((bounds[0] + bounds[2]) * 0.5, bounds[1]) + egui::vec2(0.0, 8.0),
                     egui::Align2::CENTER_TOP,
                     &labels.join(" – "),
-                    egui::FontId::proportional(11.0),
+                    crate::ui_polish::map_caption_font(),
                 );
             }
             if let Some(terrain) = terrain {
@@ -1473,7 +1468,7 @@ impl MapPlanner {
                     7.0,
                     Stroke::new(1.6_f32, crate::ui_polish::ACCENT()),
                 );
-                let red = Color32::from_rgb(235, 80, 80);
+                let red = crate::ui_polish::RED();
                 painter.circle_filled(geometry.delete, 10.0, crate::ui_polish::WIDGET_FILL());
                 for (a, b) in [
                     (egui::vec2(-4.0, -4.0), egui::vec2(4.0, 4.0)),
@@ -1510,7 +1505,7 @@ impl MapPlanner {
                     placement.position[1],
                     placement.rotation_deg
                 ),
-                egui::FontId::proportional(11.0),
+                crate::ui_polish::map_caption_font(),
             );
         }
         if self.dirty {

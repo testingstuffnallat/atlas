@@ -2245,8 +2245,10 @@ mod tests {
         // Load click collapses immediately; completion does not
         // need to set it again, and failure keeps it collapsed
         // with the error rendered below the list header.
-        let mut saves = super::Saves::default();
-        saves.collapse_detected_pending = true;
+        let mut saves = super::Saves {
+            collapse_detected_pending: true,
+            ..Default::default()
+        };
         let (tx, rx) = std::sync::mpsc::channel();
         saves.receiver = Some(rx);
         tx.send(Err("nope".into())).unwrap();

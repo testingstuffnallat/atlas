@@ -2406,6 +2406,38 @@ mod tests {
         // entry does. Compound prerequisites must all be reachable,
         // and an imported databox location is placement evidence.
         let mut values = valid_values();
+        // Cut rows asserted below need recipe records in the
+        // fixture: tech/material classification never classifies a
+        // TechType with no recipe record at all.
+        for (id, tech, category, legacy, ingredient) in [
+            ("transfuser", "Transfuser", "Tools", false, Some("placed")),
+            (
+                "hull_reinforcement_module",
+                "HullReinforcementModule",
+                "Crafted items",
+                true,
+                Some("placed"),
+            ),
+            ("reefback_dna", "ReefbackDNA", "Raw materials", false, None),
+            (
+                "reefback_shell",
+                "ReefbackShell",
+                "Raw materials",
+                false,
+                None,
+            ),
+        ] {
+            values[2].as_array_mut().unwrap().push(serde_json::json!({
+                "id": id, "name": tech, "tech_type": tech,
+                "category": category, "legacy": legacy,
+                "ingredients": ingredient.map_or_else(
+                    || serde_json::json!([]),
+                    |item| serde_json::json!([{"item": item, "quantity": 1}]),
+                ),
+            }));
+            values[4]["tech_ids"][tech] = serde_json::json!(50);
+            values[4]["names"][tech] = serde_json::json!(tech);
+        }
         values[4]["tech_ids"]["CraftedOreFragment"] = serde_json::json!(12);
         values[4]["names"]["CraftedOreFragment"] = serde_json::json!("Crafted Ore fragment");
         values[4]["blueprints"]["CraftedOre"] = serde_json::json!([

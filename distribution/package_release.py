@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -862,8 +863,20 @@ def packaged_readme(native=False):
     source ZIP.
     """
     text = (ROOT / "README.md").read_text(encoding="utf-8")
+    # README screenshots may already be absolute URLs pinned to an
+    # older release tag; re-pin them to this version instead of
+    # nesting the new tag inside the old URL.
+    text = re.sub(
+        r"https://raw\.githubusercontent\.com/testingstuffnallat/atlas/"
+        r"v[^/\s\")]+/docs/screenshots/",
+        REPO_RAW_URL + "/docs/screenshots/",
+        text,
+    )
     text = text.replace(
-        "docs/screenshots/", REPO_RAW_URL + "/docs/screenshots/"
+        'src="docs/screenshots/', 'src="' + REPO_RAW_URL + "/docs/screenshots/"
+    )
+    text = text.replace(
+        "](docs/screenshots/", "](" + REPO_RAW_URL + "/docs/screenshots/"
     )
     if native:
         for doc in (

@@ -2886,20 +2886,20 @@ impl Atlas {
                 );
                 if entry.polygons.is_empty() {
                     let point = screen(entry.position[0], entry.position[2]);
-                    if rect.expand(12.0).contains(point) {
-                        if let Some(mouse) = mouse {
-                            let distance = mouse.distance_sq(point);
-                            if distance < 100.0 {
-                                better_candidate(
-                                    &mut candidate,
-                                    (
-                                        4,
-                                        distance,
-                                        piece_pick(structure, index, entry_index, entry),
-                                        entry.name.clone(),
-                                    ),
-                                );
-                            }
+                    if rect.expand(12.0).contains(point)
+                        && let Some(mouse) = mouse
+                    {
+                        let distance = mouse.distance_sq(point);
+                        if distance < 100.0 {
+                            better_candidate(
+                                &mut candidate,
+                                (
+                                    4,
+                                    distance,
+                                    piece_pick(structure, index, entry_index, entry),
+                                    entry.name.clone(),
+                                ),
+                            );
                         }
                     }
                     continue;

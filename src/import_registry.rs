@@ -1801,7 +1801,7 @@ mod tests {
             &BTreeSet::new(),
         );
         // Golden values from importer/lib/registry.py estimate().
-        assert_eq!(bytes, 5_154_180_950.0);
+        assert_eq!(bytes, 5_177_709_955.0);
         assert_eq!(seconds, 400.0);
         assert!(!unknown);
     }

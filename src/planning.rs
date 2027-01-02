@@ -4635,13 +4635,15 @@ fn scanner_matching_entities(
 /// in iteration order silently dropped later points (slots are
 /// collected after placed objects), so increasing range made the
 /// centre of a disc emptier instead of fuller.
+type ScannerCoveredPoints = (Vec<([f32; 3], bool)>, (usize, f64));
+
 fn collect_scanner_covered(
     objects: &[atlas_core::Placement],
     slots: &[atlas_core::Slot],
     matching: &BTreeSet<usize>,
     candidates: &BTreeMap<u32, &[atlas_core::Candidate]>,
     covered: impl Fn([f32; 3]) -> bool,
-) -> (Vec<([f32; 3], bool)>, (usize, f64)) {
+) -> ScannerCoveredPoints {
     let mut points = Vec::new();
     let mut counts = (0, 0.);
     for object in objects {

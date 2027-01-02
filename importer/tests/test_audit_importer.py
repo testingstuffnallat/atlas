@@ -119,7 +119,7 @@ class RegistryAuditTests(unittest.TestCase):
             "subnautica",
         )
         estimate = self.registry.estimate(expanded)
-        self.assertEqual(estimate["bytes"], 5154180950)
+        self.assertEqual(estimate["bytes"], 5177709955)
         self.assertEqual(estimate["seconds"], 400.0)
         self.assertFalse(estimate["unknown"])
         imported = self.registry.estimate(

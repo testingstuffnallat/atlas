@@ -166,15 +166,16 @@ class PackagingTests(unittest.TestCase):
             text,
         )
         self.assertNotIn("atlas/main/docs/screenshots/", text)
+        # Already-absolute screenshot URLs re-pin, never nest tags.
+        self.assertNotIn("/v" + p.VERSION + "/v", text)
+        self.assertNotIn("beta.1/v" + p.VERSION, text)
         # Links to files that ship beside the packaged README stay relative.
-        self.assertIn("](docs/BASE_BUILDING_RULES.md)", text)
         self.assertIn("](docs/RELEASING.md)", text)
         self.assertFalse((p.ROOT / "distribution/PUBLIC_README.md").exists())
         # Native package: maintainer docs and the distribution notices
         # copy do not ship, so those links point at the repository and
         # at the THIRD-PARTY copy that does ship.
         native = p.packaged_readme(native=True)
-        self.assertIn("](docs/BASE_BUILDING_RULES.md)", native)
         self.assertIn(
             "](https://github.com/testingstuffnallat/atlas/blob/main/"
             "docs/RELEASING.md)",

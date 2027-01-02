@@ -154,7 +154,7 @@ class EventAudioTests(unittest.TestCase):
             cache = audio.AudioCache(root / "cache", "fingerprint")
             wav = root / "event.wav"
             self.write_wav(wav, [0, 1000, -1000])
-            record = dict(path="event-audio/x.wav", duration_seconds=0.1)
+            record = dict(path="event-audio/x.wav", duration_seconds=0.1, render_version=audio.RENDER_VERSION)
             cache.store("event:/a", record, wav)
             out = root / "out.wav"
             found, loaded = cache.lookup("event:/a", out)
@@ -196,6 +196,7 @@ class EventAudioTests(unittest.TestCase):
 
             class FakeRenderer:
                 last_parameters = {}
+                last_event_length_seconds = 0.01
                 last_parameter_info = [
                     dict(name="depth", minimum=-100.0, maximum=0.0, flags=0)
                 ]
@@ -219,7 +220,98 @@ class EventAudioTests(unittest.TestCase):
             self.assertEqual(
                 record["render_parameters"], {"depth": -30.0, "time": 0.0}
             )
-            self.assertTrue(all(not kw for _, _, kw in calls))
+            self.assertTrue(all(not kw.get("inspect_only") for _, _, kw in calls))
+
+
+    def test_audible_span_and_suspect_detection(self):
+        with tempfile.TemporaryDirectory() as temp:
+            file = Path(temp) / "clip.wav"
+            # 8s clip, audible only 4s-5s: starved head and tail.
+            samples = [0] * 32000 + [1000] * 8000 + [0] * 24000
+            self.write_wav(file, samples)
+            span = audio.audible_span(file)
+            self.assertEqual(span, (4.0, 4.999875, 8.0))
+            self.assertTrue(audio.span_is_suspect(span, 8.0))
+            # Music waits are authored; span cannot arbitrate them.
+            self.assertFalse(audio.span_is_suspect(span, 8.0, music=True))
+            self.write_wav(file, [1000] * 64000)
+            self.assertFalse(
+                audio.span_is_suspect(audio.audible_span(file), 8.0)
+            )
+            self.write_wav(file, [0] * 8000)
+            self.assertIsNone(audio.audible_span(file))
+            self.assertFalse(audio.audible(file))
+
+    def _span_renderer(self, spans):
+        calls = []
+
+        class SpanRenderer:
+            last_parameters = {}
+            last_parameter_info = []
+            last_event_length_seconds = 8.0
+
+            def render(self, event, destination, parameters=None, **kw):
+                calls.append(kw)
+                first, last = spans[min(len(calls) - 1, len(spans) - 1)]
+                samples = [0] * 64000
+                for index in range(int(first * 8000), int(last * 8000)):
+                    samples[index] = 1000
+                with wave.open(str(destination), "wb") as writer:
+                    writer.setnchannels(1)
+                    writer.setsampwidth(2)
+                    writer.setframerate(8000)
+                    writer.writeframes(array.array("h", samples).tobytes())
+                return 8.0
+
+        return SpanRenderer(), calls
+
+    def test_suspect_span_rerenders_strict_and_accepts_complete(self):
+        with tempfile.TemporaryDirectory() as temp:
+            file = Path(temp) / "event.wav"
+            renderer, calls = self._span_renderer([(4.0, 5.0), (0.0, 8.0)])
+            record = audio.render_event(renderer, "event:/voice/test", file)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(
+                calls[1]["pace_seconds"], audio.RENDER_STRICT_PACE_SECONDS
+            )
+            self.assertEqual(record["render_version"], audio.RENDER_VERSION)
+            self.assertEqual(record["first_audible_seconds"], 0.0)
+
+    def test_authored_silence_reproducing_at_strict_pacing_is_accepted(self):
+        with tempfile.TemporaryDirectory() as temp:
+            file = Path(temp) / "event.wav"
+            renderer, calls = self._span_renderer([(4.0, 5.0), (4.0, 5.0)])
+            record = audio.render_event(renderer, "event:/voice/test", file)
+            self.assertIsNotNone(record)
+            self.assertEqual(len(calls), 2)
+
+    def test_expanding_partial_span_fails_loudly(self):
+        with tempfile.TemporaryDirectory() as temp:
+            file = Path(temp) / "event.wav"
+            renderer, calls = self._span_renderer(
+                [(5.0, 6.0), (4.0, 6.5), (3.0, 7.0)]
+            )
+            with self.assertRaisesRegex(ValueError, "Partial event audio"):
+                audio.render_event(renderer, "event:/voice/test", file)
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(
+                calls[2]["pace_seconds"], audio.RENDER_SLOWEST_PACE_SECONDS
+            )
+
+    def test_cache_rejects_previous_render_version(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cache = audio.AudioCache(root / "cache", "fingerprint")
+            wav = root / "event.wav"
+            self.write_wav(wav, [1000, -1000])
+            cache.store(
+                "event:/old",
+                dict(path="event-audio/x.wav", render_version=1),
+                wav,
+            )
+            self.assertEqual(
+                cache.lookup("event:/old", root / "out.wav"), (False, None)
+            )
 
     def test_bank_ency_vo_attaches_with_exact_priority_and_casefold_kind(self):
         with tempfile.TemporaryDirectory() as temp:

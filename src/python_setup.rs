@@ -660,7 +660,7 @@ fn probe_candidate(
 ) -> Result<ProbeOutcome, String> {
     for attempt in 1..=4 {
         match probe_candidate_once(candidate, cancel, timeout, expected_packages) {
-            Err(error) if attempt < 4 && error.starts_with("transient Windows startup failure") => {
+            Err(error) if attempt < 4 && error.starts_with("transient startup failure") => {
                 std::thread::sleep(Duration::from_millis(500 << (attempt - 1)));
             }
             result => return result,
@@ -703,8 +703,12 @@ fn probe_candidate_once(
     sanitise_probe_env(&mut command);
     crate::process::isolate(&mut command);
     let mut child = command.spawn().map_err(|error| {
-        if crate::process::is_transient_windows_spawn_error(&error) {
-            format!("transient Windows startup failure: could not start ({error})")
+        // ETXTBSY: a just-written/replaced interpreter (fresh
+        // private Python install) can refuse exec briefly on Unix.
+        if crate::process::is_transient_windows_spawn_error(&error)
+            || error.raw_os_error() == Some(26)
+        {
+            format!("transient startup failure: could not start ({error})")
         } else {
             format!("could not start ({error})")
         }
@@ -745,7 +749,7 @@ fn probe_candidate_once(
     if !status.success() {
         if crate::process::is_transient_windows_child_status(status) {
             return Err(format!(
-                "transient Windows startup failure: probe exited with {status}"
+                "transient startup failure: probe exited with {status}"
             ));
         }
         let text = String::from_utf8_lossy(&stderr);

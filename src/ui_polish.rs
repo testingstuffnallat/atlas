@@ -4258,6 +4258,12 @@ pub fn painted_label(
 /// The caption truncates to the painter clip width and clamps
 /// inside it, so long names cannot run off the map edge.
 /// Painted size (including caption padding) for one caption line.
+/// Shared map caption font; screens must not declare literal
+/// font sizes for map labels.
+pub fn map_caption_font() -> egui::FontId {
+    egui::FontId::proportional(11.0)
+}
+
 pub fn map_caption_size(painter: &egui::Painter, text: &str, font: &egui::FontId) -> egui::Vec2 {
     let max_width = (painter.clip_rect().width() - 10.).max(1.);
     let clipped = truncate_to_width(painter, text, font, max_width);

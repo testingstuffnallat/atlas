@@ -1021,9 +1021,9 @@
       ],
       "resource": "assetstudio",
       "estimate": {
-        "bytes": 949170995,
-        "seconds": 58,
-        "basis": "measured"
+        "bytes": 972700000,
+        "seconds": 105,
+        "basis": "estimated"
       },
       "progress_phases": {
         "audio": 0.88
@@ -1931,9 +1931,9 @@
       "unfinished": false,
       "default": true,
       "estimate": {
-        "bytes": 949170995,
-        "seconds": 58,
-        "basis": "measured"
+        "bytes": 972700000,
+        "seconds": 105,
+        "basis": "estimated"
       }
     },
     {

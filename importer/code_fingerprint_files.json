@@ -2233,7 +2233,7 @@
     "tools/extract_encyclopedia.py": "bd1c396e4a8c6c5e1e848ab91ca514ebc955db5eb25505b63c9b7852ce165712",
     "tools/extract_encyclopedia_details.py": "c0d78603a070165561838e7965c85866491fb6667bff0ab7ed739f9bb749e012",
     "tools/extract_encyclopedia_prefabs.py": "9fb9656828c34b18df18d6f5021d91a8288471ba66c7283f44e2d9f90446eaff",
-    "tools/extract_event_audio.py": "4bb6c64bc3f88a1b5af3de8082e458752d97432142fec8027a778d5161b478fe",
+    "tools/extract_event_audio.py": "d783c0aa62a0403226ae97b4441690585588238558dd2ea5c53e8ea88baad00a",
     "tools/extract_events.py": "4d04b08e42b741b278a1a46c3ff89fc447724c412f895b71c704fd724684b938",
     "tools/extract_field_guide.py": "421214142f24f3cb19bc70685a79382390128b801cc93bca83b150835b85ef01",
     "tools/extract_fragment_models.py": "78a011f6800ff3093ddb3fecced123458219634ffffde083e46919d3a93e7c98",
