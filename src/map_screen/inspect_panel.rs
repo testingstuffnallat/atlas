@@ -397,12 +397,17 @@ impl Atlas {
     }
 
     /// Subheading row directly beneath the "Inspect" section
-    /// header: the subheading as text at the left, never a
-    /// badge, with the history arrows pinned to the far right
-    /// edge of the card on the same row.
-    fn subheading_row(&mut self, ui: &mut egui::Ui, subheading: &str) {
+    /// header: the subheading as text at the left, a Save Data
+    /// badge beside it for save-sourced entities only, and the
+    /// history arrows pinned to the far right edge of the card
+    /// on the same row. Hand-placed Marker Data and imported
+    /// objects carry no badge.
+    fn subheading_row(&mut self, ui: &mut egui::Ui, subheading: &str, save_data: bool) {
         ui.horizontal(|ui| {
             ui.strong(subheading);
+            if save_data {
+                crate::ui_polish::badge(ui, "Save Data", crate::ui_polish::MUTED());
+            }
             self.history_arrows(ui);
         });
     }
@@ -413,8 +418,9 @@ impl Atlas {
         title: &str,
         subheading: &str,
         position: Option<[f32; 3]>,
+        save_data: bool,
     ) {
-        self.subheading_row(ui, subheading);
+        self.subheading_row(ui, subheading, save_data);
         crate::ui_polish::heading(ui, title);
         if let Some(position) = position {
             crate::ui_polish::coordinates(ui, position);
@@ -901,7 +907,7 @@ impl Atlas {
             self.no_selection(ui);
             return;
         }
-        self.subheading_row(ui, "Marker Data");
+        self.subheading_row(ui, "Marker Data", false);
         let pin = &mut self.pins[index];
         crate::ui_polish::heading(ui, pin.name.clone());
         ui.text_edit_singleline(&mut pin.name);
@@ -950,7 +956,7 @@ impl Atlas {
         let key = site.visit_key();
         let source = site.source.clone();
         let prefab = site.prefab.clone();
-        self.header(ui, &name, "Object Data", Some(position));
+        self.header(ui, &name, "Object Data", Some(position), false);
         let mut seen = self.visited.contains(&key);
         if ui.checkbox(&mut seen, "Visited and Collected").changed() {
             if seen {
@@ -975,7 +981,7 @@ impl Atlas {
             return;
         };
         let title = self.names.label(&self.meta.types[placement.entity]);
-        self.header(ui, &title, "Object Data", Some(placement.position));
+        self.header(ui, &title, "Object Data", Some(placement.position), false);
         let key = atlas_core::assets::object_key(index);
         let mut seen = self.visited.contains(&key);
         if ui.checkbox(&mut seen, "Visited and Collected").changed() {
@@ -996,7 +1002,7 @@ impl Atlas {
     /// returns here. The list is virtualised with no cap.
     fn entity_object_data(&mut self, ui: &mut egui::Ui, entity: usize) {
         let title = self.names.label(&self.meta.types[entity]);
-        self.header(ui, &title, "Object Data", None);
+        self.header(ui, &title, "Object Data", None, false);
         let group_ids: Vec<usize> = self
             .groups
             .iter()
@@ -1090,7 +1096,13 @@ impl Atlas {
             self.pick = None;
             return;
         };
-        self.header(ui, "Possible Spawn Slot", "Slot Data", Some(slot.position));
+        self.header(
+            ui,
+            "Possible Spawn Slot",
+            "Slot Data",
+            Some(slot.position),
+            false,
+        );
         ui.label(match self.meta.slot_biomes.get(&slot.biome.to_string()) {
             Some(name) => identifiers::preferred_label(name, Some(&slot.biome.to_string()), None),
             None if identifiers::prefer_ids() => slot.biome.to_string(),
@@ -1166,6 +1178,7 @@ impl Atlas {
             "Loaded Spawn Slot",
             "Slot Data",
             position_of(&slot["position"]),
+            true,
         );
         let biome = slot["biome"].as_u64();
         ui.label(
@@ -1205,7 +1218,13 @@ impl Atlas {
             self.pick = None;
             return;
         };
-        self.header(ui, &signal.label, "Signal Data", Some(signal.position));
+        self.header(
+            ui,
+            &signal.label,
+            "Signal Data",
+            Some(signal.position),
+            true,
+        );
         if let Some(custom) = &signal.custom_name
             && custom != &signal.label
         {
@@ -1296,7 +1315,7 @@ impl Atlas {
             decks
         };
         let subheading = structure_subheading(&kind, &tech);
-        self.header(ui, &label, subheading, Some(position));
+        self.header(ui, &label, subheading, Some(position), true);
         if let Some(custom) = &custom
             && custom != &label
         {
@@ -1930,7 +1949,7 @@ impl Atlas {
         let integrity = entry.integrity;
         let power = entry.power.clone();
         let source_id = entry.source_object_id.clone();
-        self.header(ui, &name, "Base Piece Data", Some(position));
+        self.header(ui, &name, "Base Piece Data", Some(position), true);
         ui.horizontal(|ui| {
             if !icon.is_empty() {
                 let root = crate::storage::data_dir();
@@ -2043,7 +2062,13 @@ impl Atlas {
                 }
             });
         let subheading = save_object_subheading(&kind, &category, &tech);
-        self.header(ui, &title, subheading, position_of(&object["position"]));
+        self.header(
+            ui,
+            &title,
+            subheading,
+            position_of(&object["position"]),
+            true,
+        );
         if object["active"].as_bool() == Some(false) {
             crate::ui_polish::badge(ui, "Inactive", crate::ui_polish::GOLD());
         }
@@ -2101,7 +2126,7 @@ impl Atlas {
             .as_ref()
             .and_then(|save| position_of(&save["player"]["position"]))
             .or_else(|| position_of(&object["position"]));
-        self.header(ui, "Player", "Player Data", position);
+        self.header(ui, "Player", "Player Data", position, true);
         let condition = self
             .save
             .as_ref()
@@ -2236,7 +2261,7 @@ impl Atlas {
         let tech = text(&item, "tech");
         let name = text(&item, "name");
         let title = if name.is_empty() { tech.clone() } else { name };
-        self.header(ui, &title, "Item Data", None);
+        self.header(ui, &title, "Item Data", None, true);
         let planning = crate::planning::load(&crate::storage::data_dir(), ui.ctx());
         if let Some(path) = planning.item_icon(&tech).map(str::to_owned) {
             let root = crate::storage::data_dir();
@@ -2748,6 +2773,47 @@ mod tests {
         assert_eq!(save_object_subheading("", "Lifepod", ""), "Lifepod Data");
         assert_eq!(save_object_subheading("", "", "Flare"), "Deployable Data");
         assert_eq!(save_object_subheading("", "", "Peeper"), "Object Data");
+    }
+
+    #[test]
+    fn save_data_badge_only_on_save_sourced_inspect() {
+        // Guardrail: loaded slots, signals, structures (base,
+        // vehicle, lifepod, deployable), base pieces, save
+        // objects (including storage), player and saved items
+        // carry the Save Data badge; hand-placed Marker Data
+        // and imported site/object/entity/slot data do not.
+        let source: String = include_str!("inspect_panel.rs")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(source.contains("badge(ui,\"SaveData\",crate::ui_polish::MUTED())"));
+        for save_call in [
+            "\"SignalData\",Some(signal.position),true",
+            "&label,subheading,Some(position),true",
+            "\"BasePieceData\",Some(position),true",
+            "&title,subheading,position_of(&object[\"position\"]),true",
+            "\"Player\",\"PlayerData\",position,true",
+            "&title,\"ItemData\",None,true",
+        ] {
+            assert!(
+                source.contains(save_call),
+                "missing save badge: {save_call}"
+            );
+        }
+        // Loaded spawn slot is the remaining save-sourced header.
+        assert!(source.contains("\"LoadedSpawnSlot\""));
+        for imported_call in [
+            "\"MarkerData\",false",
+            "&name,\"ObjectData\",Some(position),false",
+            "&title,\"ObjectData\",Some(placement.position),false",
+            "&title,\"ObjectData\",None,false",
+            "\"PossibleSpawnSlot\",\"SlotData\",Some(slot.position),false",
+        ] {
+            assert!(
+                source.contains(imported_call),
+                "imported data must not badge: {imported_call}"
+            );
+        }
     }
 
     #[test]
