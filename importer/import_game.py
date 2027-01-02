@@ -1446,18 +1446,29 @@ class Importer:
         last_output_at = started
         last_output_size = 0
 
+        child_log_handle = None
+
         def merge_child_log():
+            # Close our own handle first: cancel/inactivity/failure
+            # merge from inside the `with open` block below, and
+            # Windows refuses to unlink a file any handle holds open
+            # (WinError 32), including this process's. The child has
+            # already been terminated and waited on those paths; the
+            # bounded retry covers its handle draining afterwards.
+            if child_log_handle is not None and not child_log_handle.closed:
+                child_log_handle.flush()
+                child_log_handle.close()
             try:
                 data = child_log_path.read_bytes()
-            except OSError:
+            except FileNotFoundError:
                 return
-            if not data:
-                return
-            with self.__dict__.setdefault("_log_lock", threading.Lock()):
-                with self.log.open("ab") as shared:
-                    shared.write(data)
-            child_log_path.unlink(missing_ok=True)
+            if data:
+                with self.__dict__.setdefault("_log_lock", threading.Lock()):
+                    with self.log.open("ab") as shared:
+                        shared.write(data)
+            fs_ops.unlink_with_retry(child_log_path)
         with child_log_path.open("a", encoding="utf8") as log:
+            child_log_handle = log
             elapsed = format_elapsed(time.monotonic() - _import_started)
             log.write(
                 f"\n[{elapsed}] COMMAND " + repr([str(v) for v in command]) + "\n"

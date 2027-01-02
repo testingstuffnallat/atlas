@@ -265,3 +265,38 @@ class LinkTests(unittest.TestCase):
             sections.remove_tree(isolated)
             self.assertFalse(isolated.exists())
             self.assertEqual((target / "keep.bin").read_bytes(), b"keep")
+
+
+class UnlinkWithRetryTests(unittest.TestCase):
+    def test_retries_transient_windows_sharing_violation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "child.log"
+            path.write_text("log")
+            real_unlink = Path.unlink
+            calls = []
+
+            def flaky(self, missing_ok=False):
+                calls.append(1)
+                if len(calls) < 3:
+                    raise PermissionError(32, "file in use")
+                return real_unlink(self, missing_ok=missing_ok)
+
+            with mock.patch.object(Path, "unlink", flaky):
+                sections.unlink_with_retry(path, attempts=5, delay=0)
+            self.assertEqual(len(calls), 3)
+            self.assertFalse(path.exists())
+
+    def test_persistent_lock_raises_instead_of_masking(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "child.log"
+            path.write_text("log")
+            with mock.patch.object(
+                Path, "unlink", side_effect=PermissionError(32, "file in use")
+            ):
+                with self.assertRaises(PermissionError):
+                    sections.unlink_with_retry(path, attempts=3, delay=0)
+            self.assertTrue(path.exists())
+
+    def test_missing_file_is_already_done(self):
+        with tempfile.TemporaryDirectory() as temp:
+            sections.unlink_with_retry(Path(temp) / "gone.log", delay=0)

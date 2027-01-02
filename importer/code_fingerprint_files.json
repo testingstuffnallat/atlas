@@ -2138,8 +2138,8 @@
   },
   "file_sha256": {
     "importer/SchemaProbe/Program.cs": "4e0f9bde987fa5cafde5fd12d43390f48d5d2ee485a3c955fcc00a71f9e58d61",
-    "importer/fs_ops.py": "3e937345b1cd990e28a358ffcc829b443e2c80be6ab6a9e4210cbdb723ea42c7",
-    "importer/import_game.py": "c2231a2bceae903e74ef900213e8c979034f3d7d5c15230fbe49e1673e3c8d6f",
+    "importer/fs_ops.py": "b64914c16cd58a9fcf12ee1a3b761e121ce35cf3f1d255d2e50f90d2cdc146ee",
+    "importer/import_game.py": "959530beca41b403b3661d200ad1dd8989b909dd11f9e56908127ad2bbaecfec",
     "importer/lib/context.py": "ad9ecd11aef325d563ea04ace27b8606b47b24b65103769541a23bb186f73074",
     "importer/lib/registry.py": "80a4c2bc84efcd7a81bc37253750da8a79ee0eeb4048de8fd9d7e0bfde16f0ed",
     "importer/lib/script_main.py": "aa162395929f5bc87af6470a6f8c7b7f3b20151b59174ed13e55110af4544083",

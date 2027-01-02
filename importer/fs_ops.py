@@ -79,6 +79,26 @@ def replace_with_retry(source, target):
             temporary.unlink(missing_ok=True)
 
 
+def unlink_with_retry(path, *, attempts=40, delay=0.05):
+    """Unlink, retrying transient Windows sharing violations.
+
+    A just-terminated child (or its taskkill helper) can hold the
+    file briefly after process.wait() returns, so unlink raises
+    PermissionError WinError 32. Retry bounded; a file still locked
+    after the budget raises rather than being silently left behind.
+    Missing files are already the desired end state.
+    """
+    path = Path(path)
+    for attempt in range(attempts):
+        try:
+            path.unlink(missing_ok=True)
+            return
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(delay)
+
+
 def _parallel(items, work, progress=None, workers=None):
     """Run ``work(item)`` in a thread pool, reporting from this thread.
 
