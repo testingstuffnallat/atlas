@@ -593,6 +593,32 @@ impl Atlas {
                                 crate::ui_polish::collapsing_header(ui, "Options").show(ui, |ui| {
                                     crate::ui_polish::checkbox_top(ui, &mut self.show_find_in_save, "Show Find in Save");
                                     crate::ui_polish::checkbox_top(ui, &mut self.show_legends, "Show Legends");
+                                    if ui
+                                        .checkbox(
+                                            &mut self.group_markers,
+                                            "Group Dense Objects",
+                                        )
+                                        .changed()
+                                    {
+                                        self.marker_grid = 0.0;
+                                    }
+                                    crate::ui_polish::checkbox_top(ui, &mut self.show_compass, "Show Compass");
+                                    crate::ui_polish::checkbox_top(ui, &mut self.show_scale_bar, "Show Scale Bar");
+                                    if ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut self.only_current_layer, "Current Layer Only")).changed() { self.reset_map_selection(); }
+                                    let mut biome_highlights = self.biome_highlights;
+                                    if ui
+                                        .add_enabled(
+                                            self.grids_available,
+                                            egui::Checkbox::new(
+                                                &mut biome_highlights,
+                                                "Biome Highlights",
+                                            ),
+                                        )
+                                        .hover_text_once("Highlight the biome under the pointer and the selected biome. Turning this off keeps biome information and selection.")
+                                        .changed()
+                                    {
+                                        self.set_biome_highlights(ctx, biome_highlights);
+                                    }
                                 });
                                 crate::ui_polish::collapsing_header(ui, "Render").show(ui, |ui| {
                                     let mut biome_map = self.biome_map;
@@ -646,35 +672,9 @@ impl Atlas {
                                             })
                                         });
                                     }
-                                    if ui
-                                        .checkbox(
-                                            &mut self.group_markers,
-                                            "Group Dense Objects",
-                                        )
-                                        .changed()
-                                    {
-                                        self.marker_grid = 0.0;
-                                    }
-                                    crate::ui_polish::checkbox_top(ui, &mut self.show_compass, "Show Compass");
-                                    crate::ui_polish::checkbox_top(ui, &mut self.show_scale_bar, "Show Scale Bar");
                                     if self.meta.capabilities().floating_island { ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut self.render_floating_island, "Render Floating Island")); }
-                                    if ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut self.only_current_layer, "Current Layer Only")).changed() { self.reset_map_selection(); }
                                 });
                                 crate::ui_polish::collapsing_header(ui, "Overlays").id_salt("map-overlays").show(ui, |ui| {
-                                    let mut biome_highlights = self.biome_highlights;
-                                    if ui
-                                        .add_enabled(
-                                            self.grids_available,
-                                            egui::Checkbox::new(
-                                                &mut biome_highlights,
-                                                "Biome Highlights",
-                                            ),
-                                        )
-                                        .hover_text_once("Highlight the biome under the pointer and the selected biome. Turning this off keeps biome information and selection.")
-                                        .changed()
-                                    {
-                                        self.set_biome_highlights(ctx, biome_highlights);
-                                    }
                                     ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut self.biome_borders, "Biome Borders"));
                                     ui.add_enabled(self.grids_available, egui::Checkbox::new(&mut self.crater_outline, self.meta.capabilities().world_edge_label));
                                     self.overlays.hazard_controls(ui, self.aurora_exploded);

@@ -873,6 +873,15 @@ impl Saves {
     /// Load one detected slot, as its Load button does.
     pub(crate) fn load_folder(&mut self, ctx: &egui::Context, folder: &str) {
         self.folder = folder.to_owned();
+        self.begin_load(ctx);
+    }
+    /// Collapse the detected-save list immediately when Load is
+    /// clicked, rather than waiting for the read to complete.
+    /// A failed read keeps the list collapsed; its error label
+    /// renders below the list header, so it stays visible.
+    fn begin_load(&mut self, ctx: &egui::Context) {
+        self.collapse_detected_pending = true;
+        ctx.request_repaint();
         self.read(ctx);
     }
     pub(crate) fn show_map_toolbar_value(&mut self, ctx: &egui::Context) -> bool {
@@ -895,7 +904,6 @@ impl Saves {
                 Ok(value) => {
                     self.snapshot = Some(Arc::new(value));
                     self.loaded = Some(SystemTime::now());
-                    self.collapse_detected_pending = true;
                     self.load_finished_pending = true;
                 }
                 Err(error) => self.error = Some(error),
@@ -1053,7 +1061,7 @@ impl Saves {
                             ctx.clone(),
                         ));
                     }
-                    let load = ui.add_enabled(!self.folder.is_empty(), egui::Button::new("Load and Refresh")); if self.folder.is_empty() { load.disabled_hover_text_once("Choose a save folder first."); } else if load.clicked() { self.read(ctx); }
+                    let load = ui.add_enabled(!self.folder.is_empty(), egui::Button::new("Load and Refresh")); if self.folder.is_empty() { load.disabled_hover_text_once("Choose a save folder first."); } else if load.clicked() { self.begin_load(ctx); }
                     if ui.button("Unload").clicked() { self.snapshot = None; self.loaded = None; self.error = None; }
                 });
             });
@@ -1137,7 +1145,7 @@ impl Saves {
                 }
                 if let Some(folder) = load_detected {
                     self.folder = folder;
-                    self.read(ctx);
+                    self.begin_load(ctx);
                 }
             });
             if self.receiver.is_some() { crate::ui_polish::loading_row(ui, "Reading save…"); }
@@ -2233,22 +2241,28 @@ mod tests {
         assert!(!texts.iter().any(|text| text == "…" || text == "..."));
     }
     #[test]
-    fn detected_list_collapses_only_after_successful_load() {
-        // Failed load: no collapse.
+    fn detected_list_collapses_on_load_click_not_completion() {
+        // Load click collapses immediately; completion does not
+        // need to set it again, and failure keeps it collapsed
+        // with the error rendered below the list header.
         let mut saves = super::Saves::default();
+        saves.collapse_detected_pending = true;
         let (tx, rx) = std::sync::mpsc::channel();
         saves.receiver = Some(rx);
         tx.send(Err("nope".into())).unwrap();
         saves.poll();
-        assert!(!saves.collapse_detected_pending);
+        assert!(saves.collapse_detected_pending);
+        assert!(saves.error.is_some());
         assert!(!saves.take_load_finished());
-        // Successful load: collapse pending.
+        saves.collapse_detected_pending = false;
+        // Successful load: no new collapse pending from poll.
         let (tx, rx) = std::sync::mpsc::channel();
         saves.receiver = Some(rx);
         tx.send(Ok(serde_json::json!({"folder": "slot0000"})))
             .unwrap();
         saves.poll();
-        assert!(saves.collapse_detected_pending);
+        assert!(!saves.collapse_detected_pending);
+        saves.collapse_detected_pending = true;
         // Load-finished signal fires once, for the app to turn
         // Floor Plans and Show Interior on.
         assert!(saves.take_load_finished());

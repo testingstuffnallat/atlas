@@ -1332,49 +1332,6 @@ pub(crate) fn action_entries(app: &mut DistributionApp, ctx: &egui::Context) -> 
             &options,
             false,
         );
-        let options = ["Map", "Map Settings", "Render"];
-        if grids {
-            push_toggle(&mut entries, app, T::BiomeMap, "Biome Map", &options, false);
-            push_toggle(&mut entries, app, T::DepthMap, "Depth Map", &options, false);
-            push_toggle(
-                &mut entries,
-                app,
-                T::ColourDepth,
-                "Colour Depth",
-                &options,
-                false,
-            );
-        }
-        if app.unfinished.mesh_depth && mesh {
-            push_toggle(
-                &mut entries,
-                app,
-                T::MeshDepthUse,
-                "Mesh Depth",
-                &options,
-                false,
-            );
-        }
-        if textures {
-            push_toggle(
-                &mut entries,
-                app,
-                T::TerrainTextures,
-                "Terrain Textures",
-                &options,
-                false,
-            );
-        }
-        if mesh {
-            push_toggle(
-                &mut entries,
-                app,
-                T::TerrainLod,
-                "Terrain LOD",
-                &options,
-                false,
-            );
-        }
         push_toggle(
             &mut entries,
             app,
@@ -1399,16 +1356,6 @@ pub(crate) fn action_entries(app: &mut DistributionApp, ctx: &egui::Context) -> 
             &options,
             false,
         );
-        if caps.floating_island {
-            push_toggle(
-                &mut entries,
-                app,
-                T::FloatingIsland,
-                "Render Floating Island",
-                &options,
-                false,
-            );
-        }
         push_toggle(
             &mut entries,
             app,
@@ -1417,16 +1364,69 @@ pub(crate) fn action_entries(app: &mut DistributionApp, ctx: &egui::Context) -> 
             &options,
             false,
         );
-
-        let overlays = ["Map", "Map Settings", "Overlays"];
         push_toggle(
             &mut entries,
             app,
             T::BiomeHighlights,
             "Biome Highlights",
-            &overlays,
+            &options,
             false,
         );
+        let render = ["Map", "Map Settings", "Render"];
+        if grids {
+            push_toggle(&mut entries, app, T::BiomeMap, "Biome Map", &render, false);
+            push_toggle(&mut entries, app, T::DepthMap, "Depth Map", &render, false);
+            push_toggle(
+                &mut entries,
+                app,
+                T::ColourDepth,
+                "Colour Depth",
+                &render,
+                false,
+            );
+        }
+        if app.unfinished.mesh_depth && mesh {
+            push_toggle(
+                &mut entries,
+                app,
+                T::MeshDepthUse,
+                "Mesh Depth",
+                &render,
+                false,
+            );
+        }
+        if textures {
+            push_toggle(
+                &mut entries,
+                app,
+                T::TerrainTextures,
+                "Terrain Textures",
+                &render,
+                false,
+            );
+        }
+        if mesh {
+            push_toggle(
+                &mut entries,
+                app,
+                T::TerrainLod,
+                "Terrain LOD",
+                &render,
+                false,
+            );
+        }
+        if caps.floating_island {
+            push_toggle(
+                &mut entries,
+                app,
+                T::FloatingIsland,
+                "Render Floating Island",
+                &render,
+                false,
+            );
+        }
+
+        let overlays = ["Map", "Map Settings", "Overlays"];
         push_toggle(
             &mut entries,
             app,
@@ -3003,7 +3003,7 @@ mod tests {
     fn entry(target: Target) -> Entry {
         Entry::new(
             "Enable Current Layer Only".into(),
-            crumb(&["Map", "Map Settings", "Render", "Current Layer Only"]),
+            crumb(&["Map", "Map Settings", "Options", "Current Layer Only"]),
             Section::Actions,
             None,
             false,
@@ -3019,8 +3019,42 @@ mod tests {
         )));
         assert_eq!(
             entry.breadcrumb,
-            "Map -> Map Settings -> Render -> Current Layer Only"
+            "Map -> Map Settings -> Options -> Current Layer Only"
         );
+    }
+
+    #[test]
+    fn render_category_contains_only_the_directed_items() {
+        let source = include_str!("map_screen/interaction.rs");
+        let render = source
+            .split("collapsing_header(ui, \"Render\")")
+            .nth(1)
+            .unwrap()
+            .split("collapsing_header(ui, \"Overlays\")")
+            .next()
+            .unwrap();
+        let labels = [
+            "Biome Map",
+            "Depth Map",
+            "Colour Depth",
+            "Mesh Depth",
+            "Terrain Textures",
+            "Terrain LOD",
+            "Render Floating Island",
+        ];
+        let mut last = 0;
+        for label in labels {
+            let at = render[last..].find(label).unwrap() + last;
+            last = at + label.len();
+        }
+        for restored in [
+            "Group Dense Objects",
+            "Show Compass",
+            "Show Scale Bar",
+            "Current Layer Only",
+        ] {
+            assert!(!render.contains(restored), "{restored} belongs in Options");
+        }
     }
 
     #[test]
