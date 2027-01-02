@@ -277,6 +277,9 @@ pub struct Planner {
     pub(crate) show_floor_plan: bool,
     pub(crate) ordered_removal: bool,
     floorplan_state: crate::base_floorplan::FloorplanState,
+    /// Settings → Debug gate for the expanded floor plan's join
+    /// toggles; set by the app each frame from persisted options.
+    floorplan_debug_toggles: bool,
     view_path: PathBuf,
     pub(crate) material_steps: bool,
     material_key: Option<(u64, u64, u64)>,
@@ -373,6 +376,7 @@ impl Planner {
             show_floor_plan,
             ordered_removal,
             floorplan_state: Default::default(),
+            floorplan_debug_toggles: false,
             view_path,
             material_steps: false,
             material_key: None,
@@ -1063,6 +1067,12 @@ impl Planner {
     }
     pub(crate) fn set_floorplan_show_interior(&mut self, value: bool) {
         self.floorplan_state.show_interior = value;
+    }
+    pub(crate) fn set_floorplan_debug_toggles(&mut self, value: bool) {
+        self.floorplan_debug_toggles = value;
+        if !value {
+            self.floorplan_state.reset_join_debug_toggles();
+        }
     }
     fn save_view_options(&self) {
         crate::persistence::save(
@@ -4123,6 +4133,7 @@ impl Planner {
                         inner.height(),
                         self.data.floorplan_version,
                         self.plan.disabled_partitions.len(),
+                        self.floorplan_debug_toggles,
                     );
                 });
             }

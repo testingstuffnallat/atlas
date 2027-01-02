@@ -29,6 +29,12 @@ pub struct FloorplanState {
     /// Expanded to fill the caller's viewport (Base Planner floating
     /// preview only; other surfaces never set it).
     pub expanded: bool,
+    /// Session-only join-geometry debug toggles, shown only in the
+    /// expanded Base Planner floor plan while the Settings → Debug
+    /// gate is on. All default on, matching normal rendering.
+    pub show_join_bridges: bool,
+    pub show_join_collars: bool,
+    pub show_vertical_diamonds: bool,
     /// Pan offset in points from the fitted centre, expanded only.
     pub pan: [f32; 2],
     /// Zoom multiplier over the fitted scale, expanded only.
@@ -41,6 +47,9 @@ impl Default for FloorplanState {
             selected_level: None,
             show_interior: false,
             expanded: false,
+            show_join_bridges: true,
+            show_join_collars: true,
+            show_vertical_diamonds: true,
             pan: [0.0, 0.0],
             zoom: 1.0,
         }
@@ -55,6 +64,43 @@ impl FloorplanState {
         self.pan = [0.0, 0.0];
         self.zoom = 1.0;
     }
+
+    /// Join geometry drawn for this state while the debug toggles
+    /// are visible.
+    pub(crate) fn join_visibility(&self) -> JoinVisibility {
+        JoinVisibility {
+            bridges: self.show_join_bridges,
+            collars: self.show_join_collars,
+            vertical_diamonds: self.show_vertical_diamonds,
+        }
+    }
+
+    /// Back to normal rendering. Called when the Settings → Debug
+    /// gate turns off, so hidden toggles never keep join geometry
+    /// missing.
+    pub fn reset_join_debug_toggles(&mut self) {
+        self.show_join_bridges = true;
+        self.show_join_collars = true;
+        self.show_vertical_diamonds = true;
+    }
+}
+
+/// Which drawn join geometry `floorplan_geometry` paints. Every
+/// surface except the expanded Base Planner floor plan with the
+/// debug gate on uses `ALL`, so normal rendering is unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct JoinVisibility {
+    pub(crate) bridges: bool,
+    pub(crate) collars: bool,
+    pub(crate) vertical_diamonds: bool,
+}
+
+impl JoinVisibility {
+    pub(crate) const ALL: Self = Self {
+        bridges: true,
+        collars: true,
+        vertical_diamonds: true,
+    };
 }
 
 pub(crate) type Polygons = Vec<(Vec<[f32; 2]>, Vec<Vec<[f32; 2]>>)>;
@@ -2099,6 +2145,7 @@ fn floorplan_geometry(
     selected_level: Option<i32>,
     pan: [f32; 2],
     zoom: f32,
+    joins: JoinVisibility,
 ) -> FloorplanGeometry {
     let mut min = [f32::INFINITY; 2];
     let mut max = [f32::NEG_INFINITY; 2];
@@ -2120,7 +2167,9 @@ fn floorplan_geometry(
     }
     for join in &composed.joins {
         // Bounds include bridge width, collar silhouette and the
-        // vertical diamond extent, stable across level selection.
+        // vertical diamond extent, stable across level selection
+        // and debug join toggles, so toggling never rescales the
+        // plan being compared.
         let expand = if join.vertical {
             0.55
         } else {
@@ -2288,6 +2337,9 @@ fn floorplan_geometry(
                 let fill_alpha = (join_alpha as u16 * 225 / 235) as u8;
                 let point = project([join.position[0], join.position[2]]);
                 if join.vertical {
+                    if !joins.vertical_diamonds {
+                        continue;
+                    }
                     let radius = diamond_radius_points(scale);
                     let diamond = [
                         point + egui::vec2(0.0, -radius),
@@ -2324,14 +2376,20 @@ fn floorplan_geometry(
                         end + side * width,
                         start + side * width,
                     ];
-                    builder.add_filled_outline(
-                        &corners,
-                        alpha(crate::ui_polish::ACCENT(), fill_alpha),
-                        1.0,
-                        alpha(Color32::WHITE, join_alpha),
-                    );
+                    if joins.bridges {
+                        builder.add_filled_outline(
+                            &corners,
+                            alpha(crate::ui_polish::ACCENT(), fill_alpha),
+                            1.0,
+                            alpha(Color32::WHITE, join_alpha),
+                        );
+                    }
                     let base = crate::ui_polish::ACCENT();
-                    for (exterior, holes) in &join.collar {
+                    for (exterior, holes) in if joins.collars {
+                        &join.collar[..]
+                    } else {
+                        &[][..]
+                    } {
                         let fill = alpha(base, fill_alpha.saturating_sub(105).max(30));
                         for triangle in triangulate_polygon(exterior, holes) {
                             let points: Vec<Pos2> =
@@ -2365,6 +2423,7 @@ struct ControlLayout {
     height: f32,
     checkbox_row: usize,
     omitted_row: Option<usize>,
+    debug_row: Option<usize>,
 }
 
 fn measured_text(ui: &egui::Ui, text: &str, style: egui::TextStyle, strong: bool) -> egui::Vec2 {
@@ -2384,7 +2443,13 @@ fn measured_text(ui: &egui::Ui, text: &str, style: egui::TextStyle, strong: bool
 /// Level, its slider, Show Interior and the optional omitted badge.
 /// The slider is measured at its preferred compact rail width: in a
 /// wrapped row it does not shrink merely to pull the checkbox up.
-fn control_layout(ui: &egui::Ui, width: f32, level_count: usize, omitted: usize) -> ControlLayout {
+fn control_layout(
+    ui: &egui::Ui,
+    width: f32,
+    level_count: usize,
+    omitted: usize,
+    debug_toggles: bool,
+) -> ControlLayout {
     let spacing = ui.spacing().item_spacing;
     let width = width.max(1.0);
     let level_label = measured_text(ui, "Level", egui::TextStyle::Small, false);
@@ -2397,6 +2462,18 @@ fn control_layout(ui: &egui::Ui, width: f32, level_count: usize, omitted: usize)
     let level_group = level_label.x + spacing.x + slider_preferred;
     let checkbox_text = measured_text(ui, "Show Interior", egui::TextStyle::Body, false);
     let checkbox_width = ui.spacing().icon_width + ui.spacing().icon_spacing + checkbox_text.x;
+    let debug_widths: Vec<f32> = if debug_toggles {
+        ["Join Bridges", "Join Collars", "Vertical Diamonds"]
+            .iter()
+            .map(|label| {
+                ui.spacing().icon_width
+                    + ui.spacing().icon_spacing
+                    + measured_text(ui, label, egui::TextStyle::Body, false).x
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let omitted_width = (omitted > 0).then(|| {
         measured_text(
             ui,
@@ -2409,6 +2486,7 @@ fn control_layout(ui: &egui::Ui, width: f32, level_count: usize, omitted: usize)
 
     let mut rows: Vec<Vec<f32>> = Vec::new();
     let mut omitted_row = None;
+    let mut debug_row = None;
     let place = |rows: &mut Vec<Vec<f32>>, item_width: f32| -> usize {
         if let Some(row) = rows.last_mut() {
             let used: f32 = row.iter().sum::<f32>() + spacing.x * row.len() as f32;
@@ -2424,6 +2502,17 @@ fn control_layout(ui: &egui::Ui, width: f32, level_count: usize, omitted: usize)
     let checkbox_row = place(&mut rows, checkbox_width);
     if let Some(omitted_width) = omitted_width {
         omitted_row = Some(place(&mut rows, omitted_width));
+    }
+    if !debug_widths.is_empty() {
+        // The debug toggles are their own left-aligned row under
+        // the ordinary controls, wrapping only at narrow widths.
+        if rows.last().is_some_and(|row| !row.is_empty()) {
+            rows.push(Vec::new());
+        }
+        for item_width in &debug_widths {
+            let row = place(&mut rows, *item_width);
+            debug_row.get_or_insert(row);
+        }
     }
 
     let body_height = measured_text(ui, "Overall", egui::TextStyle::Body, true).y;
@@ -2447,11 +2536,25 @@ fn control_layout(ui: &egui::Ui, width: f32, level_count: usize, omitted: usize)
         let lines = (checkbox_text.x / text_space).ceil();
         row_height = row_height.max(body_height * lines);
     }
+    for label in ["Join Bridges", "Join Collars", "Vertical Diamonds"] {
+        if !debug_toggles {
+            break;
+        }
+        let text = measured_text(ui, label, egui::TextStyle::Body, false);
+        let item_width = ui.spacing().icon_width + ui.spacing().icon_spacing + text.x;
+        if item_width > width {
+            let text_space =
+                (width - ui.spacing().icon_width - ui.spacing().icon_spacing).max(20.0);
+            let lines = (text.x / text_space).ceil();
+            row_height = row_height.max(body_height * lines);
+        }
+    }
     let row_count = rows.len();
     ControlLayout {
         height: row_height * row_count as f32 + spacing.y * row_count.saturating_sub(1) as f32,
         checkbox_row,
         omitted_row,
+        debug_row,
     }
 }
 
@@ -2460,7 +2563,7 @@ fn control_layout(ui: &egui::Ui, width: f32, level_count: usize, omitted: usize)
 pub fn total_height(ui: &egui::Ui, plan_height: f32) -> f32 {
     plan_height
         + ui.spacing().item_spacing.y
-        + control_layout(ui, ui.available_width(), 99, 9999).height
+        + control_layout(ui, ui.available_width(), 99, 9999, false).height
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2471,6 +2574,7 @@ struct ShowLayout {
     controls: Rect,
     checkbox: Rect,
     expand_button: Rect,
+    debug_toggles: Rect,
 }
 impl Default for ShowLayout {
     fn default() -> Self {
@@ -2480,6 +2584,7 @@ impl Default for ShowLayout {
             controls: Rect::NOTHING,
             checkbox: Rect::NOTHING,
             expand_button: Rect::NOTHING,
+            debug_toggles: Rect::NOTHING,
         }
     }
 }
@@ -2513,6 +2618,7 @@ pub fn show(
         floorplan_version,
         extra_omitted,
         false,
+        false,
     );
 }
 
@@ -2530,6 +2636,9 @@ pub fn show_expandable(
     height: f32,
     floorplan_version: u64,
     extra_omitted: usize,
+    // Settings → Debug gate: expanded, the join debug toggle row
+    // shows and gates join geometry; collapsed, nothing changes.
+    debug_toggles: bool,
 ) {
     show_with_layout(
         ui,
@@ -2542,6 +2651,7 @@ pub fn show_expandable(
         floorplan_version,
         extra_omitted,
         true,
+        debug_toggles,
     );
 }
 
@@ -2557,6 +2667,7 @@ fn show_with_layout(
     floorplan_version: u64,
     extra_omitted: usize,
     expandable: bool,
+    debug_toggles: bool,
 ) -> ShowLayout {
     let composed = compose(
         pieces,
@@ -2576,9 +2687,13 @@ fn show_with_layout(
         state.selected_level = None;
     }
     let selected_level = state.selected_level;
+    // Debug join toggles apply only to the expanded planner floor
+    // plan; every other surface and the collapsed preview render
+    // exactly as before.
+    let debug_toggles = expandable && state.expanded && debug_toggles;
     let width = ui.available_width().max(1.0);
     let omitted = composed.omitted + extra_omitted;
-    let controls = control_layout(ui, width, composed.levels.len(), omitted);
+    let controls = control_layout(ui, width, composed.levels.len(), omitted, debug_toggles);
     let gap = ui.spacing().item_spacing.y;
     let total_height = height.max(controls.height + gap + 1.0);
     let plan_height = (total_height - controls.height - gap).max(1.0);
@@ -2644,6 +2759,11 @@ fn show_with_layout(
             state.zoom
         } else {
             1.0
+        },
+        if debug_toggles {
+            state.join_visibility()
+        } else {
+            JoinVisibility::ALL
         },
     );
     if !mesh.indices.is_empty() {
@@ -2743,6 +2863,7 @@ fn show_with_layout(
     }
 
     let mut checkbox_rect = Rect::NOTHING;
+    let mut debug_toggles_rect = Rect::NOTHING;
     ui.scope_builder(egui::UiBuilder::new().max_rect(controls_rect), |ui| {
         ui.set_clip_rect(controls_rect);
         let mut row = 0usize;
@@ -2795,6 +2916,23 @@ fn show_with_layout(
                     "Pieces omitted from this preview: no modelled position, missing parent, or over the preview limit.",
                 );
             }
+            if debug_toggles {
+                if let Some(debug_row) = controls.debug_row {
+                    start_row(ui, debug_row);
+                }
+                for (value, label) in [
+                    (&mut state.show_join_bridges, "Join Bridges"),
+                    (&mut state.show_join_collars, "Join Collars"),
+                    (&mut state.show_vertical_diamonds, "Vertical Diamonds"),
+                ] {
+                    let rect = ui.checkbox(value, label).rect;
+                    debug_toggles_rect = if debug_toggles_rect == Rect::NOTHING {
+                        rect
+                    } else {
+                        debug_toggles_rect.union(rect)
+                    };
+                }
+            }
         });
     });
     ShowLayout {
@@ -2803,6 +2941,7 @@ fn show_with_layout(
         controls: controls_rect,
         checkbox: checkbox_rect,
         expand_button,
+        debug_toggles: debug_toggles_rect,
     }
 }
 
@@ -2955,6 +3094,7 @@ mod tests {
             None,
             [0.0, 0.0],
             1.0,
+            JoinVisibility::ALL,
         );
         assert!(!geometry.mesh.indices.is_empty());
 
@@ -3294,6 +3434,176 @@ mod tests {
     }
 
     #[test]
+    fn join_debug_toggles_gate_each_geometry_independently() {
+        // Two corridor pieces with authored collars on both sides,
+        // plus a vertical join, so bridge, collar and diamond paint
+        // are all present in the all-on geometry. Each is identified
+        // by its fill colour/alpha: bridge accent 225, collar
+        // accent 120, diamond green 225, entry fill accent 130.
+        let mut a = shaped_piece(
+            "CorridorA",
+            vec![[0, 0, 0]],
+            vec![[-2.5, -1.7], [2.5, -1.7], [2.5, 1.7], [-2.5, 1.7]],
+            vec![connector([2.5, 0.0, 0.0], [1, 0, 0])],
+        );
+        a.walls = a.connectors.clone();
+        add_collar(&mut a, 0, [2.5, 0.0], 1.6);
+        let mut b = shaped_piece(
+            "CorridorB",
+            vec![[0, 0, 0]],
+            vec![[-2.5, -1.7], [2.5, -1.7], [2.5, 1.7], [-2.5, 1.7]],
+            vec![connector([-2.5, 0.0, 0.0], [-1, 0, 0])],
+        );
+        b.walls = b.connectors.clone();
+        add_collar(&mut b, 0, [-2.5, 0.0], 1.6);
+        let mut composed = compose_current(
+            &[a, b],
+            &[
+                placed(1, "CorridorA", [0.0, 0.0, 0.0], 0),
+                placed(2, "CorridorB", [5.0, 0.0, 0.0], 0),
+            ],
+            &[],
+            false,
+        );
+        assert_eq!(composed.joins.len(), 1, "{:?}", composed.joins);
+        assert!(!composed.joins[0].collar.is_empty());
+        composed.joins.push(Join {
+            key: "vertical-test".into(),
+            position: [0.0, 0.0, 0.0],
+            normal: [0.0, 1.0, 0.0],
+            levels: BTreeSet::from([0]),
+            vertical: true,
+            width: 1.1,
+            endpoints: None,
+            collar: Vec::new(),
+            entries: None,
+            source: JoinSource::Exact,
+        });
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 300.0));
+        let accent = crate::ui_polish::ACCENT();
+        let green = crate::ui_polish::GREEN();
+        let painted = |joins: JoinVisibility| {
+            let geometry = floorplan_geometry(&composed, rect, None, [0.0, 0.0], 1.0, joins);
+            let has = |base: Color32, alpha_value: u8| {
+                // Color32 stores premultiplied components.
+                let expected = alpha(base, alpha_value);
+                geometry
+                    .mesh
+                    .vertices
+                    .iter()
+                    .any(|vertex| vertex.color == expected)
+            };
+            (
+                has(accent, 225),
+                has(accent, 120),
+                has(green, 225),
+                has(accent, 130),
+                geometry,
+            )
+        };
+        let (bridge, collar, diamond, entry, all) = painted(JoinVisibility::ALL);
+        assert!(bridge && collar && diamond && entry);
+        let (bridge, collar, diamond, entry, _) = painted(JoinVisibility {
+            bridges: false,
+            ..JoinVisibility::ALL
+        });
+        assert!(!bridge && collar && diamond && entry);
+        let (bridge, collar, diamond, entry, _) = painted(JoinVisibility {
+            collars: false,
+            ..JoinVisibility::ALL
+        });
+        assert!(bridge && !collar && diamond && entry);
+        let (bridge, collar, diamond, entry, _) = painted(JoinVisibility {
+            vertical_diamonds: false,
+            ..JoinVisibility::ALL
+        });
+        assert!(bridge && collar && !diamond && entry);
+        // All off leaves only entry geometry, at the same fit: the
+        // plan must not rescale while toggling.
+        let (bridge, collar, diamond, entry, none) = painted(JoinVisibility {
+            bridges: false,
+            collars: false,
+            vertical_diamonds: false,
+        });
+        assert!(!bridge && !collar && !diamond && entry);
+        assert!(!none.mesh.indices.is_empty());
+        assert_eq!(none.center, all.center);
+        assert_eq!(none.origin, all.origin);
+        assert_eq!(none.scale, all.scale);
+        assert_eq!(none.draw_order, all.draw_order);
+    }
+
+    #[test]
+    fn join_debug_toggle_row_only_when_expanded_and_gated() {
+        let pieces = vec![piece("BaseRoom", "BasePieces", "base_cell")];
+        let placements = vec![placed(1, "BaseRoom", [0.0, 0.0, 0.0], 0)];
+        let run = |state: &mut FloorplanState, debug_toggles: bool, width: f32| {
+            let ctx = egui::Context::default();
+            crate::apply_atlas_theme(&ctx, 16.0);
+            let mut layout = ShowLayout::default();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            layout = show_with_layout(
+                                ui,
+                                &pieces,
+                                &placements,
+                                &[],
+                                &[],
+                                state,
+                                400.0,
+                                FLOORPLAN_VERSION,
+                                0,
+                                true,
+                                debug_toggles,
+                            );
+                        });
+                },
+            );
+            layout
+        };
+        // Collapsed with the gate on: no row, no layout change.
+        let mut state = FloorplanState::default();
+        let collapsed = run(&mut state, true, 800.0);
+        assert_eq!(collapsed.debug_toggles, Rect::NOTHING);
+        // Expanded with the gate off: no row.
+        state.expanded = true;
+        let gated_off = run(&mut state, false, 800.0);
+        assert_eq!(gated_off.debug_toggles, Rect::NOTHING);
+        // Expanded with the gate on: the row sits inside the
+        // controls, below the plan, left-aligned with them.
+        let expanded = run(&mut state, true, 800.0);
+        assert!(expanded.debug_toggles.width() > 0.0, "{expanded:?}");
+        assert!(expanded.debug_toggles.left() >= expanded.controls.left() - 0.5);
+        assert!(expanded.debug_toggles.right() <= expanded.controls.right() + 0.5);
+        assert!(expanded.debug_toggles.top() >= expanded.plan.bottom());
+        assert!(expanded.debug_toggles.bottom() <= expanded.total.bottom() + 0.5);
+        assert!(expanded.plan.height() < gated_off.plan.height());
+        // Narrow expanded width: the row wraps inside the controls
+        // instead of overflowing or needing a horizontal scrollbar.
+        let narrow = run(&mut state, true, 320.0);
+        assert!(narrow.debug_toggles.width() > 0.0, "{narrow:?}");
+        assert!(narrow.debug_toggles.right() <= narrow.controls.right() + 0.5);
+        assert!(narrow.debug_toggles.bottom() <= narrow.total.bottom() + 0.5);
+        assert!(narrow.total.width() <= 320.5);
+        // Reset restores normal rendering.
+        state.show_join_bridges = false;
+        state.show_join_collars = false;
+        state.show_vertical_diamonds = false;
+        state.reset_join_debug_toggles();
+        assert_eq!(state.join_visibility(), JoinVisibility::ALL);
+    }
+
+    #[test]
     fn show_interior_gates_bulkhead_ladder_but_hatch_always() {
         let mut room = shaped_piece(
             "BaseRoom",
@@ -3572,7 +3882,14 @@ mod tests {
         // Small card forces clipping as well as bounded strokes.
         let rect = Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(360.0, 240.0));
         for selected in [None, Some(0), Some(1), Some(2)] {
-            let geometry = floorplan_geometry(&composed, rect, selected, [0.0, 0.0], 1.0);
+            let geometry = floorplan_geometry(
+                &composed,
+                rect,
+                selected,
+                [0.0, 0.0],
+                1.0,
+                JoinVisibility::ALL,
+            );
             assert_mesh_inside(&geometry.mesh, rect);
         }
     }
@@ -3605,7 +3922,8 @@ mod tests {
                 &[],
                 false,
             );
-            let geometry = floorplan_geometry(&composed, rect, None, [0.0, 0.0], 1.0);
+            let geometry =
+                floorplan_geometry(&composed, rect, None, [0.0, 0.0], 1.0, JoinVisibility::ALL);
             assert_mesh_inside(&geometry.mesh, rect);
             let project = |point: [f32; 2]| {
                 rect.center()
@@ -3658,7 +3976,14 @@ mod tests {
         let composed = compose_current(&prepared.pieces, &placements, &[], true);
         let small = Rect::from_min_size(egui::pos2(4.0, 8.0), egui::vec2(360.0, 240.0));
         for selected in [None, Some(0), Some(1), Some(2)] {
-            let geometry = floorplan_geometry(&composed, small, selected, [0.0, 0.0], 1.0);
+            let geometry = floorplan_geometry(
+                &composed,
+                small,
+                selected,
+                [0.0, 0.0],
+                1.0,
+                JoinVisibility::ALL,
+            );
             assert_mesh_inside(&geometry.mesh, small);
         }
     }
@@ -3719,6 +4044,7 @@ mod tests {
                                         FLOORPLAN_VERSION,
                                         0,
                                         false,
+                                        false,
                                     );
                                 },
                             );
@@ -3775,6 +4101,7 @@ mod tests {
                                 FLOORPLAN_VERSION,
                                 0,
                                 true,
+                                false,
                             );
                         });
                 },
@@ -3805,8 +4132,16 @@ mod tests {
         // every vertex by the offset.
         let composed = compose_current(&pieces, &placements, &[], false);
         let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
-        let fitted = floorplan_geometry(&composed, rect, None, [0.0, 0.0], 1.0);
-        let moved = floorplan_geometry(&composed, rect, None, [30.0, -12.0], 2.0);
+        let fitted =
+            floorplan_geometry(&composed, rect, None, [0.0, 0.0], 1.0, JoinVisibility::ALL);
+        let moved = floorplan_geometry(
+            &composed,
+            rect,
+            None,
+            [30.0, -12.0],
+            2.0,
+            JoinVisibility::ALL,
+        );
         assert!((moved.scale - fitted.scale * 2.0).abs() < 0.001);
         assert_eq!(moved.origin, rect.center() + egui::vec2(30.0, -12.0));
         assert_eq!(fitted.origin, rect.center());
@@ -4228,6 +4563,7 @@ mod tests {
             None,
             [0.0, 0.0],
             1.0,
+            JoinVisibility::ALL,
         );
         assert!(geometry.join_alphas.iter().all(|alpha| *alpha == 55));
         assert!(geometry.entry_alphas[..8].iter().all(|alpha| *alpha == 55));
@@ -4535,6 +4871,7 @@ mod tests {
                             FLOORPLAN_VERSION,
                             0,
                             false,
+                            false,
                         );
                     });
             },
@@ -4621,7 +4958,14 @@ mod tests {
         let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(720.0, 480.0));
         for composed in [&hidden, &shown] {
             for selected in [None, Some(-1), Some(0), Some(2), Some(4)] {
-                let geometry = floorplan_geometry(composed, rect, selected, [0.0, 0.0], 1.0);
+                let geometry = floorplan_geometry(
+                    composed,
+                    rect,
+                    selected,
+                    [0.0, 0.0],
+                    1.0,
+                    JoinVisibility::ALL,
+                );
                 assert_mesh_inside(&geometry.mesh, rect);
             }
         }
@@ -4839,6 +5183,7 @@ mod tests {
             None,
             [0.0, 0.0],
             1.0,
+            JoinVisibility::ALL,
         );
         let alphas: BTreeSet<u8> = geometry
             .mesh

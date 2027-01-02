@@ -174,6 +174,13 @@ pub(crate) struct Options {
     /// session state and are cleared whenever this is turned off, so a
     /// hidden filter can never keep narrowing a list.
     pub(crate) show_only_unused_enabled: bool,
+    /// Reveal Join Bridges, Join Collars and Vertical Diamonds
+    /// toggles in the expanded Base Planner floor plan, for testing
+    /// which drawn join geometry the piece silhouettes already
+    /// cover. The toggles themselves are session state, reset to
+    /// all-on whenever this gate is off, so a hidden toggle can
+    /// never keep join geometry missing.
+    pub(crate) floor_plan_debug_toggles: bool,
     /// Prefer TechType/internal names and numeric IDs over display
     /// titles in list items and entries wherever that identity exists.
     pub(crate) prefer_ids: bool,
@@ -250,6 +257,7 @@ mod tests {
         assert!(!options.small_export_sections);
         assert!(!options.encyclopedia_curve_previews);
         assert!(!options.show_only_unused_enabled);
+        assert!(!options.floor_plan_debug_toggles);
         assert!(!options.prefer_ids);
         assert!(!options.show_counts);
         assert!(!options.nearest_neighbour_map);
@@ -274,6 +282,7 @@ mod tests {
         assert_eq!(partial.map_render, MapRenderDebug::Off);
         assert!(!partial.encyclopedia_curve_previews);
         assert!(!partial.show_only_unused_enabled);
+        assert!(!partial.floor_plan_debug_toggles);
         assert_eq!(partial.test_area, TestArea::default());
         let partial_area: Options =
             serde_json::from_str(r#"{"test_area":{"show_button":true,"radius":250}}"#).unwrap();
@@ -320,7 +329,7 @@ mod tests {
         );
         assert!(!partial.prefer_ids);
         let full: Options = serde_json::from_str(
-            r#"{"resource_monitor":true,"map_render":"full","export_view":"full","small_export_sections":true,"encyclopedia_curve_previews":true,"show_only_unused_enabled":true,"prefer_ids":true,"show_counts":true,"show_setup_screen":true,"runtime_log":true,"runtime_log_path":"/tmp/a.log"}"#,
+            r#"{"resource_monitor":true,"map_render":"full","export_view":"full","small_export_sections":true,"encyclopedia_curve_previews":true,"show_only_unused_enabled":true,"floor_plan_debug_toggles":true,"prefer_ids":true,"show_counts":true,"show_setup_screen":true,"runtime_log":true,"runtime_log_path":"/tmp/a.log"}"#,
         )
         .unwrap();
         assert_eq!(full.map_render, MapRenderDebug::Full);
@@ -333,6 +342,7 @@ mod tests {
         assert!(full.small_export_sections);
         assert!(full.encyclopedia_curve_previews);
         assert!(full.show_only_unused_enabled);
+        assert!(full.floor_plan_debug_toggles);
         assert!(full.prefer_ids);
         assert!(full.show_counts);
         // A saved show_setup_screen toggle from older builds is ignored.

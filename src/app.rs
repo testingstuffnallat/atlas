@@ -2468,6 +2468,13 @@ impl DistributionApp {
                                 self.companion.clear_show_only_unregistered();
                             }
                         }
+                        changed |= ui
+                            .checkbox(
+                                &mut self.debug.floor_plan_debug_toggles,
+                                "Floor Plan Debug Toggles",
+                            )
+                            .hover_text_once("Show Join Bridges, Join Collars and Vertical Diamonds toggles in the expanded Base Planner floor plan. Turning this off resets them to on.")
+                            .changed();
                         if ui
                             .checkbox(&mut self.unfinished.mcp, "MCP")
                             .changed()
@@ -3541,6 +3548,8 @@ impl eframe::App for DistributionApp {
                         ));
                     }
                 } else {
+                    self.base_planner
+                        .set_floorplan_debug_toggles(self.debug.floor_plan_debug_toggles);
                     let import = self.base_planner.ui(ctx, frame);
                     if !self.consume_pending_map_snapshots() && import {
                         self.open_setup_screen(setup::Setup::section_import(

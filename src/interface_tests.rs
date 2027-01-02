@@ -314,6 +314,7 @@ fn settings_menus_group_checkboxes_before_buttons_and_selectors() {
                 "\"Encyclopedia Curve Previews\"",
                 "\"Prefer IDs\"",
                 "\"Enable Show Only Unused\"",
+                "\"Floor Plan Debug Toggles\"",
                 "\"MCP\"",
                 "\"Runtime Log\"",
             ][..],
