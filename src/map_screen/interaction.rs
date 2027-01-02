@@ -1687,14 +1687,17 @@ impl Atlas {
                     // exempt from Object Icons: they follow their
                     // own toggles, so the regular indices always
                     // iterate and the gate below skips the rest.
-                    for &i in self.save_regular_indices.iter().chain(
-                        self.save_object_icons
-                            .then_some(&self.selected_loaded_types)
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|key| self.loaded_indices.get(key))
-                            .flatten(),
-                    ) {
+                    for (i, loaded_slot) in
+                        self.save_regular_indices.iter().map(|&i| (i, false)).chain(
+                            self.save_object_icons
+                                .then_some(&self.selected_loaded_types)
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|key| self.loaded_indices.get(key))
+                                .flatten()
+                                .map(|&i| (i, true)),
+                        )
+                    {
                         let Some(object) = objects.and_then(|objects| objects.get(i)) else {
                             continue;
                         };
@@ -1740,18 +1743,14 @@ impl Atlas {
                                 nearest = Some((d, Pick::SaveObject(i)));
                             }
                         }
-                        let mut color = kind_color(
+                        let color = save_marker_color(
                             self.save_marker_kinds
                                 .get(i)
                                 .copied()
                                 .unwrap_or(Kind::Other),
+                            object["active"].as_bool(),
+                            loaded_slot,
                         );
-                        // Inactive saved entities are not live
-                        // in the world; dim them like hidden
-                        // signals instead of plotting them equal.
-                        if object["active"].as_bool() == Some(false) {
-                            color = color.gamma_multiply(0.35);
-                        }
                         // Thin dense saved clouds too, while hit-testing every raw marker above.
                         if self.group_markers
                             && !matches!(semantic_kind, "Player" | "Vehicle")

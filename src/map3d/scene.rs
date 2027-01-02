@@ -112,13 +112,14 @@ impl Scene {
         if let Some(save) = &a.save {
             // Player, Vehicle and Lifepod markers are exempt
             // from Object Icons, as on the 2D map.
-            for &i in a.save_regular_indices.iter().chain(
+            for (i, loaded_slot) in a.save_regular_indices.iter().map(|&i| (i, false)).chain(
                 a.save_object_icons
                     .then_some(&a.selected_loaded_types)
                     .into_iter()
                     .flatten()
                     .filter_map(|k| a.loaded_indices.get(k))
-                    .flatten(),
+                    .flatten()
+                    .map(|&i| (i, true)),
             ) {
                 let Some(object) = save["map_objects"].get(i) else {
                     continue;
@@ -147,10 +148,11 @@ impl Scene {
                 {
                     continue;
                 }
-                let mut color = kind_color(a.save_marker_kinds[i]);
-                if object["active"].as_bool() == Some(false) {
-                    color = color.gamma_multiply(0.35);
-                }
+                let color = save_marker_color(
+                    a.save_marker_kinds[i],
+                    object["active"].as_bool(),
+                    loaded_slot,
+                );
                 scene.point(
                     p,
                     color,

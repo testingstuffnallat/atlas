@@ -9,7 +9,7 @@ use std::{
     thread,
 };
 
-use crate::{Atlas, Pick, color, kind_color, saved_position};
+use crate::{Atlas, Pick, color, kind_color, save_marker_color, saved_position};
 use atlas_core::*;
 
 use crate::{debug, terrain_colours};

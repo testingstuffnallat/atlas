@@ -495,6 +495,17 @@ pub(crate) fn kind_color(k: Kind) -> Color32 {
         Kind::Other => c::other(),
     }
 }
+/// Marker colour for a save object. Loaded-slot markers are always
+/// fully opaque, including inactive entities; regular save markers
+/// keep the inactive dimming.
+pub(crate) fn save_marker_color(kind: Kind, active: Option<bool>, loaded_slot: bool) -> Color32 {
+    let color = kind_color(kind);
+    if !loaded_slot && active == Some(false) {
+        color.gamma_multiply(0.35)
+    } else {
+        color
+    }
+}
 /// Resolve a requested map layer to a main biome layer, or `None` if it
 /// is not one. Layer 0 (land/ice) resolves to the surface layer, which
 /// includes land; layers 6 (height slice) and 7 (small caves) are modes
@@ -2609,8 +2620,9 @@ pub(crate) fn structure_kind_enabled(
 #[cfg(test)]
 mod search_index_tests {
     use super::{
-        InspectHistory, MapLayer, NavState, Pick, click_target, group_haystack, kind_color,
-        parallel_map, pick_after_pin_removal, resolve_biome_layer, structure_kind_enabled,
+        InspectHistory, Kind, MapLayer, NavState, Pick, click_target, group_haystack, kind_color,
+        parallel_map, pick_after_pin_removal, resolve_biome_layer, save_marker_color,
+        structure_kind_enabled,
     };
     #[test]
     fn biome_layers_resolve_to_themselves() {
@@ -2764,5 +2776,18 @@ mod search_index_tests {
         // A base plan is governed by the Floor Plans toggle
         // itself, checked by the caller.
         assert!(structure_kind_enabled("Base", false, false, false));
+    }
+    #[test]
+    fn loaded_slot_markers_are_fully_opaque() {
+        for kind in [Kind::Fauna, Kind::Wreck, Kind::Other] {
+            for active in [Some(true), Some(false), None] {
+                assert_eq!(save_marker_color(kind, active, true), kind_color(kind));
+                assert_eq!(save_marker_color(kind, active, true).a(), 255);
+            }
+            assert_eq!(
+                save_marker_color(kind, Some(false), false),
+                kind_color(kind).gamma_multiply(0.35)
+            );
+        }
     }
 }
