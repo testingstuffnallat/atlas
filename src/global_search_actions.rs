@@ -70,7 +70,6 @@ pub(crate) enum ToggleId {
     ShowSpawnSlots,
     AllSpawnSlots,
     ObjectFilter(String),
-    LoadedType(String),
     ScannerCoverage,
     TemperatureOverlay,
     SavePlayer,
@@ -351,7 +350,6 @@ pub(crate) fn toggle_state(app: &DistributionApp, id: &ToggleId) -> Option<bool>
         ShowSpawnSlots => map(&|a| a.spawn)?,
         AllSpawnSlots => map(&|a| a.all_slots)?,
         ObjectFilter(key) => atlas?.filters.selected.contains(key),
-        LoadedType(key) => atlas?.selected_loaded_types.contains(key),
         ScannerCoverage => map(&|a| a.planning.enabled)?,
         TemperatureOverlay => map(&|a| a.planning.temperature)?,
         SavePlayer => map(&|a| a.save_player)?,
@@ -599,11 +597,6 @@ fn flip_toggle(app: &mut DistributionApp, ctx: &egui::Context, id: &ToggleId) {
                 a.filters.selected.insert(key.clone());
             }
             a.inventory_layer = None;
-        }),
-        LoadedType(key) => map_flip!(|a: &mut crate::map_screen::Atlas| {
-            if !a.selected_loaded_types.remove(key) {
-                a.selected_loaded_types.insert(key.clone());
-            }
         }),
         ScannerCoverage => {
             map_flip!(|a: &mut crate::map_screen::Atlas| a.planning.enabled = !a.planning.enabled)
@@ -1739,20 +1732,6 @@ pub(crate) fn action_entries(app: &mut DistributionApp, ctx: &egui::Context) -> 
                 (T::SaveHiddenSignals, "Show Hidden Signals"),
             ] {
                 push_toggle(&mut entries, app, id, label, &save, false);
-            }
-            if let Some(atlas) = &app.atlas {
-                for (category, types) in &atlas.loaded_groups {
-                    for (key, (label, _count)) in types {
-                        push_toggle(
-                            &mut entries,
-                            app,
-                            T::LoadedType(key.clone()),
-                            label,
-                            &["Map", "Save Data", "Loaded Slots", category],
-                            false,
-                        );
-                    }
-                }
             }
         }
 

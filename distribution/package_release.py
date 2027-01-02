@@ -211,6 +211,7 @@ def audit_tree(root, executable=None):
                     "marker-colours.png",
                     "settings-gear.png",
                     "terminal.png",
+                    "find-in-save.png",
                 }
                 or not authored_icon.is_file()
                 or p.read_bytes() != authored_icon.read_bytes()
@@ -259,6 +260,7 @@ def audit_tree(root, executable=None):
 #   assets/base-plan-floor-plan-test.json,
 #   assets/settings-gear.png, assets/terminal.png,
 #   assets/biome-legend.png, assets/marker-colours.png,
+#   assets/find-in-save.png,
 #   assets/atlas-icon.rgba) are not
 #   duplicated beside it;
 # - C++ and C# helper sources stay out: packaged helpers are prebuilt
