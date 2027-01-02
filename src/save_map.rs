@@ -1290,9 +1290,11 @@ fn is_player_built_object(object: &SaveObject) -> bool {
 
 /// Saved-base floor plan from the shared composer used by Saved
 /// Bases/Base Sharing/planner preview, transformed to world space.
-/// Join bridges, authored collars, vertical-route diamonds and
-/// corridor-cap clipping therefore match the preview exactly; the
-/// map only adds its world transform, depth/level dimming and LOD.
+/// Authored collars and corridor-cap clipping match the preview;
+/// join bridges and vertical diamonds are off everywhere by
+/// default, so no bridge rectangle or diamond is composed here.
+/// The map only adds its world transform, depth/level dimming
+/// and LOD, which stay as they were.
 /// Interiors are composed once and gated at paint time by class, so
 /// toggling Show Interior never recomposes.
 fn compose_base_entries(
@@ -1331,65 +1333,12 @@ fn compose_base_entries(
         ));
     }
     for join in &composed.joins {
-        let mut polygons = Vec::new();
         if join.vertical {
-            // Same 0.55 m route diamond the preview bounds use, at
-            // true map scale.
-            let radius = 0.55;
-            let [x, _, z] = join.position;
-            polygons.push(Polygon {
-                exterior: [
-                    [x, z - radius],
-                    [x + radius, z],
-                    [x, z + radius],
-                    [x - radius, z],
-                ]
-                .into_iter()
-                .map(|point| world_point(structure, [point[0], join.position[1], point[1]]))
-                .collect(),
-                holes: Vec::new(),
-            });
-        } else {
-            let (start, end) = join.endpoints.map_or_else(
-                || {
-                    let normal = [join.normal[0], join.normal[2]];
-                    let length = normal[0].hypot(normal[1]);
-                    let normal = if length > 0.01 {
-                        [normal[0] / length, normal[1] / length]
-                    } else {
-                        [1.0, 0.0]
-                    };
-                    let centre = [join.position[0], join.position[2]];
-                    (
-                        [centre[0] - normal[0] * 0.8, centre[1] - normal[1] * 0.8],
-                        [centre[0] + normal[0] * 0.8, centre[1] + normal[1] * 0.8],
-                    )
-                },
-                |endpoints| (endpoints[0], endpoints[1]),
-            );
-            let direction = [end[0] - start[0], end[1] - start[1]];
-            let length = direction[0].hypot(direction[1]);
-            if length > 0.01 {
-                let side = [-direction[1] / length, direction[0] / length];
-                let half = (join.width * 0.5).max(0.05);
-                let corners = [
-                    [start[0] - side[0] * half, start[1] - side[1] * half],
-                    [end[0] - side[0] * half, end[1] - side[1] * half],
-                    [end[0] + side[0] * half, end[1] + side[1] * half],
-                    [start[0] + side[0] * half, start[1] + side[1] * half],
-                ];
-                polygons.push(Polygon {
-                    exterior: corners
-                        .into_iter()
-                        .map(|point| world_point(structure, [point[0], join.position[1], point[1]]))
-                        .collect(),
-                    holes: Vec::new(),
-                });
-            }
-            // Authored collars from both sides, above the bridge in
-            // draw order within this entry's polygon list.
-            polygons.extend(world_polygons(structure, &join.collar, join.position[1]));
+            continue;
         }
+        // Authored collars from both sides only: no synthetic
+        // bridge rectangle, matching normal floor-plan rendering.
+        let polygons = world_polygons(structure, &join.collar, join.position[1]);
         if polygons.is_empty() {
             continue;
         }
@@ -2673,9 +2622,10 @@ mod tests {
             .filter(|entry| entry.class == EntryClass::Join)
             .collect();
         assert_eq!(joins.len(), 1, "{entries:?}");
-        assert!(
-            joins[0].polygons.len() >= 2,
-            "bridge plus authored collar: {:?}",
+        assert_eq!(
+            joins[0].polygons.len(),
+            1,
+            "authored collar only, no bridge rectangle: {:?}",
             joins[0].polygons
         );
         let corridor_entry = entries

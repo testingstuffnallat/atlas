@@ -177,9 +177,9 @@ pub(crate) struct Options {
     /// Reveal Join Bridges, Join Collars and Vertical Diamonds
     /// toggles in the expanded Base Planner floor plan, for testing
     /// which drawn join geometry the piece silhouettes already
-    /// cover. The toggles themselves are session state, reset to
-    /// all-on whenever this gate is off, so a hidden toggle can
-    /// never keep join geometry missing.
+    /// cover. Bridges and diamonds default off everywhere and
+    /// collars on; the toggles are session state, reset to those
+    /// defaults whenever this gate is off.
     pub(crate) floor_plan_debug_toggles: bool,
     /// Prefer TechType/internal names and numeric IDs over display
     /// titles in list items and entries wherever that identity exists.

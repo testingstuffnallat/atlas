@@ -2473,7 +2473,7 @@ impl DistributionApp {
                                 &mut self.debug.floor_plan_debug_toggles,
                                 "Floor Plan Debug Toggles",
                             )
-                            .hover_text_once("Show Join Bridges, Join Collars and Vertical Diamonds toggles in the expanded Base Planner floor plan. Turning this off resets them to on.")
+                            .hover_text_once("Show Join Bridges, Join Collars and Vertical Diamonds toggles in the expanded Base Planner floor plan. Bridges and diamonds are off by default everywhere; turning this off resets them to off and collars to on.")
                             .changed();
                         if ui
                             .checkbox(&mut self.unfinished.mcp, "MCP")

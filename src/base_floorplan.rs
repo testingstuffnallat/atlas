@@ -31,7 +31,9 @@ pub struct FloorplanState {
     pub expanded: bool,
     /// Session-only join-geometry debug toggles, shown only in the
     /// expanded Base Planner floor plan while the Settings → Debug
-    /// gate is on. All default on, matching normal rendering.
+    /// gate is on. Bridges and vertical diamonds default off
+    /// everywhere; collars default on. The debug row can turn
+    /// bridges/diamonds on for testing in the expanded planner.
     pub show_join_bridges: bool,
     pub show_join_collars: bool,
     pub show_vertical_diamonds: bool,
@@ -47,9 +49,9 @@ impl Default for FloorplanState {
             selected_level: None,
             show_interior: false,
             expanded: false,
-            show_join_bridges: true,
+            show_join_bridges: false,
             show_join_collars: true,
-            show_vertical_diamonds: true,
+            show_vertical_diamonds: false,
             pan: [0.0, 0.0],
             zoom: 1.0,
         }
@@ -76,18 +78,19 @@ impl FloorplanState {
     }
 
     /// Back to normal rendering. Called when the Settings → Debug
-    /// gate turns off, so hidden toggles never keep join geometry
-    /// missing.
+    /// gate turns off, so hidden toggles never keep bridges or
+    /// diamonds showing, or collars missing.
     pub fn reset_join_debug_toggles(&mut self) {
-        self.show_join_bridges = true;
+        self.show_join_bridges = false;
         self.show_join_collars = true;
-        self.show_vertical_diamonds = true;
+        self.show_vertical_diamonds = false;
     }
 }
 
-/// Which drawn join geometry `floorplan_geometry` paints. Every
+/// Which drawn join geometry the shared builder paints. Every
 /// surface except the expanded Base Planner floor plan with the
-/// debug gate on uses `ALL`, so normal rendering is unchanged.
+/// debug gate on uses `NORMAL`: bridges and vertical diamonds
+/// off, authored collars on. `ALL` exists only for debug testing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct JoinVisibility {
     pub(crate) bridges: bool,
@@ -96,6 +99,12 @@ pub(crate) struct JoinVisibility {
 }
 
 impl JoinVisibility {
+    pub(crate) const NORMAL: Self = Self {
+        bridges: false,
+        collars: true,
+        vertical_diamonds: false,
+    };
+    #[cfg(test)]
     pub(crate) const ALL: Self = Self {
         bridges: true,
         collars: true,
@@ -103,7 +112,8 @@ impl JoinVisibility {
     };
 }
 
-pub(crate) type Polygons = Vec<(Vec<[f32; 2]>, Vec<Vec<[f32; 2]>>)>;
+pub(crate) type PolygonWithHoles = (Vec<[f32; 2]>, Vec<Vec<[f32; 2]>>);
+pub(crate) type Polygons = Vec<PolygonWithHoles>;
 
 #[derive(Clone, Debug)]
 pub(crate) struct ConnectionShape {
@@ -1820,10 +1830,20 @@ fn cross(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f32 {
 }
 
 fn point_in_triangle(point: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> bool {
+    // Inside or on the ear blocks clipping it: imported
+    // silhouettes have narrow slits whose vertices lie on an ear
+    // diagonal, and clipping through them overlaps triangles so
+    // the area validation discards the whole fill. Vertices
+    // coincident with an ear corner are the exception, because
+    // bridged holes repeat their bridge vertices.
+    if [a, b, c]
+        .iter()
+        .any(|corner| (point[0] - corner[0]).abs() <= 1e-6 && (point[1] - corner[1]).abs() <= 1e-6)
+    {
+        return false;
+    }
     let signs = [cross(a, b, point), cross(b, c, point), cross(c, a, point)];
-    // Strictly inside only: bridged holes repeat vertices, and a
-    // point on an ear edge must not block clipping that ear.
-    signs.iter().all(|value| *value > 1e-6) || signs.iter().all(|value| *value < -1e-6)
+    signs.iter().all(|value| *value >= -1e-6) || signs.iter().all(|value| *value <= 1e-6)
 }
 
 fn segments_cross(a: [f32; 2], b: [f32; 2], c: [f32; 2], d: [f32; 2]) -> bool {
@@ -2049,17 +2069,6 @@ impl FloorplanMesh {
             self.add_disc(*a, width * 0.5, color);
         }
     }
-
-    fn add_filled_outline(
-        &mut self,
-        points: &[Pos2],
-        fill: Color32,
-        stroke_width: f32,
-        stroke: Color32,
-    ) {
-        self.add_polygon(points, fill);
-        self.add_ring(points, stroke_width, stroke);
-    }
 }
 
 /// Sutherland–Hodgman clip to the floorplan rectangle, so no mesh
@@ -2122,6 +2131,96 @@ struct FloorplanGeometry {
     join_alphas: Vec<u8>,
 }
 
+/// One ordered primitive of the shared floor-plan draw list, in
+/// local plan X/Z metres. Colours and alphas are final; outline
+/// widths and disc radii are screen points, matching the planner
+/// at any projection scale. The planner projects fit-to-rect,
+/// Map placed plans project through their world transform, and
+/// both therefore paint identical geometry and shading.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum FloorplanDrawItem {
+    Fill {
+        triangles: Vec<[[f32; 2]; 3]>,
+        color: Color32,
+    },
+    Outline {
+        ring: Vec<[f32; 2]>,
+        width: f32,
+        color: Color32,
+    },
+    Disc {
+        center: [f32; 2],
+        radius_points: f32,
+        color: Color32,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FloorplanDrawList {
+    pub(crate) items: Vec<FloorplanDrawItem>,
+    /// Local bounds: min X, min Z, max X, max Z. Includes join
+    /// endpoints, collars and bridge/diamond extents whether or
+    /// not those debug geometries are drawn, so toggling never
+    /// rescales the plan and Map bounds cover the whole plan.
+    // Read by parity tests; projections compute bounds from
+    // `composed_bounds` before choosing scale.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) bounds: [f32; 4],
+    pub(crate) entry_alphas: Vec<u8>,
+    pub(crate) draw_order: Vec<usize>,
+    pub(crate) join_alphas: Vec<u8>,
+}
+
+/// Local bounds of a composed plan, shared by planner fitting,
+/// Map placed-plan bounds/hit/occlusion and snapshot origin.
+pub(crate) fn composed_bounds(composed: &Composed) -> [f32; 4] {
+    let mut bounds = [
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    let mut include = |point: [f32; 2], expand: f32| {
+        bounds[0] = bounds[0].min(point[0] - expand);
+        bounds[1] = bounds[1].min(point[1] - expand);
+        bounds[2] = bounds[2].max(point[0] + expand);
+        bounds[3] = bounds[3].max(point[1] + expand);
+    };
+    for entry in &composed.entries {
+        if entry.unknown && entry.polygons.is_empty() {
+            include([entry.position[0], entry.position[2]], 2.5);
+        }
+        for (exterior, _) in &entry.polygons {
+            for point in exterior {
+                include(*point, 0.0);
+            }
+        }
+    }
+    for join in &composed.joins {
+        let expand = if join.vertical {
+            0.55
+        } else {
+            join.width * 0.5
+        };
+        include([join.position[0], join.position[2]], expand);
+        if let Some(endpoints) = join.endpoints {
+            for point in endpoints {
+                include(point, expand);
+            }
+        }
+        for (exterior, _) in &join.collar {
+            for point in exterior {
+                include(*point, 0.0);
+            }
+        }
+    }
+    if bounds[0].is_finite() {
+        bounds
+    } else {
+        [-2.5, -2.5, 2.5, 2.5]
+    }
+}
+
 /// Half the rendered join width in points. Width itself is stored in
 /// world metres, so a neck keeps the same physical size at every
 /// floorplan scale; only a sub-point visibility floor is applied.
@@ -2131,80 +2230,191 @@ fn join_half_width_points(join: &Join, scale: f32) -> f32 {
 
 /// Vertical diamonds grow with the plan, but only modestly: a route
 /// marker should stay readable on a whole-base plan without becoming
-/// a room-sized shape when zoomed to one compartment.
+/// a room-sized shape when zoomed to one compartment. Debug only;
+/// normal rendering draws no diamond.
 fn diamond_radius_points(scale: f32) -> f32 {
     (scale * 0.55).clamp(3.5, 8.0)
 }
 
-/// Compose the whole floorplan into one unfeathered mesh. Draw order
-/// (lower levels first, interiors above rooms, joins last) is the
-/// triangle order inside the mesh, so alpha blending is unchanged.
-fn floorplan_geometry(
-    composed: &Composed,
-    rect: Rect,
-    selected_level: Option<i32>,
-    pan: [f32; 2],
-    zoom: f32,
-    joins: JoinVisibility,
-) -> FloorplanGeometry {
-    let mut min = [f32::INFINITY; 2];
-    let mut max = [f32::NEG_INFINITY; 2];
-    for entry in &composed.entries {
-        if entry.unknown && entry.polygons.is_empty() {
-            min[0] = min[0].min(entry.position[0] - 2.5);
-            max[0] = max[0].max(entry.position[0] + 2.5);
-            min[1] = min[1].min(entry.position[2] - 2.5);
-            max[1] = max[1].max(entry.position[2] + 2.5);
+/// Structural fill alpha for a level alpha: entries, collars and
+/// debug bridges all shade identically, so a connector never
+/// reads brighter than the pieces it connects. Overall bottom
+/// level keeps a faint fill rather than hollow rooms.
+fn structural_fill_alpha(level_alpha: u8, selected_level: Option<i32>, multi_level: bool) -> u8 {
+    let subtracted = level_alpha.saturating_sub(105);
+    if selected_level.is_none() && multi_level {
+        subtracted.max(30)
+    } else {
+        subtracted
+    }
+}
+
+fn point_in_polygon(point: [f32; 2], exterior: &[[f32; 2]], holes: &[Vec<[f32; 2]>]) -> bool {
+    point_in_ring(point, exterior)
+        && !holes.iter().any(|hole| {
+            point_in_ring(point, hole)
+                && !hole
+                    .iter()
+                    .zip(hole.iter().cycle().skip(1))
+                    .any(|(a, b)| point_on_segment(point, *a, *b))
+        })
+}
+
+/// Sutherland–Hodgman split of a convex piece by the infinite
+/// line through `a`-`b`, returning both sides.
+fn split_polygon_by_line(polygon: &[[f32; 2]], a: [f32; 2], b: [f32; 2]) -> Vec<Vec<[f32; 2]>> {
+    let mut sides: Vec<Vec<[f32; 2]>> = Vec::new();
+    for keep_positive in [true, false] {
+        let mut output: Vec<[f32; 2]> = Vec::new();
+        for (current, next) in polygon.iter().zip(polygon.iter().cycle().skip(1)) {
+            let (current, next) = (*current, *next);
+            let signed = |point: [f32; 2]| {
+                let value = cross(a, b, point);
+                if keep_positive { value } else { -value }
+            };
+            let (current_value, next_value) = (signed(current), signed(next));
+            if current_value >= -1e-7 {
+                output.push(current);
+            }
+            if (current_value >= -1e-7) != (next_value >= -1e-7) {
+                let span = next_value - current_value;
+                if span.abs() > f32::EPSILON {
+                    let fraction = (0.0 - current_value) / span;
+                    output.push([
+                        current[0] + (next[0] - current[0]) * fraction,
+                        current[1] + (next[1] - current[1]) * fraction,
+                    ]);
+                }
+            }
         }
-        for (exterior, _) in &entry.polygons {
-            for point in exterior {
-                min[0] = min[0].min(point[0]);
-                max[0] = max[0].max(point[0]);
-                min[1] = min[1].min(point[1]);
-                max[1] = max[1].max(point[1]);
+        output.dedup_by(|next, current| {
+            (next[0] - current[0]).abs() <= 1e-7 && (next[1] - current[1]).abs() <= 1e-7
+        });
+        if output.len() >= 3 && ring_area(&output) > 1e-6 {
+            sides.push(output);
+        }
+    }
+    sides
+}
+
+fn segment_intersects_polygon(a: [f32; 2], b: [f32; 2], polygon: &[[f32; 2]]) -> bool {
+    point_in_ring(a, polygon)
+        || point_in_ring(b, polygon)
+        || polygon
+            .iter()
+            .zip(polygon.iter().cycle().skip(1))
+            .any(|(c, d)| segments_cross(a, b, *c, *d))
+}
+
+/// The part of a debug bridge quad not already covered by the
+/// connected entry silhouettes or authored collars. Splitting
+/// the convex quad by every obstacle edge line that crosses it
+/// leaves convex pieces wholly inside or outside each obstacle,
+/// so a centroid test discards exactly the covered area. Where
+/// entry/collar geometry covers the connection, nothing extra
+/// paints; silhouette gaps elsewhere stay visible by default
+/// because bridges are off unless debug testing enables them.
+fn bridge_gap_polygons(
+    composed: &Composed,
+    join: &Join,
+    quad: &[[f32; 2]; 4],
+) -> Vec<Vec<[f32; 2]>> {
+    let quad_bounds = [
+        quad.iter()
+            .map(|point| point[0])
+            .fold(f32::INFINITY, f32::min),
+        quad.iter()
+            .map(|point| point[1])
+            .fold(f32::INFINITY, f32::min),
+        quad.iter()
+            .map(|point| point[0])
+            .fold(f32::NEG_INFINITY, f32::max),
+        quad.iter()
+            .map(|point| point[1])
+            .fold(f32::NEG_INFINITY, f32::max),
+    ];
+    let overlaps = |exterior: &[[f32; 2]]| {
+        exterior.iter().any(|point| {
+            point[0] >= quad_bounds[0] - 0.01
+                && point[0] <= quad_bounds[2] + 0.01
+                && point[1] >= quad_bounds[1] - 0.01
+                && point[1] <= quad_bounds[3] + 0.01
+        }) || quad.iter().any(|point| point_in_ring(*point, exterior))
+    };
+    let mut obstacles: Vec<&PolygonWithHoles> = Vec::new();
+    match join.entries {
+        Some((a, b)) => {
+            for index in [a, b] {
+                if let Some(entry) = composed.entries.get(index) {
+                    obstacles.extend(
+                        entry
+                            .polygons
+                            .iter()
+                            .filter(|(exterior, _)| overlaps(exterior)),
+                    );
+                }
+            }
+        }
+        None => {
+            for entry in &composed.entries {
+                obstacles.extend(
+                    entry
+                        .polygons
+                        .iter()
+                        .filter(|(exterior, _)| overlaps(exterior)),
+                );
             }
         }
     }
-    for join in &composed.joins {
-        // Bounds include bridge width, collar silhouette and the
-        // vertical diamond extent, stable across level selection
-        // and debug join toggles, so toggling never rescales the
-        // plan being compared.
-        let expand = if join.vertical {
-            0.55
-        } else {
-            join.width * 0.5
-        };
-        let mut points = vec![[join.position[0], join.position[2]]];
-        if let Some(endpoints) = join.endpoints {
-            points.extend(endpoints);
+    obstacles.extend(
+        join.collar
+            .iter()
+            .filter(|(exterior, _)| overlaps(exterior)),
+    );
+
+    let mut pieces: Vec<Vec<[f32; 2]>> = vec![quad.to_vec()];
+    for (exterior, holes) in obstacles {
+        for ring in std::iter::once(exterior).chain(holes.iter()) {
+            for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+                if !segment_intersects_polygon(*a, *b, quad) {
+                    continue;
+                }
+                let mut split = Vec::new();
+                for piece in pieces {
+                    split.extend(split_polygon_by_line(&piece, *a, *b));
+                }
+                pieces = split;
+                if pieces.is_empty() {
+                    return Vec::new();
+                }
+            }
         }
-        for (exterior, _) in &join.collar {
-            points.extend(exterior.iter().copied());
-        }
-        for point in points {
-            min[0] = min[0].min(point[0] - expand);
-            max[0] = max[0].max(point[0] + expand);
-            min[1] = min[1].min(point[1] - expand);
-            max[1] = max[1].max(point[1] + expand);
+        pieces.retain(|piece| {
+            let centroid = [
+                piece.iter().map(|point| point[0]).sum::<f32>() / piece.len() as f32,
+                piece.iter().map(|point| point[1]).sum::<f32>() / piece.len() as f32,
+            ];
+            !point_in_polygon(centroid, exterior, holes)
+        });
+        if pieces.is_empty() {
+            return Vec::new();
         }
     }
-    if !min[0].is_finite() {
-        min = [-2.5, -2.5];
-        max = [2.5, 2.5];
-    }
-    let span = [(max[0] - min[0]).max(5.0), (max[1] - min[1]).max(5.0)];
-    let scale = (((rect.width() - 24.0) / span[0]).min((rect.height() - 24.0) / span[1])).max(0.01)
-        * zoom.clamp(0.1, 40.0);
-    let center = [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5];
-    let project = |point: [f32; 2]| {
-        rect.center()
-            + egui::vec2(pan[0], pan[1])
-            + egui::vec2(
-                (point[0] - center[0]) * scale,
-                -(point[1] - center[1]) * scale,
-            )
-    };
+    pieces
+}
+
+/// Build the shared ordered draw list for a composed plan.
+/// `scale` is screen points per local metre at the projection
+/// that will paint it; it only sizes the debug bridge width
+/// floor and diamond. Draw order is lower levels first, then
+/// structural, joins, exterior, interior within a level.
+pub(crate) fn floorplan_draw_list(
+    composed: &Composed,
+    selected_level: Option<i32>,
+    scale: f32,
+    joins: JoinVisibility,
+) -> FloorplanDrawList {
+    let bounds = composed_bounds(composed);
     let level_rank = |level: i32| {
         composed
             .levels
@@ -2212,38 +2422,35 @@ fn floorplan_geometry(
             .position(|candidate| *candidate == level)
             .unwrap_or(0)
     };
-    let levels_alpha = |levels: &BTreeSet<i32>, vertical: bool| {
+    // Entries and joins alike use their highest level, so a
+    // connector shades with the highest piece it connects.
+    let levels_alpha = |levels: &BTreeSet<i32>| {
         if let Some(level) = selected_level {
             return if levels.contains(&level) { 235 } else { 0 };
         }
         if composed.levels.len() <= 1 {
             return 235;
         }
-        let ranks = levels.iter().map(|level| level_rank(*level));
-        // Entries and vertical routes use their highest level. A
-        // horizontal join belongs to the lower of the levels its two
-        // entries span, so lower-level necks fade with their pieces
-        // instead of covering them at full strength.
-        let rank = if vertical {
-            ranks.max().unwrap_or(0)
-        } else {
-            ranks.min().unwrap_or(0)
-        };
+        let rank = levels
+            .iter()
+            .map(|level| level_rank(*level))
+            .max()
+            .unwrap_or(0);
         let fraction = rank as f32 / (composed.levels.len() - 1) as f32;
         (55.0 + fraction * 180.0) as u8
     };
     let entry_alphas: Vec<u8> = composed
         .entries
         .iter()
-        .map(|entry| levels_alpha(&entry.levels, true))
+        .map(|entry| levels_alpha(&entry.levels))
         .collect();
     let join_alphas: Vec<u8> = composed
         .joins
         .iter()
-        .map(|join| levels_alpha(&join.levels, join.vertical))
+        .map(|join| levels_alpha(&join.levels))
         .collect();
+    let multi_level = composed.levels.len() > 1;
 
-    let mut builder = FloorplanMesh::new(rect);
     #[derive(Clone, Copy)]
     enum DrawItem {
         Entry(usize),
@@ -2278,12 +2485,36 @@ fn floorplan_geometry(
         .entries
         .iter()
         .any(|entry| !entry.polygons.is_empty());
+
+    let mut list = Vec::new();
+    let push_polygons = |list: &mut Vec<FloorplanDrawItem>,
+                         polygons: &Polygons,
+                         fill: Color32,
+                         outline: Color32| {
+        for (exterior, holes) in polygons {
+            let triangles = triangulate_polygon(exterior, holes);
+            if !triangles.is_empty() {
+                list.push(FloorplanDrawItem::Fill {
+                    triangles,
+                    color: fill,
+                });
+            }
+            for ring in std::iter::once(exterior).chain(holes.iter()) {
+                list.push(FloorplanDrawItem::Outline {
+                    ring: ring.clone(),
+                    width: 1.4,
+                    color: outline,
+                });
+            }
+        }
+    };
+
     for (_, _, _, item) in items {
         match item {
             DrawItem::Entry(index) => {
                 let entry = &composed.entries[index];
-                let fill_alpha = entry_alphas[index];
-                if fill_alpha == 0 {
+                let level_alpha = entry_alphas[index];
+                if level_alpha == 0 {
                     continue;
                 }
                 let base = if entry.interior() {
@@ -2293,37 +2524,27 @@ fn floorplan_geometry(
                 } else {
                     crate::ui_polish::ACCENT()
                 };
-                if !entry.unknown && (entry.missing_shape || entry.polygons.is_empty()) {
-                    continue;
-                }
                 if entry.polygons.is_empty() {
                     // No placeholder marker for unknown or
                     // shapeless entries.
                     continue;
                 }
-                for (exterior, holes) in &entry.polygons {
-                    let subtracted =
-                        fill_alpha.saturating_sub(if entry.interior() { 45 } else { 105 });
-                    // Overall bottom level keeps a faint fill rather
-                    // than hollow rooms with filled bridges.
-                    let fill = alpha(
-                        base,
-                        if selected_level.is_none() && composed.levels.len() > 1 {
-                            subtracted.max(30)
-                        } else {
-                            subtracted
-                        },
-                    );
-                    for triangle in triangulate_polygon(exterior, holes) {
-                        let points: Vec<Pos2> =
-                            triangle.iter().map(|point| project(*point)).collect();
-                        builder.add_polygon(&points, fill);
+                let fill_alpha = if entry.interior() {
+                    let subtracted = level_alpha.saturating_sub(45);
+                    if selected_level.is_none() && multi_level {
+                        subtracted.max(30)
+                    } else {
+                        subtracted
                     }
-                    for ring in std::iter::once(exterior).chain(holes.iter()) {
-                        let points: Vec<Pos2> = ring.iter().map(|point| project(*point)).collect();
-                        builder.add_ring(&points, 1.4, alpha(base, fill_alpha));
-                    }
-                }
+                } else {
+                    structural_fill_alpha(level_alpha, selected_level, multi_level)
+                };
+                push_polygons(
+                    &mut list,
+                    &entry.polygons,
+                    alpha(base, fill_alpha),
+                    alpha(base, level_alpha),
+                );
             }
             DrawItem::Join(join_index) => {
                 if composed.needs_reimport && !has_shape {
@@ -2334,87 +2555,185 @@ fn floorplan_geometry(
                 if join_alpha == 0 {
                     continue;
                 }
-                let fill_alpha = (join_alpha as u16 * 225 / 235) as u8;
-                let point = project([join.position[0], join.position[2]]);
+                let base = crate::ui_polish::ACCENT();
+                let fill = alpha(
+                    base,
+                    structural_fill_alpha(join_alpha, selected_level, multi_level),
+                );
+                let outline = alpha(base, join_alpha);
                 if join.vertical {
+                    // Debug only: normal rendering has no
+                    // vertical marker at all.
                     if !joins.vertical_diamonds {
                         continue;
                     }
-                    let radius = diamond_radius_points(scale);
-                    let diamond = [
-                        point + egui::vec2(0.0, -radius),
-                        point + egui::vec2(radius, 0.0),
-                        point + egui::vec2(0.0, radius),
-                        point + egui::vec2(-radius, 0.0),
+                    let radius = diamond_radius_points(scale) / scale.max(0.01);
+                    let center = [join.position[0], join.position[2]];
+                    let diamond = vec![
+                        [center[0], center[1] + radius],
+                        [center[0] + radius, center[1]],
+                        [center[0], center[1] - radius],
+                        [center[0] - radius, center[1]],
                     ];
-                    builder.add_filled_outline(
-                        &diamond,
-                        alpha(crate::ui_polish::GREEN(), fill_alpha),
-                        1.2,
-                        alpha(Color32::WHITE, join_alpha),
-                    );
-                    builder.add_disc(point, 1.8, alpha(Color32::WHITE, join_alpha));
+                    let fill_alpha = (join_alpha as u16 * 225 / 235) as u8;
+                    list.push(FloorplanDrawItem::Fill {
+                        triangles: triangulate_polygon(&diamond, &[]),
+                        color: alpha(crate::ui_polish::GREEN(), fill_alpha),
+                    });
+                    list.push(FloorplanDrawItem::Outline {
+                        ring: diamond,
+                        width: 1.2,
+                        color: alpha(Color32::WHITE, join_alpha),
+                    });
+                    list.push(FloorplanDrawItem::Disc {
+                        center,
+                        radius_points: 1.8,
+                        color: alpha(Color32::WHITE, join_alpha),
+                    });
                 } else {
-                    // Always a continuous structural bridge
-                    // silhouette-to-silhouette; authored collars
-                    // from both sides draw above it and never
-                    // replace it.
-                    let (start, end) = join.endpoints.map_or_else(
-                        || {
-                            let normal = egui::vec2(join.normal[0], -join.normal[2]).normalized();
-                            let half_length = scale * 0.8;
-                            (point - normal * half_length, point + normal * half_length)
-                        },
-                        |endpoints| (project(endpoints[0]), project(endpoints[1])),
-                    );
-                    let direction = (end - start).normalized();
-                    let side = egui::vec2(-direction.y, direction.x);
-                    let width = join_half_width_points(join, scale);
-                    let corners = [
-                        start - side * width,
-                        end - side * width,
-                        end + side * width,
-                        start + side * width,
-                    ];
                     if joins.bridges {
-                        builder.add_filled_outline(
-                            &corners,
-                            alpha(crate::ui_polish::ACCENT(), fill_alpha),
-                            1.0,
-                            alpha(Color32::WHITE, join_alpha),
-                        );
+                        // Debug gap filler only, clipped to the
+                        // area entry/collar geometry does not
+                        // already cover, structural shading, no
+                        // white outline.
+                        let [start, end] = join.endpoints.unwrap_or_else(|| {
+                            let normal = [join.normal[0], join.normal[2]];
+                            let length = normal[0].hypot(normal[1]);
+                            let normal = if length > 0.01 {
+                                [normal[0] / length, normal[1] / length]
+                            } else {
+                                [1.0, 0.0]
+                            };
+                            let centre = [join.position[0], join.position[2]];
+                            [
+                                [centre[0] - normal[0] * 0.8, centre[1] - normal[1] * 0.8],
+                                [centre[0] + normal[0] * 0.8, centre[1] + normal[1] * 0.8],
+                            ]
+                        });
+                        let direction = [end[0] - start[0], end[1] - start[1]];
+                        let length = direction[0].hypot(direction[1]);
+                        if length > 0.01 {
+                            let side = [-direction[1] / length, direction[0] / length];
+                            let half = join_half_width_points(join, scale) / scale.max(0.01);
+                            let quad = [
+                                [start[0] - side[0] * half, start[1] - side[1] * half],
+                                [end[0] - side[0] * half, end[1] - side[1] * half],
+                                [end[0] + side[0] * half, end[1] + side[1] * half],
+                                [start[0] + side[0] * half, start[1] + side[1] * half],
+                            ];
+                            for piece in bridge_gap_polygons(composed, join, &quad) {
+                                let triangles = triangulate_polygon(&piece, &[]);
+                                if !triangles.is_empty() {
+                                    list.push(FloorplanDrawItem::Fill {
+                                        triangles,
+                                        color: fill,
+                                    });
+                                }
+                                list.push(FloorplanDrawItem::Outline {
+                                    ring: piece,
+                                    width: 1.4,
+                                    color: outline,
+                                });
+                            }
+                        }
                     }
-                    let base = crate::ui_polish::ACCENT();
-                    for (exterior, holes) in if joins.collars {
-                        &join.collar[..]
-                    } else {
-                        &[][..]
-                    } {
-                        let fill = alpha(base, fill_alpha.saturating_sub(105).max(30));
-                        for triangle in triangulate_polygon(exterior, holes) {
-                            let points: Vec<Pos2> =
-                                triangle.iter().map(|point| project(*point)).collect();
-                            builder.add_polygon(&points, fill);
-                        }
-                        for ring in std::iter::once(exterior).chain(holes.iter()) {
-                            let points: Vec<Pos2> =
-                                ring.iter().map(|point| project(*point)).collect();
-                            builder.add_ring(&points, 1.4, alpha(base, join_alpha));
-                        }
+                    if joins.collars {
+                        push_polygons(&mut list, &join.collar, fill, outline);
                     }
                 }
             }
         }
     }
 
-    FloorplanGeometry {
-        mesh: builder.mesh,
-        center,
-        origin: rect.center() + egui::vec2(pan[0], pan[1]),
-        scale,
+    FloorplanDrawList {
+        items: list,
+        bounds,
         entry_alphas,
         draw_order,
         join_alphas,
+    }
+}
+
+/// Paint a shared draw list through a local-to-screen projection
+/// as one unfeathered mesh clipped to `clip`.
+pub(crate) fn paint_draw_list(
+    painter: &egui::Painter,
+    clip: Rect,
+    list: &FloorplanDrawList,
+    project: impl Fn([f32; 2]) -> Pos2,
+) {
+    let mesh = draw_list_mesh(clip, list, project);
+    if !mesh.indices.is_empty() {
+        painter.add(egui::Shape::mesh(mesh));
+    }
+}
+
+fn draw_list_mesh(
+    clip: Rect,
+    list: &FloorplanDrawList,
+    project: impl Fn([f32; 2]) -> Pos2,
+) -> egui::Mesh {
+    let mut builder = FloorplanMesh::new(clip);
+    for item in &list.items {
+        match item {
+            FloorplanDrawItem::Fill { triangles, color } => {
+                for triangle in triangles {
+                    let points: Vec<Pos2> = triangle.iter().map(|point| project(*point)).collect();
+                    builder.add_polygon(&points, *color);
+                }
+            }
+            FloorplanDrawItem::Outline { ring, width, color } => {
+                let points: Vec<Pos2> = ring.iter().map(|point| project(*point)).collect();
+                builder.add_ring(&points, *width, *color);
+            }
+            FloorplanDrawItem::Disc {
+                center,
+                radius_points,
+                color,
+            } => {
+                builder.add_disc(project(*center), *radius_points, *color);
+            }
+        }
+    }
+    builder.mesh
+}
+
+/// Planner projection of the shared draw list: fit the composed
+/// bounds into `rect`, pan/zoom when expanded.
+fn floorplan_geometry(
+    composed: &Composed,
+    rect: Rect,
+    selected_level: Option<i32>,
+    pan: [f32; 2],
+    zoom: f32,
+    joins: JoinVisibility,
+) -> FloorplanGeometry {
+    let bounds = composed_bounds(composed);
+    let span = [
+        (bounds[2] - bounds[0]).max(5.0),
+        (bounds[3] - bounds[1]).max(5.0),
+    ];
+    let scale = (((rect.width() - 24.0) / span[0]).min((rect.height() - 24.0) / span[1])).max(0.01)
+        * zoom.clamp(0.1, 40.0);
+    let center = [(bounds[0] + bounds[2]) * 0.5, (bounds[1] + bounds[3]) * 0.5];
+    let origin = rect.center() + egui::vec2(pan[0], pan[1]);
+    let project = |point: [f32; 2]| {
+        origin
+            + egui::vec2(
+                (point[0] - center[0]) * scale,
+                -(point[1] - center[1]) * scale,
+            )
+    };
+    let list = floorplan_draw_list(composed, selected_level, scale, joins);
+    let mesh = draw_list_mesh(rect, &list, project);
+    FloorplanGeometry {
+        mesh,
+        center,
+        origin,
+        scale,
+        entry_alphas: list.entry_alphas,
+        draw_order: list.draw_order,
+        join_alphas: list.join_alphas,
     }
 }
 
@@ -2763,7 +3082,7 @@ fn show_with_layout(
         if debug_toggles {
             state.join_visibility()
         } else {
-            JoinVisibility::ALL
+            JoinVisibility::NORMAL
         },
     );
     if !mesh.indices.is_empty() {
@@ -3192,6 +3511,37 @@ mod tests {
         ) || signed_area(triangle).abs() < 0.01));
     }
 
+    #[test]
+    fn triangulate_vertex_on_ear_diagonal_blocks_that_ear() {
+        // The notch vertex lies exactly on the (0,0)-(2,2) ear
+        // diagonal. Clipping that ear overlaps the notch and the
+        // area validation would discard the whole fill, which is
+        // how east-facing room collars and X/T corridors lost
+        // their fill while keeping their outline.
+        let exterior = vec![[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [1.0, 1.0], [0.0, 2.0]];
+        let triangles = triangulate_polygon(&exterior, &[]);
+        assert!(!triangles.is_empty());
+        let area: f32 = triangles
+            .iter()
+            .map(|triangle| signed_area(triangle).abs())
+            .sum();
+        assert!((area - 3.0).abs() < 0.01, "area {area}");
+        // A vertex coincident with an ear corner (bridged-hole
+        // repeats) must not block the ear.
+        assert!(!point_in_triangle(
+            [0.0, 0.0],
+            [0.0, 0.0],
+            [2.0, 0.0],
+            [2.0, 2.0]
+        ));
+        assert!(point_in_triangle(
+            [1.0, 1.0],
+            [0.0, 0.0],
+            [2.0, 0.0],
+            [2.0, 2.0]
+        ));
+    }
+
     fn shaped_piece(
         tech: &str,
         cells: Vec<[i32; 3]>,
@@ -3435,27 +3785,28 @@ mod tests {
 
     #[test]
     fn join_debug_toggles_gate_each_geometry_independently() {
-        // Two corridor pieces with authored collars on both sides,
-        // plus a vertical join, so bridge, collar and diamond paint
-        // are all present in the all-on geometry. Each is identified
-        // by its fill colour/alpha: bridge accent 225, collar
-        // accent 120, diamond green 225, entry fill accent 130.
+        // Two corridor pieces whose silhouettes leave a real gap
+        // at the socket, authored collars covering only part of
+        // it, plus a vertical join. Bridge, collar and entry all
+        // shade structural accent 130 now, so each toggle is
+        // proven by the geometry it removes; the diamond stays
+        // green as a debug marker.
         let mut a = shaped_piece(
             "CorridorA",
             vec![[0, 0, 0]],
-            vec![[-2.5, -1.7], [2.5, -1.7], [2.5, 1.7], [-2.5, 1.7]],
+            vec![[-2.5, -1.7], [1.5, -1.7], [1.5, 1.7], [-2.5, 1.7]],
             vec![connector([2.5, 0.0, 0.0], [1, 0, 0])],
         );
         a.walls = a.connectors.clone();
-        add_collar(&mut a, 0, [2.5, 0.0], 1.6);
+        add_collar(&mut a, 0, [2.5, 0.0], 0.6);
         let mut b = shaped_piece(
             "CorridorB",
             vec![[0, 0, 0]],
-            vec![[-2.5, -1.7], [2.5, -1.7], [2.5, 1.7], [-2.5, 1.7]],
+            vec![[-1.5, -1.7], [2.5, -1.7], [2.5, 1.7], [-1.5, 1.7]],
             vec![connector([-2.5, 0.0, 0.0], [-1, 0, 0])],
         );
         b.walls = b.connectors.clone();
-        add_collar(&mut b, 0, [-2.5, 0.0], 1.6);
+        add_collar(&mut b, 0, [-2.5, 0.0], 0.6);
         let mut composed = compose_current(
             &[a, b],
             &[
@@ -3493,44 +3844,197 @@ mod tests {
                     .iter()
                     .any(|vertex| vertex.color == expected)
             };
-            (
-                has(accent, 225),
-                has(accent, 120),
-                has(green, 225),
-                has(accent, 130),
-                geometry,
-            )
+            (has(green, 225), has(accent, 130), geometry)
         };
-        let (bridge, collar, diamond, entry, all) = painted(JoinVisibility::ALL);
-        assert!(bridge && collar && diamond && entry);
-        let (bridge, collar, diamond, entry, _) = painted(JoinVisibility {
+        let (diamond, entry, all) = painted(JoinVisibility::ALL);
+        assert!(diamond && entry);
+        let all_indices = all.mesh.indices.len();
+        // Each toggle removes only its own geometry.
+        let (_, _, no_bridge) = painted(JoinVisibility {
             bridges: false,
             ..JoinVisibility::ALL
         });
-        assert!(!bridge && collar && diamond && entry);
-        let (bridge, collar, diamond, entry, _) = painted(JoinVisibility {
+        assert!(no_bridge.mesh.indices.len() < all_indices);
+        let (_, _, no_collar) = painted(JoinVisibility {
             collars: false,
             ..JoinVisibility::ALL
         });
-        assert!(bridge && !collar && diamond && entry);
-        let (bridge, collar, diamond, entry, _) = painted(JoinVisibility {
+        assert!(no_collar.mesh.indices.len() < all_indices);
+        let (diamond, _, no_diamond) = painted(JoinVisibility {
             vertical_diamonds: false,
             ..JoinVisibility::ALL
         });
-        assert!(bridge && collar && !diamond && entry);
+        assert!(!diamond);
+        assert!(no_diamond.mesh.indices.len() < all_indices);
+        // Normal rendering: bridges and diamonds off, collars on.
+        // It must match bridges+diamonds explicitly off, and the
+        // default debug state must be exactly normal.
+        assert_eq!(
+            FloorplanState::default().join_visibility(),
+            JoinVisibility::NORMAL
+        );
+        let (diamond, entry, normal) = painted(JoinVisibility::NORMAL);
+        assert!(!diamond && entry);
+        let (_, _, explicit) = painted(JoinVisibility {
+            bridges: false,
+            collars: true,
+            vertical_diamonds: false,
+        });
+        assert_eq!(normal.mesh.indices.len(), explicit.mesh.indices.len());
+        assert!(normal.mesh.indices.len() < all_indices);
         // All off leaves only entry geometry, at the same fit: the
         // plan must not rescale while toggling.
-        let (bridge, collar, diamond, entry, none) = painted(JoinVisibility {
+        let (diamond, entry, none) = painted(JoinVisibility {
             bridges: false,
             collars: false,
             vertical_diamonds: false,
         });
-        assert!(!bridge && !collar && !diamond && entry);
+        assert!(!diamond && entry);
         assert!(!none.mesh.indices.is_empty());
+        assert!(none.mesh.indices.len() < normal.mesh.indices.len());
         assert_eq!(none.center, all.center);
         assert_eq!(none.origin, all.origin);
         assert_eq!(none.scale, all.scale);
         assert_eq!(none.draw_order, all.draw_order);
+    }
+
+    #[test]
+    fn draw_list_parity_holes_bridge_clip_and_join_alpha() {
+        // Corridor gap fixture: silhouettes leave a gap, collars
+        // cover part of it. The shared draw list is the exact
+        // input both planner and Map projections paint.
+        let mut a = shaped_piece(
+            "CorridorA",
+            vec![[0, 0, 0]],
+            vec![[-2.5, -1.7], [1.5, -1.7], [1.5, 1.7], [-2.5, 1.7]],
+            vec![connector([2.5, 0.0, 0.0], [1, 0, 0])],
+        );
+        a.walls = a.connectors.clone();
+        add_collar(&mut a, 0, [2.5, 0.0], 0.6);
+        let mut b = shaped_piece(
+            "CorridorB",
+            vec![[0, 0, 0]],
+            vec![[-1.5, -1.7], [2.5, -1.7], [2.5, 1.7], [-1.5, 1.7]],
+            vec![connector([-2.5, 0.0, 0.0], [-1, 0, 0])],
+        );
+        b.walls = b.connectors.clone();
+        add_collar(&mut b, 0, [-2.5, 0.0], 0.6);
+        let mut composed = compose_current(
+            &[a, b],
+            &[
+                placed(1, "CorridorA", [0.0, 0.0, 0.0], 0),
+                placed(2, "CorridorB", [5.0, 0.0, 0.0], 0),
+            ],
+            &[],
+            false,
+        );
+        // Same composed input, same scale: identical items and
+        // alphas, which is the planner/Map parity guarantee.
+        let first = floorplan_draw_list(&composed, None, 10.0, JoinVisibility::NORMAL);
+        let second = floorplan_draw_list(&composed, None, 10.0, JoinVisibility::NORMAL);
+        assert_eq!(first.items, second.items);
+        assert_eq!(first.bounds, second.bounds);
+        assert_eq!(first.entry_alphas, second.entry_alphas);
+        assert_eq!(first.join_alphas, second.join_alphas);
+        // Normal list has no white outline and no green diamond.
+        assert!(first.items.iter().all(|item| match item {
+            FloorplanDrawItem::Fill { color, .. }
+            | FloorplanDrawItem::Outline { color, .. }
+            | FloorplanDrawItem::Disc { color, .. } =>
+                *color != alpha(Color32::WHITE, 235)
+                    && *color != alpha(crate::ui_polish::GREEN(), 225),
+        }));
+        // Bounds include join endpoints/collars beyond silhouettes.
+        assert!(first.bounds[0] <= -2.5 && first.bounds[2] >= 7.5);
+        // Debug bridge fill never overlaps entry or collar area:
+        // every bridge triangle centroid lies outside both.
+        let debug = floorplan_draw_list(&composed, None, 10.0, JoinVisibility::ALL);
+        let normal_fills: Vec<_> = first
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                FloorplanDrawItem::Fill { triangles, .. } => Some(triangles.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut bridge_triangles = 0usize;
+        for item in &debug.items {
+            let FloorplanDrawItem::Fill { triangles, color } = item else {
+                continue;
+            };
+            if normal_fills.contains(triangles) {
+                continue;
+            }
+            assert_eq!(*color, alpha(crate::ui_polish::ACCENT(), 130));
+            for triangle in triangles {
+                bridge_triangles += 1;
+                let centroid = [
+                    triangle.iter().map(|point| point[0]).sum::<f32>() / 3.0,
+                    triangle.iter().map(|point| point[1]).sum::<f32>() / 3.0,
+                ];
+                for entry in &composed.entries {
+                    assert!(
+                        !point_in_entry(entry, centroid),
+                        "bridge triangle inside entry at {centroid:?}"
+                    );
+                }
+                for (exterior, holes) in &composed.joins[0].collar {
+                    assert!(
+                        !point_in_polygon(centroid, exterior, holes),
+                        "bridge triangle inside collar at {centroid:?}"
+                    );
+                }
+            }
+        }
+        assert!(bridge_triangles > 0, "debug bridge gap fill missing");
+        // Join alpha follows its highest level, like entries, and
+        // its fill is the structural formula.
+        composed.levels = vec![0, 1];
+        composed.joins[0].levels = BTreeSet::from([0, 1]);
+        let multi = floorplan_draw_list(&composed, None, 10.0, JoinVisibility::NORMAL);
+        assert_eq!(multi.join_alphas, vec![235]);
+        assert_eq!(structural_fill_alpha(235, None, true), 130);
+        assert_eq!(structural_fill_alpha(55, None, true), 30);
+        assert_eq!(structural_fill_alpha(235, Some(0), true), 130);
+
+        // Holes survive into the draw list: fill area is exterior
+        // minus hole and both rings are outlined.
+        let mut holed = shaped_piece(
+            "Holed",
+            vec![[0, 0, 0]],
+            vec![[-2.0, -2.0], [2.0, -2.0], [2.0, 2.0], [-2.0, 2.0]],
+            Vec::new(),
+        );
+        holed.floorplan.polygons[0].holes =
+            vec![vec![[-1.0, -1.0], [-1.0, 1.0], [1.0, 1.0], [1.0, -1.0]]];
+        let composed = compose_current(
+            &[holed],
+            &[placed(1, "Holed", [0.0, 0.0, 0.0], 0)],
+            &[],
+            false,
+        );
+        let list = floorplan_draw_list(&composed, None, 10.0, JoinVisibility::NORMAL);
+        let fill_area: f32 = list
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                FloorplanDrawItem::Fill { triangles, .. } => Some(
+                    triangles
+                        .iter()
+                        .map(|triangle| signed_area(triangle).abs())
+                        .sum::<f32>(),
+                ),
+                _ => None,
+            })
+            .sum();
+        assert!((fill_area - 12.0).abs() < 0.01, "fill area {fill_area}");
+        assert_eq!(
+            list.items
+                .iter()
+                .filter(|item| matches!(item, FloorplanDrawItem::Outline { .. }))
+                .count(),
+            2
+        );
     }
 
     #[test]
@@ -3595,12 +4099,13 @@ mod tests {
         assert!(narrow.debug_toggles.right() <= narrow.controls.right() + 0.5);
         assert!(narrow.debug_toggles.bottom() <= narrow.total.bottom() + 0.5);
         assert!(narrow.total.width() <= 320.5);
-        // Reset restores normal rendering.
-        state.show_join_bridges = false;
+        // Reset restores normal rendering: bridges and diamonds
+        // off, collars on.
+        state.show_join_bridges = true;
         state.show_join_collars = false;
-        state.show_vertical_diamonds = false;
+        state.show_vertical_diamonds = true;
         state.reset_join_debug_toggles();
-        assert_eq!(state.join_visibility(), JoinVisibility::ALL);
+        assert_eq!(state.join_visibility(), JoinVisibility::NORMAL);
     }
 
     #[test]
@@ -3753,28 +4258,83 @@ mod tests {
             .filter(|piece| piece.is_floorplan_piece())
             .collect();
         assert_eq!(structural.len(), 21);
-        for piece in structural {
+        for piece in &structural {
             assert!(!piece.floorplan.polygons.is_empty(), "{}", piece.tech);
-            for polygon in &piece.floorplan.polygons {
-                let triangles = triangulate_polygon(&polygon.exterior, &polygon.holes);
-                assert!(!triangles.is_empty(), "{}", piece.tech);
-                let expected = ring_area(&polygon.exterior)
-                    - polygon
-                        .holes
-                        .iter()
-                        .map(|hole| ring_area(hole))
-                        .sum::<f32>();
-                let area: f32 = triangles
+        }
+        // Every floorplan record in the catalogue, not only
+        // structural defaults: interior pieces, owner variants,
+        // partitions, opening collars and per-slot connection
+        // collars all fill through the same ear-clipper. The
+        // east-facing BaseRoom collar, BaseLargeRoom collars,
+        // X/T corridors, PowerCellCharger and StarshipChair
+        // fills were silently discarded before the on-ear fix.
+        let mut checked = 0usize;
+        for piece in &prepared.pieces {
+            let mut records: Vec<(&str, &Floorplan)> = vec![("floorplan", &piece.floorplan)];
+            records.extend(
+                piece
+                    .floorplan_variants
                     .iter()
-                    .map(|triangle| signed_area(triangle).abs())
-                    .sum();
-                assert!(
-                    (area - expected).abs() <= (expected * 0.002).max(0.02),
-                    "{} area {area} expected {expected}",
-                    piece.tech
-                );
+                    .map(|(key, record)| (key.as_str(), record)),
+            );
+            records.extend(
+                piece
+                    .partition_floorplans
+                    .iter()
+                    .map(|(key, record)| (key.as_str(), record)),
+            );
+            records.push(("opening", &piece.opening_connection_floorplan));
+            let connection_records: Vec<Floorplan> = piece
+                .extra
+                .get("mesh_parts")
+                .and_then(|value| value.as_array())
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .filter_map(|part| {
+                            part.get("connection_floorplan").and_then(|value| {
+                                serde_json::from_value::<Floorplan>(value.clone()).ok()
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            records.extend(
+                connection_records
+                    .iter()
+                    .map(|record| ("connection", record)),
+            );
+            for (label, record) in records {
+                for polygon in &record.polygons {
+                    let expected = ring_area(&polygon.exterior)
+                        - polygon
+                            .holes
+                            .iter()
+                            .map(|hole| ring_area(hole))
+                            .sum::<f32>();
+                    if expected <= 0.02 {
+                        continue;
+                    }
+                    checked += 1;
+                    let triangles = triangulate_polygon(&polygon.exterior, &polygon.holes);
+                    assert!(
+                        !triangles.is_empty(),
+                        "{} {label} fill discarded",
+                        piece.tech
+                    );
+                    let area: f32 = triangles
+                        .iter()
+                        .map(|triangle| signed_area(triangle).abs())
+                        .sum();
+                    assert!(
+                        (area - expected).abs() <= (expected * 0.002).max(0.02),
+                        "{} {label} area {area} expected {expected}",
+                        piece.tech
+                    );
+                }
             }
         }
+        assert!(checked > 100, "only {checked} catalogue polygons checked");
         assert_eq!(
             prepared
                 .pieces
@@ -5125,8 +5685,8 @@ mod tests {
         assert!(point_in_entry(&diagonal.entries[1], endpoints[1]));
 
         // Two Large Room openings on one side both survive dedupe,
-        // each with collars from both sides above a continuous
-        // bridge whose endpoints land inside both silhouettes.
+        // each with collars from both sides; bridge endpoints land
+        // inside both silhouettes.
         let mut large = shaped_piece(
             "BaseLargeRoom",
             (0..6)
@@ -5175,15 +5735,16 @@ mod tests {
                 "{join:?}"
             );
         }
-        // Bridge fill (alpha 225) and collar fill (alpha 120) are
-        // both painted: the collar never replaces the bridge.
+        // Normal rendering: bridges off, both-side collars paint
+        // at structural fill alpha 130 like the pieces, with no
+        // bright bridge alpha anywhere.
         let geometry = floorplan_geometry(
             &composed,
             Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 300.0)),
             None,
             [0.0, 0.0],
             1.0,
-            JoinVisibility::ALL,
+            JoinVisibility::NORMAL,
         );
         let alphas: BTreeSet<u8> = geometry
             .mesh
@@ -5191,8 +5752,15 @@ mod tests {
             .iter()
             .map(|vertex| vertex.color.a())
             .collect();
-        assert!(alphas.contains(&225), "bridge fill missing: {alphas:?}");
-        assert!(alphas.contains(&120), "collar fill missing: {alphas:?}");
+        assert!(alphas.contains(&130), "structural fill missing: {alphas:?}");
+        assert!(
+            !alphas.contains(&225),
+            "bright bridge fill present: {alphas:?}"
+        );
+        assert!(
+            !alphas.contains(&120),
+            "old collar fill present: {alphas:?}"
+        );
     }
 
     #[test]

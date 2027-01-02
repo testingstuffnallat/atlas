@@ -9,13 +9,16 @@
 //! copy/cut and delete act on the whole selection, preserving
 //! the plans' relative positions, rotations and depths.
 //! Save-loaded floor plans are a separate path and never get
-//! this box. Terrain is repainted over any part of a placed
+//! this box. Placed plans paint through the shared floor-plan
+//! draw list (Overall level ramp, collars on, bridges and
+//! vertical diamonds off) so they match the Base Planner floor
+//! plan; selection is the box only, shading is identical
+//! selected or not. Terrain is repainted over any part of a placed
 //! plan beneath it, so a buried plan is covered by the terrain
 //! rather than hidden or drawn on top.
 use super::*;
-use crate::base_planner_rules::{
-    Attachment, FloorplanClass, FreePlacement, PieceCatalog, Placement,
-};
+use crate::base_floorplan::{Composed, JoinVisibility};
+use crate::base_planner_rules::{Attachment, FreePlacement, PieceCatalog, Placement};
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct MapPlanPlacement {
@@ -63,8 +66,13 @@ impl MapPlanSnapshot {
 }
 
 struct CachedPlan {
-    /// (exterior ring, interior) in local X/Z.
-    polygons: Vec<(Vec<[f32; 2]>, bool, bool)>,
+    /// Full composed plan: entries with levels/holes/classes and
+    /// joins with collars, exactly what the shared draw-list
+    /// builder consumes. Nothing is stripped for the Map.
+    composed: Composed,
+    /// Painted footprint rings in local X/Z (entry and collar
+    /// exteriors) for terrain-occlusion cell culling.
+    rings: Vec<Vec<[f32; 2]>>,
     bounds: [f32; 4],
 }
 
@@ -485,15 +493,14 @@ fn occlusion_cells(
 /// Cheap fingerprint of the local footprint polygons, part of
 /// the occlusion cache key so a catalogue change that reshapes
 /// a plan cannot reuse cells sampled for the old shape.
-fn footprint_fingerprint(polygons: &[(Vec<[f32; 2]>, bool, bool)]) -> u64 {
+fn footprint_fingerprint(rings: &[Vec<[f32; 2]>]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     let mut mix = |value: u64| {
         hash ^= value;
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     };
-    for (ring, interior, exterior) in polygons {
+    for ring in rings {
         mix(ring.len() as u64);
-        mix(u64::from(*interior) | (u64::from(*exterior) << 1));
         for point in ring {
             mix(u64::from(point[0].to_bits()));
             mix(u64::from(point[1].to_bits()));
@@ -581,29 +588,22 @@ impl MapPlanner {
                 true,
                 self.floorplan_version,
             );
-            let mut polygons = Vec::new();
-            let mut bounds = [
-                f32::INFINITY,
-                f32::INFINITY,
-                f32::NEG_INFINITY,
-                f32::NEG_INFINITY,
-            ];
-            for entry in &composed.entries {
-                for (exterior, _holes) in &entry.polygons {
-                    for point in exterior {
-                        bounds[0] = bounds[0].min(point[0]);
-                        bounds[1] = bounds[1].min(point[1]);
-                        bounds[2] = bounds[2].max(point[0]);
-                        bounds[3] = bounds[3].max(point[1]);
-                    }
-                    polygons.push((
-                        exterior.clone(),
-                        entry.class == FloorplanClass::Interior,
-                        entry.class == FloorplanClass::Exterior,
-                    ));
-                }
-            }
-            if !bounds[0].is_finite() {
+            let mut bounds = crate::base_floorplan::composed_bounds(&composed);
+            let mut rings: Vec<Vec<[f32; 2]>> = composed
+                .entries
+                .iter()
+                .flat_map(|entry| entry.polygons.iter().map(|(exterior, _)| exterior.clone()))
+                .collect();
+            rings.extend(
+                composed
+                    .joins
+                    .iter()
+                    .flat_map(|join| join.collar.iter().map(|(exterior, _)| exterior.clone())),
+            );
+            if rings.is_empty() {
+                // Shapeless plan: keep the previous origin-centred
+                // footprint so selection handles stay clear of the
+                // plan centre at close zoom.
                 bounds = [
                     placement.origin[0] - 5.0,
                     placement.origin[1] - 5.0,
@@ -611,7 +611,11 @@ impl MapPlanner {
                     placement.origin[1] + 5.0,
                 ];
             }
-            self.cache[index] = Some(CachedPlan { polygons, bounds });
+            self.cache[index] = Some(CachedPlan {
+                composed,
+                rings,
+                bounds,
+            });
         }
         self.cache[index].as_ref()
     }
@@ -858,27 +862,8 @@ impl MapPlanner {
             true,
             self.floorplan_version,
         );
-        let mut bounds = [
-            f32::INFINITY,
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-            f32::NEG_INFINITY,
-        ];
-        for entry in &composed.entries {
-            for (exterior, _) in &entry.polygons {
-                for point in exterior {
-                    bounds[0] = bounds[0].min(point[0]);
-                    bounds[1] = bounds[1].min(point[1]);
-                    bounds[2] = bounds[2].max(point[0]);
-                    bounds[3] = bounds[3].max(point[1]);
-                }
-            }
-        }
-        let origin = if bounds[0].is_finite() {
-            [(bounds[0] + bounds[2]) * 0.5, (bounds[1] + bounds[3]) * 0.5]
-        } else {
-            [0.0, 0.0]
-        };
+        let bounds = crate::base_floorplan::composed_bounds(&composed);
+        let origin = [(bounds[0] + bounds[2]) * 0.5, (bounds[1] + bounds[3]) * 0.5];
         self.placements.push(MapPlanPlacement {
             name: snapshot.name,
             position: centre,
@@ -1325,66 +1310,55 @@ impl MapPlanner {
         for index in 0..self.placements.len() {
             let selected = self.selected.contains(&index);
             let placement = self.placements[index].clone();
-            let Some((cached, local_bounds)) = self.cached(index).map(|cached| {
-                (
-                    cached
-                        .polygons
-                        .iter()
-                        .map(|(ring, interior, exterior)| (ring.clone(), *interior, *exterior))
-                        .collect::<Vec<_>>(),
-                    cached.bounds,
-                )
-            }) else {
+            let Some((composed, rings, local_bounds)) = self
+                .cached(index)
+                .map(|cached| (cached.composed.clone(), cached.rings.clone(), cached.bounds))
+            else {
                 continue;
             };
-            let world_rings: Vec<Vec<[f32; 2]>> = cached
+            let world_rings: Vec<Vec<[f32; 2]>> = rings
                 .iter()
-                .map(|(ring, _, _)| {
+                .map(|ring| {
                     ring.iter()
                         .map(|point| placement.local_to_world(*point))
                         .collect()
                 })
                 .collect();
-            for ((_, interior, exterior), ring) in cached.iter().zip(&world_rings) {
-                let (interior, exterior) = (*interior, *exterior);
-                let base = if interior {
-                    crate::ui_polish::PINK()
-                } else if exterior {
-                    crate::ui_polish::GOLD()
-                } else {
-                    crate::ui_polish::ACCENT()
-                };
-                let alpha = if selected { 190 } else { 130 };
-                let fill = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha);
-                let points: Vec<egui::Pos2> = ring
-                    .iter()
-                    .map(|point| screen(point[0], point[1]))
-                    .collect();
-                if points.len() >= 3 {
-                    let triangles =
-                        crate::aurora::triangulate_checked(std::slice::from_ref(ring)).0;
-                    let mut mesh = egui::Mesh::default();
-                    for triangle in triangles {
-                        let base_index = mesh.vertices.len() as u32;
-                        for point in triangle {
-                            mesh.colored_vertex(screen(point[0], point[1]), fill);
-                        }
-                        mesh.indices
-                            .extend([base_index, base_index + 1, base_index + 2]);
-                    }
-                    if !mesh.indices.is_empty() {
-                        painter.add(egui::Shape::mesh(mesh));
-                    }
-                    for (a, b) in points.iter().zip(points.iter().cycle().skip(1)) {
-                        painter.line_segment(
-                            [*a, *b],
-                            Stroke::new(
-                                if selected { 1.8_f32 } else { 1.2_f32 },
-                                Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 235),
-                            ),
-                        );
-                    }
+            // Shared draw list, Overall ramp, interior composed
+            // in, collars on, bridges/diamonds off: identical
+            // geometry and shading to the Base Planner floor
+            // plan, selected or not. Scale is screen points per
+            // world metre from the projection itself.
+            let scale = screen(1.0, 0.0).distance(screen(0.0, 0.0)).max(0.01);
+            let list = crate::base_floorplan::floorplan_draw_list(
+                &composed,
+                None,
+                scale,
+                JoinVisibility::NORMAL,
+            );
+            crate::base_floorplan::paint_draw_list(painter, painter.clip_rect(), &list, |point| {
+                let world = placement.local_to_world(point);
+                screen(world[0], world[1])
+            });
+            // Omitted/reimport parity with the planner preview,
+            // as a caption under the plan so it never covers the
+            // selection label above it.
+            if composed.needs_reimport || composed.omitted > 0 {
+                let bounds = self.bounds_world(index);
+                let mut labels = Vec::new();
+                if composed.needs_reimport {
+                    labels.push("Reimport Builder Catalogue".to_owned());
                 }
+                if composed.omitted > 0 {
+                    labels.push(format!("{} Omitted", composed.omitted));
+                }
+                crate::ui_polish::map_caption(
+                    painter,
+                    screen((bounds[0] + bounds[2]) * 0.5, bounds[1]) + egui::vec2(0.0, 8.0),
+                    egui::Align2::CENTER_TOP,
+                    &labels.join(" – "),
+                    egui::FontId::proportional(11.0),
+                );
             }
             if let Some(terrain) = terrain {
                 // Repaint the terrain over the buried parts of
@@ -1420,7 +1394,7 @@ impl MapPlanner {
                     depth: placement.depth.to_bits(),
                     origin: placement.origin.map(f32::to_bits),
                     bounds: world_bounds.map(f32::to_bits),
-                    footprint: footprint_fingerprint(&cached),
+                    footprint: footprint_fingerprint(&rings),
                     layer: terrain.layer,
                     heights_ptr: terrain.heights.as_ptr() as usize,
                     heights_len: terrain.heights.len(),
@@ -1675,7 +1649,8 @@ mod tests {
             ..Default::default()
         };
         planner.cache = vec![Some(CachedPlan {
-            polygons: Vec::new(),
+            composed: Composed::default(),
+            rings: Vec::new(),
             bounds: [0.0, 0.0, 20.0, 10.0],
         })];
         // Placement centre (100,200), origin (10,20), rotated
@@ -1685,6 +1660,113 @@ mod tests {
         assert_eq!(planner.hit(world, 0.1), Some(0));
         // At 10 px/m, tolerance is 1 m: miss.
         assert_eq!(planner.hit(world, 10.0), None);
+    }
+
+    #[test]
+    fn cached_plan_keeps_full_composed_and_join_bounds() {
+        use crate::base_planner_rules::{
+            Connector, FLOORPLAN_VERSION, Floorplan, FloorplanPolygon, Piece,
+        };
+        let corridor = |tech: &str, connector_x: f32, normal: i32| {
+            let mut piece = Piece {
+                tech: tech.into(),
+                name: tech.into(),
+                kind: "base_cell".into(),
+                cell_type: "Corridor".into(),
+                grid_cells: vec![[0, 0, 0]],
+                bounds: [-2.5, -1.75, -2.5, 2.5, 1.75, 2.5],
+                connectors: vec![Connector {
+                    position: [connector_x, 0.0, 0.0],
+                    normal: [normal, 0, 0],
+                    kind: "connection".into(),
+                    ..Default::default()
+                }],
+                floorplan: Floorplan {
+                    polygons: vec![FloorplanPolygon {
+                        exterior: vec![[-2.5, -1.7], [2.5, -1.7], [2.5, 1.7], [-2.5, 1.7]],
+                        holes: vec![vec![[-0.5, -0.5], [-0.5, 0.5], [0.5, 0.5], [0.5, -0.5]]],
+                    }],
+                    ports: Vec::new(),
+                    y_bounds: [-1.75, 1.75],
+                },
+                ..Default::default()
+            };
+            piece.walls = piece.connectors.clone();
+            // Collar wider than the silhouette, so bounds and
+            // occlusion rings must include join geometry.
+            piece.extra.insert(
+                "mesh_parts".into(),
+                serde_json::json!([{
+                    "wall_slot": 0,
+                    "connection_floorplan": {
+                        "polygons": [{
+                            "exterior": [
+                                [connector_x - 0.6, -2.4],
+                                [connector_x + 0.6, -2.4],
+                                [connector_x + 0.6, 2.4],
+                                [connector_x - 0.6, 2.4]
+                            ],
+                            "holes": []
+                        }],
+                        "ports": [],
+                        "y_bounds": [-1.0, 1.0]
+                    }
+                }]),
+            );
+            piece
+        };
+        let mut planner = MapPlanner {
+            placements: vec![MapPlanPlacement {
+                name: "Pair".into(),
+                position: [0.0, 0.0],
+                rotation_deg: 0.0,
+                depth: -10.0,
+                origin: [2.5, 0.0],
+                placements: vec![
+                    Placement {
+                        id: 1,
+                        base_id: 1,
+                        tech: "CorridorA".into(),
+                        position: [0.0, 0.0, 0.0],
+                        ..Default::default()
+                    },
+                    Placement {
+                        id: 2,
+                        base_id: 1,
+                        tech: "CorridorB".into(),
+                        position: [5.0, 0.0, 0.0],
+                        ..Default::default()
+                    },
+                ],
+                attachments: Vec::new(),
+                free_placements: Vec::new(),
+            }],
+            pieces: PieceCatalog::from(vec![
+                corridor("CorridorA", 2.5, 1),
+                corridor("CorridorB", -2.5, -1),
+            ]),
+            floorplan_version: FLOORPLAN_VERSION,
+            ..Default::default()
+        };
+        let cached = planner.cached(0).unwrap();
+        assert_eq!(cached.composed.entries.len(), 2);
+        assert_eq!(cached.composed.joins.len(), 1);
+        assert!(!cached.composed.joins[0].collar.is_empty());
+        // Holes are retained, not stripped to exterior rings.
+        assert_eq!(cached.composed.entries[0].polygons[0].1.len(), 1);
+        // Collar extent (±2.4) widens bounds beyond silhouettes.
+        assert!(cached.bounds[1] <= -2.4 && cached.bounds[3] >= 2.4);
+        assert!(cached.rings.len() >= 3);
+        // The draw list Map paints is selection-independent:
+        // paint never branches on `selected` for shading.
+        let list = crate::base_floorplan::floorplan_draw_list(
+            &cached.composed,
+            None,
+            10.0,
+            JoinVisibility::NORMAL,
+        );
+        assert!(!list.items.is_empty());
+        assert_eq!(list.bounds, cached.bounds);
     }
 
     #[test]
