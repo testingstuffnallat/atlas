@@ -1,3 +1,4 @@
+import json
 import sys
 import tempfile
 import unittest
@@ -106,9 +107,9 @@ class DumpComponentsTests(unittest.TestCase):
             component = folder / "c.txt"
             component.write_text("body")
             (folder / "asset-index.json").write_text(
-                '[["42", "TechFragment", "MonoBehaviour", "s", "'
-                + str(component)
-                + '"]]'
+                json.dumps(
+                    [["42", "TechFragment", "MonoBehaviour", "s", str(component)]]
+                )
             )
             components, unresolved, indexed = dump_components(folder)
             self.assertTrue(indexed)
