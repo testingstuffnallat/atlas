@@ -422,6 +422,13 @@ pub(crate) struct Cache {
 }
 
 impl Cache {
+    /// Whether this object id is a proven container sub-host
+    /// (planter bed, scanner storage, filtration child): it
+    /// belongs to its host piece and never lists separately.
+    pub(crate) fn is_container_subhost(&self, id: &str) -> bool {
+        self.container_subhost_ids.contains(id)
+    }
+
     pub(crate) fn set_snapshot(
         &mut self,
         snapshot: Option<&Value>,

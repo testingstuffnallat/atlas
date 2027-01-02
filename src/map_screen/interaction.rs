@@ -137,6 +137,20 @@ impl Atlas {
         view: Option<(&mut map3d::Viewer, &eframe::Frame)>,
         mut terrain_view: Option<(&mut map3d::Viewer, &eframe::Frame)>,
     ) -> bool {
+        // Find in Save owns Cmd/Ctrl+F on the 2D Map screen,
+        // replacing search-field focus there only; other screens
+        // keep the focus binding. With no save loaded the key
+        // does nothing on Map. Escape closes the popup before
+        // any Map panel can consume it.
+        let is_2d_map = view.is_none();
+        if is_2d_map {
+            self.find_in_save.close_on_escape(ctx);
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
+                && self.save.is_some()
+            {
+                self.find_in_save.toggle();
+            }
+        }
         if !self.grids_available {
             self.layer = MapLayer::Surface;
             self.biome_step = MapLayer::Surface;
@@ -2270,6 +2284,13 @@ impl Atlas {
         });
         if let Some(rect) = map_rect {
             self.legend_ui(ctx, rect);
+            if is_2d_map {
+                let save_loaded = self.save.is_some();
+                let mut find = std::mem::take(&mut self.find_in_save);
+                find.button_ui(ctx, rect, save_loaded);
+                find.ui(self, ctx);
+                self.find_in_save = find;
+            }
         }
         false
     }

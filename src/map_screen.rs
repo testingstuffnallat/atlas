@@ -376,6 +376,7 @@ pub(crate) struct Atlas {
     /// Open floating legend panel (Biome Legend / Marker
     /// Colours), toggled by the bottom-right map buttons.
     pub(crate) legend_panel: Option<LegendPanel>,
+    pub(crate) find_in_save: crate::find_in_save::FindInSave,
     pub(crate) map_planner: planner::MapPlanner,
     pub(crate) legend_icons: Option<[egui::TextureHandle; 2]>,
     pub(crate) left_panel: crate::ui_polish::HideablePanel,
@@ -947,6 +948,7 @@ impl Atlas {
             // controls such as the Aurora Before/After explosion
             // buttons fit on one line without wrapping.
             legend_panel: None,
+            find_in_save: Default::default(),
             map_planner: planner::MapPlanner::load(),
             legend_icons: None,
             left_panel: crate::ui_polish::HideablePanel::new(360.0),

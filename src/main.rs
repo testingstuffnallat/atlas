@@ -35,6 +35,7 @@ mod encyclopedia;
 mod estimates;
 mod events;
 mod filters;
+mod find_in_save;
 mod format;
 mod game_icon;
 mod game_profile;
