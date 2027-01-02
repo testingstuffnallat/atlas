@@ -1,10 +1,10 @@
 {
   "repository": "testingstuffnallat/atlas",
-  "tag": "atlas-build-tools-v4",
+  "tag": "atlas-build-tools-v5",
   "asset": "Atlas-TerrainProbe.zip",
-  "sha256": "b485845daa14cb607c093ce03c34774d3d1894932a04de323e8ff8fd171f94a3",
+  "sha256": "0cd2d36dfcd4f2c6975b60708419c0b0ac16efae3f989d643a604298e7426976",
   "source_sha256": {
-    "importer/TerrainProbe/Program.cs": "3d8533a586cbd19005f727cfab3b25453639326dc9928ebe128039b7cbdc007d",
+    "importer/TerrainProbe/Program.cs": "6677e44d4283c7768903b8682f1e90521fc8600942a898f5790762d12150e099",
     "importer/TerrainProbe/TerrainProbe.csproj": "86d256e08845227626d5e2b4beab61d1772e1261a52da56199231dbd0c45cb0d"
   }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "atlas"
-version = "1.4.0-beta.1"
+version = "1.4.0-beta.2"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"

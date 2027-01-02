@@ -559,7 +559,7 @@ class TerrainProbeTests(unittest.TestCase):
             self.assertTrue(
                 (terrain.parent / "below-zero/TerrainProbe.dll").is_file()
             )
-            self.assertIn("atlas-build-tools-v4", seen["url"])
+            self.assertIn("atlas-build-tools-v5", seen["url"])
             self.assertEqual(len(seen["sha256"]), 64)
 
     def test_missing_explicit_packaged_path_falls_through_to_download(self):
