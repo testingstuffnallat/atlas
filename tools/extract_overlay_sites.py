@@ -10,6 +10,7 @@ from game_layout import bundle_dir
 import json, re, struct, collections, hashlib, xml.etree.ElementTree as ET
 import extract_world as w
 from dump_parse import goid
+from prefab_dump import prefab_stem
 
 BASE = Path(__file__).resolve().parents[1]
 ROOT = BASE
@@ -95,7 +96,7 @@ def run():
     def properties(cid):
         if cid in target_cache:
             return target_cache[cid]
-        folder = ROOT / "work/poi-targets" / Path(prefabs[cid]).stem.lower()
+        folder = ROOT / "work/poi-targets" / prefab_stem(prefabs[cid])
         data = load_dump(folder)
         props = {}
         if data:
@@ -139,7 +140,7 @@ def run():
         return props
 
     for cid, entity in root_cids.items():
-        folder = ROOT / "work/poi-prefabs" / Path(entity["prefab"]).stem.lower()
+        folder = ROOT / "work/poi-prefabs" / prefab_stem(entity["prefab"])
         data = load_dump(folder)
         if not data:
             continue

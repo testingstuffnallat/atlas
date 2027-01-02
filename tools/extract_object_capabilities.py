@@ -10,7 +10,7 @@ from game_layout import game_root
 import json, re, collections, hashlib, xml.etree.ElementTree as ET
 from build_catalog import category
 from dump_parse import dump_scalar, goid
-from prefab_dump import dump_scanned
+from prefab_dump import dump_scanned, prefab_stem
 
 BASE = Path(__file__).resolve().parents[1]
 ROOT = BASE
@@ -191,7 +191,7 @@ def run():
     cache = {}
     known_count = 0
     for entity in meta["types"]:
-        stem = Path(entity["prefab"]).stem.lower()
+        stem = prefab_stem(entity["prefab"])
         if stem not in cache:
             components = None
             folder = None

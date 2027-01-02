@@ -35,6 +35,22 @@ from pathlib import Path
 PREFAB_DUMP_TYPES = "monoBehaviour"
 
 
+def prefab_stem(prefab_path):
+    """Bundle/dump lookup stem for a prefab path.
+
+    The game's prefab bundle filenames remove spaces from the
+    prefab filename stem (``Tropical Plant 6a.prefab`` ships as
+    ``tropicalplant6a.prefab_*.bundle``) while keeping
+    parentheses and underscores.  Every bundle lookup and dump
+    folder name derived from a metadata/prefabs.db prefab path
+    must use this normalisation, or space-stem prefabs never
+    resolve to a bundle and never get a dump.  Display names
+    and the game's own exact-stem EntTechData keys do not use
+    this; they keep the authored stem.
+    """
+    return Path(str(prefab_path).replace("\\", "/")).stem.lower().replace(" ", "")
+
+
 def asset_file_stems(name, ident):
     """File stems an exported dump asset may use, most specific first."""
     stems = [str(ident)]

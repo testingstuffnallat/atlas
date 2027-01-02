@@ -28,6 +28,7 @@ from addressables_catalog import load_game
 from fs_utils import ensure_dir
 from game_layout import bundle_dir
 from model_bundle_cache import BundleCache, TextureCache, shared_model_cache
+from prefab_dump import prefab_stem
 
 
 def _read_json(path):
@@ -159,7 +160,7 @@ def candidate_records(tech, mapping, metadata):
             dict(
                 id=record_id,
                 prefab=prefab,
-                stem=stem if isinstance(stem, str) and stem else Path(prefab).stem.lower(),
+                stem=stem if isinstance(stem, str) and stem else prefab_stem(prefab),
                 name=name,
                 source=source,
             )

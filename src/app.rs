@@ -3459,6 +3459,24 @@ impl eframe::App for DistributionApp {
                 if failed("brine-pools") {
                     atlas.overlays.disable_brine();
                 }
+                if failed("aurora-hazards") {
+                    atlas.overlays.disable_hazards();
+                }
+                if failed("sea-treader") {
+                    atlas.overlays.disable_treaders();
+                }
+                if failed("vehicle-bay") {
+                    atlas.overlays.disable_build_area();
+                }
+                if failed("lifepod") {
+                    atlas.start_area = false;
+                    atlas.start_area_available = false;
+                }
+                if failed("aurora-shape") {
+                    // Shape fill only: textured Aurora models are a
+                    // separate section and stay available.
+                    atlas.aurora_shape_available = false;
+                }
                 if failed("scanner") {
                     atlas.planning.disable_scanner();
                 }

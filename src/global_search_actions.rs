@@ -1193,20 +1193,34 @@ pub(crate) fn action_entries(app: &mut DistributionApp, ctx: &egui::Context) -> 
     let root = crate::storage::data_dir();
     let planning = crate::planning::load(&root, ctx);
     let atlas_present = app.atlas.is_some();
-    let (grids, mesh, textures, hazards, routes, build, scanner, temperature_data) =
-        match &app.atlas {
-            Some(atlas) => (
-                atlas.grids_available,
-                atlas.mesh_available,
-                atlas.terrain_textures_available,
-                atlas.overlays.hazards_available,
-                atlas.overlays.routes_available,
-                atlas.overlays.build_available,
-                planning.scanner_available,
-                planning.temperature_available,
-            ),
-            None => (false, false, false, false, false, false, false, false),
-        };
+    let (
+        grids,
+        mesh,
+        textures,
+        hazards,
+        routes,
+        build,
+        scanner,
+        temperature_data,
+        start_area,
+        aurora_shape,
+    ) = match &app.atlas {
+        Some(atlas) => (
+            atlas.grids_available,
+            atlas.mesh_available,
+            atlas.terrain_textures_available,
+            atlas.overlays.hazards_available,
+            atlas.overlays.routes_available,
+            atlas.overlays.build_available,
+            planning.scanner_available,
+            planning.temperature_available,
+            atlas.start_area_available,
+            atlas.aurora_shape_available,
+        ),
+        None => (
+            false, false, false, false, false, false, false, false, false, false,
+        ),
+    };
 
     // Tabs and tools.
     for (screen, label) in [
@@ -1449,7 +1463,7 @@ pub(crate) fn action_entries(app: &mut DistributionApp, ctx: &egui::Context) -> 
                 false,
             );
         }
-        if caps.lifepod_start {
+        if caps.lifepod_start && start_area {
             push_toggle(
                 &mut entries,
                 app,
@@ -1489,7 +1503,7 @@ pub(crate) fn action_entries(app: &mut DistributionApp, ctx: &egui::Context) -> 
                 false,
             );
         }
-        if caps.aurora {
+        if caps.aurora && aurora_shape {
             push_toggle(
                 &mut entries,
                 app,

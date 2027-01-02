@@ -338,6 +338,7 @@ pub(crate) struct Atlas {
     pub(crate) inventory_layer: Option<MapLayer>,
     pub(crate) start_texture: egui::TextureHandle,
     pub(crate) start_area: bool,
+    pub(crate) start_area_available: bool,
     pub(crate) object_renders_enabled: bool,
     pub(crate) alien_arches_enabled: bool,
     pub(crate) brine_pools_enabled: bool,
@@ -355,6 +356,7 @@ pub(crate) struct Atlas {
     pub(crate) aurora_texture: bool,
     pub(crate) aurora_models: aurora::Projections,
     pub(crate) aurora_shape: Footprint,
+    pub(crate) aurora_shape_available: bool,
     pub(crate) overlays: overlays::Overlays,
     pub(crate) show_temperature: bool,
     pub(crate) selected_biome: Option<usize>,
@@ -904,6 +906,7 @@ impl Atlas {
             inventory_layer: Some(MapLayer::Surface),
             start_texture,
             start_area: false,
+            start_area_available: assets::optional_bytes("lifepod-start-mask.bin").is_some(),
             object_renders_enabled: false,
             alien_arches_enabled: false,
             brine_pools_enabled: false,
@@ -924,6 +927,7 @@ impl Atlas {
             aurora_shape: assets::optional_bytes("aurora-shape.json")
                 .and_then(|b| serde_json::from_slice(b).ok())
                 .unwrap_or_default(),
+            aurora_shape_available: assets::optional_bytes("aurora-shape.json").is_some(),
             show_temperature: false,
             selected_biome: None,
             biome_inventory,

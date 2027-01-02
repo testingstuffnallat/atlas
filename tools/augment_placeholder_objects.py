@@ -21,6 +21,7 @@ import extract_world as w
 from augment_object_catalog import database, require_prefabs, root_tech
 from extract_overlay_sites import load_dump, local_point, goid
 from placeholder_census import write_census
+from prefab_dump import prefab_stem
 
 BASE = Path(__file__).resolve().parents[1]
 ROOT = BASE
@@ -36,7 +37,7 @@ def _templates(meta, prefabs, report):
         root_id = candidate["root_id"]
         if root_id not in seen_roots:
             entity = by_id[root_id]
-            stem = Path(entity["prefab"]).stem.lower()
+            stem = prefab_stem(entity["prefab"])
             folder = ROOT / "work/placeholder-prefabs" / stem
             data = load_dump(folder)
             seen_roots[root_id] = (entity, folder, data)
@@ -57,7 +58,7 @@ def _templates(meta, prefabs, report):
             continue
         root_t = go_to_t[root_go]
         child = candidate["target"]
-        child_stem = Path(candidate["target_prefab"]).stem.lower()
+        child_stem = prefab_stem(candidate["target_prefab"])
         tech = ""
         for root_name in ("placeholder-prefabs", "capability-prefabs", "poi-targets"):
             child_folder = ROOT / "work" / root_name / child_stem

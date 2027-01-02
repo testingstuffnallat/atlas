@@ -3016,7 +3016,11 @@ impl Job {
                 }
             }
         }
-        if self.options.aurora && self.projection.is_none() && atlas.layer.is_surface_or_land() {
+        if self.options.aurora
+            && atlas.aurora_shape_available
+            && self.projection.is_none()
+            && atlas.layer.is_surface_or_land()
+        {
             let rings = if !atlas.aurora_exploded && !atlas.aurora_shape.intact_polygons.is_empty()
             {
                 &atlas.aurora_shape.intact_polygons

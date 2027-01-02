@@ -243,6 +243,28 @@ def _ensure_overlay_evidence_locked(context):
     state.add("overlay")
 
 
+def _assert_fragment_hosts_match_metadata(data: Path) -> None:
+    """Fail loudly if a stage added types after tech-info ran.
+
+    Fragment coverage completeness requires hosts_total to equal
+    the final metadata type count; a mismatch means the ordering
+    invariant above was broken and coverage can never complete,
+    which must surface as an import failure with a named cause
+    rather than a permanent Reimport Required badge.
+    """
+    metadata = json.loads((data / "metadata.json").read_text(encoding="utf-8-sig"))
+    tech_info = json.loads((data / "tech-info.json").read_text(encoding="utf-8-sig"))
+    hosts_total = tech_info.get("fragment_placements", {}).get("hosts_total")
+    type_count = len(metadata.get("types", []))
+    if hosts_total != type_count:
+        raise ValueError(
+            "Fragment host count "
+            f"{hosts_total} does not match final metadata type count "
+            f"{type_count}; a stage added metadata types after "
+            "extract_tech_info ran"
+        )
+
+
 def _ensure_catalog_chain(context, *, catalog=False):
     importer = _imp(context)
     state = _state(context, "_catalog_state")
@@ -253,16 +275,38 @@ def _ensure_catalog_chain(context, *, catalog=False):
             importer.tool("augment_placeholder_objects.py", importer.game)
             state.add("augment")
         if "item-data" not in state:
+            # Metadata must be final before extract_tech_info counts
+            # fragment hosts: the ion placement pass appends the Ion
+            # cube deposit type, and running it afterwards made
+            # hosts_total permanently one short of the final type
+            # count, so fragment coverage could never complete.
+            # prepare_stats stays first: the deposit is already
+            # scannable via work/ion-prefabs, and giving it
+            # capability/drillable dumps would change dump
+            # precedence and derived tech-info data. Placements
+            # then finalise metadata, tech-info counts hosts, and
+            # only the deposit by_entity patch runs afterwards --
+            # it adds no types.
             importer.prepare_stats()
+            if importer.profile.ion_cube_augmentation:
+                importer.tool(
+                    "augment_ion_cubes.py", importer.game, "--placements-only"
+                )
             importer.tool("extract_tech_info.py")
             if importer.profile.ion_cube_augmentation:
-                importer.tool("augment_ion_cubes.py", importer.game)
+                importer.tool(
+                    "augment_ion_cubes.py", importer.game, "--tech-info-only"
+                )
             importer.tool("extract_object_capabilities.py")
             importer.tool("build_entity_identifiers.py")
             state.add("item-data")
         if catalog and "catalog" not in state:
             importer.tool("build_catalog.py")
             state.add("catalog")
+        # Unconditional, inside the lock: also covers the
+        # cached-state path and any future late type-adder in
+        # capabilities/identifiers/catalog.
+        _assert_fragment_hosts_match_metadata(_data(context))
 
 
 def prepare_planning_context(context, node):

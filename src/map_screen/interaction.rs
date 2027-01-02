@@ -662,14 +662,15 @@ impl Atlas {
                                     self.overlays.hazard_controls(ui, self.aurora_exploded);
                                     self.overlays.treader_controls(ui);
                                     if self.meta.capabilities().lifepod_start {
-                                        crate::ui_polish::checkbox_top(ui, &mut self.start_area, "Lifepod Possible Start Area");
+                                        ui.add_enabled(self.start_area_available, egui::Checkbox::new(&mut self.start_area, "Lifepod Possible Start Area"));
                                     }
                                     self.overlays.vehicle_controls(ui);
                                     if self.brine_pools_enabled {self.overlays.brine_controls(ui);}
                                     if self.alien_arches_enabled {self.overlays.arch_controls(ui);}
                                     if self.meta.capabilities().aurora {
-                                    crate::ui_polish::checkbox_top(ui, &mut self.aurora_visible, "Aurora Shape");
+                                    ui.add_enabled(self.aurora_shape_available, egui::Checkbox::new(&mut self.aurora_visible, "Aurora Shape"));
                                     if self.aurora_visible
+                                        && self.aurora_shape_available
                                         && self.aurora_shape.triangulation_degraded(self.aurora_exploded)
                                     {
                                         crate::ui_polish::badge(ui, "Outline Incomplete", crate::ui_polish::GOLD());
@@ -1522,7 +1523,7 @@ impl Atlas {
                         && self
                             .aurora_models
                             .paint(&painter, self.aurora_exploded, screen);
-                    if !textured {
+                    if !textured && self.aurora_shape_available {
                         let mut mesh = egui::Mesh::default();
                         for triangle in self.aurora_shape.triangles(self.aurora_exploded) {
                             let base = mesh.vertices.len() as u32;
@@ -2287,7 +2288,7 @@ impl Atlas {
                 ui.colored_label(kind_color(k), k.label());
             }
         }
-        if self.meta.capabilities().lifepod_start && self.start_area {
+        if self.meta.capabilities().lifepod_start && self.start_area_available && self.start_area {
             any = true;
             ui.colored_label(map_category::LIFEPOD, "Lifepod Possible Start Area");
         }

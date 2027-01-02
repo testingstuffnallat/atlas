@@ -12,6 +12,7 @@ import argparse, hashlib, json, math, os, re, struct
 import xml.etree.ElementTree as ET
 from fs_utils import ensure_dir
 from transforms import rotate
+from prefab_dump import prefab_stem
 
 
 def pointer(text, field):
@@ -294,7 +295,7 @@ def run(args):
         )
     pending = {}
     for cid, entity in targets.items():
-        stem = Path(entity["prefab"]).stem.lower()
+        stem = prefab_stem(entity["prefab"])
         matches = by_stem.get(stem, [])
         if len(matches) != 1:
             raise ValueError("Expected one prefab bundle: " + stem)
@@ -366,7 +367,7 @@ def run(args):
     # only derivation (not census) is guarded by ``only``.
     templates = {
         cid: load_template(
-            args.work / Path(entity["prefab"]).stem.lower(), cid, only=only
+            args.work / prefab_stem(entity["prefab"]), cid, only=only
         )
         for cid, entity in targets.items()
     }

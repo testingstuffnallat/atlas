@@ -64,7 +64,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from fs_utils import ensure_dir, format_child_status, is_transient_child_failure, normalize_command, normalize_env, normalize_windows_path, run_child, validate_windows_handoff_path
 import cache_key as _cache_key
-from prefab_dump import asset_file_stems
+from prefab_dump import asset_file_stems, prefab_stem
 
 # Producer identity for cache keys and the persisted
 # batching-disabled marker: this module's code closure (split logic
@@ -80,7 +80,9 @@ def _code_digest():
     if _CODE_DIGEST is None:
         with _CODE_DIGEST_LOCK:
             if _CODE_DIGEST is None:
-                _CODE_DIGEST = _cache_key.code_digest([Path(__file__)])
+                _CODE_DIGEST = _cache_key.code_digest(
+            [Path(__file__), Path(__file__).with_name("prefab_dump.py")]
+        )
     return _CODE_DIGEST
 
 
@@ -1698,7 +1700,7 @@ def _split_batch(produced, chunk):
                 container = (entry.findtext("Container") or "").replace(
                     "\\", "/"
                 )
-                stem = Path(container).stem.lower()
+                stem = prefab_stem(container)
                 if stem in stems:
                     owners.add(stem)
         if len(owners) != 1:

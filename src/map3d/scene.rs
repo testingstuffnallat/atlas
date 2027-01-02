@@ -202,7 +202,7 @@ impl Scene {
         if a.aurora_visible && a.layer.is_surface_or_land() {
             if a.object_renders_enabled && a.aurora_texture {
                 scene.aurora = Some(a.aurora_exploded);
-            } else {
+            } else if a.aurora_shape_available {
                 for triangle in a.aurora_shape.triangles(a.aurora_exploded) {
                     for p in triangle {
                         scene
@@ -521,7 +521,7 @@ impl Scene {
             }
         }
         if a.start_area && a.layer == MapLayer::Surface {
-            let mask = assets::bytes("lifepod-start-mask.bin");
+            let mask = assets::optional_bytes("lifepod-start-mask.bin").unwrap_or(&[]);
             // RandomStart is its own north-first 512px mask, independent of terrain resolution.
             let side = (mask.len() as f64).sqrt() as usize;
             let step = 4;

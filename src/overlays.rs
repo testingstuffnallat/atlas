@@ -321,8 +321,9 @@ impl Overlays {
         let hazards_available = atlas_core::assets::optional_bytes("aurora-hazards.json").is_some();
         let routes_available =
             atlas_core::assets::optional_bytes("sea-treader-paths.json").is_some();
-        let mut build_available =
-            atlas_core::assets::optional_bytes("mvb-placement.json").is_some();
+        let mut build_available = atlas_core::assets::optional_bytes("mvb-placement.json")
+            .is_some()
+            && atlas_core::assets::optional_bytes("mvb-placement-mask.bin").is_some();
         let hazards: Hazards = atlas_core::assets::optional_bytes("aurora-hazards.json")
             .and_then(|b| serde_json::from_slice(b).ok())
             .unwrap_or_default();
@@ -523,7 +524,7 @@ impl Overlays {
             }
         }
         if self.build_area && self.build_available && layer == MapLayer::Surface {
-            let mask = atlas_core::assets::bytes("mvb-placement-mask.bin");
+            let mask = atlas_core::assets::optional_bytes("mvb-placement-mask.bin").unwrap_or(&[]);
             let m = &self.build_map;
             if mask.len() != m.width * m.height {
                 return;
@@ -646,6 +647,17 @@ impl Overlays {
     }
     pub fn disable_brine(&mut self) {
         self.brine = false;
+    }
+    pub fn disable_hazards(&mut self) {
+        self.radiation = false;
+        self.explosion = false;
+    }
+    pub fn disable_treaders(&mut self) {
+        self.treaders = false;
+        self.grazing = false;
+    }
+    pub fn disable_build_area(&mut self) {
+        self.build_area = false;
     }
     /// Marker Colours legend entries for overlays: only overlays
     /// that are enabled and have imported data to draw. Brine

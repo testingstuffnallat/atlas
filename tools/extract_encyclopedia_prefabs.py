@@ -18,6 +18,7 @@ from prefab_dump import (
     asset_file_stems,
     dump_complete,
     dump_usable,
+    prefab_stem,
 )
 import cache_key
 
@@ -61,6 +62,10 @@ def prefab_map(enttech, enum_path, prefabs):
     mapping = {}
     stems = {}
     for ident, path in prefabs.items():
+        # Exact authored stem: EntTechData prefabName matching is
+        # the game's own key, not a bundle/dump lookup. Only the
+        # record "stem" below is normalised, because downstream
+        # bundle/dump lookups use it.
         stems.setdefault(Path(path).stem.lower(), []).append((ident, path))
     text = enttech.read_text(encoding="utf-8-sig")
     pairs = re.findall(r'string prefabName = "([^"]+)"\s+SInt32 techType = (\d+)', text)
@@ -69,7 +74,7 @@ def prefab_map(enttech, enum_path, prefabs):
         matches = stems.get(name.lower(), [])
         if tech and tech != "None" and matches:
             mapping.setdefault(tech, []).extend(
-                {"id": i, "prefab": p, "stem": Path(p).stem.lower()} for i, p in matches
+                {"id": i, "prefab": p, "stem": prefab_stem(p)} for i, p in matches
             )
     return mapping
 
@@ -102,7 +107,7 @@ def _containers(folder):
         source = asset.findtext("Source")
         if container and source:
             result.setdefault(container.casefold(), source)
-            result.setdefault(Path(container).stem.casefold(), source)
+            result.setdefault(prefab_stem(container), source)
     return result
 
 
@@ -264,8 +269,7 @@ def prefab_root(
             (
                 src
                 for container, src in containers.items()
-                if Path(container).stem.casefold()
-                == str(prefab_name).casefold()
+                if prefab_stem(container) == prefab_stem(prefab_name)
             ),
             None,
         )

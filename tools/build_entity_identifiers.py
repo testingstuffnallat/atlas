@@ -3,7 +3,7 @@
 from pathlib import Path
 import json, re, hashlib
 from extract_object_capabilities import dump, scalar, goid, ent_tech_map
-from prefab_dump import dump_scanned
+from prefab_dump import dump_scanned, prefab_stem
 
 BASE = Path(__file__).resolve().parents[1]
 ROOT = BASE
@@ -35,7 +35,7 @@ def build():
         value = by_name.get(tech)
         source = "metadata"
         if value is None:
-            stem = Path(e["prefab"]).stem.lower()
+            stem = prefab_stem(e["prefab"])
             if stem not in cache:
                 components = []
                 for name in [

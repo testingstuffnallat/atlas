@@ -18,6 +18,7 @@ HERE = fs_ops.normalize_windows_path(Path(__file__).resolve().parent)
 APP = HERE.parent
 sys.path.insert(0, str(APP / "tools"))
 import cache_key
+from prefab_dump import prefab_stem
 from game_profile import legacy_profile, profile_for_game_root, profile_for_id
 SCHEMA_VERSION = 1
 
@@ -2639,7 +2640,7 @@ class Importer:
         stems = {"precursor_dgrabandonedbase_key", "precursorkey_orange"}
         for entity in meta["types"]:
             prefab = entity["prefab"]
-            stem = Path(prefab).stem.lower()
+            stem = prefab_stem(prefab)
             lower = prefab.lower()
             if (
                 "/databoxes/" in lower
@@ -2749,7 +2750,7 @@ class Importer:
         # Batched AssetStudio loads instead of one process per drillable.
         drill_jobs = {}
         for entity in meta["types"]:
-            stem = Path(entity["prefab"]).stem.lower()
+            stem = prefab_stem(entity["prefab"])
             if (
                 not (
                     stem.startswith("drillable")

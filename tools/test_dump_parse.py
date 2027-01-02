@@ -6,7 +6,31 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from dump_parse import dump_scalar, jsonc, numeric_scalar
 from tech_fragment import dump_components
-from prefab_dump import dump_scanned
+from prefab_dump import dump_scanned, prefab_stem
+
+
+class PrefabStemTests(unittest.TestCase):
+    def test_spaces_removed_parens_underscores_kept(self):
+        # Bundle filenames remove spaces from the prefab stem;
+        # parentheses and underscores survive (real examples:
+        # tropicalplant6a, cavesentrance(sphere), fern01).
+        self.assertEqual(
+            prefab_stem("WorldEntities/Doodads/Land/Tropical Plant 6a.prefab"),
+            "tropicalplant6a",
+        )
+        self.assertEqual(
+            prefab_stem("WorldEntities/Environment/Caves Entrance (Sphere).prefab"),
+            "cavesentrance(sphere)",
+        )
+        self.assertEqual(prefab_stem("Fern 01.prefab"), "fern01")
+        self.assertEqual(
+            prefab_stem("WorldEntities/Aquarium_Platform_Uplight1.prefab"),
+            "aquarium_platform_uplight1",
+        )
+
+    def test_already_normal_stem_unchanged(self):
+        self.assertEqual(prefab_stem("SandstoneChunk.prefab"), "sandstonechunk")
+        self.assertEqual(prefab_stem("drillableprecursorioncrystal"), "drillableprecursorioncrystal")
 
 
 class DumpParseTests(unittest.TestCase):

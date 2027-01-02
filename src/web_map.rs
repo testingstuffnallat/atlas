@@ -3679,6 +3679,13 @@ mod tests {
         // Malformed optional overlays are unavailable, not fatal.
         let payload = overlays_payload(&meta, &[0; 16], |_| Some(b"nope".to_vec()));
         assert!(payload["hazards"].is_null() && payload["scanner"].is_null());
+        // Absent optional overlays are unavailable, not fatal.
+        let payload = overlays_payload(&meta, &[0; 16], |_| None);
+        assert!(payload["hazards"].is_null());
+        assert!(payload["treaders"].is_null());
+        assert!(payload["aurora"].is_null());
+        assert!(payload["vehicle"].is_null());
+        assert_eq!(payload["lifepod"], false);
         // Mask bake rejects mismatched dimensions.
         assert!(bake_mask_png(2, 2, &[1], [0; 4], |v| v > 0).is_err());
         assert!(bake_mask_png(2, 2, &[1, 0, 0, 0], [9, 9, 9, 9], |v| v > 0).is_ok());

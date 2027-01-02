@@ -23,6 +23,7 @@ from game_world import world_dir
 from fs_utils import ensure_dir
 from addressables_catalog import catalog_path, load_game
 import cache_key
+from prefab_dump import prefab_stem
 
 
 def facility(path):
@@ -213,14 +214,14 @@ def group_placements(placed, targets, families=None):
         exact = [
             p
             for p in items
-            if Path(targets[p["cid"]]["prefab"]).stem.lower() == roots.get(key)
+            if prefab_stem(targets[p["cid"]]["prefab"]) == roots.get(key)
         ]
         if not exact and "cache" in key:
             exact = [
                 p
                 for p in items
                 if "teleporter_toprison"
-                in Path(targets[p["cid"]]["prefab"]).stem.lower()
+                in prefab_stem(targets[p["cid"]]["prefab"])
             ]
         source = exact or items
         anchor = np.median(np.asarray([p["matrix"][:3, 3] for p in source]), axis=0)
@@ -305,10 +306,11 @@ def extract(a):
     }
     targets = {e["id"]: e for e in meta["types"] if families[e["id"]]}
     if a.prefab_stems:
+        wanted = {prefab_stem(stem) for stem in a.prefab_stems.split(",")}
         targets = {
             cid: e
             for cid, e in targets.items()
-            if Path(e["prefab"]).stem.lower() in a.prefab_stems.split(",")
+            if prefab_stem(e["prefab"]) in wanted
         }
     placed = placements(a.game, a.data, targets)
     used = {p["cid"] for p in placed}

@@ -6,7 +6,7 @@ No live save, procedural loot or external coordinates are inferred.
 
 from pathlib import Path
 from game_layout import bundle_dir
-import json, re, struct, hashlib
+import argparse, json, re, struct, hashlib
 import extract_world as w
 from augment_object_catalog import database, require_prefabs
 from extract_overlay_sites import load_dump, local_point, goid
@@ -22,6 +22,33 @@ ROOTS = {
     "ea65ef91-e875-4157-99f9-a8f4f6dc92f8": "precursor_lavacastlebase_ioncrystalpedestal",
     "2db600ca-25f7-4000-93a5-f8c2a4ec0387": "precursor_lavacastlebase_drillable_ioncrystalpedestal",
 }
+
+
+DEPOSIT_INFO = {
+    "Deposit resources": "Ion cube",
+    "Yield per broken piece": "1–2",
+    "Deposit mesh pieces": "6",
+    "Whole deposit yield": "6–12",
+    "Health per drillable piece": "200",
+    "Drop rule": "Ordered PlayerEntropy chance tests (0.7, then guaranteed fallback); both entries produce Ion cube",
+    "Pickup behavior": "Drillable deposit; not directly pickupable",
+}
+
+
+def patch_tech_info():
+    """Add the deposit entry to tech-info without touching metadata.
+
+    Split from the placement pass so the catalog chain can make
+    metadata final (deposit type included) before extract_tech_info
+    counts fragment hosts, then patch its output afterwards.  No
+    stage after extract_tech_info may add metadata types, or the
+    fragment coverage denominator can never match the final type
+    count and coverage can never complete.
+    """
+    info_path = BASE / "data/tech-info.json"
+    info = json.loads(info_path.read_text(encoding="utf-8-sig"))
+    info["by_entity"][DEPOSIT] = dict(DEPOSIT_INFO)
+    info_path.write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
 
 
 # Recover pedestal contents from actual exported prefab templates before instantiating placements.
@@ -55,7 +82,11 @@ def templates():
     return out, used
 
 
-def run():
+def run(placements=True, tech_info=True):
+    if not placements:
+        if tech_info:
+            patch_tech_info()
+        return None
     meta = json.loads((BASE / "data/metadata.json").read_text(encoding="utf-8-sig"))
     prefabs = database()
     require_prefabs(
@@ -152,18 +183,8 @@ def run():
         w.GAME / "StreamingAssets/SNUnmanagedData/prefabs.db",
     ]:
         used.add(path)
-    info_path = BASE / "data/tech-info.json"
-    info = json.loads(info_path.read_text(encoding="utf-8-sig"))
-    info["by_entity"][DEPOSIT] = {
-        "Deposit resources": "Ion cube",
-        "Yield per broken piece": "1–2",
-        "Deposit mesh pieces": "6",
-        "Whole deposit yield": "6–12",
-        "Health per drillable piece": "200",
-        "Drop rule": "Ordered PlayerEntropy chance tests (0.7, then guaranteed fallback); both entries produce Ion cube",
-        "Pickup behavior": "Drillable deposit; not directly pickupable",
-    }
-    info_path.write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+    if tech_info:
+        patch_tech_info()
     (BASE / "data/metadata.json").write_text(
         json.dumps(meta, indent=2) + "\n", encoding="utf-8"
     )
@@ -210,4 +231,20 @@ def run():
 
 
 if __name__ == "__main__":
-    run()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("game", nargs="?", help="game root (unused; paths are build-relative)")
+    parser.add_argument(
+        "--placements-only",
+        action="store_true",
+        help="expand placements and finalise metadata; do not patch tech-info",
+    )
+    parser.add_argument(
+        "--tech-info-only",
+        action="store_true",
+        help="patch the deposit entry into tech-info; do not touch metadata",
+    )
+    args = parser.parse_args()
+    run(
+        placements=not args.tech_info_only,
+        tech_info=not args.placements_only,
+    )

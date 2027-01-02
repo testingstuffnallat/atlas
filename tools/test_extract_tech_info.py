@@ -57,6 +57,7 @@ class ExtractTechInfoFixtureTests(unittest.TestCase):
             "work/main-scene",
             "work/inspection/textassets",
             "work/capability-prefabs/sandstonechunk",
+            "work/capability-prefabs/tropicalplant6a",
         ):
             (base / folder).mkdir(parents=True)
         for module in MODULES:
@@ -69,7 +70,16 @@ class ExtractTechInfoFixtureTests(unittest.TestCase):
                             "id": "chunk-1",
                             "prefab": "WorldEntities/SandstoneChunk.prefab",
                             "tech": "SandstoneChunk",
-                        }
+                        },
+                        {
+                            # Space-stem prefab: its bundle and dump
+                            # folder are tropicalplant6a (spaces
+                            # removed), so the host must resolve
+                            # there and count as scanned.
+                            "id": "plant-1",
+                            "prefab": "WorldEntities/Doodads/Land/Tropical Plant 6a.prefab",
+                            "tech": "",
+                        },
                     ]
                 }
             ),
@@ -94,6 +104,13 @@ class ExtractTechInfoFixtureTests(unittest.TestCase):
             encoding="utf-8",
         )
         (dump / "100.txt").write_text(BREAKABLE_DUMP, encoding="utf-8")
+        plant = base / "work/capability-prefabs/tropicalplant6a"
+        (plant / "assets.xml").write_text(
+            "<Assets><Asset><Name>Tropical Plant 6a</Name>"
+            "<Type>GameObject</Type><PathID>200</PathID>"
+            "<Source>fixture</Source></Asset></Assets>",
+            encoding="utf-8",
+        )
         (base / "work/tech-bundles.json").write_text("{}", encoding="utf-8")
 
         language = game / "StreamingAssets/SNUnmanagedData/LanguageFiles"
@@ -109,7 +126,10 @@ class ExtractTechInfoFixtureTests(unittest.TestCase):
         bundle.mkdir(parents=True)
         (bundle / "main.unity_fixture.bundle").write_bytes(b"bundle")
 
+        # Another test module points ATLAS_BUNDLE_DIR at its own
+        # fixture at import time; this fixture is self-contained.
         env = dict(os.environ, ATLAS_GAME_ROOT=str(game))
+        env.pop("ATLAS_BUNDLE_DIR", None)
         return subprocess.run(
             [sys.executable, str(base / "tools/extract_tech_info.py")],
             capture_output=True,
@@ -131,6 +151,11 @@ class ExtractTechInfoFixtureTests(unittest.TestCase):
                 "Gold: 0.25; Silver ore: 0.5; fallback: Lead",
             )
             self.assertEqual(entity["Hits to break"], "3")
+            coverage = result["fragment_placements"]
+            self.assertEqual(coverage["hosts_total"], 2)
+            self.assertEqual(coverage["hosts_scanned"], 2)
+            self.assertEqual(coverage["unscanned_hosts"], [])
+            self.assertTrue(coverage["coverage_complete"])
 
 
 if __name__ == "__main__":

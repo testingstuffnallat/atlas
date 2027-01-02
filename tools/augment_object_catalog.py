@@ -9,7 +9,7 @@ from pathlib import Path
 import json, re, struct, hashlib
 import extract_world as w
 from extract_overlay_sites import load_dump, local_point, goid
-from prefab_dump import dump_scanned
+from prefab_dump import dump_scanned, prefab_stem
 from game_profile import profile_from_metadata
 
 BASE = Path(__file__).resolve().parents[1]
@@ -81,7 +81,7 @@ def run():
         if cid not in ids:
             require_prefabs(prefabs, {cid: name or "catalog placement"})
             if tech is None:
-                stem = Path(prefabs[cid]).stem.lower()
+                stem = prefab_stem(prefabs[cid])
                 tech = ""
                 for folder in ["capability-prefabs", "poi-targets", "tech-prefabs"]:
                     path = ROOT / "work" / folder / stem
@@ -140,7 +140,7 @@ def run():
         root_entity = next(
             e
             for e in meta["types"]
-            if Path(e["prefab"]).stem.lower() == "deepgrandreefabandonedbase"
+            if prefab_stem(e["prefab"]) == "deepgrandreefabandonedbase"
         )
         folder = ROOT / "work/poi-prefabs/deepgrandreefabandonedbase"
         transforms, monos = load_dump(folder)

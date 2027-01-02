@@ -17,7 +17,7 @@ from asset_export_cache import ExportCache
 from augment_object_catalog import database
 from fs_utils import ensure_dir
 from placeholder_census import census
-from prefab_dump import dump_complete, dump_has_exported
+from prefab_dump import dump_complete, dump_has_exported, prefab_stem
 
 BASE = Path(__file__).resolve().parents[1]
 ROOT = BASE
@@ -29,9 +29,9 @@ def prepare(game, assetstudio):
     report = census(meta, prefabs)
     stems = set()
     for candidate in report["candidates"]:
-        stems.add(Path(candidate["root_prefab"]).stem.lower())
+        stems.add(prefab_stem(candidate["root_prefab"]))
         if candidate["target_prefab"]:
-            stems.add(Path(candidate["target_prefab"]).stem.lower())
+            stems.add(prefab_stem(candidate["target_prefab"]))
     if not stems:
         print("Placeholder census: no candidate roots to prepare")
         return report

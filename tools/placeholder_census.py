@@ -27,7 +27,7 @@ import json
 import re
 import xml.etree.ElementTree as ET
 
-from prefab_dump import dump_scanned
+from prefab_dump import dump_scanned, prefab_stem
 
 BASE = Path(__file__).resolve().parents[1]
 ROOT = BASE
@@ -159,7 +159,7 @@ def census(meta, prefabs, work_root=None):
     by_component = collections.Counter()
     candidates = []
     for entity in meta["types"]:
-        stem = Path(entity["prefab"]).stem.lower()
+        stem = prefab_stem(entity["prefab"])
         folder = None
         for root_name in DUMP_ROOTS:
             candidate = work / root_name / stem

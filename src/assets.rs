@@ -14,16 +14,27 @@ pub const REQUIRED_FILES: &[&str] = &[
     "objects.bin",
     "slots.bin",
     "cave-batches.json",
-    "lifepod-start-mask.bin",
     "tech-info.json",
-    "aurora-shape.json",
     "overlay-sites.json",
+    "entity-identifiers.json",
+    "object-capabilities.json",
+];
+/// Independent feature files: each is loaded only when present,
+/// and an absent or invalid one degrades its overlay alone and
+/// never blocks the world load. The failed-import record is the
+/// user-facing surface for a failed section. Core files whose
+/// consumers parse unconditionally (tech-info, overlay-sites,
+/// entity-identifiers, object-capabilities) stay required.
+pub const OPTIONAL_FEATURE_FILES: &[&str] = &[
+    "alien-arch-links.json",
+    "brine-pools.json",
+    "placement-ids.json",
+    "lifepod-start-mask.bin",
+    "aurora-shape.json",
     "aurora-hazards.json",
     "sea-treader-paths.json",
     "mvb-placement.json",
     "mvb-placement-mask.bin",
-    "entity-identifiers.json",
-    "object-capabilities.json",
 ];
 /// Core terrain-grid rasters. Loaded only as a complete set
 /// for compatibility; the active grids come from the composed view.
@@ -203,15 +214,6 @@ fn read_directory(directory: &Path) -> Result<Store, String> {
     let game = Game::from_legacy_id(identity.as_deref())?;
     let mut paths = Vec::new();
     let mut catalog_path = None;
-    // Alien arch links and brine pools are independent optional
-    // sections. Each is loaded only when present; absence
-    // degrades that overlay alone and never blocks the world
-    // load. Stable placement ids ride along the same way.
-    const OPTIONAL_FEATURE_FILES: [&str; 3] = [
-        "alien-arch-links.json",
-        "brine-pools.json",
-        "placement-ids.json",
-    ];
     for &name in REQUIRED_FILES.iter().chain(OPTIONAL_FEATURE_FILES.iter()) {
         if !game.requires_file(name) {
             continue;
@@ -267,8 +269,30 @@ fn read_directory(directory: &Path) -> Result<Store, String> {
     // the trace.
     // Per-file (arch ids, brine ids) for the files that passed.
     let mut feature_ids: BTreeMap<&str, (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
-    for name in OPTIONAL_FEATURE_FILES {
+    // The vehicle-bay pair is one feature: half a pair disables
+    // the overlay instead of failing validation on the missing
+    // half.
+    if files.contains_key("mvb-placement.json") != files.contains_key("mvb-placement-mask.bin") {
+        eprintln!("Ignoring incomplete vehicle bay placement pair");
+        files.remove("mvb-placement.json");
+        files.remove("mvb-placement-mask.bin");
+    }
+    for &name in OPTIONAL_FEATURE_FILES {
         if name == "placement-ids.json" {
+            continue;
+        }
+        if !files.contains_key(name) {
+            continue;
+        }
+        if !matches!(name, "alien-arch-links.json" | "brine-pools.json") {
+            if let Err(error) = validate_map_feature_file(name, &files) {
+                eprintln!("Ignoring invalid optional {name}: {error}");
+                files.remove(name);
+                if name.starts_with("mvb-placement") {
+                    files.remove("mvb-placement.json");
+                    files.remove("mvb-placement-mask.bin");
+                }
+            }
             continue;
         }
         let Some(bytes) = files.get(name) else {
@@ -488,6 +512,149 @@ fn validate_feature_records(value: &Value, keys: &[&str]) -> Result<BTreeSet<Str
         }
     }
     Ok(ids)
+}
+/// Validate one optional map feature file in isolation, so an
+/// absent or invalid one degrades its overlay alone. The
+/// vehicle-bay JSON and mask are one feature: either half alone
+/// is invalid here (read_directory drops the pair), never a
+/// panic on the missing half.
+fn validate_map_feature_file(
+    name: &str,
+    files: &BTreeMap<String, Box<[u8]>>,
+) -> Result<(), String> {
+    match name {
+        "lifepod-start-mask.bin" => {
+            length(files, name, 512 * 512)?;
+            fail(
+                files[name].iter().all(|v| *v <= 1),
+                format!("Invalid binary mask in {name}"),
+            )
+        }
+        "mvb-placement.json" | "mvb-placement-mask.bin" => {
+            #[derive(Deserialize)]
+            struct Mask {
+                width: usize,
+                height: usize,
+                world_size: f32,
+                origin_xz: [f32; 2],
+                mask_orientation: String,
+            }
+            fail(
+                files.contains_key("mvb-placement.json")
+                    && files.contains_key("mvb-placement-mask.bin"),
+                "Incomplete vehicle bay placement pair",
+            )?;
+            fail(
+                files["mvb-placement-mask.bin"].iter().all(|v| *v <= 1),
+                "Invalid binary mask in mvb-placement-mask.bin",
+            )?;
+            let mask: Mask = json(files, "mvb-placement.json")?;
+            fail(
+                mask.width > 0
+                    && mask.height > 0
+                    && mask.width <= 4096
+                    && mask.height <= 4096
+                    && mask.world_size.is_finite()
+                    && mask.world_size > 0.0
+                    && mask.mask_orientation == "row0-maxZ",
+                "Invalid vehicle bay map metadata",
+            )?;
+            coordinates(mask.origin_xz, "vehicle bay map")?;
+            length(files, "mvb-placement-mask.bin", mask.width * mask.height)
+        }
+        "aurora-shape.json" => {
+            #[derive(Deserialize)]
+            struct Footprint {
+                polygons: Vec<Vec<[f32; 2]>>,
+                intact_polygons: Vec<Vec<[f32; 2]>>,
+            }
+            let shape: Footprint = json(files, name)?;
+            fail(
+                !shape.polygons.is_empty() && !shape.intact_polygons.is_empty(),
+                "Missing Aurora outline",
+            )?;
+            for ring in shape.polygons.iter().chain(&shape.intact_polygons) {
+                fail(ring.len() >= 3, "Invalid Aurora outline ring")?;
+                coordinates(ring.iter().flatten().copied(), "Aurora outline")?;
+            }
+            Ok(())
+        }
+        "aurora-hazards.json" => {
+            #[derive(Deserialize)]
+            struct Radius {
+                center_xyz: [f32; 3],
+                start_radius: f32,
+                max_radius: f32,
+            }
+            #[derive(Deserialize)]
+            struct Explosion {
+                center_xyz: [f32; 3],
+                damage_radius: f32,
+                force_radius: f32,
+            }
+            #[derive(Deserialize)]
+            struct Hazards {
+                radiation: Radius,
+                explosion: Explosion,
+            }
+            let hazards: Hazards = json(files, name)?;
+            coordinates(hazards.radiation.center_xyz, "radiation center")?;
+            coordinates(hazards.explosion.center_xyz, "explosion center")?;
+            fail(
+                [
+                    hazards.radiation.start_radius,
+                    hazards.radiation.max_radius,
+                    hazards.explosion.damage_radius,
+                    hazards.explosion.force_radius,
+                ]
+                .into_iter()
+                .all(|r| r.is_finite() && r >= 0.0)
+                    && hazards.radiation.max_radius >= hazards.radiation.start_radius,
+                "Invalid hazard radius",
+            )
+        }
+        "sea-treader-paths.json" => {
+            #[derive(Deserialize)]
+            struct Route {
+                name: String,
+                points_xyz: Vec<[f32; 3]>,
+                #[serde(default)]
+                grazing_ranges: Vec<f32>,
+                #[serde(default)]
+                grazing_times: Vec<f32>,
+            }
+            #[derive(Deserialize)]
+            struct Routes {
+                paths: Vec<Route>,
+                #[serde(default)]
+                min_leash_distance: f32,
+            }
+            let routes: Routes = json(files, name)?;
+            fail(
+                routes.min_leash_distance.is_finite() && routes.min_leash_distance >= 0.0,
+                "Invalid Sea Treader route",
+            )?;
+            for route in routes.paths {
+                fail(
+                    !route.name.is_empty()
+                        && route.points_xyz.len() >= 2
+                        && (route.grazing_ranges.is_empty()
+                            || route.grazing_ranges.len() == route.points_xyz.len())
+                        && (route.grazing_times.is_empty()
+                            || route.grazing_times.len() == route.points_xyz.len())
+                        && route
+                            .grazing_ranges
+                            .iter()
+                            .chain(&route.grazing_times)
+                            .all(|v| v.is_finite() && *v >= 0.0),
+                    "Invalid Sea Treader route",
+                )?;
+                coordinates(route.points_xyz.into_iter().flatten(), "Sea Treader route")?;
+            }
+            Ok(())
+        }
+        _ => Err("Unknown optional feature file".into()),
+    }
 }
 // Check cross-file indexes and binary shapes before map code assumes they are trustworthy.
 #[cfg(test)]
@@ -753,55 +920,19 @@ fn validate_files_with_catalog(
             }
         }
     }
-    if files.contains_key("lifepod-start-mask.bin") {
-        length(files, "lifepod-start-mask.bin", 512 * 512)?;
-    }
-    for name in ["lifepod-start-mask.bin", "mvb-placement-mask.bin"] {
-        if !files.contains_key(name) {
-            continue;
-        }
-        fail(
-            files[name].iter().all(|v| *v <= 1),
-            format!("Invalid binary mask in {name}"),
-        )?;
-    }
-    #[derive(Deserialize)]
-    struct Mask {
-        width: usize,
-        height: usize,
-        world_size: f32,
-        origin_xz: [f32; 2],
-        mask_orientation: String,
-    }
-    if files.contains_key("mvb-placement.json") {
-        let mask: Mask = json(files, "mvb-placement.json")?;
-        fail(
-            mask.width > 0
-                && mask.height > 0
-                && mask.width <= 4096
-                && mask.height <= 4096
-                && mask.world_size.is_finite()
-                && mask.world_size > 0.0
-                && mask.mask_orientation == "row0-maxZ",
-            "Invalid vehicle bay map metadata",
-        )?;
-        coordinates(mask.origin_xz, "vehicle bay map")?;
-        length(files, "mvb-placement-mask.bin", mask.width * mask.height)?;
-    }
-    #[derive(Deserialize)]
-    struct Footprint {
-        polygons: Vec<Vec<[f32; 2]>>,
-        intact_polygons: Vec<Vec<[f32; 2]>>,
-    }
-    if files.contains_key("aurora-shape.json") {
-        let shape: Footprint = json(files, "aurora-shape.json")?;
-        fail(
-            !shape.polygons.is_empty() && !shape.intact_polygons.is_empty(),
-            "Missing Aurora outline",
-        )?;
-        for ring in shape.polygons.iter().chain(&shape.intact_polygons) {
-            fail(ring.len() >= 3, "Invalid Aurora outline ring")?;
-            coordinates(ring.iter().flatten().copied(), "Aurora outline")?;
+    // Optional map feature files validate only when present;
+    // read_directory drops an invalid one instead of gating the
+    // world load on it.
+    for name in [
+        "lifepod-start-mask.bin",
+        "aurora-shape.json",
+        "aurora-hazards.json",
+        "sea-treader-paths.json",
+        "mvb-placement.json",
+        "mvb-placement-mask.bin",
+    ] {
+        if files.contains_key(name) {
+            validate_map_feature_file(name, files)?;
         }
     }
     #[derive(Deserialize)]
@@ -830,79 +961,6 @@ fn validate_files_with_catalog(
             "Invalid overlay site identifier",
         )?;
         let _ = (site.name, site.prefab, site.source, site.properties);
-    }
-    #[derive(Deserialize)]
-    struct Radius {
-        center_xyz: [f32; 3],
-        start_radius: f32,
-        max_radius: f32,
-    }
-    #[derive(Deserialize)]
-    struct Explosion {
-        center_xyz: [f32; 3],
-        damage_radius: f32,
-        force_radius: f32,
-    }
-    #[derive(Deserialize)]
-    struct Hazards {
-        radiation: Radius,
-        explosion: Explosion,
-    }
-    if files.contains_key("aurora-hazards.json") {
-        let hazards: Hazards = json(files, "aurora-hazards.json")?;
-        coordinates(hazards.radiation.center_xyz, "radiation center")?;
-        coordinates(hazards.explosion.center_xyz, "explosion center")?;
-        fail(
-            [
-                hazards.radiation.start_radius,
-                hazards.radiation.max_radius,
-                hazards.explosion.damage_radius,
-                hazards.explosion.force_radius,
-            ]
-            .into_iter()
-            .all(|r| r.is_finite() && r >= 0.0)
-                && hazards.radiation.max_radius >= hazards.radiation.start_radius,
-            "Invalid hazard radius",
-        )?;
-    }
-    #[derive(Deserialize)]
-    struct Route {
-        name: String,
-        points_xyz: Vec<[f32; 3]>,
-        #[serde(default)]
-        grazing_ranges: Vec<f32>,
-        #[serde(default)]
-        grazing_times: Vec<f32>,
-    }
-    #[derive(Deserialize)]
-    struct Routes {
-        paths: Vec<Route>,
-        #[serde(default)]
-        min_leash_distance: f32,
-    }
-    if files.contains_key("sea-treader-paths.json") {
-        let routes: Routes = json(files, "sea-treader-paths.json")?;
-        fail(
-            routes.min_leash_distance.is_finite() && routes.min_leash_distance >= 0.0,
-            "Invalid Sea Treader route",
-        )?;
-        for route in routes.paths {
-            fail(
-                !route.name.is_empty()
-                    && route.points_xyz.len() >= 2
-                    && (route.grazing_ranges.is_empty()
-                        || route.grazing_ranges.len() == route.points_xyz.len())
-                    && (route.grazing_times.is_empty()
-                        || route.grazing_times.len() == route.points_xyz.len())
-                    && route
-                        .grazing_ranges
-                        .iter()
-                        .chain(&route.grazing_times)
-                        .all(|v| v.is_finite() && *v >= 0.0),
-                "Invalid Sea Treader route",
-            )?;
-            coordinates(route.points_xyz.into_iter().flatten(), "Sea Treader route")?;
-        }
     }
     let stats: Value = json(files, "tech-info.json")?;
     fail(
@@ -1154,6 +1212,75 @@ mod tests {
             files.remove(name);
         }
         validate_files(&files).unwrap();
+    }
+    #[test]
+    fn map_loads_without_each_optional_feature_file() {
+        // A failed small section (Aurora Hazards and friends)
+        // degrades its overlay alone: absent, half-present and
+        // present-but-invalid optional files must not block the
+        // on-disk world load, while validate_files still rejects
+        // invalid content handed to it directly.
+        const OPTIONAL: [&str; 6] = [
+            "lifepod-start-mask.bin",
+            "aurora-shape.json",
+            "aurora-hazards.json",
+            "sea-treader-paths.json",
+            "mvb-placement.json",
+            "mvb-placement-mask.bin",
+        ];
+        let write_fixture = |root: &Path, omit: &[&str], corrupt: Option<&str>| {
+            let _ = std::fs::remove_dir_all(root);
+            std::fs::create_dir_all(root).unwrap();
+            for (name, data) in fixture() {
+                if omit.contains(&name.as_str()) {
+                    continue;
+                }
+                let data = if corrupt == Some(name.as_str()) {
+                    b"not valid".to_vec()
+                } else {
+                    data.to_vec()
+                };
+                std::fs::write(root.join(name), data).unwrap();
+            }
+        };
+        let root = std::env::temp_dir().join(format!(
+            "atlas-assets-optional-features-{}",
+            std::process::id()
+        ));
+        for name in OPTIONAL {
+            write_fixture(&root, &[name], None);
+            assert!(
+                validate_directory(&root).is_ok(),
+                "absent {name} blocked the world load"
+            );
+        }
+        write_fixture(&root, &OPTIONAL, None);
+        assert!(validate_directory(&root).is_ok());
+        // Half a vehicle-bay pair, either way round.
+        for omit in [["mvb-placement-mask.bin"], ["mvb-placement.json"]] {
+            write_fixture(&root, &omit, None);
+            assert!(validate_directory(&root).is_ok(), "half pair {omit:?}");
+            let mut files = fixture();
+            files.remove(omit[0]);
+            assert!(
+                validate_files(&files).is_err(),
+                "half pair {omit:?} validated directly"
+            );
+        }
+        for name in OPTIONAL {
+            write_fixture(&root, &[], Some(name));
+            assert!(
+                validate_directory(&root).is_ok(),
+                "invalid {name} blocked the world load"
+            );
+            let mut files = fixture();
+            files.insert(name.into(), b"not valid".to_vec().into_boxed_slice());
+            assert!(
+                validate_files(&files).is_err(),
+                "invalid {name} validated directly"
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn optional_world_features_validate_coordinates_and_identity() {

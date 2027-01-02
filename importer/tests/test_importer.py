@@ -562,6 +562,77 @@ class SharedBundleOptionTests(unittest.TestCase):
 
 
 class CatalogChainTests(unittest.TestCase):
+    def test_ion_placements_finalise_metadata_before_tech_info(self):
+        # Regression: augment_ion_cubes appended the Ion cube
+        # deposit type after extract_tech_info counted fragment
+        # hosts, so hosts_total was permanently one short of the
+        # final metadata type count and fragment coverage could
+        # never complete (Transfuser stayed visible, badge stayed).
+        # prepare_stats stays first (deposit already scannable via
+        # ion-prefabs); placements must finalise metadata before
+        # tech-info, and only the deposit by_entity patch may run
+        # afterwards.
+        import ast
+
+        stages = (
+            Path(__file__).resolve().parents[1] / "lib" / "stages.py"
+        ).read_text(encoding="utf-8")
+        tree = ast.parse(stages)
+        chain = next(
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "_ensure_catalog_chain"
+        )
+        events = []
+        for node in ast.walk(chain):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if isinstance(func, ast.Attribute) and func.attr == "tool":
+                name = node.args[0].value
+                flags = [
+                    arg.value
+                    for arg in node.args[1:]
+                    if isinstance(arg, ast.Constant)
+                ]
+                events.append((node.lineno, name, flags))
+            elif isinstance(func, ast.Attribute) and func.attr == "prepare_stats":
+                events.append((node.lineno, "prepare_stats", []))
+        events.sort()
+        order = [(name, tuple(flags)) for _, name, flags in events]
+        placements = order.index(("augment_ion_cubes.py", ("--placements-only",)))
+        prepare = order.index(("prepare_stats", ()))
+        tech_info = order.index(("extract_tech_info.py", ()))
+        patch = order.index(("augment_ion_cubes.py", ("--tech-info-only",)))
+        self.assertLess(prepare, placements)
+        self.assertLess(placements, tech_info)
+        self.assertLess(tech_info, patch)
+
+    def test_fragment_host_invariant_fails_loudly_on_mismatch(self):
+        import importlib
+
+        sys.path.insert(
+            0, str(Path(__file__).resolve().parents[1])
+        )
+        stages = importlib.import_module("lib.stages")
+        with tempfile.TemporaryDirectory() as temp:
+            data = Path(temp)
+            (data / "metadata.json").write_text(
+                json.dumps({"types": [{}, {}]}), encoding="utf-8"
+            )
+            (data / "tech-info.json").write_text(
+                json.dumps({"fragment_placements": {"hosts_total": 1}}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                stages._assert_fragment_hosts_match_metadata(data)
+            (data / "tech-info.json").write_text(
+                json.dumps({"fragment_placements": {"hosts_total": 2}}),
+                encoding="utf-8",
+            )
+            stages._assert_fragment_hosts_match_metadata(data)
+
     def test_prepare_stats_does_not_copy_dump_roots(self):
         # The poi/ion --load-all dumps stay where they were exported;
         # tech-info/capabilities/identifiers/encyclopedia search every

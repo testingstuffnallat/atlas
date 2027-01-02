@@ -7,7 +7,7 @@ from asset_export_cache import ExportCache
 from extract_world import msg
 from game_profile import profile_for_game_root
 from fs_utils import ensure_dir
-from prefab_dump import dump_complete, dump_has_exported
+from prefab_dump import dump_complete, dump_has_exported, prefab_stem
 
 p = argparse.ArgumentParser()
 p.add_argument("game", type=Path)
@@ -45,7 +45,7 @@ def dump(items):
     jobs = []
     seen = set()
     for path, folder in items:
-        stem = Path(path).stem.lower()
+        stem = prefab_stem(path)
         dst = ROOT / "work" / folder / stem
         ensure_dir(dst.parent, parents=True, exist_ok=True)
         if (dump_complete(dst) and dump_has_exported(dst, "Transform")) or (folder, stem) in seen:
@@ -96,9 +96,7 @@ roots = [
     if (
         not profile_for_game_root(a.game).pointer_reference
         and "/Environment/" in e["prefab"]
-        and Path(e["prefab"])
-        .stem.lower()
-        .startswith(
+        and prefab_stem(e["prefab"]).startswith(
             (
                 "explorablewreck_",
                 "escapepod_",
@@ -110,10 +108,10 @@ roots = [
     or (
         profile_for_game_root(a.game).pointer_reference
         and (
-            re.fullmatch(r"shipwreck[123]", Path(e["prefab"]).stem.lower())
-            or Path(e["prefab"])
-            .stem.lower()
-            .startswith(("base_researchbase_", "precursorsanctuary"))
+            re.fullmatch(r"shipwreck[123]", prefab_stem(e["prefab"]))
+            or prefab_stem(e["prefab"]).startswith(
+                ("base_researchbase_", "precursorsanctuary")
+            )
         )
     )
 ]
