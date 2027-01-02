@@ -474,7 +474,7 @@ class PackagingTests(unittest.TestCase):
             for rel in sorted(names):
                 if not rel.endswith(".py"):
                     continue
-                tree = ast.parse((p.ROOT / folder / rel).read_text())
+                tree = ast.parse((p.ROOT / folder / rel).read_text(encoding="utf-8"))
                 for node in ast.walk(tree):
                     if isinstance(node, ast.Import):
                         modules = [alias.name for alias in node.names]

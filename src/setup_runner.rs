@@ -827,7 +827,7 @@ impl LogFile {
         )
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(super) fn disabled() -> Self {
         Self {
             files: Vec::new(),

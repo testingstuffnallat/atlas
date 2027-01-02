@@ -281,7 +281,9 @@ class ScriptStatusImportTests(unittest.TestCase):
         # Published output measured (section files + section.json).
         self.assertGreaterEqual(recipes["files"], 2)
         self.assertGreater(recipes["bytes"], 0)
-        self.assertTrue(recipes["output_path"].endswith("sections/recipes"))
+        self.assertEqual(
+            Path(recipes["output_path"]).parts[-2:], ("sections", "recipes")
+        )
         self.assertEqual(
             set(recipes["depends_on"]),
             {"intermediate:techdata", "intermediate:schema-evidence"},
@@ -419,7 +421,9 @@ class ScriptStatusImportTests(unittest.TestCase):
         self.assertEqual(palette["kind"], "artifact")
         self.assertEqual(palette["artifact"], {"kind": "palette", "id": "palette"})
         self.assertEqual(palette["bytes"], len(b"palette-bytes"))
-        self.assertTrue(palette["output_path"].endswith("map-artifacts/palette"))
+        self.assertEqual(
+            Path(palette["output_path"]).parts[-2:], ("map-artifacts", "palette")
+        )
 
     def test_intermediates_only_import_leaves_legacy_dataset_untouched(self):
         legacy = Path(self.tmp.name) / "legacy"
